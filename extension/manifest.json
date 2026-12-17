@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Companion Tab Groups",
+  "version": "0.1.0",
+  "description": "Minimal helper that places companion-owned tabs into colored Chromium tab groups.",
+  "permissions": [
+    "tabs",
+    "tabGroups"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

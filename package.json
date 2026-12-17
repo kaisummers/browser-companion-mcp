@@ -1,0 +1,57 @@
+{
+  "name": "browser-companion-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for safe, tab-owned control of a dedicated local Chromium-family browser over loopback CDP",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "cdp",
+    "chromium",
+    "brave",
+    "chrome",
+    "automation",
+    "privacy"
+  ],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "browser-companion-mcp": "bin/browser-companion-mcp",
+    "browser-companion-launch": "bin/browser-companion-launch"
+  },
+  "files": [
+    "dist/src",
+    "bin",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "extension"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://gitlab.com/kjsdigitalmedia/browser-companion-mcp.git"
+  },
+  "homepage": "https://gitlab.com/kjsdigitalmedia/browser-companion-mcp#readme",
+  "bugs": {
+    "url": "https://gitlab.com/kjsdigitalmedia/browser-companion-mcp/-/issues"
+  }
+}

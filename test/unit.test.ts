@@ -1,0 +1,331 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { validateUrl } from "../src/urls.js";
+import { normalizeLoopbackHost, assertLoopbackWsUrl, assertDedicatedProfileDir, loadConfig, parseArgs, defaultProfileDir } from "../src/config.js";
+import { OwnershipStore, NotOwnedError } from "../src/ownership.js";
+import { Companion } from "../src/companion.js";
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "bcm-unit-"));
+
+test("URL validation allows http and https only by default", () => {
+  assert.equal(validateUrl("https://example.com/a?b=1"), "https://example.com/a?b=1");
+  assert.equal(validateUrl("  http://127.0.0.1:8080/ "), "http://127.0.0.1:8080/");
+  for (const bad of ["file:///etc/passwd", "chrome://settings", "javascript:alert(1)", "data:text/html,hi", "about:blank", "ftp://x", "chrome-extension://abc/x"]) {
+    assert.throws(() => validateUrl(bad), /not allowed/, bad);
+  }
+  assert.throws(() => validateUrl("not a url"), /Invalid URL/);
+  assert.throws(() => validateUrl(""), /non-empty/);
+  assert.throws(() => validateUrl("https://user:pw@example.com"), /credentials/);
+});
+
+test("URL validation opt-in permits other schemes", () => {
+  assert.equal(validateUrl("file:///tmp/x.html", true), "file:///tmp/x.html");
+  assert.equal(validateUrl("about:blank", true), "about:blank");
+  assert.throws(() => validateUrl("ftp://example.com", true), /not allowed/);
+});
+
+test("loopback-only enforcement", () => {
+  assert.equal(normalizeLoopbackHost(undefined), "127.0.0.1");
+  assert.equal(normalizeLoopbackHost("127.0.0.1"), "127.0.0.1");
+  assert.equal(normalizeLoopbackHost("localhost"), "127.0.0.1");
+  assert.equal(normalizeLoopbackHost("[::1]"), "127.0.0.1");
+  for (const bad of ["0.0.0.0", "192.168.1.10", "::", "example.com", "10.0.0.1"]) {
+    assert.throws(() => normalizeLoopbackHost(bad), /non-loopback/, bad);
+  }
+  assert.equal(assertLoopbackWsUrl("ws://127.0.0.1:9222/devtools/browser/x").port, "9222");
+  assert.throws(() => assertLoopbackWsUrl("ws://0.0.0.0:9222/devtools/browser/x"), /non-loopback/);
+  assert.throws(() => assertLoopbackWsUrl("wss://127.0.0.1:9222/x"), /protocol/);
+  const prev = process.env.BROWSER_COMPANION_HOST;
+  process.env.BROWSER_COMPANION_HOST = "0.0.0.0";
+  try {
+    assert.throws(() => new Companion(loadConfig({ profileDir: tmp() })), /non-loopback/);
+  } finally {
+    if (prev === undefined) delete process.env.BROWSER_COMPANION_HOST; else process.env.BROWSER_COMPANION_HOST = prev;
+  }
+});
+
+test("dedicated profile dir refuses personal browser profiles", () => {
+  const home = os.homedir();
+  assert.equal(defaultProfileDir({}), path.join(home, ".local", "share", "browser-companion-mcp", "profile"));
+  assert.throws(() => assertDedicatedProfileDir(path.join(home, ".config", "google-chrome"), {}, "linux"), /personal browser profile/);
+  assert.throws(() => assertDedicatedProfileDir(path.join(home, ".config", "BraveSoftware", "Brave-Browser", "Default"), {}, "linux"), /personal browser profile/);
+  assert.throws(() => assertDedicatedProfileDir(path.join(home, ".config"), {}, "linux"), /personal browser profile/);
+  assert.throws(() => assertDedicatedProfileDir(home, {}, "linux"), /Refusing/);
+  assert.throws(() => assertDedicatedProfileDir(path.join(home, "Library", "Application Support", "Google", "Chrome"), {}, "darwin"), /personal/);
+  const ok = path.join(home, ".local", "share", "browser-companion-mcp", "profile");
+  assert.equal(assertDedicatedProfileDir(ok, {}, "linux"), ok);
+});
+
+test("CLI argument parsing and config precedence", () => {
+  const a = parseArgs(["--browser", "/usr/bin/chromium", "--port=0", "--headless", "--profile-dir", "/tmp/x"]);
+  assert.deepEqual(a, { browser: "/usr/bin/chromium", port: 0, headless: true, profileDir: "/tmp/x" });
+  assert.throws(() => parseArgs(["--bogus"]), /Unknown argument/);
+  assert.throws(() => parseArgs(["--port", "99999"]), /port/);
+  const c = loadConfig({ port: 9333 }, { BROWSER_COMPANION_PORT: "9444", BROWSER_COMPANION_PROFILE_DIR: "/tmp/bcm-prof" });
+  assert.equal(c.port, 9333);
+  assert.equal(c.profileDir, "/tmp/bcm-prof");
+  assert.throws(() => loadConfig({}, { BROWSER_COMPANION_EXTRA_ARGS: "--remote-debugging-address=0.0.0.0" }), /may not override/);
+});
+
+test("tab ownership state persists across store instances (server restarts)", () => {
+  const dir = tmp();
+  const s1 = new OwnershipStore(dir);
+  s1.add({ targetId: "A", tag: "run-1", openedAt: "t" });
+  s1.add({ targetId: "B", tag: "run-2", openedAt: "t" });
+  s1.add({ targetId: "C", tag: "run-1", openedAt: "t" });
+  const s2 = new OwnershipStore(dir);
+  assert.deepEqual(s2.list().map((t) => t.targetId), ["A", "B", "C"]);
+  assert.deepEqual(s2.byTag("run-1").map((t) => t.targetId), ["A", "C"]);
+  assert.ok(fs.existsSync(path.join(dir, "browser-companion-owned-tabs.json")));
+  s2.remove(["B"]);
+  assert.deepEqual(new OwnershipStore(dir).list().map((t) => t.targetId), ["A", "C"]);
+});
+
+test("corrupt ownership state fails closed", () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, "browser-companion-owned-tabs.json"), "{not json");
+  const s = new OwnershipStore(dir);
+  assert.equal(s.isOwned("anything"), false);
+});
+
+test("refuses to close or mutate tabs not owned by the companion", async () => {
+  const dir = tmp();
+  const c = new Companion(loadConfig({ profileDir: dir, port: 0 }));
+  c.ownership.add({ targetId: "OWNED", openedAt: "t" });
+  assert.throws(() => c.ownership.assertOwned("USER_TAB", "close"), NotOwnedError);
+  // These reject before any browser connection is attempted.
+  await assert.rejects(c.closeTab("USER_TAB"), /not owned by this companion/);
+  await assert.rejects(c.closeTab(""), /required/);
+  assert.deepEqual(c.ownership.list().map((t) => t.targetId), ["OWNED"]);
+  // With no companion browser running, owned operations report that instead of acting elsewhere.
+  await assert.rejects(c.closeTab("OWNED"), /not running/);
+});
+
+test("open_tab rejects unsafe URLs before touching the browser", async () => {
+  const c = new Companion(loadConfig({ profileDir: tmp(), port: 0 }));
+  await assert.rejects(c.openTab({ url: "file:///etc/passwd" }), /not allowed/);
+  await assert.rejects(c.openTab({ url: "javascript:alert(1)" }), /not allowed/);
+  await assert.rejects(c.navigateTab("X", "chrome://settings"), /not allowed/);
+});
+
+// ---- OS system-default browser resolution ----
+import { resolveBrowserBinary, familyFromDesktopId, familyFromBundleId, familyFromProgId, execFromDesktopFile } from "../src/discovery.js";
+
+const INSTALLED = new Set([
+  "/usr/bin/brave-browser", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/microsoft-edge", "/opt/custom/chrome",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+]);
+const fakeEnv: NodeJS.ProcessEnv = { PATH: "", PROGRAMFILES: "C:\\Program Files", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" };
+const installed = (p: string) => INSTALLED.has(p);
+
+test("browser id mappers recognise Chromium-family defaults and ignore others", () => {
+  assert.equal(familyFromDesktopId("brave-browser.desktop"), "brave");
+  assert.equal(familyFromDesktopId("google-chrome.desktop"), "chrome");
+  assert.equal(familyFromDesktopId("chromium_chromium.desktop"), "chromium");
+  assert.equal(familyFromDesktopId("microsoft-edge.desktop"), "edge");
+  assert.equal(familyFromDesktopId("firefox.desktop"), undefined);
+  assert.equal(familyFromBundleId("com.google.Chrome"), "chrome");
+  assert.equal(familyFromBundleId("com.apple.Safari"), undefined);
+  assert.equal(familyFromProgId("MSEdgeHTM"), "edge");
+  assert.equal(familyFromProgId("FirefoxURL"), undefined);
+  assert.equal(execFromDesktopFile("[Desktop Entry]\nName=X\nExec=/usr/bin/chromium %U\n[Desktop Action new]\nExec=/bin/false\n"), "/usr/bin/chromium");
+});
+
+test("explicit --browser overrides the OS system default", () => {
+  const r = resolveBrowserBinary("/opt/custom/chrome", {
+    env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "brave-browser.desktop",
+  });
+  assert.equal(r.path, "/opt/custom/chrome");
+  assert.equal(r.source, "explicit");
+  assert.throws(() => resolveBrowserBinary("/opt/missing/chrome", { env: fakeEnv, platform: "linux", isExecutable: installed }), /not found/);
+});
+
+test("OS system-default Chromium browser is preferred over the static fallback order", () => {
+  const linux = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "google-chrome.desktop" });
+  assert.deepEqual([linux.path, linux.source], ["/usr/bin/google-chrome", "system-default"]);
+  const linuxEdge = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "microsoft-edge.desktop" });
+  assert.equal(linuxEdge.path, "/usr/bin/microsoft-edge");
+  const mac = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "darwin", isExecutable: installed, detectDefault: () => "com.google.Chrome" });
+  assert.deepEqual([mac.path, mac.source], ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "system-default"]);
+  const win = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "win32", isExecutable: installed, detectDefault: () => "ChromeHTML" });
+  assert.deepEqual([win.path, win.source], ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "system-default"]);
+});
+
+test("Linux desktop id unknown by name falls back to a validated Exec binary", () => {
+  const r = resolveBrowserBinary(undefined, {
+    env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "my-wrapper.desktop",
+    findDesktop: () => "/x/my-wrapper.desktop", readFile: () => "[Desktop Entry]\nExec=/usr/bin/chromium %U\n",
+  });
+  assert.deepEqual([r.path, r.source], ["/usr/bin/chromium", "system-default"]);
+  const evil = resolveBrowserBinary(undefined, {
+    env: fakeEnv, platform: "linux", isExecutable: (p) => installed(p) || p === "/tmp/evil",
+    detectDefault: () => "my-wrapper.desktop", findDesktop: () => "/x/my-wrapper.desktop", readFile: () => "[Desktop Entry]\nExec=/tmp/evil %U\n",
+  });
+  assert.equal(evil.source, "fallback", "unknown binaries in Exec are not trusted");
+});
+
+test("non-Chromium OS default falls back cleanly to Brave -> Chrome -> Chromium -> Edge", () => {
+  const linux = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "firefox.desktop" });
+  assert.deepEqual([linux.path, linux.source], ["/usr/bin/brave-browser", "fallback"]);
+  const mac = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "darwin", isExecutable: installed, detectDefault: () => "com.apple.Safari" });
+  assert.equal(mac.path, "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+  const win = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "win32", isExecutable: installed, detectDefault: () => "FirefoxURL" });
+  assert.equal(win.path, "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+  // Default Chromium browser not actually installed -> fallback.
+  const missing = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: (p) => p === "/usr/bin/google-chrome", detectDefault: () => "brave-browser.desktop" });
+  assert.deepEqual([missing.path, missing.source], ["/usr/bin/google-chrome", "fallback"]);
+  // Detector unavailable/throwing -> fallback.
+  const thrown = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => { throw new Error("no xdg-settings"); } });
+  assert.equal(thrown.source, "fallback");
+});
+
+// ---- Tab title labeling & Tab Group configuration ----
+import { applyCompanionPrefix, stripCompanionPrefix, formatTitlePrefix, formatGroupTitle } from "../src/labels.js";
+import { validateLabel, validateGroupColor } from "../src/config.js";
+
+test("title prefixing formats idle, tagged, and working titles without double-prefixing", () => {
+  assert.equal(formatTitlePrefix({ label: "Agent" }), "[Agent]");
+  assert.equal(formatTitlePrefix({ label: "Agent", tag: "demo" }), "[Agent \u00b7 demo]");
+  assert.equal(formatTitlePrefix({ label: "Agent", working: true }), "[Agent \u00b7 working]");
+  assert.equal(formatTitlePrefix({ label: "Agent", tag: "demo", working: true }), "[Agent \u00b7 demo \u00b7 working]");
+  assert.equal(formatGroupTitle("Agent"), "Agent");
+  assert.equal(formatGroupTitle("Agent", "demo"), "Agent \u00b7 demo");
+
+  const idle = applyCompanionPrefix("Example Domain", { label: "Bot", tag: "run-1" });
+  assert.equal(idle, "[Bot \u00b7 run-1] Example Domain");
+  // Applying again never double-prefixes.
+  assert.equal(applyCompanionPrefix(idle, { label: "Bot", tag: "run-1" }), "[Bot \u00b7 run-1] Example Domain");
+  const working = applyCompanionPrefix(idle, { label: "Bot", tag: "run-1", working: true });
+  assert.equal(working, "[Bot \u00b7 run-1 \u00b7 working] Example Domain");
+  const restored = applyCompanionPrefix(working, { label: "Bot", tag: "run-1", working: false });
+  assert.equal(restored, "[Bot \u00b7 run-1] Example Domain");
+  assert.equal(stripCompanionPrefix(working, "Bot"), "Example Domain");
+  assert.equal(stripCompanionPrefix("[Bot] [Other] Title", "Bot"), "[Other] Title");
+  assert.equal(applyCompanionPrefix("", { label: "Bot" }), "[Bot]");
+  assert.equal(stripCompanionPrefix("[Bot]", "Bot"), "");
+});
+
+test("label, group-color and tab-groups CLI flags and env vars", () => {
+  const a = parseArgs(["--label", "Assistant", "--group-color", "PURPLE", "--no-tab-groups"]);
+  assert.deepEqual(a, { label: "Assistant", groupColor: "purple", tabGroups: false });
+  assert.throws(() => parseArgs(["--group-color", "magenta"]), /Invalid group color/);
+  assert.throws(() => validateLabel("   "), /non-empty/);
+  assert.throws(() => validateLabel("bad]label"), /newlines/);
+  assert.equal(validateGroupColor("Cyan"), "cyan");
+
+  const cDefault = loadConfig({}, {});
+  assert.equal(cDefault.label, "Agent");
+  assert.equal(cDefault.groupColor, "blue");
+  assert.equal(cDefault.tabGroups, true);
+
+  const cEnv = loadConfig({}, { BROWSER_COMPANION_LABEL: "MyBot", BROWSER_COMPANION_GROUP_COLOR: "green", BROWSER_COMPANION_TAB_GROUPS: "0" });
+  assert.equal(cEnv.label, "MyBot");
+  assert.equal(cEnv.groupColor, "green");
+  assert.equal(cEnv.tabGroups, false);
+
+  const cOverride = loadConfig({ label: "CLI", groupColor: "orange", tabGroups: true }, { BROWSER_COMPANION_LABEL: "Env", BROWSER_COMPANION_TAB_GROUPS: "0" });
+  assert.equal(cOverride.label, "CLI");
+  assert.equal(cOverride.groupColor, "orange");
+  assert.equal(cOverride.tabGroups, true);
+});
+
+test("bundled MV3 Tab Groups extension requests only tabs and tabGroups permissions", () => {
+  const manifestPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "extension", "manifest.json");
+  const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(m.manifest_version, 3);
+  assert.deepEqual(m.permissions.sort(), ["tabGroups", "tabs"]);
+  assert.equal(m.host_permissions, undefined);
+  assert.equal(m.content_scripts, undefined);
+});
+
+// ---- Bot cursor & animated hourglass scripts ----
+import { HOURGLASS_FAVICON_FRAMES, workingIndicatorStartScript, workingIndicatorStopScript } from "../src/labels.js";
+import { ensureBotCursorScript } from "../src/cursor.js";
+
+test("hourglass favicon frames and working indicator scripts are valid and strip cleanly", () => {
+  assert.equal(HOURGLASS_FAVICON_FRAMES.length, 4);
+  for (const f of HOURGLASS_FAVICON_FRAMES) assert.ok(f.startsWith("data:image/svg+xml,"));
+  assert.equal(stripCompanionPrefix("[Bot \u00b7 demo \u00b7 \u23f3] Game", "Bot"), "Game");
+  assert.equal(stripCompanionPrefix("[Bot \u00b7 \u231b] Game", "Bot"), "Game");
+  assert.ok(workingIndicatorStartScript("Bot", "demo").includes("__bcm-working-icon"));
+  assert.ok(workingIndicatorStopScript("Bot", "demo").includes("savedIcons"));
+  assert.ok(ensureBotCursorScript("Bot").includes("__bcm-bot-cursor"));
+  assert.ok(ensureBotCursorScript("Bot").includes("pointerEvents: 'none'"));
+});
+
+// ---- Active viewport border, privacy stand-off & session restore ----
+import { borderAccentForGroupColor, ensureActiveBorderScript } from "../src/border.js";
+import { detectSensitiveUrl, PRIVACY_BOOLEAN_CHECK_SCRIPT } from "../src/privacy.js";
+import { PADLOCK_FAVICON_URI, privacyPadlockStartScript, privacyPadlockStopScript } from "../src/labels.js";
+import { clearStaleSessionState } from "../src/browser.js";
+
+test("active viewport border script uses non-blocking fixed overlay and theme accent", () => {
+  const pink = borderAccentForGroupColor("pink");
+  assert.equal(pink.border, "#ff2a85");
+  const script = ensureActiveBorderScript("cyan");
+  assert.ok(script.includes("__bcm-active-border"));
+  assert.ok(script.includes("pointerEvents: 'none'"));
+  assert.ok(script.includes("zIndex: '2147483646'"));
+  assert.ok(script.includes("opacity 220ms ease"));
+});
+
+test("detectSensitiveUrl classifies Cloudflare Access, Turnstile, CAPTCHA, and auth URLs without false positives", () => {
+  assert.equal(detectSensitiveUrl("https://team.cloudflareaccess.com/cdn-cgi/access/login/app.example.com"), "cloudflare-access");
+  assert.equal(detectSensitiveUrl("https://staging.example.com/cdn-cgi/access/login"), "cloudflare-access");
+  assert.equal(detectSensitiveUrl("https://challenges.cloudflare.com/turnstile/v0/api.js"), "turnstile");
+  assert.equal(detectSensitiveUrl("https://hcaptcha.com/challenge"), "captcha");
+  assert.equal(detectSensitiveUrl("https://example.com/login"), "auth-url");
+  assert.equal(detectSensitiveUrl("https://example.com/oauth2/authorize?client_id=1"), "auth-url");
+  assert.equal(detectSensitiveUrl("https://example.com/mfa/verify"), "auth-url");
+  assert.equal(detectSensitiveUrl("https://accounts.google.com/v3/signin"), "auth-url");
+  assert.equal(detectSensitiveUrl("https://example.com/"), undefined);
+  assert.equal(detectSensitiveUrl("https://example.com/chess"), undefined);
+  assert.equal(detectSensitiveUrl("about:blank"), undefined);
+});
+
+test("privacy padlock favicon and scripts are valid and strictly boolean-only DOM check reads no values", () => {
+  assert.ok(PADLOCK_FAVICON_URI.startsWith("data:image/svg+xml,"));
+  assert.equal(formatTitlePrefix({ label: "Agent", tag: "demo", privacyLocked: true }), "[Agent \u00b7 demo \u00b7 \u{1f512}]");
+  assert.equal(stripCompanionPrefix("[Agent \u00b7 demo \u00b7 \u{1f512}] Sign in", "Agent"), "Sign in");
+  assert.ok(privacyPadlockStartScript("Agent", "demo").includes("__bcm-privacy-icon"));
+  assert.ok(privacyPadlockStartScript("Agent", "demo").includes("__bcmBorder.hideNow()"));
+  assert.ok(privacyPadlockStopScript("Agent", "demo").includes("__bcm-privacy-icon"));
+  // Verify boolean-only script never reads .value, innerText, or innerHTML
+  assert.ok(!PRIVACY_BOOLEAN_CHECK_SCRIPT.includes(".value"));
+  assert.ok(!PRIVACY_BOOLEAN_CHECK_SCRIPT.includes("innerText"));
+  assert.ok(!PRIVACY_BOOLEAN_CHECK_SCRIPT.includes("innerHTML"));
+});
+
+test("restore-session CLI flag and env var default to false and support opt-in", () => {
+  assert.equal(loadConfig({}, {}).restoreSession, false);
+  assert.equal(parseArgs(["--restore-session"]).restoreSession, true);
+  assert.equal(loadConfig({}, { BROWSER_COMPANION_RESTORE_SESSION: "1" }).restoreSession, true);
+  assert.equal(loadConfig({ restoreSession: false }, { BROWSER_COMPANION_RESTORE_SESSION: "1" }).restoreSession, false);
+});
+
+test("clearStaleSessionState resets crashed Preferences and clears stale Sessions dirs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-sess-"));
+  const def = path.join(dir, "Default");
+  fs.mkdirSync(path.join(def, "Sessions"), { recursive: true });
+  fs.mkdirSync(path.join(def, "Sessions_Encrypted"), { recursive: true });
+  fs.mkdirSync(path.join(def, "Session Storage"), { recursive: true });
+  fs.writeFileSync(path.join(def, "Sessions", "Session_123"), "stale");
+  fs.writeFileSync(path.join(def, "Cookies"), "keep-me");
+  fs.writeFileSync(path.join(def, "Preferences"), JSON.stringify({ profile: { exit_type: "Crashed" }, session: { restore_on_startup: 1 } }));
+
+  clearStaleSessionState(dir);
+
+  const prefs = JSON.parse(fs.readFileSync(path.join(def, "Preferences"), "utf8"));
+  assert.equal(prefs.profile.exit_type, "Normal");
+  assert.equal(prefs.profile.exited_cleanly, true);
+  assert.equal(prefs.session.restore_on_startup, 5);
+  assert.equal(fs.existsSync(path.join(def, "Sessions")), false);
+  assert.equal(fs.existsSync(path.join(def, "Sessions_Encrypted")), false);
+  assert.equal(fs.existsSync(path.join(def, "Session Storage")), false);
+  assert.equal(fs.existsSync(path.join(def, "Cookies")), true, "non-session files preserved");
+  fs.rmSync(dir, { recursive: true, force: true });
+});

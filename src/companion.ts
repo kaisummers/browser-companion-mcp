@@ -1,0 +1,1033 @@
+import fs from "node:fs";
+import path from "node:path";
+import { CompanionConfig } from "./config.js";
+import { BrowserManager, BrowserHandle } from "./browser.js";
+import { OwnershipStore, OwnedTab } from "./ownership.js";
+import { validateUrl } from "./urls.js";
+import {
+  applyCompanionPrefix,
+  formatGroupTitle,
+  privacyPadlockStartScript,
+  privacyPadlockStopScript,
+  stripCompanionPrefix,
+  workingIndicatorStartScript,
+  workingIndicatorStopScript,
+} from "./labels.js";
+import { ensureBotCursorScript } from "./cursor.js";
+import { ensureActiveBorderScript } from "./border.js";
+import {
+  detectSensitiveUrl,
+  PRIVACY_BOOLEAN_CHECK_SCRIPT,
+  PrivacyReason,
+  PrivacyStandOffError,
+  PrivacyState,
+} from "./privacy.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const STARTER_URLS = new Set(["", "about:blank", "chrome://newtab/", "brave://newtab/"]);
+
+/** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
+export class Companion {
+  readonly browser: BrowserManager;
+  readonly ownership: OwnershipStore;
+  private sessions = new Map<string, string>();
+  private sessionToTarget = new Map<string, string>();
+  private extWorkerSession?: { targetId: string; sessionId: string };
+  private workingTabs = new Set<string>();
+  private privacyLocks = new Map<string, PrivacyState>();
+  private privacyCheckedUrl = new Map<string, string>();
+  private hookedClient?: unknown;
+
+  constructor(readonly config: CompanionConfig) {
+    this.browser = new BrowserManager(config);
+    fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
+    this.ownership = new OwnershipStore(this.browser.profileDir);
+  }
+
+  // ---------- lifecycle ----------
+
+  async status(): Promise<Record<string, unknown>> {
+    const s = await this.browser.status();
+    let live = new Set<string>();
+    if (s.running) {
+      try { live = new Set(await this.allPageTargetIds()); } catch { /* ignore */ }
+    }
+    const owned = this.ownership.list();
+    const lockedCount = [...this.privacyLocks.entries()].filter(([id, st]) => st.locked && live.has(id)).length;
+    return {
+      ...s,
+      ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
+      staleOwnedTabs: s.running ? owned.filter((t) => !live.has(t.targetId)).length : 0,
+      privacyLockedTabs: lockedCount,
+      totalPageTabs: live.size,
+      ownershipStateFile: this.ownership.file,
+    };
+  }
+
+  async launch(opts: { headless?: boolean; browser?: string; restoreSession?: boolean } = {}): Promise<Record<string, unknown>> {
+    const h = await this.browser.launch({ headless: opts.headless, browserBin: opts.browser, restoreSession: opts.restoreSession });
+    this.ensureClientEventHooks(h);
+    return { launched: !h.reused, reused: h.reused, port: h.port, pid: h.pid, browser: h.browser, cdpHost: "127.0.0.1", profileDir: this.browser.profileDir };
+  }
+
+  async stop(): Promise<Record<string, unknown>> {
+    const r = await this.browser.stop();
+    this.sessions.clear();
+    this.sessionToTarget.clear();
+    this.extWorkerSession = undefined;
+    this.workingTabs.clear();
+    this.privacyLocks.clear();
+    this.privacyCheckedUrl.clear();
+    this.hookedClient = undefined;
+    return r;
+  }
+
+  private async conn(): Promise<BrowserHandle> {
+    const h = await this.browser.connect();
+    this.ensureClientEventHooks(h);
+    return h;
+  }
+
+  private ensureClientEventHooks(h: BrowserHandle): void {
+    if (this.hookedClient === h.client) return;
+    this.hookedClient = h.client;
+    h.client.onEvent((method, params, sessionId) => {
+      if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
+        const tid = params.targetInfo.targetId as string | undefined;
+        if (tid && this.ownership.isOwned(tid)) {
+          const url = typeof params.targetInfo.url === "string" ? params.targetInfo.url : undefined;
+          const prev = this.privacyLocks.get(tid);
+          const urlReason = detectSensitiveUrl(url);
+          if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
+            this.session(h, tid).then((sid) => this.engagePrivacyLock(h, tid, sid, urlReason, url)).catch(() => undefined);
+          } else if (prev?.locked && url && url !== prev.lockedUrl && !urlReason) {
+            this.session(h, tid).then((sid) => this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true })).catch(() => undefined);
+          }
+        }
+      } else if (
+        (method === "Page.frameNavigated" && !params?.frame?.parentId) ||
+        method === "Page.domContentEventFired" ||
+        method === "Page.loadEventFired"
+      ) {
+        const tid = sessionId ? this.sessionToTarget.get(sessionId) : undefined;
+        if (tid && sessionId && this.ownership.isOwned(tid)) {
+          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true }).catch(() => undefined);
+        }
+      } else if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        const tid = params.targetId as string;
+        const sid = this.sessions.get(tid);
+        if (sid) this.sessionToTarget.delete(sid);
+        this.sessions.delete(tid);
+        this.workingTabs.delete(tid);
+        this.privacyLocks.delete(tid);
+        this.privacyCheckedUrl.delete(tid);
+      }
+    });
+  }
+
+  // ---------- tabs & visual indicators ----------
+
+  private async liveTargets(h: BrowserHandle) {
+    const { targetInfos } = await h.client.send<{ targetInfos: { targetId: string; type: string; title: string; url: string }[] }>("Target.getTargets");
+    return targetInfos;
+  }
+
+  private async getTargetUrl(h: BrowserHandle, targetId: string): Promise<string | undefined> {
+    try {
+      const r = await h.client.send<{ targetInfo?: { url?: string } }>("Target.getTargetInfo", { targetId });
+      if (r.targetInfo?.url) return r.targetInfo.url;
+    } catch { /* fallback below */ }
+    const found = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
+    return found?.url;
+  }
+
+  /** Apply or clear the active-working indicator on an owned tab's document.title via CDP. Never throws. */
+  private async setTabTitle(h: BrowserHandle, sessionId: string, tag: string | undefined, working: boolean): Promise<string | undefined> {
+    try {
+      const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
+      const next = applyCompanionPrefix(cur, { label: this.config.label, tag, working });
+      await this.evaluate(h, sessionId, 'document.title = ' + JSON.stringify(next));
+      return next;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Start or stop the animated flipping hourglass favicon + title indicator on an owned tab. Never throws. */
+  private async setWorkingIndicator(h: BrowserHandle, sessionId: string, tag: string | undefined, active: boolean): Promise<void> {
+    try {
+      const script = active ? workingIndicatorStartScript(this.config.label, tag) : workingIndicatorStopScript(this.config.label, tag);
+      await this.evaluate(h, sessionId, script);
+    } catch { /* ignore */ }
+  }
+
+  /** Pulse the active-action fading viewport border (fades in smoothly, fades out after graceMs). Never throws. */
+  private async borderPulse(h: BrowserHandle, sessionId: string, graceMs = 450): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, ensureActiveBorderScript(this.config.groupColor));
+      await this.evaluate(h, sessionId, `window.__bcmBorder && window.__bcmBorder.pulse(${Math.max(50, Math.round(graceMs))})`);
+    } catch { /* ignore */ }
+  }
+
+  /** Hold the active-action viewport border visible (e.g. during set_tab_working or drag) or fade it out immediately. */
+  private async borderHold(h: BrowserHandle, sessionId: string, active: boolean): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, ensureActiveBorderScript(this.config.groupColor));
+      await this.evaluate(h, sessionId, `window.__bcmBorder && window.__bcmBorder.hold(${active ? "true" : "false"})`);
+    } catch { /* ignore */ }
+  }
+
+  /** Immediately fade out the active-action viewport border. */
+  private async borderHideNow(h: BrowserHandle, sessionId: string): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, "window.__bcmBorder && window.__bcmBorder.hideNow()");
+    } catch { /* ignore */ }
+  }
+
+  // ---------- privacy stand-off ----------
+
+  private async engagePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string, reason: PrivacyReason, url?: string): Promise<PrivacyState> {
+    const state: PrivacyState = {
+      locked: true,
+      reason,
+      lockedUrl: url,
+      lockedAt: new Date().toISOString(),
+    };
+    this.privacyLocks.set(targetId, state);
+    this.workingTabs.delete(targetId);
+    const tag = this.ownership.get(targetId)?.tag;
+    try {
+      await this.evaluate(h, sessionId, privacyPadlockStartScript(this.config.label, tag));
+    } catch { /* page may be mid-navigation */ }
+    return state;
+  }
+
+  private async releasePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string): Promise<PrivacyState> {
+    this.privacyLocks.delete(targetId);
+    const tag = this.ownership.get(targetId)?.tag;
+    try {
+      await this.evaluate(h, sessionId, privacyPadlockStopScript(this.config.label, tag));
+    } catch { /* ignore */ }
+    return { locked: false };
+  }
+
+  /**
+   * Check whether an owned tab is on a sensitive screen (URL metadata first, then strictly boolean-only DOM check).
+   * When already locked on the same URL, stays locked with ZERO Runtime.evaluate calls on the page.
+   */
+  private async reconcilePrivacy(
+    h: BrowserHandle,
+    targetId: string,
+    sessionId: string,
+    opts: { forceDomCheck?: boolean } = {},
+  ): Promise<PrivacyState> {
+    const url = await this.getTargetUrl(h, targetId);
+    const urlReason = detectSensitiveUrl(url);
+    const existing = this.privacyLocks.get(targetId);
+
+    if (urlReason) {
+      if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
+        return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
+      }
+      return existing;
+    }
+
+    // While locked on the exact same URL, stay locked without executing ANY script in the page.
+    if (existing?.locked && existing.lockedUrl === url && !opts.forceDomCheck) {
+      return existing;
+    }
+
+    // Strictly boolean-only DOM/frame check (never reads .value, innerText, innerHTML, or screenshots).
+    let domReason: PrivacyReason | null = null;
+    try {
+      const res = await this.evaluate<{ reason?: PrivacyReason | null }>(h, sessionId, PRIVACY_BOOLEAN_CHECK_SCRIPT);
+      domReason = res?.reason ?? null;
+    } catch {
+      // If page is mid-transition and was already locked, fail closed (stay locked).
+      if (existing?.locked) return existing;
+    }
+
+    if (domReason) {
+      if (url) this.privacyCheckedUrl.set(targetId, url);
+      if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
+        return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
+      }
+      return existing;
+    }
+
+    if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (existing?.locked) {
+      return this.releasePrivacyLock(h, targetId, sessionId);
+    }
+    return { locked: false };
+  }
+
+  /** Enforce both tab ownership and privacy stand-off before any content-reading or input tool runs. */
+  private async requireInteractiveOwned(
+    targetId: string | undefined,
+    action: string,
+  ): Promise<{ h: BrowserHandle; targetId: string; sessionId: string }> {
+    const ctx = await this.requireOwned(targetId, action);
+    const p = await this.reconcilePrivacy(ctx.h, ctx.targetId, ctx.sessionId);
+    if (p.locked) {
+      throw new PrivacyStandOffError(ctx.targetId, p.reason ?? "auth-url", action);
+    }
+    return ctx;
+  }
+
+  /** Wait for the user to finish signing in / passing Turnstile and navigate away from a sensitive page. */
+  async waitForPrivacyRelease(
+    targetId?: string,
+    opts: { timeoutMs?: number; pollMs?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "wait for privacy release on");
+    const timeoutMs = Math.max(1000, Math.min(opts.timeoutMs ?? 240_000, 600_000));
+    const pollMs = Math.max(100, Math.min(opts.pollMs ?? 500, 5000));
+    const started = Date.now();
+
+    let state = await this.reconcilePrivacy(h, id, sessionId);
+    if (!state.locked) {
+      const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
+      return {
+        targetId: id,
+        released: true,
+        wasLocked: false,
+        url: info?.url,
+        title: stripCompanionPrefix(info?.title ?? "", this.config.label),
+        waitedMs: 0,
+      };
+    }
+
+    const deadline = started + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(pollMs);
+      const curUrl = await this.getTargetUrl(h, id);
+      // Poll ONLY safe URL metadata while URL has not changed or is still a sensitive URL.
+      if (curUrl === state.lockedUrl || detectSensitiveUrl(curUrl)) {
+        continue;
+      }
+      // URL changed to a non-sensitive URL — wait briefly for load, then run boolean-only DOM verification.
+      await this.waitForLoad(h, id, 5000, curUrl).catch(() => undefined);
+      state = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+      if (!state.locked) {
+        const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
+        if (info?.url) this.ownership.update(id, { url: info.url });
+        return {
+          targetId: id,
+          released: true,
+          wasLocked: true,
+          url: info?.url ?? curUrl,
+          title: stripCompanionPrefix(info?.title ?? "", this.config.label),
+          waitedMs: Date.now() - started,
+        };
+      }
+    }
+
+    return {
+      targetId: id,
+      released: false,
+      timedOut: true,
+      privacyLocked: true,
+      privacyReason: state.reason,
+      waitedMs: Date.now() - started,
+    };
+  }
+
+  /** Explicitly start/stop a persistent animated working session on an owned tab (no flicker across rapid actions). */
+  async setTabWorking(targetId: string | undefined, active: boolean): Promise<Record<string, unknown>> {
+    if (active) {
+      const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "mark as working");
+      const tag = this.ownership.get(id)?.tag;
+      this.workingTabs.add(id);
+      await this.setWorkingIndicator(h, sessionId, tag, true);
+      await this.borderHold(h, sessionId, true);
+      return { targetId: id, working: true };
+    }
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "clear working state on");
+    this.workingTabs.delete(id);
+    const locked = this.privacyLocks.get(id)?.locked;
+    if (!locked) {
+      const tag = this.ownership.get(id)?.tag;
+      await this.setWorkingIndicator(h, sessionId, tag, false);
+      await this.borderHold(h, sessionId, false);
+    } else {
+      await this.borderHideNow(h, sessionId);
+    }
+    return { targetId: id, working: false, privacyLocked: Boolean(locked) };
+  }
+
+  /** Wrap an active operation with the animated hourglass working indicator unless already persistently working. */
+  private async withWorkingTitle<T>(h: BrowserHandle, targetId: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const tag = this.ownership.get(targetId)?.tag;
+    const persistent = this.workingTabs.has(targetId);
+    if (!persistent) await this.setWorkingIndicator(h, sessionId, tag, true);
+    try {
+      return await fn();
+    } finally {
+      if (!persistent && !this.privacyLocks.get(targetId)?.locked) {
+        await this.setWorkingIndicator(h, sessionId, tag, false);
+      }
+    }
+  }
+
+  // ---------- visible bot mouse cursor ----------
+
+  private async cursorMove(h: BrowserHandle, sessionId: string, x: number, y: number, autoFade = true): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, ensureBotCursorScript(this.config.label));
+      await this.evaluate(h, sessionId, `window.__bcmCursor && window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"})`);
+    } catch { /* ignore */ }
+  }
+
+  private async cursorPress(h: BrowserHandle, sessionId: string, x: number, y: number, down: boolean): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, ensureBotCursorScript(this.config.label));
+      await this.evaluate(h, sessionId, `window.__bcmCursor && window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"})`);
+    } catch { /* ignore */ }
+  }
+
+  private async cursorHide(h: BrowserHandle, sessionId: string): Promise<void> {
+    try {
+      await this.evaluate(h, sessionId, "window.__bcmCursor && window.__bcmCursor.hide()");
+    } catch { /* ignore */ }
+  }
+
+  async hideCursor(targetId?: string): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "hide cursor in");
+    await this.cursorHide(h, sessionId);
+    return { targetId: id, cursorHidden: true };
+  }
+
+  // ---------- bundled MV3 Tab Groups extension ----------
+
+  private async extensionWorkerSession(h: BrowserHandle): Promise<string | undefined> {
+    if (!this.config.tabGroups) return undefined;
+    if (this.extWorkerSession) {
+      const live = await this.liveTargets(h);
+      if (live.some((t) => t.targetId === this.extWorkerSession!.targetId)) {
+        return this.extWorkerSession.sessionId;
+      }
+      this.extWorkerSession = undefined;
+    }
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const live = await this.liveTargets(h);
+      const sw = live.find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
+      if (sw) {
+        try {
+          const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
+          const ok = await this.evaluate<boolean>(h, sessionId, 'typeof globalThis.__browserCompanion === "object"');
+          if (ok) {
+            this.extWorkerSession = { targetId: sw.targetId, sessionId };
+            return sessionId;
+          }
+        } catch { /* retry briefly */ }
+      }
+      await sleep(100);
+    }
+    return undefined;
+  }
+
+  private async assignTabGroup(
+    h: BrowserHandle,
+    opts: { tabId?: number; url: string; title?: string; tag?: string },
+  ): Promise<{ grouped: boolean; tabId?: number; windowId?: number; groupId?: number; title?: string; color?: string; reason?: string }> {
+    if (!this.config.tabGroups) return { grouped: false, reason: "disabled" };
+    const swSession = await this.extensionWorkerSession(h);
+    if (!swSession) return { grouped: false, reason: "extension-not-loaded" };
+    const payload = {
+      tabId: opts.tabId,
+      url: opts.url,
+      title: opts.title,
+      groupTitle: formatGroupTitle(this.config.label, opts.tag),
+      color: this.config.groupColor,
+    };
+    try {
+      return await this.evaluate(
+        h,
+        swSession,
+        "globalThis.__browserCompanion.assignTabToGroup(" + JSON.stringify(payload) + ")",
+      );
+    } catch {
+      this.extWorkerSession = undefined;
+      return { grouped: false, reason: "extension-error" };
+    }
+  }
+
+  /** Close any unclaimed initial starter about:blank target created by fresh browser launch. */
+  private async cleanupStarterWindows(h: BrowserHandle, excludeTargetId: string): Promise<string[]> {
+    const starterIds = this.browser.getStarterTargetIds();
+    if (!starterIds.length) return [];
+    const live = await this.liveTargets(h);
+    const closed: string[] = [];
+    const toForget: string[] = [];
+    for (const sid of starterIds) {
+      if (sid === excludeTargetId) { toForget.push(sid); continue; }
+      if (this.ownership.isOwned(sid)) { toForget.push(sid); continue; }
+      const info = live.find((t) => t.targetId === sid && t.type === "page");
+      if (!info) { toForget.push(sid); continue; }
+      if (STARTER_URLS.has(info.url || "")) {
+        try {
+          await h.client.send("Target.closeTarget", { targetId: sid });
+          closed.push(sid);
+        } catch { /* ignore */ }
+      }
+      toForget.push(sid);
+    }
+    if (toForget.length) this.browser.clearStarterTargetIds(toForget);
+    return closed;
+  }
+
+  async openTab(opts: { url?: string; tag?: string; focus?: boolean; newWindow?: boolean; focusMode?: "foreground" | "background" }): Promise<Record<string, unknown>> {
+    const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
+    const h = await this.conn();
+    const focusMode: "foreground" | "background" = opts.focusMode ?? (opts.focus ? "foreground" : "background");
+    const wantForeground = focusMode === "foreground";
+    let targetId: string | undefined;
+    let extWindowId: number | undefined;
+    let extTabId: number | undefined;
+
+    if (opts.newWindow) {
+      const beforeIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+      const swSession = await this.extensionWorkerSession(h);
+      if (swSession) {
+        try {
+          const created = await this.evaluate<{ windowId?: number; tabId?: number }>(
+            h, swSession, "globalThis.__browserCompanion.createWindow(" + JSON.stringify({ url, focused: wantForeground }) + ")"
+          );
+          extWindowId = created?.windowId;
+          extTabId = created?.tabId;
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline && !targetId) {
+            const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !beforeIds.has(t.targetId));
+            if (pages.length) {
+              const exact = pages.find((p) => p.url === url || p.url.startsWith(url));
+              targetId = (exact ?? pages[pages.length - 1]).targetId;
+              break;
+            }
+            await sleep(50);
+          }
+        } catch { /* fall back to CDP Target.createTarget */ }
+      }
+      if (!targetId) {
+        const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
+        targetId = r.targetId;
+      }
+    } else {
+      const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
+      targetId = r.targetId;
+    }
+
+    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString() };
+    this.ownership.add(tab);
+
+    // Clean up any initial empty starter about:blank window now that our real tab/window exists.
+    await this.cleanupStarterWindows(h, targetId);
+
+    await this.waitForLoad(h, targetId, 15_000, url).catch(() => undefined);
+    const sessionId = await this.session(h, targetId);
+    if (wantForeground) {
+      await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
+      await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
+    }
+
+    // Check privacy stand-off immediately after load before returning.
+    const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+    let labeledTitle: string | undefined;
+    if (!privacy.locked) {
+      labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false);
+    }
+    const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
+    const finalUrl = info?.url ?? url;
+    if (info) this.ownership.update(targetId, { url: finalUrl });
+    const tabGroup = await this.assignTabGroup(h, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag });
+    const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.config.label);
+    return {
+      targetId,
+      tag: opts.tag,
+      url: finalUrl,
+      title: cleanTitle,
+      labeledTitle: labeledTitle ?? info?.title ?? "",
+      newWindow: Boolean(opts.newWindow),
+      focusMode,
+      windowId: extWindowId ?? tabGroup.windowId,
+      tabGroup,
+      privacyLocked: privacy.locked,
+      ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+    };
+  }
+
+  async listOwnedTabs(): Promise<Record<string, unknown>> {
+    const h = await this.conn();
+    const live = new Map((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => [t.targetId, t]));
+    const owned = this.ownership.list();
+    const tabs: Record<string, unknown>[] = [];
+    const stale: string[] = [];
+    for (const o of owned) {
+      const info = live.get(o.targetId);
+      if (info) {
+        let lock = this.privacyLocks.get(o.targetId);
+        const urlReason = detectSensitiveUrl(info.url);
+        if (urlReason && (!lock?.locked || lock.lockedUrl !== info.url)) {
+          try {
+            const sid = await this.session(h, o.targetId);
+            lock = await this.engagePrivacyLock(h, o.targetId, sid, urlReason, info.url);
+          } catch { /* metadata fallback below */ }
+        } else if (!lock?.locked && info.url && info.url !== "about:blank" && this.privacyCheckedUrl.get(o.targetId) !== info.url) {
+          try {
+            const sid = await this.session(h, o.targetId);
+            lock = await this.reconcilePrivacy(h, o.targetId, sid);
+          } catch { /* ignore */ }
+        } else if (lock?.locked && info.url && lock.lockedUrl !== info.url && !urlReason) {
+          try {
+            const sid = await this.session(h, o.targetId);
+            lock = await this.reconcilePrivacy(h, o.targetId, sid, { forceDomCheck: true });
+          } catch { /* ignore */ }
+        }
+        const refreshedInfo = (await this.liveTargets(h)).find((t) => t.targetId === o.targetId) ?? info;
+        const privacyLocked = Boolean(lock?.locked || urlReason);
+        const privacyReason = lock?.reason ?? urlReason;
+        tabs.push({
+          targetId: o.targetId,
+          tag: o.tag,
+          url: info.url,
+          title: stripCompanionPrefix(refreshedInfo.title, this.config.label),
+          labeledTitle: refreshedInfo.title,
+          openedAt: o.openedAt,
+          privacyLocked,
+          ...(privacyReason ? { privacyReason } : {}),
+        });
+      } else {
+        stale.push(o.targetId);
+      }
+    }
+    if (stale.length) {
+      this.ownership.remove(stale);
+      for (const s of stale) {
+        const sid = this.sessions.get(s);
+        if (sid) this.sessionToTarget.delete(sid);
+        this.sessions.delete(s);
+        this.workingTabs.delete(s);
+        this.privacyLocks.delete(s);
+        this.privacyCheckedUrl.delete(s);
+      }
+    }
+    return { tabs, count: tabs.length };
+  }
+
+  private async requireOwned(targetId: string | undefined, action: string): Promise<{ h: BrowserHandle; targetId: string; sessionId: string }> {
+    const h = await this.conn();
+    const live = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+    let id = targetId;
+    if (!id) {
+      const liveOwned = this.ownership.list().filter((t) => live.has(t.targetId));
+      if (liveOwned.length === 1) id = liveOwned[0].targetId;
+      else if (liveOwned.length === 0) throw new Error("No owned tabs are open. Call open_tab first.");
+      else throw new Error("Multiple owned tabs are open; pass targetId (see list_owned_tabs).");
+    } else {
+      this.ownership.assertOwned(id, action);
+    }
+    if (!live.has(id)) {
+      this.ownership.remove([id]);
+      this.sessions.delete(id);
+      this.privacyLocks.delete(id);
+      throw new Error(`Owned tab ${id} is no longer open.`);
+    }
+    return { h, targetId: id, sessionId: await this.session(h, id) };
+  }
+
+  private async session(h: BrowserHandle, targetId: string): Promise<string> {
+    const existing = this.sessions.get(targetId);
+    if (existing) return existing;
+    const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+    await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+    this.sessions.set(targetId, sessionId);
+    this.sessionToTarget.set(sessionId, targetId);
+    return sessionId;
+  }
+
+  private async waitForLoad(h: BrowserHandle, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
+    const sessionId = await this.session(h, targetId);
+    const expectNavigation = !!expectedUrl && expectedUrl !== "about:blank";
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const r = await h.client.send<{ result: { value?: { ready: string; href: string } } }>(
+        "Runtime.evaluate", { expression: "({ ready: document.readyState, href: location.href })", returnByValue: true }, sessionId);
+      const v = r.result.value;
+      if (v && v.ready === "complete" && (!expectNavigation || v.href !== "about:blank")) return;
+      await sleep(100);
+    }
+  }
+
+  async focusTab(targetId?: string): Promise<Record<string, unknown>> {
+    const { h, targetId: id } = await this.requireOwned(targetId, "focus");
+    await h.client.send("Target.activateTarget", { targetId: id });
+    return { targetId: id, focused: true };
+  }
+
+  async navigateTab(targetId: string | undefined, url: string): Promise<Record<string, unknown>> {
+    const safe = validateUrl(url, this.config.allowUnsafeUrls);
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "navigate");
+    const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
+    const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
+
+    const doNav = async () => {
+      const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
+      if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
+      await this.waitForLoad(h, id, 20_000, safe).catch(() => undefined);
+    };
+
+    if (!wasLocked && !targetIsSensitive) {
+      await this.withWorkingTitle(h, id, sessionId, doNav);
+    } else {
+      await doNav();
+    }
+
+    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+    if (!privacy.locked) {
+      const tag = this.ownership.get(id)?.tag;
+      await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id));
+    }
+    const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
+    this.ownership.update(id, { url: info?.url ?? safe });
+    const rawTitle = info?.title ?? "";
+    return {
+      targetId: id,
+      url: info?.url ?? safe,
+      title: stripCompanionPrefix(rawTitle, this.config.label),
+      labeledTitle: rawTitle,
+      privacyLocked: privacy.locked,
+      ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+    };
+  }
+
+  private async closeIds(ids: string[]): Promise<string[]> {
+    const h = await this.conn();
+    const closed: string[] = [];
+    for (const id of ids) {
+      // Ownership re-checked right before the destructive call.
+      this.ownership.assertOwned(id, "close");
+      try {
+        await h.client.send("Target.closeTarget", { targetId: id });
+        closed.push(id);
+      } catch { /* already gone */ }
+      const sid = this.sessions.get(id);
+      if (sid) this.sessionToTarget.delete(sid);
+      this.sessions.delete(id);
+      this.workingTabs.delete(id);
+      this.privacyLocks.delete(id);
+      this.privacyCheckedUrl.delete(id);
+    }
+    this.ownership.remove(ids);
+    return closed;
+  }
+
+  async closeTab(targetId: string): Promise<Record<string, unknown>> {
+    if (!targetId) throw new Error("targetId is required");
+    this.ownership.assertOwned(targetId, "close");
+    const closed = await this.closeIds([targetId]);
+    return { closed, count: closed.length };
+  }
+
+  async closeTabsByTag(tag: string): Promise<Record<string, unknown>> {
+    const ids = this.ownership.byTag(tag).map((t) => t.targetId);
+    const closed = await this.closeIds(ids);
+    return { tag, closed, count: closed.length };
+  }
+
+  async closeAllOwnedTabs(): Promise<Record<string, unknown>> {
+    const ids = this.ownership.list().map((t) => t.targetId);
+    const closed = await this.closeIds(ids);
+    return { closed, count: closed.length };
+  }
+
+  async allPageTargetIds(): Promise<string[]> {
+    const h = await this.conn();
+    return (await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId);
+  }
+
+  // ---------- tab-scoped virtual input ----------
+
+  private async evaluate<T>(h: BrowserHandle, sessionId: string, expression: string): Promise<T> {
+    const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+      "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result.value as T;
+  }
+
+  private async resolveSelector(h: BrowserHandle, sessionId: string, selector: string): Promise<{ x: number; y: number }> {
+    const box = await this.evaluate<{ x: number; y: number } | null>(h, sessionId, `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!box) throw new Error(`Element not found or has zero size: ${selector}`);
+    return box;
+  }
+
+  private async point(h: BrowserHandle, sessionId: string, p: { x?: number; y?: number; selector?: string }): Promise<{ x: number; y: number }> {
+    if (p.selector) return this.resolveSelector(h, sessionId, p.selector);
+    if (typeof p.x === "number" && typeof p.y === "number" && p.x >= 0 && p.y >= 0) return { x: p.x, y: p.y };
+    throw new Error("Provide either selector or non-negative x and y coordinates");
+  }
+
+  async moveMouse(targetId: string | undefined, p: { x?: number; y?: number; selector?: string }): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "move mouse in");
+    await this.borderPulse(h, sessionId, 450);
+    const pt = await this.point(h, sessionId, p);
+    await this.cursorMove(h, sessionId, pt.x, pt.y, true);
+    await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
+    return { targetId: id, ...pt };
+  }
+
+  async click(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; button?: "left" | "right" | "middle"; clickCount?: number }): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "click in");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      await this.borderPulse(h, sessionId, 450);
+      const pt = await this.point(h, sessionId, p);
+      const button = p.button ?? "left";
+      const clickCount = p.clickCount ?? 1;
+      await this.cursorMove(h, sessionId, pt.x, pt.y, false);
+      await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
+      await this.cursorPress(h, sessionId, pt.x, pt.y, true);
+      await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button, clickCount }, sessionId);
+      await sleep(70);
+      await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, sessionId);
+      await this.cursorPress(h, sessionId, pt.x, pt.y, false);
+      return { targetId: id, ...pt, button, clickCount };
+    });
+  }
+
+  async drag(
+    targetId: string | undefined,
+    p: { fromX: number; fromY: number; toX: number; toY: number; steps?: number; durationMs?: number; mode?: "mouse" | "touch" },
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "drag in");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const steps = Math.max(2, Math.min(p.steps ?? 14, 60));
+      const durationMs = Math.max(40, Math.min(p.durationMs ?? 280, 3000));
+      const mode = p.mode ?? "mouse";
+      const stepDelay = Math.max(8, Math.round(durationMs / steps));
+      await this.borderHold(h, sessionId, true);
+      try {
+        await this.cursorMove(h, sessionId, p.fromX, p.fromY, false);
+        if (mode === "touch") {
+          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true);
+          await h.client.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [{ x: Math.round(p.fromX), y: Math.round(p.fromY), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
+          }, sessionId);
+          for (let i = 1; i <= steps; i++) {
+            const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
+            const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
+            await this.cursorMove(h, sessionId, x, y, false);
+            await h.client.send("Input.dispatchTouchEvent", {
+              type: "touchMove",
+              touchPoints: [{ x: Math.round(x), y: Math.round(y), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
+            }, sessionId);
+            await sleep(stepDelay);
+          }
+          await h.client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }, sessionId);
+          await this.cursorPress(h, sessionId, p.toX, p.toY, false);
+        } else {
+          await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.fromX, y: p.fromY }, sessionId);
+          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true);
+          await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: p.fromX, y: p.fromY, button: "left", buttons: 1, clickCount: 1 }, sessionId);
+          for (let i = 1; i <= steps; i++) {
+            const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
+            const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
+            await this.cursorMove(h, sessionId, x, y, false);
+            await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 }, sessionId);
+            await sleep(stepDelay);
+          }
+          await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p.toX, y: p.toY, button: "left", buttons: 0, clickCount: 1 }, sessionId);
+          await this.cursorPress(h, sessionId, p.toX, p.toY, false);
+        }
+        return { targetId: id, fromX: p.fromX, fromY: p.fromY, toX: p.toX, toY: p.toY, steps, durationMs, mode };
+      } finally {
+        if (!this.workingTabs.has(id) && !this.privacyLocks.get(id)?.locked) {
+          await this.borderHold(h, sessionId, false);
+          await this.borderPulse(h, sessionId, 450);
+        }
+      }
+    });
+  }
+
+  async scroll(targetId: string | undefined, p: { deltaX?: number; deltaY?: number; x?: number; y?: number; selector?: string }): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "scroll");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      await this.borderPulse(h, sessionId, 450);
+      let pt = { x: p.x ?? 400, y: p.y ?? 300 };
+      if (p.selector) pt = await this.resolveSelector(h, sessionId, p.selector);
+      else if (p.x === undefined && p.y === undefined) {
+        const vp = await this.evaluate<{ w: number; h: number }>(h, sessionId, "({ w: innerWidth, h: innerHeight })");
+        pt = { x: Math.round(vp.w / 2), y: Math.round(vp.h / 2) };
+      }
+      const deltaX = p.deltaX ?? 0;
+      const deltaY = p.deltaY ?? 600;
+      await h.client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: pt.x, y: pt.y, deltaX, deltaY }, sessionId);
+      await sleep(150);
+      const scroll = await this.evaluate<{ x: number; y: number }>(h, sessionId, "({ x: scrollX, y: scrollY })");
+      return { targetId: id, at: pt, deltaX, deltaY, scroll };
+    });
+  }
+
+  async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "type text into");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      await this.borderPulse(h, sessionId, 450);
+      if (p.selector) {
+        const pt = await this.point(h, sessionId, { selector: p.selector });
+        await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
+        await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
+        await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
+        await sleep(30);
+      }
+      await this.cursorHide(h, sessionId);
+      if (p.clear) {
+        await this.evaluate(h, sessionId, '(() => { const a = document.activeElement; if (a && typeof a.select === "function") a.select(); })()');
+        await this.pressKeyOn(h, sessionId, "Delete");
+      }
+      for (const ch of Array.from(p.text)) {
+        if (ch === "\n") { await this.pressKeyOn(h, sessionId, "Enter"); continue; }
+        if (ch === "\t") { await this.pressKeyOn(h, sessionId, "Tab"); continue; }
+        const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
+        await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, sessionId);
+        await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, sessionId);
+      }
+      if (p.submit) await this.pressKeyOn(h, sessionId, "Enter");
+      await this.borderPulse(h, sessionId, 450);
+      return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+    });
+  }
+
+  async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "send key to");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      await this.borderPulse(h, sessionId, 450);
+      await this.cursorHide(h, sessionId);
+      await this.pressKeyOn(h, sessionId, key, modifiers);
+      return { targetId: id, key, modifiers };
+    });
+  }
+
+  private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
+    const modMask = modifiers.reduce((m, k) => m | ({ Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 }[k] ?? 0), 0);
+    const special: Record<string, { code: string; vk: number; text?: string }> = {
+      Enter: { code: "Enter", vk: 13, text: "\r" }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
+      Backspace: { code: "Backspace", vk: 8 }, Delete: { code: "Delete", vk: 46 }, Space: { code: "Space", vk: 32, text: " " },
+      ArrowUp: { code: "ArrowUp", vk: 38 }, ArrowDown: { code: "ArrowDown", vk: 40 },
+      ArrowLeft: { code: "ArrowLeft", vk: 37 }, ArrowRight: { code: "ArrowRight", vk: 39 },
+      Home: { code: "Home", vk: 36 }, End: { code: "End", vk: 35 }, PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
+    };
+    const s = special[key];
+    const k = key === "Space" ? " " : key;
+    const vk = s?.vk ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    const text = s ? s.text : (key.length === 1 && modMask === 0 ? key : undefined);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+  }
+
+  // ---------- DOM-first extraction & vision fallback ----------
+
+  async evaluatePage(targetId: string | undefined, expression: string): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "evaluate script in");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const value = await this.evaluate<unknown>(h, sessionId, expression);
+      return { targetId: id, value };
+    });
+  }
+
+  async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "extract content from");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const maxText = Math.max(200, Math.min(opts.maxTextChars ?? 6000, 50_000));
+      const maxEls = Math.max(10, Math.min(opts.maxElements ?? 100, 500));
+      const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
+      if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.config.label);
+      return { targetId: id, ...data };
+    });
+  }
+
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const format = opts.format ?? "png";
+      const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
+      if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
+      const { data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId);
+      let savedTo: string | undefined;
+      if (opts.savePath) {
+        savedTo = path.resolve(opts.savePath);
+        fs.mkdirSync(path.dirname(savedTo), { recursive: true });
+        fs.writeFileSync(savedTo, Buffer.from(data, "base64"));
+      }
+      return {
+        meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
+        base64: data,
+        mimeType: format === "webp" ? "image/webp" : "image/png",
+      };
+    });
+  }
+}
+
+function extractScript(maxText: number, maxEls: number): string {
+  return `(() => {
+  const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
+  const visible = (el) => {
+    const s = getComputedStyle(el);
+    if (s.display === "none" || s.visibility === "hidden" || s.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const cssEscape = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/[^a-zA-Z0-9_-]/g, (c) => "\\\\" + c);
+  const selectorFor = (el) => {
+    if (el.id && document.querySelectorAll("#" + cssEscape(el.id)).length === 1) return "#" + cssEscape(el.id);
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      let part = node.tagName.toLowerCase();
+      if (node.id && document.querySelectorAll("#" + cssEscape(node.id)).length === 1) { parts.unshift("#" + cssEscape(node.id)); break; }
+      const parent = node.parentElement;
+      if (parent) {
+        const same = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
+        if (same.length > 1) part += ":nth-of-type(" + (same.indexOf(node) + 1) + ")";
+      }
+      parts.unshift(part);
+      node = parent;
+    }
+    return parts.join(" > ");
+  };
+  const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
+  const label = (el) => (el.getAttribute("aria-label") || (el.innerText || "").trim() || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
+    .map((h) => ({ level: Number(h.tagName[1]), text: (h.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 200) }));
+  const links = Array.from(document.querySelectorAll("a[href]")).filter(visible).slice(0, MAX_ELS)
+    .map((a) => ({ text: label(a), href: a.href, selector: selectorFor(a), box: box(a) }));
+  const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
+    .map((e) => {
+      const lab = e.labels && e.labels[0] ? e.labels[0].innerText.trim() : (e.getAttribute("aria-label") || "");
+      const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
+        placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
+      if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
+      if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
+      if (e.type === "checkbox" || e.type === "radio") o.checked = !!e.checked;
+      return o;
+    });
+  const interactiveSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [onclick], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
+  const interactive = Array.from(document.querySelectorAll(interactiveSel)).filter(visible).slice(0, MAX_ELS)
+    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: label(e),
+      disabled: !!e.disabled, selector: selectorFor(e), box: box(e) }));
+  const rawText = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
+  return {
+    url: location.href, title: document.title, lang: document.documentElement.lang || undefined,
+    viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY, pageHeight: document.documentElement.scrollHeight },
+    text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
+    headings, links, formFields: fields, interactive,
+  };
+})()`;
+}
