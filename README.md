@@ -20,7 +20,7 @@ MIT licensed.
 ## Requirements
 
 - Node.js 22 or newer (uses the global `WebSocket`).
-- A Chromium-family browser: Brave, Google Chrome, Chromium or Microsoft Edge.
+- A supported browser: Brave, Google Chrome, Chromium, Microsoft Edge (CDP), or Firefox / Firefox ESR / Developer Edition / Nightly (native WebDriver BiDi).
 
 ## Install
 
@@ -244,14 +244,14 @@ Edge, or Chromium from a single daemon and single `e2ee_v1` relay connection), o
 `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`):
 
 ```bash
-# Allow specific Chromium-family browsers (primary is always included)
-browser-companion-mcp --allowed-browsers brave,chrome,edge
+# Allow specific browsers (primary is always included)
+browser-companion-mcp --allowed-browsers brave,chrome,firefox
 
-# Or allow all installed Chromium-family browsers
+# Or allow all installed supported browsers
 BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
 ```
 
-- **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, plus `custom` when `--browser` points to a non-standard binary), which ones are allowed, which ones are running, their loopback CDP ports, and owned tab counts.
+- **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, `firefox`, plus `custom` when `--browser` points to a non-standard binary), their protocol (`cdp` or `bidi`), which ones are allowed, which ones are running, their loopback debug ports, and owned tab counts.
 - **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"custom"`) to `open_tab`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` CDP port. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
 - **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance.
 

@@ -4,13 +4,13 @@ import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
 
-const HELP = `browser-companion-mcp ${VERSION} - MCP server for a dedicated local Chromium-family browser over loopback CDP
+const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local browsers (Chromium-family via CDP, Firefox via WebDriver BiDi)
 
 Usage: browser-companion-mcp [options]
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
-  --allowed-browsers <csv|all> Opt-in multi-browser allowlist: brave,chrome,chromium,edge,custom or all
+  --allowed-browsers <csv|all> Opt-in multi-browser allowlist: brave,chrome,chromium,edge,firefox,custom or all
                                (env BCM_ALLOWED_BROWSERS; default: primary startup browser only)
   --profile-dir <path>         Dedicated profile dir (env BROWSER_COMPANION_PROFILE_DIR,
                                default $XDG_DATA_HOME/browser-companion-mcp/profile)

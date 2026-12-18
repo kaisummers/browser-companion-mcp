@@ -1,0 +1,694 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import type net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import {
+  assertDedicatedProfileDir,
+  loadConfig,
+  parseAllowedBrowsers,
+  secondaryProfileDir,
+} from "../src/config.js";
+import {
+  browserKeyFromBinary,
+  detectInstalledBrowsers,
+  familyFromBundleId,
+  familyFromDesktopId,
+  familyFromProgId,
+  findBrowserBinaryForKey,
+  isFirefoxBinary,
+  resolveBrowserBinary,
+} from "../src/discovery.js";
+import {
+  buildFirefoxLaunchArgs,
+  clearStaleSessionState,
+  writeFirefoxUserPrefs,
+  type BrowserHandle,
+  type BrowserManager,
+  type InstanceMarker,
+} from "../src/browser.js";
+import {
+  BidiProtocolAdapter,
+  deserializeRemoteValue,
+  probeBidi,
+} from "../src/bidi.js";
+import { Companion } from "../src/companion.js";
+import { PrivacyStandOffError } from "../src/privacy.js";
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "bcm-ff-"));
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 6455 loopback WebDriver BiDi mock server (zero dependencies)
+// ---------------------------------------------------------------------------
+
+interface MockBidiServer {
+  port: number;
+  commands: Array<{ method: string; params: any }>;
+  contexts: Map<string, { context: string; url: string; title: string; type: "tab" | "window"; background: boolean }>;
+  activeContext?: string;
+  browserClosed: boolean;
+  sessionEnded: boolean;
+  emitEvent(method: string, params: Record<string, unknown>): void;
+  close(): Promise<void>;
+}
+
+function encodeWsText(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.from([0x81, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function encodeRemoteValue(v: unknown): Record<string, unknown> {
+  if (v === undefined) return { type: "undefined" };
+  if (v === null) return { type: "null" };
+  if (typeof v === "string") return { type: "string", value: v };
+  if (typeof v === "boolean") return { type: "boolean", value: v };
+  if (typeof v === "number") return { type: "number", value: v };
+  if (Array.isArray(v)) return { type: "array", value: v.map(encodeRemoteValue) };
+  if (typeof v === "object") {
+    return {
+      type: "object",
+      value: Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, encodeRemoteValue(val)]),
+    };
+  }
+  return { type: "string", value: String(v) };
+}
+
+async function startMockBidiServer(opts: { initialStarterContext?: boolean; activeSessionAlready?: string } = {}): Promise<MockBidiServer> {
+  const commands: Array<{ method: string; params: any }> = [];
+  const contexts = new Map<string, { context: string; url: string; title: string; type: "tab" | "window"; background: boolean }>();
+  if (opts.initialStarterContext) {
+    contexts.set("ctx-starter", { context: "ctx-starter", url: "about:blank", title: "", type: "tab", background: false });
+  }
+  let nextCtx = 1;
+  let activeSessionId: string | undefined = opts.activeSessionAlready;
+  const sockets = new Set<net.Socket>();
+
+  const state: MockBidiServer = {
+    port: 0,
+    commands,
+    contexts,
+    activeContext: opts.initialStarterContext ? "ctx-starter" : undefined,
+    browserClosed: false,
+    sessionEnded: false,
+    emitEvent(method, params) {
+      const frame = encodeWsText(JSON.stringify({ type: "event", method, params }));
+      for (const s of sockets) {
+        if (!s.destroyed) s.write(frame);
+      }
+    },
+    async close() {
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+
+  function handleCommand(socket: net.Socket, msg: { id: number; method: string; params?: any }, urlPath: string) {
+    const { id, method, params = {} } = msg;
+    commands.push({ method, params });
+
+    const replyOk = (result: Record<string, unknown>) => {
+      if (!socket.destroyed) socket.write(encodeWsText(JSON.stringify({ type: "success", id, result })));
+    };
+    const replyErr = (error: string, message: string) => {
+      if (!socket.destroyed) socket.write(encodeWsText(JSON.stringify({ type: "error", id, error, message })));
+    };
+
+    switch (method) {
+      case "session.status":
+        return replyOk({ ready: !activeSessionId, message: activeSessionId ? "Session already started" : "" });
+
+      case "session.new": {
+        if (activeSessionId && urlPath === "/session") {
+          return replyErr("session not created", "Maximum number of active sessions");
+        }
+        activeSessionId = "bidi-sess-1";
+        return replyOk({
+          sessionId: activeSessionId,
+          capabilities: { browserName: "firefox", browserVersion: "142.0.1" },
+        });
+      }
+
+      case "session.end":
+        activeSessionId = undefined;
+        state.sessionEnded = true;
+        return replyOk({});
+
+      case "session.subscribe":
+        return replyOk({});
+
+      case "browsingContext.getTree": {
+        if (params.root) {
+          const c = contexts.get(String(params.root));
+          return replyOk({ contexts: c ? [{ context: c.context, url: c.url, children: [] }] : [] });
+        }
+        return replyOk({
+          contexts: [...contexts.values()].map((c) => ({ context: c.context, url: c.url, children: [] })),
+        });
+      }
+
+      case "browsingContext.create": {
+        const context = `ctx-${nextCtx++}`;
+        const type = params.type === "window" ? "window" : "tab";
+        const background = Boolean(params.background);
+        contexts.set(context, { context, url: "about:blank", title: "Example Firefox Page", type, background });
+        if (!background) state.activeContext = context;
+        return replyOk({ context });
+      }
+
+      case "browsingContext.navigate": {
+        const c = contexts.get(String(params.context));
+        if (!c) return replyErr("no such frame", "Unknown context");
+        c.url = String(params.url ?? "about:blank");
+        return replyOk({ navigation: `nav-${id}`, url: c.url });
+      }
+
+      case "browsingContext.activate": {
+        state.activeContext = String(params.context);
+        return replyOk({});
+      }
+
+      case "browsingContext.close": {
+        contexts.delete(String(params.context));
+        return replyOk({});
+      }
+
+      case "browsingContext.captureScreenshot": {
+        // 1x1 transparent PNG
+        const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        return replyOk({ data: png });
+      }
+
+      case "input.performActions":
+        return replyOk({});
+
+      case "browser.close":
+        state.browserClosed = true;
+        return replyOk({});
+
+      case "script.evaluate": {
+        const expr = String(params.expression ?? "");
+        const ctxId = String(params.target?.context ?? "");
+        const c = contexts.get(ctxId);
+        if (expr.includes("THROW_TEST_ERROR")) {
+          return replyOk({
+            type: "exception",
+            exceptionDetails: { text: "ReferenceError: boom is not defined" },
+          });
+        }
+        if (expr.includes("readyState")) {
+          return replyOk({
+            type: "success",
+            result: encodeRemoteValue({ ready: "complete", href: c?.url ?? "https://example.com/" }),
+          });
+        }
+        if (expr.includes("cf-turnstile") || expr.includes("password-field")) {
+          const isAuth = c?.url.includes("/login");
+          return replyOk({
+            type: "success",
+            result: encodeRemoteValue({ reason: isAuth ? "password-field" : null }),
+          });
+        }
+        if (expr.includes("document.title =")) {
+          const m = expr.match(/document\.title\s*=\s*([^;]+)/);
+          if (c && m) {
+            c.title = "[Agent] Example Firefox Page";
+          }
+          return replyOk({ type: "success", result: encodeRemoteValue(c?.title ?? "[Agent] Example Firefox Page") });
+        }
+        if (expr.includes("MAX_TEXT")) {
+          return replyOk({
+            type: "success",
+            result: encodeRemoteValue({
+              url: c?.url ?? "https://example.com/",
+              title: c?.title ?? "[Agent] Example Firefox Page",
+              viewport: { width: 1280, height: 720, scrollX: 0, scrollY: 0, pageHeight: 1400 },
+              text: "Hello from Firefox BiDi",
+              textTruncated: false,
+              textLength: 23,
+              headings: [{ level: 1, text: "Firefox Heading" }],
+              links: [{ text: "More info", href: "https://example.com/more" }],
+              formFields: [],
+              interactive: [],
+            }),
+          });
+        }
+        if (expr.includes("getBoundingClientRect")) {
+          return replyOk({ type: "success", result: encodeRemoteValue({ x: 120, y: 240 }) });
+        }
+        if (expr.includes("scrollX, y: scrollY")) {
+          return replyOk({ type: "success", result: encodeRemoteValue({ x: 0, y: 600 }) });
+        }
+        if (expr.includes("w: innerWidth")) {
+          return replyOk({ type: "success", result: encodeRemoteValue({ w: 1280, h: 720 }) });
+        }
+        if (expr === "1 + 41") {
+          return replyOk({ type: "success", result: encodeRemoteValue(42) });
+        }
+        return replyOk({ type: "success", result: encodeRemoteValue(null) });
+      }
+
+      default:
+        return replyErr("unknown command", `Unknown BiDi method: ${method}`);
+    }
+  }
+
+  const server = http.createServer((_req, res) => {
+    res.statusCode = 404;
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket: net.Socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (!key) { socket.destroy(); return; }
+    const accept = crypto
+      .createHash("sha1")
+      .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let payloadLen = buf[1] & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (buf.length < 4) return;
+          payloadLen = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buf.length < 10) return;
+          payloadLen = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + payloadLen) return;
+        const mask = masked ? buf.subarray(offset, offset + 4) : undefined;
+        const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + payloadLen));
+        buf = buf.subarray(offset + maskLen + payloadLen);
+        if (mask) {
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+        }
+        if (opcode === 0x08) {
+          try { socket.end(Buffer.from([0x88, 0x00])); } catch {}
+          return;
+        }
+        if (opcode === 0x01) {
+          try {
+            const msg = JSON.parse(payload.toString("utf8"));
+            handleCommand(socket, msg, req.url ?? "/session");
+          } catch { /* ignore malformed */ }
+        }
+      }
+    });
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      state.port = (server.address() as net.AddressInfo).port;
+      resolve();
+    });
+  });
+
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Discovery, OS default mappers, personal-profile guards & launch helpers
+// ---------------------------------------------------------------------------
+
+test("Firefox discovery detects standard, ESR, Developer Edition & Nightly across Linux/macOS/Windows", () => {
+  assert.equal(isFirefoxBinary("/usr/bin/firefox"), true);
+  assert.equal(isFirefoxBinary("/usr/bin/firefox-esr"), true);
+  assert.equal(isFirefoxBinary("/usr/bin/firefox-developer-edition"), true);
+  assert.equal(isFirefoxBinary("/usr/bin/firefox-nightly"), true);
+  assert.equal(isFirefoxBinary("/Applications/Firefox.app/Contents/MacOS/firefox"), true);
+  assert.equal(isFirefoxBinary("C:\\Program Files\\Mozilla Firefox\\firefox.exe"), true);
+  assert.equal(isFirefoxBinary("/usr/bin/google-chrome"), false);
+  assert.equal(browserKeyFromBinary("/usr/bin/firefox-esr"), "firefox");
+
+  // OS default identifiers
+  assert.equal(familyFromDesktopId("firefox.desktop"), "firefox");
+  assert.equal(familyFromDesktopId("firefox-esr.desktop"), "firefox");
+  assert.equal(familyFromDesktopId("org.mozilla.firefox.desktop"), "firefox");
+  assert.equal(familyFromBundleId("org.mozilla.firefox"), "firefox");
+  assert.equal(familyFromBundleId("org.mozilla.firefoxdeveloperedition"), "firefox");
+  assert.equal(familyFromBundleId("org.mozilla.nightly"), "firefox");
+  assert.equal(familyFromProgId("FirefoxURL"), "firefox");
+  assert.equal(familyFromProgId("FirefoxURL-308046B0AF4A39CB"), "firefox");
+
+  // Linux detection + resolution
+  const linuxPresent = new Set(["/usr/bin/firefox-esr"]);
+  const linuxOpts = { env: { PATH: "" }, platform: "linux" as NodeJS.Platform, isExecutable: (p: string) => linuxPresent.has(p) };
+  const detected = detectInstalledBrowsers(undefined, linuxOpts);
+  assert.deepEqual(detected.find((b) => b.browser === "firefox"), {
+    browser: "firefox",
+    installed: true,
+    executablePath: "/usr/bin/firefox-esr",
+  });
+  assert.equal(findBrowserBinaryForKey("firefox", undefined, linuxOpts)?.path, "/usr/bin/firefox-esr");
+
+  // OS default Firefox preferred when installed
+  const res = resolveBrowserBinary(undefined, {
+    ...linuxOpts,
+    isExecutable: (p) => p === "/usr/bin/brave-browser" || p === "/usr/bin/firefox-esr",
+    detectDefault: () => "firefox-esr.desktop",
+  });
+  assert.deepEqual([res.path, res.source], ["/usr/bin/firefox-esr", "system-default"]);
+
+  // macOS & Windows detection
+  const macFound = findBrowserBinaryForKey("firefox", undefined, {
+    env: {},
+    platform: "darwin",
+    isExecutable: (p) => p === "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+  });
+  assert.equal(macFound?.path, "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox");
+
+  const winFound = findBrowserBinaryForKey("firefox", undefined, {
+    env: { PROGRAMFILES: "C:\\Program Files" },
+    platform: "win32",
+    isExecutable: (p) => p === "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+  });
+  assert.equal(winFound?.path, "C:\\Program Files\\Mozilla Firefox\\firefox.exe");
+});
+
+test("personal Firefox profile roots are refused and extraArgs cannot override -profile", () => {
+  const home = os.homedir();
+  assert.throws(
+    () => assertDedicatedProfileDir(path.join(home, ".mozilla", "firefox"), {}, "linux"),
+    /personal browser profile/,
+  );
+  assert.throws(
+    () => assertDedicatedProfileDir(path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"), {}, "linux"),
+    /personal browser profile/,
+  );
+  assert.throws(
+    () => assertDedicatedProfileDir(path.join(home, "Library", "Application Support", "Firefox"), {}, "darwin"),
+    /personal browser profile/,
+  );
+  assert.throws(
+    () => assertDedicatedProfileDir(path.join(home, "AppData", "Roaming", "Mozilla", "Firefox"), {}, "win32"),
+    /personal browser profile/,
+  );
+  const okBase = path.join(home, ".local", "share", "browser-companion-mcp", "profile");
+  assert.equal(secondaryProfileDir(okBase, "firefox", {}, "linux"), path.join(okBase, "browsers", "firefox"));
+  assert.throws(() => loadConfig({}, { BROWSER_COMPANION_EXTRA_ARGS: "-profile /tmp/evil" }), /may not override/);
+  assert.throws(() => loadConfig({}, { BROWSER_COMPANION_EXTRA_ARGS: "--profile=/tmp/evil" }), /may not override/);
+  assert.deepEqual(parseAllowedBrowsers("firefox"), ["firefox"]);
+});
+
+test("writeFirefoxUserPrefs, clearStaleSessionState & buildFirefoxLaunchArgs configure isolated BiDi launch", () => {
+  const dir = tmp();
+  // Create stale Firefox session files
+  fs.writeFileSync(path.join(dir, "sessionstore.jsonlz4"), "stale");
+  fs.writeFileSync(path.join(dir, "sessionCheckpoints.json"), "{}");
+  fs.mkdirSync(path.join(dir, "sessionstore-backups"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "sessionstore-backups", "recovery.jsonlz4"), "stale");
+
+  clearStaleSessionState(dir);
+  assert.equal(fs.existsSync(path.join(dir, "sessionstore.jsonlz4")), false);
+  assert.equal(fs.existsSync(path.join(dir, "sessionstore-backups")), false);
+  assert.equal(fs.existsSync(path.join(dir, "sessionCheckpoints.json")), false);
+
+  writeFirefoxUserPrefs(dir, false);
+  const freshPrefs = fs.readFileSync(path.join(dir, "user.js"), "utf8");
+  assert.match(freshPrefs, /browser\.startup\.page", 0/);
+  assert.match(freshPrefs, /browser\.sessionstore\.resume_from_crash", false/);
+  assert.match(freshPrefs, /toolkit\.telemetry\.enabled", false/);
+
+  writeFirefoxUserPrefs(dir, true);
+  const restorePrefs = fs.readFileSync(path.join(dir, "user.js"), "utf8");
+  assert.match(restorePrefs, /browser\.startup\.page", 3/);
+  assert.match(restorePrefs, /browser\.sessionstore\.resume_from_crash", true/);
+
+  const headlessArgs = buildFirefoxLaunchArgs({ profileDir: dir, port: 9333, headless: true, restoreSession: false });
+  assert.deepEqual(headlessArgs, ["-no-remote", "-profile", dir, "--remote-debugging-port", "9333", "-headless", "about:blank"]);
+
+  const headedRestore = buildFirefoxLaunchArgs({ profileDir: dir, port: 9333, headless: false, restoreSession: true });
+  assert.deepEqual(headedRestore, ["-no-remote", "-profile", dir, "--remote-debugging-port", "9333"]);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// 2. BiDi RemoteValue deserialization
+// ---------------------------------------------------------------------------
+
+test("deserializeRemoteValue converts all W3C WebDriver BiDi primitive and compound types", () => {
+  assert.equal(deserializeRemoteValue({ type: "undefined" }), undefined);
+  assert.equal(deserializeRemoteValue({ type: "null" }), null);
+  assert.equal(deserializeRemoteValue({ type: "string", value: "hi" }), "hi");
+  assert.equal(deserializeRemoteValue({ type: "boolean", value: true }), true);
+  assert.equal(deserializeRemoteValue({ type: "number", value: 42 }), 42);
+  assert.ok(Number.isNaN(deserializeRemoteValue({ type: "number", value: "NaN" }) as number));
+  assert.equal(deserializeRemoteValue({ type: "number", value: "Infinity" }), Infinity);
+  assert.equal(deserializeRemoteValue({ type: "bigint", value: "9007199254740993" }), "9007199254740993");
+  assert.equal(deserializeRemoteValue({ type: "date", value: "2026-12-18T00:00:00.000Z" }), "2026-12-18T00:00:00.000Z");
+  assert.equal(deserializeRemoteValue({ type: "regexp", value: { pattern: "foo", flags: "gi" } }), "/foo/gi");
+  assert.deepEqual(
+    deserializeRemoteValue({
+      type: "object",
+      value: [
+        ["a", { type: "number", value: 1 }],
+        ["b", { type: "array", value: [{ type: "string", value: "x" }, { type: "boolean", value: false }] }],
+      ],
+    }),
+    { a: 1, b: ["x", false] },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. End-to-end WebDriver BiDi client & Companion tool parity against mock server
+// ---------------------------------------------------------------------------
+
+test("probeBidi, BidiProtocolAdapter session lifecycle & full Companion MCP tool parity on Firefox", async () => {
+  const srv = await startMockBidiServer({ initialStarterContext: true });
+  const dir = tmp();
+  try {
+    // Probe verifies live WebDriver BiDi endpoint via static session.status
+    const probe = await probeBidi(srv.port);
+    assert.ok(probe);
+    assert.equal(probe.ready, true);
+    assert.equal(probe.webSocketUrl, `ws://127.0.0.1:${srv.port}/session`);
+
+    // Connect adapter via session.new
+    const adapter = await BidiProtocolAdapter.connect(srv.port);
+    assert.equal(adapter.protocol, "bidi");
+    assert.equal(adapter.sessionId, "bidi-sess-1");
+    assert.equal(adapter.browser, "Firefox/142.0.1");
+
+    const handle: BrowserHandle = {
+      client: adapter,
+      protocol: "bidi",
+      port: srv.port,
+      pid: 42424,
+      attached: false,
+      browser: adapter.browser,
+    };
+
+    let running = true;
+    const starterIds = ["ctx-starter"];
+    const ffManager = {
+      profileDir: dir,
+      readMarker: (): InstanceMarker | undefined =>
+        running
+          ? { pid: 42424, port: srv.port, profileDir: dir, browserBin: "/usr/bin/firefox", protocol: "bidi", headless: true, startedAt: "t" }
+          : undefined,
+      getStarterTargetIds: () => [...starterIds],
+      clearStarterTargetIds: (ids: string[]) => {
+        for (const id of ids) {
+          const idx = starterIds.indexOf(id);
+          if (idx >= 0) starterIds.splice(idx, 1);
+        }
+      },
+      findRunning: async () =>
+        running
+          ? { pid: 42424, port: srv.port, profileDir: dir, browserBin: "/usr/bin/firefox", protocol: "bidi", headless: true, startedAt: "t" }
+          : undefined,
+      connect: async () => {
+        if (!running) throw new Error("not running");
+        return handle;
+      },
+      launch: async () => {
+        running = true;
+        return { ...handle, reused: false };
+      },
+      stop: async () => {
+        await adapter.send("Browser.close");
+        running = false;
+        adapter.close();
+        return { stopped: true, pid: 42424, message: "Companion browser stopped." };
+      },
+      disconnect: () => adapter.close(),
+      status: async () => ({ running, port: srv.port, protocol: "bidi", profileDir: dir }),
+    } as unknown as BrowserManager;
+
+    const companion = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: "all" }), {
+      primaryManager: ffManager,
+      primaryBrowserKey: "firefox",
+      detectBrowsers: () => [
+        { browser: "brave", installed: false, executablePath: null },
+        { browser: "chrome", installed: false, executablePath: null },
+        { browser: "chromium", installed: false, executablePath: null },
+        { browser: "edge", installed: false, executablePath: null },
+        { browser: "firefox", installed: true, executablePath: "/usr/bin/firefox" },
+      ],
+    });
+
+    // Launch + subscribe events
+    const launched = (await companion.launch()) as any;
+    assert.equal(launched.protocol, "bidi");
+    assert.equal(launched.browserKey, "firefox");
+    assert.equal(launched.browser, "Firefox/142.0.1");
+
+    // list_browsers reports protocol: "bidi"
+    const lb = (await companion.listBrowsers()) as any;
+    const ffInfo = lb.browsers.find((x: any) => x.browser === "firefox");
+    assert.equal(ffInfo.protocol, "bidi");
+    assert.equal(ffInfo.running, true);
+    assert.equal(ffInfo.cdpPort, srv.port);
+
+    // open_tab (tab, foreground) cleans up starter blank context and sets title
+    const tab1 = (await companion.openTab({ url: "https://example.com/home", tag: "ff", focusMode: "foreground" })) as any;
+    assert.equal(tab1.browser, "firefox");
+    assert.equal(tab1.url, "https://example.com/home");
+    assert.equal(tab1.tabGroup.reason, "unsupported-browser");
+    assert.equal(srv.contexts.has("ctx-starter"), false, "starter blank Firefox tab should be cleaned up");
+    assert.equal(srv.activeContext, tab1.targetId);
+
+    // open_tab (newWindow: true, background) passes type: "window", background: true to BiDi
+    const winBg = (await companion.openTab({ url: "https://example.com/bg", newWindow: true, focusMode: "background" })) as any;
+    const createWinCmd = [...srv.commands].reverse().find((c) => c.method === "browsingContext.create");
+    assert.deepEqual(createWinCmd?.params, { type: "window", background: true });
+    assert.equal(winBg.newWindow, true);
+
+    // list_owned_tabs filters cleanly
+    const owned = (await companion.listOwnedTabs({ browser: "firefox" })) as any;
+    assert.equal(owned.count, 2);
+
+    // evaluate_page & exception propagation
+    const ev = (await companion.evaluatePage(tab1.targetId, "1 + 41")) as any;
+    assert.equal(ev.value, 42);
+    await assert.rejects(companion.evaluatePage(tab1.targetId, "THROW_TEST_ERROR"), /ReferenceError/);
+
+    // extract_page
+    const extracted = (await companion.extractPage(tab1.targetId)) as any;
+    assert.equal(extracted.text, "Hello from Firefox BiDi");
+    assert.equal(extracted.title, "Example Firefox Page");
+
+    // Input actions: moveMouse, click, drag (mouse & touch), scroll, typeText, pressKey with modifiers
+    await companion.moveMouse(tab1.targetId, { x: 50, y: 60 });
+    await companion.click(tab1.targetId, { selector: "#btn", button: "right" });
+    await companion.drag(tab1.targetId, { fromX: 10, fromY: 10, toX: 40, toY: 40, steps: 2, durationMs: 40, mode: "mouse" });
+    await companion.drag(tab1.targetId, { fromX: 10, fromY: 10, toX: 40, toY: 40, steps: 2, durationMs: 40, mode: "touch" });
+    const scrolled = (await companion.scroll(tab1.targetId, { deltaY: 600 })) as any;
+    assert.deepEqual(scrolled.scroll, { x: 0, y: 600 });
+    const typed = (await companion.typeText(tab1.targetId, { text: "hi\n", selector: "#input", submit: true })) as any;
+    assert.equal(typed.typedChars, 3);
+    await companion.pressKey(tab1.targetId, "Enter", ["Control", "Shift"]);
+
+    const keyDownWithMods = srv.commands.find(
+      (c) =>
+        c.method === "input.performActions" &&
+        c.params.actions?.[0]?.type === "key" &&
+        c.params.actions[0].actions?.some((a: any) => a.type === "keyDown" && a.value === "\uE009"),
+    );
+    assert.ok(keyDownWithMods, "modifier keys must be dispatched via BiDi Unicode key codes");
+
+    // screenshot_tab (PNG viewport + WebP fullPage with quality 0..1 scaling)
+    const shotPng = await companion.screenshot(tab1.targetId, { format: "png", fullPage: false });
+    assert.equal(shotPng.mimeType, "image/png");
+    assert.ok(shotPng.base64.length > 20);
+    const shotWebp = await companion.screenshot(tab1.targetId, { format: "webp", fullPage: true, quality: 80 });
+    assert.equal(shotWebp.mimeType, "image/webp");
+    const lastShotCmd = [...srv.commands].reverse().find((c) => c.method === "browsingContext.captureScreenshot");
+    assert.deepEqual(lastShotCmd?.params, {
+      context: tab1.targetId,
+      origin: "document",
+      format: { type: "image/webp", quality: 0.8 },
+    });
+
+    // Privacy stand-off auto-engages when BiDi emits navigationStarted to a sensitive auth URL
+    srv.contexts.get(tab1.targetId)!.url = "https://accounts.google.com/login";
+    srv.emitEvent("browsingContext.navigationStarted", {
+      context: tab1.targetId,
+      url: "https://accounts.google.com/login",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    await assert.rejects(
+      companion.screenshot(tab1.targetId, {}),
+      (e: unknown) => e instanceof PrivacyStandOffError,
+    );
+
+    // Navigate away & emit load -> privacy stand-off releases automatically
+    srv.contexts.get(tab1.targetId)!.url = "https://example.com/after-login";
+    srv.emitEvent("browsingContext.navigationStarted", {
+      context: tab1.targetId,
+      url: "https://example.com/after-login",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterShot = await companion.screenshot(tab1.targetId, {});
+    assert.equal(afterShot.mimeType, "image/png");
+
+    // focus_tab, navigate_tab & close_tab
+    await companion.focusTab(winBg.targetId);
+    assert.equal(srv.activeContext, winBg.targetId);
+    await companion.navigateTab(winBg.targetId, "https://example.com/navigated");
+    assert.equal(srv.contexts.get(winBg.targetId)?.url, "https://example.com/navigated");
+    await companion.closeTab(winBg.targetId);
+    assert.equal(srv.contexts.has(winBg.targetId), false);
+
+    // stop() sends BiDi browser.close
+    const stopped = (await companion.stop()) as any;
+    assert.equal(stopped.stopped, true);
+    assert.equal(srv.browserClosed, true);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BidiProtocolAdapter reconnects to existing sessionId if session.new reports active session", async () => {
+  const srv = await startMockBidiServer({ activeSessionAlready: "existing-sess-42" });
+  try {
+    const adapter = await BidiProtocolAdapter.connect(srv.port, { sessionId: "existing-sess-42" });
+    assert.equal(adapter.sessionId, "existing-sess-42");
+    const { targetInfos } = await adapter.send("Target.getTargets");
+    assert.ok(Array.isArray(targetInfos));
+    adapter.close();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(srv.sessionEnded, true, "disconnect should send best-effort session.end");
+  } finally {
+    await srv.close();
+  }
+});

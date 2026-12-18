@@ -122,16 +122,19 @@ const INSTALLED = new Set([
 const fakeEnv: NodeJS.ProcessEnv = { PATH: "", PROGRAMFILES: "C:\\Program Files", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" };
 const installed = (p: string) => INSTALLED.has(p);
 
-test("browser id mappers recognise Chromium-family defaults and ignore others", () => {
+test("browser id mappers recognise supported browser defaults (Chromium-family + Firefox) and ignore others", () => {
   assert.equal(familyFromDesktopId("brave-browser.desktop"), "brave");
   assert.equal(familyFromDesktopId("google-chrome.desktop"), "chrome");
   assert.equal(familyFromDesktopId("chromium_chromium.desktop"), "chromium");
   assert.equal(familyFromDesktopId("microsoft-edge.desktop"), "edge");
-  assert.equal(familyFromDesktopId("firefox.desktop"), undefined);
+  assert.equal(familyFromDesktopId("firefox.desktop"), "firefox");
+  assert.equal(familyFromDesktopId("org.gnome.Epiphany.desktop"), undefined);
   assert.equal(familyFromBundleId("com.google.Chrome"), "chrome");
+  assert.equal(familyFromBundleId("org.mozilla.firefox"), "firefox");
   assert.equal(familyFromBundleId("com.apple.Safari"), undefined);
   assert.equal(familyFromProgId("MSEdgeHTM"), "edge");
-  assert.equal(familyFromProgId("FirefoxURL"), undefined);
+  assert.equal(familyFromProgId("FirefoxURL-308046B0AF4A39CB"), "firefox");
+  assert.equal(familyFromProgId("SafariHTML"), undefined);
   assert.equal(execFromDesktopFile("[Desktop Entry]\nName=X\nExec=/usr/bin/chromium %U\n[Desktop Action new]\nExec=/bin/false\n"), "/usr/bin/chromium");
 });
 
@@ -168,12 +171,12 @@ test("Linux desktop id unknown by name falls back to a validated Exec binary", (
   assert.equal(evil.source, "fallback", "unknown binaries in Exec are not trusted");
 });
 
-test("non-Chromium OS default falls back cleanly to Brave -> Chrome -> Chromium -> Edge", () => {
-  const linux = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "firefox.desktop" });
+test("unsupported or uninstalled OS default falls back cleanly to Brave -> Chrome -> Chromium -> Edge -> Firefox", () => {
+  const linux = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: installed, detectDefault: () => "org.gnome.Epiphany.desktop" });
   assert.deepEqual([linux.path, linux.source], ["/usr/bin/brave-browser", "fallback"]);
   const mac = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "darwin", isExecutable: installed, detectDefault: () => "com.apple.Safari" });
   assert.equal(mac.path, "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
-  const win = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "win32", isExecutable: installed, detectDefault: () => "FirefoxURL" });
+  const win = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "win32", isExecutable: installed, detectDefault: () => "SafariHTML" });
   assert.equal(win.path, "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
   // Default Chromium browser not actually installed -> fallback.
   const missing = resolveBrowserBinary(undefined, { env: fakeEnv, platform: "linux", isExecutable: (p) => p === "/usr/bin/google-chrome", detectDefault: () => "brave-browser.desktop" });
@@ -356,8 +359,8 @@ test("--allowed-browsers and BCM_ALLOWED_BROWSERS parsing, defaults and validati
   assert.equal(parseAllowedBrowsers("all"), "all");
   assert.equal(parseAllowedBrowsers("ALL"), "all");
   assert.equal(parseArgs(["--allowed-browsers", "all"]).allowedBrowsers, "all");
-  assert.deepEqual(resolveAllowedBrowsers("all", "chrome", false), ["brave", "chrome", "chromium", "edge"]);
-  assert.deepEqual(resolveAllowedBrowsers("all", "custom", true), ["brave", "chrome", "chromium", "edge", "custom"]);
+  assert.deepEqual(resolveAllowedBrowsers("all", "chrome", false), ["brave", "chrome", "chromium", "edge", "firefox"]);
+  assert.deepEqual(resolveAllowedBrowsers("all", "custom", true), ["brave", "chrome", "chromium", "edge", "firefox", "custom"]);
 
   // Primary browser is always included in the effective allowlist
   assert.deepEqual(resolveAllowedBrowsers(["edge"], "brave"), ["brave", "edge"]);
@@ -376,8 +379,9 @@ test("--allowed-browsers and BCM_ALLOWED_BROWSERS parsing, defaults and validati
   );
   assert.equal(loadConfig({}, { BCM_ALLOWED_BROWSERS: "   " }).allowedBrowsers, "primary");
 
-  // Invalid names rejected cleanly at startup
-  assert.throws(() => parseAllowedBrowsers("firefox"), /Invalid browser "firefox"/);
+  // Firefox is accepted; invalid names rejected cleanly at startup
+  assert.deepEqual(parseAllowedBrowsers("brave,firefox"), ["brave", "firefox"]);
+  assert.throws(() => parseAllowedBrowsers("safari"), /Invalid browser "safari"/);
   assert.throws(() => parseAllowedBrowsers("brave,safari"), /Invalid browser "safari"/);
   assert.throws(() => parseArgs(["--allowed-browsers", ""]), /Invalid --allowed-browsers/);
   assert.throws(() => normalizeBrowserKey("opera"), /Unknown browser "opera"/);
@@ -412,11 +416,12 @@ test("detectInstalledBrowsers reports Chromium-family browsers and custom --brow
     { browser: "chrome", installed: true, executablePath: "/usr/bin/google-chrome" },
     { browser: "chromium", installed: false, executablePath: null },
     { browser: "edge", installed: false, executablePath: null },
+    { browser: "firefox", installed: false, executablePath: null },
   ]);
 
   const withCustom = detectInstalledBrowsers("/opt/custom/my-fork", opts);
-  assert.equal(withCustom.length, 5);
-  assert.deepEqual(withCustom[4], { browser: "custom", installed: true, executablePath: "/opt/custom/my-fork" });
+  assert.equal(withCustom.length, 6);
+  assert.deepEqual(withCustom[5], { browser: "custom", installed: true, executablePath: "/opt/custom/my-fork" });
   assert.equal(browserKeyFromBinary("/opt/custom/my-fork"), "custom");
   assert.equal(browserKeyFromBinary("/usr/bin/google-chrome"), "chrome");
   assert.equal(findBrowserBinaryForKey("chrome", undefined, opts)?.path, "/usr/bin/google-chrome");
@@ -434,6 +439,7 @@ function makeMockManager(browserKey: BrowserKey, port: number, profileDir: strin
   const activatedTargets: string[] = [];
 
   const mockClient = {
+    protocol: browserKey === "firefox" ? "bidi" : "cdp",
     isClosed: false,
     onEvent() {},
     close() { this.isClosed = true; },
@@ -479,6 +485,7 @@ function makeMockManager(browserKey: BrowserKey, port: number, profileDir: strin
 
   const handle: BrowserHandle = {
     client: mockClient as any,
+    protocol: browserKey === "firefox" ? "bidi" : "cdp",
     port,
     pid: 10000 + port,
     attached: false,

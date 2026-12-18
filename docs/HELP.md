@@ -29,8 +29,8 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 ## Using multiple browsers (Chrome, Brave, Edge, Chromium)
 
 By default, `browser-companion-mcp` enforces strict single-browser isolation: only your primary startup browser is allowed.
-To let an assistant open tabs in additional Chromium-family browsers from the same daemon (for example, cross-browser QA),
-start the server with `--allowed-browsers brave,chrome,edge` or `--allowed-browsers all` (or set `BCM_ALLOWED_BROWSERS`).
+To let an assistant open tabs in additional browsers (Chromium-family or Firefox) from the same daemon (for example, cross-browser QA),
+start the server with `--allowed-browsers brave,chrome,firefox` or `--allowed-browsers all` (or set `BCM_ALLOWED_BROWSERS`).
 
 - Call `list_browsers` to see which browsers are installed, allowed, and currently running.
 - Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, or `"custom"`) to `open_tab`.
@@ -52,7 +52,7 @@ If your personal browser has remote debugging enabled on `127.0.0.1:9222`:
 ### Which browser does it launch?
 On startup, `browser-companion-mcp` checks in order:
 1. Explicit `--browser <path>` or `BROWSER_COMPANION_BIN`
-2. Your OS system default browser (if it is Chromium-family: Brave, Chrome, Chromium, or Edge)
+2. Your OS system default browser (Brave, Chrome, Chromium, Edge, or Firefox)
 3. Static fallback order: Brave -> Chrome -> Chromium -> Edge
 
 To force a specific browser:

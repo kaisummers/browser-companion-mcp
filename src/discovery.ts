@@ -13,12 +13,14 @@ export interface BrowserBinary {
 const LINUX_NAMES = [
   "brave-browser", "brave-browser-stable", "brave", "google-chrome", "google-chrome-stable", "google-chrome-beta",
   "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable",
+  "firefox", "firefox-esr", "firefox-developer-edition", "firefox-nightly",
 ];
 const LINUX_PATHS = [
   "/usr/bin/brave-browser", "/usr/bin/brave", "/opt/brave.com/brave/brave-browser", "/snap/bin/brave",
   "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome",
   "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium",
   "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/opt/microsoft/msedge/msedge",
+  "/usr/bin/firefox", "/usr/bin/firefox-esr", "/snap/bin/firefox", "/usr/local/bin/firefox", "/opt/firefox/firefox",
 ];
 
 function macPaths(): string[] {
@@ -28,6 +30,9 @@ function macPaths(): string[] {
     "Google Chrome.app/Contents/MacOS/Google Chrome",
     "Chromium.app/Contents/MacOS/Chromium",
     "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "Firefox.app/Contents/MacOS/firefox",
+    "Firefox Developer Edition.app/Contents/MacOS/firefox",
+    "Firefox Nightly.app/Contents/MacOS/firefox",
   ];
   return apps.flatMap((a) => rel.map((r) => path.join(a, r)));
 }
@@ -39,6 +44,9 @@ function winPaths(env: NodeJS.ProcessEnv): string[] {
     "Google\\Chrome\\Application\\chrome.exe",
     "Chromium\\Application\\chrome.exe",
     "Microsoft\\Edge\\Application\\msedge.exe",
+    "Mozilla Firefox\\firefox.exe",
+    "Firefox Developer Edition\\firefox.exe",
+    "Firefox Nightly\\firefox.exe",
   ];
   return roots.flatMap((r) => rel.map((x) => path.win32.join(r, x)));
 }
@@ -84,6 +92,7 @@ export function familyFromDesktopId(id: string): BrowserFamily | undefined {
   if (/(^|[._-])microsoft-edge|(^|[._-])msedge|(^|\.)edgemac$/.test(d)) return "edge";
   if (/(^|[._-])google-chrome/.test(d)) return "chrome";
   if (/(^|[._-])chromium/.test(d)) return "chromium";
+  if (/(^|[._-])firefox/.test(d)) return "firefox";
   return undefined;
 }
 
@@ -94,6 +103,7 @@ export function familyFromBundleId(id: string): BrowserFamily | undefined {
   if (b === "com.microsoft.edgemac" || b.startsWith("com.microsoft.edgemac.")) return "edge";
   if (b === "com.google.chrome" || b.startsWith("com.google.chrome.")) return "chrome";
   if (b === "org.chromium.chromium") return "chromium";
+  if (b === "org.mozilla.firefox" || b.startsWith("org.mozilla.firefox") || b === "org.mozilla.nightly") return "firefox";
   return undefined;
 }
 
@@ -104,6 +114,7 @@ export function familyFromProgId(id: string): BrowserFamily | undefined {
   if (p.startsWith("msedge")) return "edge";
   if (p.startsWith("chromehtml")) return "chrome";
   if (p.startsWith("chromium")) return "chromium";
+  if (p.startsWith("firefox")) return "firefox";
   return undefined;
 }
 
@@ -113,7 +124,12 @@ const FAMILY_BINARIES: Record<BrowserFamily, RegExp> = {
   chrome: /^(google-chrome(-stable|-beta|-unstable|-dev)?|google chrome|chrome(\.exe)?)$/i,
   chromium: /^(chromium(-browser)?|chromium)(\.exe)?$/i,
   edge: /^(microsoft-edge(-stable|-beta|-dev)?|microsoft edge|msedge)(\.exe)?$/i,
+  firefox: /^(firefox(-esr|-bin|-beta|-nightly|-developer-edition|-devedition)?|firefox-esr)(\.exe)?$/i,
 };
+
+export function isFirefoxBinary(binPath: string): boolean {
+  return familyOfBinary(binPath) === "firefox";
+}
 
 export function familyOfBinary(binPath: string): BrowserFamily | undefined {
   // Windows Chromium installs ship "chrome.exe" inside a Chromium directory.
@@ -274,7 +290,7 @@ export function resolveBrowserBinary(explicit?: string, opts: ResolveOptions = {
     seen.add(c);
     if (exec(c)) return { path: c, name: path.basename(c), source: "fallback" };
   }
-  throw new Error("No Chromium-family browser found (looked for Brave, Google Chrome, Chromium, Microsoft Edge). Set --browser <path> or BROWSER_COMPANION_BIN.");
+  throw new Error("No supported browser found (looked for Brave, Google Chrome, Chromium, Microsoft Edge, Firefox). Set --browser <path> or BROWSER_COMPANION_BIN.");
 }
 /** Resolve the browser binary: explicit path > OS system default (Chromium-family) > Brave, Chrome, Chromium, Edge. */
 export function findBrowserBinary(explicit?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): BrowserBinary {

@@ -38,7 +38,7 @@ import {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const STARTER_URLS = new Set(["", "about:blank", "chrome://newtab/", "brave://newtab/"]);
+const STARTER_URLS = new Set(["", "about:blank", "about:home", "about:newtab", "chrome://newtab/", "brave://newtab/"]);
 
 export interface CompanionOptions {
   /** Injectable browser detector (tests). */
@@ -221,6 +221,7 @@ export class Companion {
 
     const browsers: Array<{
       browser: BrowserKey;
+      protocol: "cdp" | "bidi";
       installed: boolean;
       executablePath: string | null;
       allowed: boolean;
@@ -248,6 +249,7 @@ export class Companion {
       }
       browsers.push({
         browser: entry.browser,
+        protocol: entry.browser === "firefox" ? "bidi" : "cdp",
         installed: entry.installed,
         executablePath: entry.executablePath,
         allowed: allowedSet.has(entry.browser),
@@ -280,6 +282,7 @@ export class Companion {
       pid: h.pid,
       browser: h.browser,
       browserKey: primaryKey,
+      protocol: h.protocol ?? h.client.protocol ?? "cdp",
       cdpHost: "127.0.0.1",
       profileDir: this.browser.profileDir,
     };
@@ -642,7 +645,7 @@ export class Companion {
   // ---------- bundled MV3 Tab Groups extension ----------
 
   private async extensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
-    if (!this.config.tabGroups) return undefined;
+    if (!this.config.tabGroups || h.protocol === "bidi" || h.client.protocol === "bidi") return undefined;
     const cached = this.extWorkerSessions.get(browserKey);
     if (cached) {
       const live = await this.liveTargets(h);
@@ -676,6 +679,7 @@ export class Companion {
     opts: { tabId?: number; url: string; title?: string; tag?: string },
   ): Promise<{ grouped: boolean; tabId?: number; windowId?: number; groupId?: number; title?: string; color?: string; reason?: string }> {
     if (!this.config.tabGroups) return { grouped: false, reason: "disabled" };
+    if (h.protocol === "bidi" || h.client.protocol === "bidi") return { grouped: false, reason: "unsupported-browser" };
     const swSession = await this.extensionWorkerSession(h, browserKey);
     if (!swSession) return { grouped: false, reason: "extension-not-loaded" };
     const payload = {

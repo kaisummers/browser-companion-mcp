@@ -12,9 +12,10 @@ export const DEFAULT_LABEL = "Agent";
 export const TAB_GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"] as const;
 export type TabGroupColor = (typeof TAB_GROUP_COLORS)[number];
 export const DEFAULT_GROUP_COLOR: TabGroupColor = "blue";
-export const BROWSER_FAMILIES = ["brave", "chrome", "chromium", "edge"] as const;
+export const BROWSER_FAMILIES = ["brave", "chrome", "chromium", "edge", "firefox"] as const;
 export type BrowserFamily = (typeof BROWSER_FAMILIES)[number];
-export const BROWSER_KEYS = ["brave", "chrome", "chromium", "edge", "custom"] as const;
+export const BROWSER_KEYS = ["brave", "chrome", "chromium", "edge", "firefox", "custom"] as const;
+export type BrowserEngine = "chromium" | "firefox";
 export type BrowserKey = (typeof BROWSER_KEYS)[number];
 export type AllowedBrowsersSpec = "primary" | "all" | BrowserKey[];
 
@@ -216,7 +217,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   if (!Number.isInteger(portRaw) || portRaw < 0 || portRaw > 65535) throw new Error("CDP port must be an integer 0-65535 (0 = auto)");
   const extra = (env.BROWSER_COMPANION_EXTRA_ARGS ?? "").split(/\s+/).filter(Boolean);
   for (const a of extra) {
-    if (/^--(remote-debugging|user-data-dir|remote-allow-origins)/.test(a)) {
+    if (/^(-profile$|--(remote-debugging|user-data-dir|remote-allow-origins|profile(=|$)))/.test(a)) {
       throw new Error(`BROWSER_COMPANION_EXTRA_ARGS may not override ${a}`);
     }
   }
@@ -249,15 +250,18 @@ export function personalProfileRoots(env: NodeJS.ProcessEnv = process.env, platf
   if (platform === "darwin") {
     const base = path.join(home, "Library", "Application Support");
     roots.push(path.join(base, "Google", "Chrome"), path.join(base, "Google", "Chrome Beta"), path.join(base, "Chromium"),
-      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"));
+      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"));
   } else if (platform === "win32") {
     const local = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+    const roaming = env.APPDATA ?? path.join(home, "AppData", "Roaming");
     roots.push(path.join(local, "Google", "Chrome", "User Data"), path.join(local, "Chromium", "User Data"),
-      path.join(local, "BraveSoftware"), path.join(local, "Microsoft", "Edge", "User Data"));
+      path.join(local, "BraveSoftware"), path.join(local, "Microsoft", "Edge", "User Data"),
+      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"));
   } else {
     const cfg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
     roots.push(path.join(cfg, "google-chrome"), path.join(cfg, "google-chrome-beta"), path.join(cfg, "chromium"),
-      path.join(cfg, "BraveSoftware"), path.join(cfg, "microsoft-edge"), path.join(home, "snap", "chromium", "common", "chromium"));
+      path.join(cfg, "BraveSoftware"), path.join(cfg, "microsoft-edge"), path.join(home, "snap", "chromium", "common", "chromium"),
+      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"));
   }
   return roots;
 }

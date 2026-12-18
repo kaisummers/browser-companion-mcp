@@ -1,5 +1,16 @@
 import { assertLoopbackWsUrl } from "./config.js";
 
+export type BrowserProtocol = "cdp" | "bidi";
+
+/** Minimal transport-agnostic protocol client shared by Chromium (CDP) and Firefox (WebDriver BiDi). */
+export interface ProtocolClient {
+  readonly protocol: BrowserProtocol;
+  readonly isClosed: boolean;
+  onEvent(listener: (method: string, params: any, sessionId?: string) => void): () => void;
+  send<T = any>(method: string, params?: Record<string, unknown>, sessionId?: string, timeoutMs?: number): Promise<T>;
+  close(): void;
+}
+
 interface Pending {
   resolve: (v: any) => void;
   reject: (e: Error) => void;
@@ -13,7 +24,8 @@ export class CdpError extends Error {
 }
 
 /** Minimal Chrome DevTools Protocol client over the browser-level WebSocket (flattened sessions). */
-export class CdpClient {
+export class CdpClient implements ProtocolClient {
+  readonly protocol: BrowserProtocol = "cdp";
   private ws!: WebSocket;
   private nextId = 1;
   private pending = new Map<number, Pending>();

@@ -4,8 +4,9 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
-import { CdpClient } from "./cdp.js";
-import { findBrowserBinary, probeCdp } from "./discovery.js";
+import { type BrowserProtocol, CdpClient, type ProtocolClient } from "./cdp.js";
+import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
+import { findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 
 export interface InstanceMarker {
   pid: number;
@@ -14,12 +15,17 @@ export interface InstanceMarker {
   browserBin: string;
   headless: boolean;
   startedAt: string;
-  /** Initial empty about:blank targetId(s) created by Chromium on fresh launch so the first open_tab can clean them up. */
+  /** Protocol spoken by this browser instance ("cdp" for Chromium-family, "bidi" for Firefox). */
+  protocol?: BrowserProtocol;
+  /** Optional WebDriver BiDi sessionId recorded for reconnection if a prior session remains open. */
+  bidiSessionId?: string;
+  /** Initial empty about:blank targetId(s) created on fresh launch so the first open_tab can clean them up. */
   starterTargetIds?: string[];
 }
 
 export interface BrowserHandle {
-  client: CdpClient;
+  client: ProtocolClient;
+  protocol: BrowserProtocol;
   port: number;
   pid?: number;
   attached: boolean;
@@ -75,6 +81,13 @@ export function bundledExtensionDir(): string | undefined {
  * Skipped when --restore-session / BROWSER_COMPANION_RESTORE_SESSION=1 is explicitly enabled.
  */
 export function clearStaleSessionState(profileDir: string): void {
+  // Firefox sessionstore cleanup (lives at top level of the Firefox profile directory)
+  for (const name of ["sessionstore.jsonlz4", "sessionstore-backups", "sessionCheckpoints.json"]) {
+    try {
+      fs.rmSync(path.join(profileDir, name), { recursive: true, force: true });
+    } catch {}
+  }
+
   const defDir = path.join(profileDir, "Default");
   if (!fs.existsSync(defDir)) return;
 
@@ -111,6 +124,57 @@ export function clearStaleSessionState(profileDir: string): void {
       fs.rmSync(path.join(defDir, name), { recursive: true, force: true });
     } catch {}
   }
+}
+
+
+/**
+ * Write minimal Firefox companion preferences to user.js inside the dedicated profile so
+ * first-run welcome screens, telemetry, default-browser nags, and crash-restore bubbles stay quiet.
+ */
+export function writeFirefoxUserPrefs(profileDir: string, restoreSession: boolean): void {
+  const lines = [
+    "// Managed by browser-companion-mcp",
+    'user_pref("browser.shell.checkDefaultBrowser", false);',
+    'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+    `user_pref("browser.startup.page", ${restoreSession ? 3 : 0});`,
+    'user_pref("browser.aboutwelcome.enabled", false);',
+    'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+    'user_pref("datareporting.policy.firstRunURL", "");',
+    'user_pref("datareporting.healthreport.uploadEnabled", false);',
+    'user_pref("toolkit.telemetry.enabled", false);',
+    'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
+    'user_pref("browser.newtabpage.enabled", false);',
+    `user_pref("browser.sessionstore.resume_from_crash", ${restoreSession ? "true" : "false"});`,
+    'user_pref("browser.sessionstore.max_resumed_crashes", 0);',
+    'user_pref("app.update.auto", false);',
+    'user_pref("app.update.enabled", false);',
+    'user_pref("dom.disable_open_during_load", false);',
+  ];
+  const userJsPath = path.join(profileDir, "user.js");
+  const tmp = `${userJsPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, lines.join("\n") + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, userJsPath);
+}
+
+/** Build isolated Firefox CLI arguments for native WebDriver BiDi on loopback. */
+export function buildFirefoxLaunchArgs(opts: {
+  profileDir: string;
+  port: number;
+  headless: boolean;
+  restoreSession: boolean;
+  extraArgs?: string[];
+}): string[] {
+  const args = [
+    "-no-remote",
+    "-profile",
+    opts.profileDir,
+    "--remote-debugging-port",
+    String(opts.port),
+    ...(opts.extraArgs ?? []),
+  ];
+  if (opts.headless) args.push("-headless");
+  if (!opts.restoreSession) args.push("about:blank");
+  return args;
 }
 
 export class BrowserManager {
@@ -164,9 +228,15 @@ export class BrowserManager {
     if (!m || m.port !== port || path.resolve(m.profileDir) !== this.profileDir) return undefined;
     if (!pidAlive(m.pid) && !groupAlive(m.pid)) return undefined;
     const cmd = cmdlineOf(m.pid);
+    const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
+    if (protocol === "bidi") {
+      if (cmd && !cmd.includes(this.profileDir)) return undefined;
+      if (!(await probeBidi(port))) return undefined;
+      return { ...m, protocol: "bidi" };
+    }
     if (cmd && !cmd.includes(`--user-data-dir=${this.profileDir}`)) return undefined;
     if (!(await probeCdp(port))) return undefined;
-    return m;
+    return { ...m, protocol: "cdp" };
   }
 
   /** Find a running companion instance (marker port, then configured port). */
@@ -195,11 +265,28 @@ export class BrowserManager {
   }
 
   private async attach(m: InstanceMarker, launchedNow = false): Promise<BrowserHandle> {
+    const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
+    if (protocol === "bidi") {
+      const adapter = await BidiProtocolAdapter.connect(m.port, { sessionId: m.bidiSessionId, timeoutMs: 5000 });
+      await adapter.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
+      if (adapter.sessionId && adapter.sessionId !== m.bidiSessionId) {
+        try { this.writeMarker({ ...m, protocol: "bidi", bidiSessionId: adapter.sessionId }); } catch {}
+      }
+      this.handle = {
+        client: adapter,
+        protocol: "bidi",
+        port: m.port,
+        pid: m.pid,
+        attached: !launchedNow,
+        browser: adapter.browser,
+      };
+      return this.handle;
+    }
     const v = await probeCdp(m.port, 3000);
     if (!v) throw new Error(`Companion browser on port ${m.port} is not responding`);
     const client = await CdpClient.connect(v.webSocketDebuggerUrl);
     await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
-    this.handle = { client, port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
+    this.handle = { client, protocol: "cdp", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
     return this.handle;
   }
 
@@ -226,30 +313,44 @@ export class BrowserManager {
       else throw new Error(`Port ${port} on 127.0.0.1 is already in use by another process`);
     }
 
-    const args = [
-      `--user-data-dir=${this.profileDir}`,
-      `--remote-debugging-address=${LOOPBACK}`,
-      `--remote-debugging-port=${port}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-sync",
-      "--disable-background-networking",
-      "--disable-component-update",
-      "--hide-crash-restore-bubble",
-      "--disable-session-crashed-bubble",
-      ...this.config.extraArgs,
-    ];
-    if (restoreSession) {
-      args.push("--restore-last-session");
-    }
-    if (this.config.tabGroups) {
-      const extDir = bundledExtensionDir();
-      if (extDir) {
-        args.push("--load-extension=" + extDir, "--disable-extensions-except=" + extDir);
+    const isFirefox = isFirefoxBinary(bin.path);
+    const protocol: BrowserProtocol = isFirefox ? "bidi" : "cdp";
+    let args: string[];
+    if (isFirefox) {
+      writeFirefoxUserPrefs(this.profileDir, restoreSession);
+      args = buildFirefoxLaunchArgs({
+        profileDir: this.profileDir,
+        port,
+        headless,
+        restoreSession,
+        extraArgs: this.config.extraArgs,
+      });
+    } else {
+      args = [
+        `--user-data-dir=${this.profileDir}`,
+        `--remote-debugging-address=${LOOPBACK}`,
+        `--remote-debugging-port=${port}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
+        ...this.config.extraArgs,
+      ];
+      if (restoreSession) {
+        args.push("--restore-last-session");
       }
+      if (this.config.tabGroups) {
+        const extDir = bundledExtensionDir();
+        if (extDir) {
+          args.push("--load-extension=" + extDir, "--disable-extensions-except=" + extDir);
+        }
+      }
+      if (headless) args.push("--headless=new");
+      if (!restoreSession) args.push("about:blank");
     }
-    if (headless) args.push("--headless=new");
-    if (!restoreSession) args.push("about:blank");
 
     const logFd = fs.openSync(path.join(this.profileDir, "browser-companion-browser.log"), "a", 0o600);
     const child = spawn(bin.path, args, { detached: true, stdio: ["ignore", logFd, logFd] });
@@ -257,7 +358,13 @@ export class BrowserManager {
     child.unref();
     if (!child.pid) throw new Error("Failed to spawn browser");
     const marker: InstanceMarker = {
-      pid: child.pid, port, profileDir: this.profileDir, browserBin: bin.path, headless, startedAt: new Date().toISOString(),
+      pid: child.pid,
+      port,
+      profileDir: this.profileDir,
+      browserBin: bin.path,
+      protocol,
+      headless,
+      startedAt: new Date().toISOString(),
     };
     this.writeMarker(marker);
 
@@ -266,18 +373,20 @@ export class BrowserManager {
       if (!pidAlive(child.pid) && !groupAlive(child.pid)) {
         throw new Error(`Browser exited during startup. See ${path.join(this.profileDir, "browser-companion-browser.log")}`);
       }
-      if (await probeCdp(port, 1000)) {
+      const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
+      if (ready) {
         const h = await this.attach(marker, true);
         // Record initial empty starter targetId(s) so open_tab can clean up the stray blank window.
         if (!restoreSession) {
           try {
             const { targetInfos } = await h.client.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>("Target.getTargets");
             const starters = targetInfos
-              .filter((t) => t.type === "page" && (!t.url || t.url === "about:blank" || t.url === "chrome://newtab/" || t.url === "brave://newtab/"))
+              .filter((t) => t.type === "page" && (!t.url || t.url === "about:blank" || t.url === "about:home" || t.url === "about:newtab" || t.url === "chrome://newtab/" || t.url === "brave://newtab/"))
               .map((t) => t.targetId);
             if (starters.length) {
-              marker.starterTargetIds = starters;
-              this.writeMarker(marker);
+              const latest = this.readMarker() ?? marker;
+              latest.starterTargetIds = starters;
+              this.writeMarker(latest);
             }
           } catch {}
         }
@@ -286,7 +395,7 @@ export class BrowserManager {
       await sleep(150);
     }
     try { process.kill(-child.pid, "SIGTERM"); } catch {}
-    throw new Error("Timed out waiting for the browser CDP endpoint on 127.0.0.1");
+    throw new Error(`Timed out waiting for the browser ${protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint on 127.0.0.1`);
   }
 
   /** Gracefully close the companion browser (only if verified to be ours) without forcing crash state. */
@@ -345,7 +454,12 @@ export class BrowserManager {
       cdpHost: LOOPBACK,
       port: running?.port ?? this.config.port,
       pid: running?.pid,
-      browser: running ? (await probeCdp(running.port))?.Browser : undefined,
+      protocol: running ? (running.protocol ?? (isFirefoxBinary(running.browserBin) ? "bidi" : "cdp")) : (detected ? (isFirefoxBinary(detected) ? "bidi" : "cdp") : undefined),
+      browser: running
+        ? ((running.protocol === "bidi" || isFirefoxBinary(running.browserBin))
+            ? (this.handle?.browser ?? "Firefox")
+            : (await probeCdp(running.port))?.Browser)
+        : undefined,
       browserBinary: detected,
       browserBinaryError: detectError,
       profileDir: this.profileDir,

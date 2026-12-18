@@ -34,14 +34,14 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("list_browsers", {
     title: "List available browsers",
-    description: "Report installed Chromium-family browsers (brave, chrome, chromium, edge, plus custom --browser if configured), which ones are allowed by --allowed-browsers, which ones are currently running, their loopback CDP port, and owned tab counts.",
+    description: "Report installed supported browsers (brave, chrome, chromium, edge, firefox, plus custom --browser if configured), their protocol (cdp or bidi), which ones are allowed by --allowed-browsers, which ones are currently running, their loopback debug port, and owned tab counts.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
   }, async () => run(async () => json(await companion.listBrowsers())));
 
   server.registerTool("launch_browser", {
     title: "Launch companion browser",
-    description: "Launch (or reuse) the dedicated Chromium-family companion browser with an isolated profile directory and CDP bound to 127.0.0.1 only.",
+    description: "Launch (or reuse) the dedicated companion browser (Chromium-family over loopback CDP or Firefox over loopback WebDriver BiDi) with an isolated profile directory bound to 127.0.0.1 only.",
     inputSchema: {
       headless: z.boolean().optional().describe("Launch headless (default: configured value / headed)."),
       browser: z.string().optional().describe("Path or name of the browser binary to use (overrides auto-detection)."),
@@ -66,7 +66,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       focus: z.boolean().optional().describe("Bring the new tab to the foreground (default false)."),
       newWindow: z.boolean().optional().describe("Open in a separate browser window instead of a tab in the existing window."),
       focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
-      browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
+      browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
     },
   }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser }))));
 
