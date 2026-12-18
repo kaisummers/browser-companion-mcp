@@ -165,11 +165,36 @@ async function startMockBidiServer(opts: { initialStarterContext?: boolean; acti
       case "browsingContext.getTree": {
         if (params.root) {
           const c = contexts.get(String(params.root));
-          return replyOk({ contexts: c ? [{ context: c.context, url: c.url, children: [] }] : [] });
+          return replyOk({ contexts: c ? [{ context: c.context, url: c.url, clientWindow: "win-" + c.context, children: [] }] : [] });
         }
         return replyOk({
-          contexts: [...contexts.values()].map((c) => ({ context: c.context, url: c.url, children: [] })),
+          contexts: [...contexts.values()].map((c) => ({ context: c.context, url: c.url, clientWindow: "win-" + c.context, children: [] })),
         });
+      }
+
+      case "browser.getClientWindows": {
+        return replyOk({
+          clientWindows: [...contexts.values()].map((c) => ({
+            clientWindow: "win-" + c.context,
+            state: (c as any).windowState ?? "normal",
+            active: state.activeContext === c.context,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+          })),
+        });
+      }
+
+      case "browser.setClientWindowState": {
+        const cw = String(params.clientWindow ?? "");
+        const st = String(params.state ?? "normal");
+        for (const c of contexts.values()) {
+          if ("win-" + c.context === cw) {
+            (c as any).windowState = st;
+          }
+        }
+        return replyOk({ clientWindow: cw, state: st });
       }
 
       case "browsingContext.create": {
@@ -754,11 +779,11 @@ test("concurrent Firefox launches are serialized and never overlap on one profil
   const script = [
     "#!/bin/sh",
     `echo "start $(date +%s%N)" >> "${spawnLog}"`,
-    `trap 'echo "end $(date +%s%N)" >> "${spawnLog}"; exit 0' TERM`,
     'prev=""',
     'for a in "$@"; do if [ "$prev" = "-profile" ]; then touch "$a/compatibility.ini"; fi; prev="$a"; done',
-    "sleep 30 &",
-    "wait $!",
+    "sleep 0.35",
+    `echo "end $(date +%s%N)" >> "${spawnLog}"`,
+    "exit 0",
     "",
   ].join("\n");
   fs.writeFileSync(bin, script, { mode: 0o755 });

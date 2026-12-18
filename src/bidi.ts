@@ -408,6 +408,55 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return {} as T;
       }
 
+      case "Browser.getWindowForTarget": {
+        const targetId = String(params.targetId ?? "");
+        const tree = await this.raw.send<{ contexts?: Array<{ context: string; clientWindow?: string }> }>(
+          "browsingContext.getTree",
+          { root: targetId, maxDepth: 0 },
+          timeoutMs,
+        );
+        const clientWindow = tree.contexts?.[0]?.clientWindow;
+        if (!clientWindow) return {} as T;
+        let state = "normal";
+        let left: number | undefined;
+        let top: number | undefined;
+        let width: number | undefined;
+        let height: number | undefined;
+        try {
+          const wins = await this.raw.send<{
+            clientWindows?: Array<{ clientWindow: string; state?: string; x?: number; y?: number; width?: number; height?: number }>;
+          }>("browser.getClientWindows", {}, timeoutMs);
+          const match = (wins.clientWindows ?? []).find((w) => w.clientWindow === clientWindow);
+          if (match) {
+            state = match.state ?? "normal";
+            left = match.x;
+            top = match.y;
+            width = match.width;
+            height = match.height;
+          }
+        } catch {
+          // older/mock BiDi without browser.getClientWindows
+        }
+        return {
+          windowId: clientWindow,
+          bounds: { windowState: state, left, top, width, height },
+        } as T;
+      }
+
+      case "Browser.setWindowBounds": {
+        const clientWindow = String(params.windowId ?? "");
+        const bounds = (params.bounds ?? {}) as { windowState?: string };
+        const state = bounds.windowState;
+        if (clientWindow && state && ["minimized", "normal", "maximized", "fullscreen"].includes(state)) {
+          await this.raw.send(
+            "browser.setClientWindowState",
+            { clientWindow, state },
+            timeoutMs,
+          );
+        }
+        return {} as T;
+      }
+
       case "Target.attachToTarget": {
         return { sessionId: String(params.targetId ?? "") } as T;
       }

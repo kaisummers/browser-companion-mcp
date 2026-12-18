@@ -828,3 +828,220 @@ test("CDP background newWindow minimizes via Browser.setWindowBounds, focusTab r
     ["minimized", "normal", "minimized", "normal"],
   );
 });
+
+test("focusTab on Linux Wayland yields other companion browsers, restores target, deduplicates BiDi activate, and reports honest visibility", async () => {
+  const dir = tmp();
+  const calls: Array<{ browser: string; method: string; params: any }> = [];
+  const winStates: Record<string, string> = {
+    "brave-10": "normal",
+    "brave-11": "minimized",
+    "chrome-20": "normal",
+    "firefox-win-ff-1": "minimized",
+  };
+
+  function makeMockClient(browser: string, protocol: "cdp" | "bidi", targetWinMap: Record<string, string | number>, vis: { visibilityState: string; hasFocus: boolean }) {
+    const targets = Object.keys(targetWinMap).map((id) => ({ targetId: id, type: "page", title: browser + " page", url: "https://a.genticly.com/" }));
+    return {
+      protocol,
+      isClosed: false,
+      onEvent: () => () => {},
+      async send(method: string, params: any = {}) {
+        calls.push({ browser, method, params });
+        if (method === "Target.getTargets") return { targetInfos: targets };
+        if (method === "Target.getTargetInfo") return { targetInfo: targets.find((t) => t.targetId === params.targetId) };
+        if (method === "Target.attachToTarget") return { sessionId: "S-" + params.targetId };
+        if (method === "Browser.getWindowForTarget") {
+          const wid = targetWinMap[params.targetId];
+          const key = browser + "-" + String(wid);
+          return { windowId: wid, bounds: { windowState: winStates[key] ?? "normal" } };
+        }
+        if (method === "Browser.setWindowBounds") {
+          const key = browser + "-" + String(params.windowId);
+          if (params.bounds?.windowState) winStates[key] = params.bounds.windowState;
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("document.visibilityState")) return { result: { value: vis } };
+          return { result: { value: { reason: null } } };
+        }
+        return {};
+      },
+      close() {},
+    };
+  }
+
+  const braveHandle = { port: 9222, pid: 1001, browser: "Chrome/159", client: makeMockClient("brave", "cdp", { "B-prio": 10, "B-bg": 11 }, { visibilityState: "visible", hasFocus: true }), attached: false, reused: false, protocol: "cdp" as const };
+  const chromeHandle = { port: 9333, pid: 1002, browser: "Chrome/157", client: makeMockClient("chrome", "cdp", { "C-prio": 20 }, { visibilityState: "visible", hasFocus: true }), attached: false, reused: false, protocol: "cdp" as const };
+  const ffHandle = { port: 9444, pid: 1003, browser: "Firefox/162", client: makeMockClient("firefox", "bidi", { "F-prio": "win-ff-1" }, { visibilityState: "visible", hasFocus: true }), attached: false, reused: false, protocol: "bidi" as const };
+
+  const makeMgr = (h: any, key: string, bin: string) => ({
+    profileDir: path.join(dir, key),
+    readMarker: () => ({ port: h.port, pid: h.pid, profileDir: path.join(dir, key), startedAt: new Date().toISOString(), browserBin: bin, protocol: h.protocol }),
+    findRunning: async () => ({ port: h.port, pid: h.pid, profileDir: path.join(dir, key), startedAt: new Date().toISOString(), browserBin: bin, protocol: h.protocol }),
+    launch: async () => h,
+    connect: async () => h,
+    stop: async () => ({ stopped: true, message: "stopped" }),
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any);
+
+  const secondaryMap: Record<string, any> = {
+    chrome: makeMgr(chromeHandle, "chrome", "/usr/bin/google-chrome"),
+    firefox: makeMgr(ffHandle, "firefox", "/usr/bin/firefox"),
+  };
+  for (const k of ["chrome", "firefox"]) {
+    const p = path.join(dir, "browsers", k);
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, "browser-companion-instance.json"), JSON.stringify({ browserBin: k === "firefox" ? "/usr/bin/firefox" : "/usr/bin/google-chrome" }));
+  }
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false, allowedBrowsers: ["brave", "chrome", "firefox"] }), {
+    primaryManager: makeMgr(braveHandle, "", "/usr/bin/brave-browser"),
+    primaryBrowserKey: "brave",
+    createSecondaryManager: (key) => secondaryMap[key],
+    platform: "linux",
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    raiseWindowOs: async () => ({ attempted: false, raised: false, method: "protocol" }),
+  });
+
+  comp.ownership.add({ targetId: "B-prio", browser: "brave", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
+  comp.ownership.add({ targetId: "C-prio", browser: "chrome", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
+  comp.ownership.add({ targetId: "F-prio", browser: "firefox", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
+
+  // Focus Firefox on Wayland -> Brave (window 10) & Chrome (window 20) yield (minimize), Firefox restores win-ff-1
+  const res = (await comp.focusTab("F-prio")) as any;
+  assert.equal(res.focused, true);
+  assert.equal(res.visibilityState, "visible");
+  assert.equal(res.hasFocus, true);
+  assert.equal(res.windowRaised, true);
+  assert.equal(res.raiseMethod, "wayland-companion-yield");
+  assert.deepEqual(res.yieldedBrowsers.sort(), ["brave", "chrome"]);
+  assert.equal(winStates["brave-10"], "minimized");
+  assert.equal(winStates["brave-11"], "minimized");
+  assert.equal(winStates["chrome-20"], "minimized");
+  assert.equal(winStates["firefox-win-ff-1"], "normal");
+
+  // BiDi activation must NOT be duplicated (Target.activateTarget called once, Page.bringToFront NOT called)
+  const ffActivates = calls.filter((c) => c.browser === "firefox" && (c.method === "Target.activateTarget" || c.method === "Page.bringToFront"));
+  assert.deepEqual(ffActivates.map((c) => c.method), ["Target.activateTarget"]);
+});
+
+test("focusTab respects privacy lock (never scripts locked tab) and non-Wayland sessions do not minimize other browsers", async () => {
+  const dir = tmp();
+  const evalCalls: string[] = [];
+  const otherBoundsCalls: any[] = [];
+
+  const primaryClient = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: "T-locked", type: "page", title: "Sign in", url: "https://accounts.google.com/signin" }] };
+      if (method === "Target.attachToTarget") return { sessionId: "S-locked" };
+      if (method === "Browser.getWindowForTarget") return { windowId: 1, bounds: { windowState: "normal" } };
+      if (method === "Runtime.evaluate") {
+        evalCalls.push(String(params.expression ?? ""));
+        return { result: { value: { visibilityState: "visible", hasFocus: true } } };
+      }
+      return {};
+    },
+    close() {},
+  };
+  const otherClient = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: "T-other", type: "page", title: "Other", url: "https://example.com/" }] };
+      if (method === "Browser.getWindowForTarget") return { windowId: 2, bounds: { windowState: "normal" } };
+      if (method === "Browser.setWindowBounds") { otherBoundsCalls.push(params); return {}; }
+      return {};
+    },
+    close() {},
+  };
+
+  const mkMgr = (client: any, port: number, bin: string) => ({
+    profileDir: dir,
+    readMarker: () => ({ port, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: bin, protocol: "cdp" as const }),
+    findRunning: async () => ({ port, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: bin, protocol: "cdp" as const }),
+    connect: async () => ({ port, pid: process.pid, browser: "Chrome/159", client, attached: false, protocol: "cdp" as const }),
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any);
+
+  const p = path.join(dir, "browsers", "chrome");
+  fs.mkdirSync(p, { recursive: true });
+  fs.writeFileSync(path.join(p, "browser-companion-instance.json"), JSON.stringify({ browserBin: "/usr/bin/google-chrome" }));
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false, allowedBrowsers: ["brave", "chrome"] }), {
+    primaryManager: mkMgr(primaryClient, 9222, "/usr/bin/brave-browser"),
+    primaryBrowserKey: "brave",
+    createSecondaryManager: () => mkMgr(otherClient, 9333, "/usr/bin/google-chrome"),
+    platform: "darwin",
+    env: {},
+    raiseWindowOs: async () => ({ attempted: true, raised: true, method: "osascript-pid" }),
+  });
+
+  comp.ownership.add({ targetId: "T-locked", browser: "brave", url: "https://accounts.google.com/signin", openedAt: new Date().toISOString() });
+  // Trigger privacy lock directly on the tab
+  (comp as any).privacyLocks.set("T-locked", { locked: true, reason: "sensitive-url", lockedAt: new Date().toISOString() });
+
+  const res = (await comp.focusTab("T-locked")) as any;
+  assert.equal(res.focused, true);
+  assert.equal(res.visibilityState, "unknown");
+  assert.equal(res.hasFocus, null);
+  assert.equal(res.windowRaised, true);
+  assert.equal(res.raiseMethod, "osascript-pid");
+  assert.equal(evalCalls.length, 0, "privacy-locked tab must never be scripted");
+  assert.equal(otherBoundsCalls.length, 0, "non-Wayland sessions must not minimize other companion browsers");
+});
+
+test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS, Windows, and Linux X11", async () => {
+  const { isLinuxWayland, raiseBrowserWindowOs } = await import("../src/window-focus.js");
+
+  assert.equal(isLinuxWayland("linux", { XDG_SESSION_TYPE: "wayland" }), true);
+  assert.equal(isLinuxWayland("linux", { WAYLAND_DISPLAY: "wayland-0" }), true);
+  assert.equal(isLinuxWayland("linux", { XDG_SESSION_TYPE: "x11", DISPLAY: ":0" }), false);
+  assert.equal(isLinuxWayland("darwin", { XDG_SESSION_TYPE: "wayland" }), false);
+
+  // macOS PID activation
+  const macCalls: Array<{ file: string; args: string[] }> = [];
+  const rMac = await raiseBrowserWindowOs({
+    pid: 4242,
+    browserKey: "brave",
+    platform: "darwin",
+    exec: async (file, args) => { macCalls.push({ file, args }); return { stdout: "", stderr: "" }; },
+  });
+  assert.equal(rMac.raised, true);
+  assert.equal(rMac.method, "osascript-pid");
+  assert.equal(macCalls[0].file, "osascript");
+
+  // Windows PowerShell activation
+  const winCalls: string[] = [];
+  const rWin = await raiseBrowserWindowOs({
+    pid: 5151,
+    browserKey: "chrome",
+    platform: "win32",
+    exec: async (file) => { winCalls.push(file); return { stdout: "", stderr: "" }; },
+  });
+  assert.equal(rWin.raised, true);
+  assert.equal(rWin.method, "powershell-setforegroundwindow");
+  assert.equal(winCalls[0], "powershell.exe");
+
+  // Linux X11 wmctrl activation
+  const xCalls: Array<{ file: string; args: string[] }> = [];
+  const rX = await raiseBrowserWindowOs({
+    pid: 6161,
+    browserKey: "firefox",
+    platform: "linux",
+    exec: async (file, args) => {
+      xCalls.push({ file, args });
+      if (file === "wmctrl" && args[0] === "-lp") return { stdout: "0x02a00003  0 6161 testhost Mozilla Firefox\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(rX.raised, true);
+  assert.equal(rX.method, "wmctrl");
+  assert.deepEqual(xCalls[1], { file: "wmctrl", args: ["-i", "-a", "0x02a00003"] });
+});

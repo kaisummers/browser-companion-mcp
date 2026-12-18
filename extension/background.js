@@ -23,6 +23,26 @@ globalThis.__browserCompanion = {
     return { windowId: win?.id, tabId: tab?.id, focused: wantFocus };
   },
 
+  async focusTab({ url, title }) {
+    const tabs = await chrome.tabs.query({});
+    const normUrl = normalizeUrl(url);
+    const byIdDesc = (a, b) => (b.id ?? 0) - (a.id ?? 0);
+    const match =
+      (title && normUrl
+        ? tabs.filter((t) => t.title === title && normalizeUrl(t.url || t.pendingUrl) === normUrl).sort(byIdDesc)[0]
+        : undefined) ||
+      (title ? tabs.filter((t) => t.title === title).sort(byIdDesc)[0] : undefined) ||
+      (normUrl ? tabs.filter((t) => normalizeUrl(t.url || t.pendingUrl) === normUrl).sort(byIdDesc)[0] : undefined);
+    if (!match || typeof match.id !== 'number') {
+      return { focused: false, reason: 'tab-not-found' };
+    }
+    await chrome.tabs.update(match.id, { active: true }).catch(() => undefined);
+    if (typeof match.windowId === 'number') {
+      await chrome.windows.update(match.windowId, { focused: true, drawAttention: true }).catch(() => undefined);
+    }
+    return { focused: true, tabId: match.id, windowId: match.windowId };
+  },
+
   async assignTabToGroup({ tabId, url, title, groupTitle, color }) {
     let match;
     if (typeof tabId === 'number') {

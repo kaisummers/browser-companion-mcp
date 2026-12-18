@@ -32,6 +32,12 @@ import {
 import { ensureBotCursorScript } from "./cursor.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
+  isLinuxWayland,
+  raiseBrowserWindowOs,
+  type OsRaiseOptions,
+  type OsRaiseResult,
+} from "./window-focus.js";
+import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
   PrivacyReason,
@@ -52,6 +58,12 @@ export interface CompanionOptions {
   createSecondaryManager?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
   /** Injectable primary browser key override (tests). */
   primaryBrowserKey?: BrowserKey;
+  /** Injectable OS platform override (tests). */
+  platform?: NodeJS.Platform;
+  /** Injectable environment override (tests). */
+  env?: NodeJS.ProcessEnv;
+  /** Injectable OS-level window raise helper (tests). */
+  raiseWindowOs?: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
 }
 
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
@@ -60,6 +72,9 @@ export class Companion {
   readonly ownership: OwnershipStore;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
   private readonly createSecondaryManagerFn?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
   private primaryKeyCache?: BrowserKey;
   private secondaryManagers = new Map<BrowserKey, BrowserManager>();
   private launchingBrowsers = new Map<BrowserKey, Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }>>();
@@ -78,6 +93,9 @@ export class Companion {
     this.detectBrowsersFn = opts.detectBrowsers ?? (() => detectInstalledBrowsers(this.config.browserBin));
     this.createSecondaryManagerFn = opts.createSecondaryManager;
     this.primaryKeyCache = opts.primaryBrowserKey;
+    this.platform = opts.platform ?? process.platform;
+    this.env = opts.env ?? process.env;
+    this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -943,7 +961,7 @@ export class Companion {
     let targetId: string | undefined;
     let extWindowId: number | undefined;
     let extTabId: number | undefined;
-    let cdpWindowId: number | undefined;
+    let cdpWindowId: number | string | undefined;
 
     if (opts.newWindow) {
       const beforeIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
@@ -1165,30 +1183,71 @@ export class Companion {
   }
 
   /**
-   * Minimize a newly created CDP background window so compositors like GNOME Wayland do not raise
+   * Minimize a newly created background window (CDP or BiDi) so compositors like GNOME Wayland do not raise
    * raw Target.createTarget({ newWindow: true, background: true }) windows over foreground apps.
    */
-  private async minimizeTargetWindow(h: BrowserHandle, targetId: string): Promise<number | undefined> {
-    if ((h.protocol ?? h.client.protocol) === "bidi") return undefined;
+  private async minimizeTargetWindow(h: BrowserHandle, targetId: string): Promise<number | string | undefined> {
     try {
-      const win = await h.client.send<{ windowId?: number }>("Browser.getWindowForTarget", { targetId });
-      if (typeof win?.windowId === "number") {
+      const win = await h.client.send<{ windowId?: number | string }>("Browser.getWindowForTarget", { targetId });
+      if (typeof win?.windowId === "number" || (typeof win?.windowId === "string" && win.windowId.length > 0)) {
         await h.client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
         return win.windowId;
       }
-    } catch { /* unsupported on older/mock CDP servers */ }
+    } catch { /* unsupported on older/mock servers */ }
     return undefined;
   }
 
-  /** Restore a minimized CDP window back to normal state before focusing its tab. */
-  private async restoreWindowIfMinimized(h: BrowserHandle, targetId: string): Promise<void> {
-    if ((h.protocol ?? h.client.protocol) === "bidi") return;
+  /** Restore a minimized window (CDP or BiDi) back to normal state before focusing its tab. */
+  private async restoreWindowIfMinimized(h: BrowserHandle, targetId: string): Promise<boolean> {
     try {
-      const win = await h.client.send<{ windowId?: number; bounds?: { windowState?: string } }>("Browser.getWindowForTarget", { targetId });
-      if (typeof win?.windowId === "number" && win.bounds?.windowState === "minimized") {
+      const win = await h.client.send<{ windowId?: number | string; bounds?: { windowState?: string } }>("Browser.getWindowForTarget", { targetId });
+      if (
+        (typeof win?.windowId === "number" || (typeof win?.windowId === "string" && win.windowId.length > 0)) &&
+        win.bounds?.windowState === "minimized"
+      ) {
         await h.client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "normal" } });
+        return true;
       }
     } catch { /* ignore if unsupported */ }
+    return false;
+  }
+
+  /**
+   * Minimize all currently non-minimized windows of a companion browser handle (CDP or BiDi).
+   * Used on Linux native Wayland when focus_tab switches across multiple companion-managed browsers
+   * so GNOME Shell yields the foreground to the target browser without violating xdg-activation.
+   */
+  private async minimizeAllWindows(h: BrowserHandle): Promise<number> {
+    let targets: Array<{ targetId: string; type: string }>;
+    try {
+      targets = await this.liveTargets(h);
+    } catch {
+      return 0;
+    }
+    const seen = new Set<string>();
+    let minimized = 0;
+    for (const t of targets) {
+      if (t.type !== "page") continue;
+      try {
+        const win = await h.client.send<{ windowId?: number | string; bounds?: { windowState?: string } }>(
+          "Browser.getWindowForTarget",
+          { targetId: t.targetId },
+        );
+        if (win?.windowId === undefined || win.windowId === null || win.windowId === "") continue;
+        const key = String(win.windowId);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (win.bounds?.windowState === "minimized") continue;
+        await h.client.send("Browser.setWindowBounds", {
+          windowId: win.windowId,
+          bounds: { windowState: "minimized" },
+        });
+        minimized += 1;
+      } catch {
+        // ignore unsupported targets/windows
+      }
+    }
+    return minimized;
   }
 
   private async waitForLoad(h: BrowserHandle, browserKey: BrowserKey, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
@@ -1223,11 +1282,104 @@ export class Companion {
   }
 
   async focusTab(targetId?: string): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "focus");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "focus");
+    const protocol = h.protocol ?? h.client.protocol;
+    const onWayland = isLinuxWayland(this.platform, this.env);
+
+    // 1. On Linux native Wayland, yield other companion-managed browsers' visible windows so
+    //    the compositor immediately brings the target companion browser to the foreground.
+    const yieldedBrowsers: BrowserKey[] = [];
+    if (onWayland) {
+      const running = await this.getRunningInstances().catch(() => []);
+      for (const inst of running) {
+        if (inst.browserKey === browserKey) continue;
+        const count = await this.minimizeAllWindows(inst.handle).catch(() => 0);
+        if (count > 0) yieldedBrowsers.push(inst.browserKey);
+      }
+    }
+
+    // 2. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
     await this.restoreWindowIfMinimized(h, id);
+
+    // 3. Protocol-level activation (deduplicated on BiDi so browsingContext.activate runs once).
     await h.client.send("Target.activateTarget", { targetId: id });
-    await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
-    return { targetId: id, focused: true };
+    let extFocused = false;
+    let infoUrl = this.ownership.get(id)?.url ?? "";
+    let infoTitle = "";
+    if (protocol !== "bidi") {
+      await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
+      const swSession = await this.extensionWorkerSession(h, browserKey).catch(() => undefined);
+      if (swSession) {
+        const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
+        if (info?.url) infoUrl = info.url;
+        if (info?.title) infoTitle = info.title;
+        const r = await this.evaluate<{ focused?: boolean }>(
+          h,
+          swSession,
+          "globalThis.__browserCompanion.focusTab(" + JSON.stringify({ url: infoUrl, title: infoTitle }) + ")",
+        ).catch(() => undefined);
+        extFocused = Boolean(r?.focused);
+      }
+    }
+
+    // 4. Best-effort OS-level window raise (macOS osascript, Windows PowerShell, Linux X11 wmctrl/xdotool).
+    const osRaise = await this.raiseWindowOsFn({
+      pid: h.pid,
+      browserKey,
+      title: infoTitle || undefined,
+      platform: this.platform,
+      env: this.env,
+    }).catch(() => ({ attempted: false, raised: false, method: "protocol" }));
+
+    if (yieldedBrowsers.length > 0 || osRaise.raised) {
+      await sleep(50);
+    }
+
+    // 5. Honest visibility/focus inspection (never script privacy-locked tabs!).
+    const isLocked = Boolean(this.privacyLocks.get(id)?.locked);
+    let visibilityState: "visible" | "hidden" | "unknown" = "unknown";
+    let hasFocus: boolean | null = null;
+    if (!isLocked) {
+      try {
+        const st = await this.evaluate<{ visibilityState?: string; hasFocus?: boolean }>(
+          h,
+          sessionId,
+          "({ visibilityState: document.visibilityState, hasFocus: document.hasFocus() })",
+        );
+        if (st?.visibilityState === "visible" || st?.visibilityState === "hidden") {
+          visibilityState = st.visibilityState;
+        }
+        if (typeof st?.hasFocus === "boolean") {
+          hasFocus = st.hasFocus;
+        }
+      } catch {
+        // leave unknown/null if target does not support evaluation
+      }
+    }
+
+    const raiseMethod = osRaise.raised
+      ? osRaise.method
+      : yieldedBrowsers.length > 0
+        ? "wayland-companion-yield"
+        : extFocused
+          ? "extension"
+          : "protocol";
+
+    const windowRaised = osRaise.raised
+      ? visibilityState !== "hidden"
+      : yieldedBrowsers.length > 0
+        ? visibilityState !== "hidden"
+        : visibilityState === "visible" && hasFocus === true;
+
+    return {
+      targetId: id,
+      focused: true,
+      visibilityState,
+      hasFocus,
+      windowRaised,
+      raiseMethod,
+      ...(yieldedBrowsers.length > 0 ? { yieldedBrowsers } : {}),
+    };
   }
 
   async navigateTab(targetId: string | undefined, url: string): Promise<Record<string, unknown>> {
