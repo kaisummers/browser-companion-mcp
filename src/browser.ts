@@ -34,6 +34,11 @@ export interface BrowserHandle {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+class ReuseRunningFirefox extends Error {
+  constructor() { super("reuse-running-firefox"); }
+}
+
+
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 }
@@ -165,7 +170,7 @@ export function buildFirefoxLaunchArgs(opts: {
   extraArgs?: string[];
 }): string[] {
   const args = [
-    "-no-remote",
+    "--no-remote",
     "-profile",
     opts.profileDir,
     "--remote-debugging-port",
@@ -177,13 +182,156 @@ export function buildFirefoxLaunchArgs(opts: {
   return args;
 }
 
+
+/** Read the PID recorded in a Firefox profile lock (Linux/macOS `lock` symlink "<ip>:+<pid>"). */
+export function readFirefoxLockPid(profileDir: string): number | undefined {
+  for (const name of ["lock", ".parentlock"]) {
+    const p = path.join(profileDir, name);
+    try {
+      const st = fs.lstatSync(p);
+      if (!st.isSymbolicLink()) continue;
+      const target = fs.readlinkSync(p);
+      const m = /\+(\d+)\s*$/.exec(target);
+      if (m) return Number(m[1]);
+    } catch { /* missing */ }
+  }
+  return undefined;
+}
+
+export interface FirefoxLockState {
+  locked: boolean;
+  pid?: number;
+  alive: boolean;
+}
+
+/** Inspect Firefox profile lock files without modifying them. */
+export function inspectFirefoxProfileLock(profileDir: string): FirefoxLockState {
+  const lockPath = path.join(profileDir, "lock");
+  const parentLock = path.join(profileDir, ".parentlock");
+  const hasLock = fs.existsSync(lockPath) || fs.existsSync(parentLock) || (() => {
+    try { fs.lstatSync(lockPath); return true; } catch { return false; }
+  })();
+  if (!hasLock) return { locked: false, alive: false };
+  const pid = readFirefoxLockPid(profileDir);
+  if (pid === undefined) {
+    // Lock present but PID unknown (e.g. .parentlock only). Treat as held if any firefox cmdline uses this profile.
+    const holders = findProcessesUsingProfile(profileDir);
+    return { locked: true, pid: holders[0], alive: holders.length > 0 };
+  }
+  return { locked: true, pid, alive: pidAlive(pid) };
+}
+
+/** PIDs whose command line references this dedicated profile directory. */
+export function findProcessesUsingProfile(profileDir: string): number[] {
+  const needle = path.resolve(profileDir);
+  const out: number[] = [];
+  if (process.platform !== "linux") return out;
+  let entries: string[] = [];
+  try { entries = fs.readdirSync("/proc"); } catch { return out; }
+  for (const ent of entries) {
+    if (!/^\d+$/.test(ent)) continue;
+    const pid = Number(ent);
+    if (pid === process.pid) continue;
+    const cmd = cmdlineOf(pid);
+    if (cmd && cmd.includes(needle)) out.push(pid);
+  }
+  return out;
+}
+
+/**
+ * Remove stale Firefox lock files only when no live process holds them.
+ * Returns true if stale locks were cleared, false if a live holder remains.
+ */
+export function clearStaleFirefoxProfileLock(profileDir: string): boolean {
+  const state = inspectFirefoxProfileLock(profileDir);
+  if (!state.locked) return true;
+  if (state.alive) return false;
+  const holders = findProcessesUsingProfile(profileDir).filter((pid) => pidAlive(pid));
+  if (holders.length > 0) return false;
+  for (const name of ["lock", ".parentlock", "parent.lock"]) {
+    try { fs.rmSync(path.join(profileDir, name), { force: true }); } catch { /* ignore */ }
+  }
+  return true;
+}
+
+/** True when the Firefox binary is a Snap package (confined; cannot use hidden dirs such as ~/.local). */
+export function isSnapFirefox(binPath: string): boolean {
+  const candidates = [binPath];
+  try { candidates.push(fs.realpathSync(binPath)); } catch { /* ignore */ }
+  for (const c of candidates) {
+    if (c.includes("/snap/")) return true;
+  }
+  try {
+    const st = fs.statSync(binPath);
+    if (st.isFile() && st.size < 64_000) {
+      const text = fs.readFileSync(binPath, "utf8");
+      if (/snap/.test(text) && /firefox/i.test(text)) return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+function pathHasHiddenSegment(p: string, home: string): boolean {
+  const resolved = path.resolve(p);
+  const rel = resolved.startsWith(home + path.sep) ? resolved.slice(home.length + 1) : resolved;
+  return rel.split(path.sep).some((seg) => seg.startsWith(".") && seg !== "." && seg !== "..");
+}
+
+/**
+ * Firefox (especially the Ubuntu Snap, which cannot read hidden directories such as
+ * ~/.local/share and has a private /tmp) must get a dedicated profile it can actually open.
+ * If it cannot open -profile, Firefox falls back to the user's default profile.
+ * Use a non-hidden dedicated directory under $HOME, never ~/.mozilla or snap .mozilla.
+ */
+export function snapSafeFirefoxProfileDir(profileDir: string, binPath: string, home = process.env.HOME ?? ""): string {
+  void binPath;
+  if (!home) return profileDir;
+  const resolved = path.resolve(profileDir);
+  const hidden = pathHasHiddenSegment(resolved, home);
+  const inTmp = resolved === "/tmp" || resolved.startsWith("/tmp/") || resolved.startsWith("/var/tmp/");
+  if (!hidden && !inTmp) return resolved;
+  return path.join(home, "browser-companion-mcp", "firefox-profile");
+}
+
+
+/**
+ * Environment for the companion Firefox so that, even if -profile were ignored,
+ * the default profile resolves inside our dedicated directory and never under
+ * the user's ~/.mozilla/firefox (or the snap equivalent).
+ */
+export function firefoxIsolatedEnv(profileDir: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const home = path.join(profileDir, "companion-home");
+  fs.mkdirSync(path.join(home, ".mozilla"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(home, ".config"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(home, ".cache"), { recursive: true, mode: 0o700 });
+  const env: NodeJS.ProcessEnv = { ...base };
+  env.HOME = home;
+  env.XDG_CONFIG_HOME = path.join(home, ".config");
+  env.XDG_CACHE_HOME = path.join(home, ".cache");
+  env.MOZ_NO_REMOTE = "1";
+  delete env.SNAP_NAME;
+  delete env.SNAP_INSTANCE_NAME;
+  return env;
+}
+
+/** True when the dedicated Firefox profile shows Firefox actually opened it. */
+export function firefoxProfileWasUsed(profileDir: string): boolean {
+  return ["compatibility.ini", "prefs.js", ".parentlock", "lock"].some((n) => {
+    try { fs.lstatSync(path.join(profileDir, n)); return true; } catch { return false; }
+  });
+}
+
 export class BrowserManager {
-  readonly profileDir: string;
+  profileDir: string;
   private handle?: BrowserHandle;
 
   constructor(readonly config: CompanionConfig) {
     normalizeLoopbackHost(process.env.BROWSER_COMPANION_HOST);
-    this.profileDir = assertDedicatedProfileDir(config.profileDir);
+    let dir = assertDedicatedProfileDir(config.profileDir);
+    if (config.browserBin && isFirefoxBinary(config.browserBin)) {
+      dir = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(dir, config.browserBin));
+    }
+    this.profileDir = dir;
   }
 
   private markerPath(): string {
@@ -290,8 +438,16 @@ export class BrowserManager {
     return this.handle;
   }
 
-  /** Launch the dedicated browser, or reuse an already-running companion instance. */
-  async launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  private launchChain: Promise<unknown> = Promise.resolve();
+
+  /** Launch the dedicated browser, or reuse an already-running companion instance. Concurrent calls are serialized. */
+  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+    const run = this.launchChain.then(() => this.launchExclusive(opts), () => this.launchExclusive(opts));
+    this.launchChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
     const running = await this.findRunning();
     if (running) {
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
@@ -300,7 +456,27 @@ export class BrowserManager {
     const bin = findBrowserBinary(opts.browserBin ?? this.config.browserBin);
     const headless = opts.headless ?? this.config.headless;
     const restoreSession = opts.restoreSession ?? this.config.restoreSession;
+
+    if (isFirefoxBinary(bin.path)) {
+      const safe = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(this.profileDir, bin.path));
+      if (safe !== this.profileDir) this.profileDir = safe;
+    }
     fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
+
+    if (isFirefoxBinary(bin.path)) {
+      try {
+        await this.guardFirefoxProfileBeforeSpawn();
+      } catch (err) {
+        if (err instanceof ReuseRunningFirefox) {
+          const again = await this.findRunning();
+          if (again) {
+            const h = await this.attach(again);
+            return { ...h, reused: true };
+          }
+        }
+        throw err;
+      }
+    }
 
     if (!restoreSession) {
       clearStaleSessionState(this.profileDir);
@@ -353,7 +529,11 @@ export class BrowserManager {
     }
 
     const logFd = fs.openSync(path.join(this.profileDir, "browser-companion-browser.log"), "a", 0o600);
-    const child = spawn(bin.path, args, { detached: true, stdio: ["ignore", logFd, logFd] });
+    const child = spawn(bin.path, args, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env,
+    });
     fs.closeSync(logFd);
     child.unref();
     if (!child.pid) throw new Error("Failed to spawn browser");
@@ -375,6 +555,15 @@ export class BrowserManager {
       }
       const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
       if (ready) {
+        if (protocol === "bidi" && !firefoxProfileWasUsed(this.profileDir)) {
+          await sleep(500);
+        }
+        if (protocol === "bidi" && !firefoxProfileWasUsed(this.profileDir)) {
+          await this.terminateLaunchedBrowser(child.pid, true);
+          throw new Error(
+            `Firefox started but did not open the dedicated companion profile ${this.profileDir}. Refusing to continue so the user's personal Firefox profile is not used.`,
+          );
+        }
         const h = await this.attach(marker, true);
         // Record initial empty starter targetId(s) so open_tab can clean up the stray blank window.
         if (!restoreSession) {
@@ -394,8 +583,83 @@ export class BrowserManager {
       }
       await sleep(150);
     }
-    try { process.kill(-child.pid, "SIGTERM"); } catch {}
-    throw new Error(`Timed out waiting for the browser ${protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint on 127.0.0.1`);
+    await this.terminateLaunchedBrowser(child.pid, protocol === "bidi");
+    const logTail = this.readBrowserLogTail();
+    throw new Error(
+      `Timed out waiting for the browser ${protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint on 127.0.0.1` +
+      (logTail ? `. Browser log: ${logTail}` : ""),
+    );
+  }
+
+  private markerPidAlive(): boolean {
+    const m = this.readMarker();
+    if (!m || path.resolve(m.profileDir) !== path.resolve(this.profileDir)) return false;
+    return pidAlive(m.pid) || groupAlive(m.pid);
+  }
+
+  /** Refuse to spawn a second Firefox against a profile that a live process still holds. */
+  private async guardFirefoxProfileBeforeSpawn(): Promise<void> {
+    const lock = inspectFirefoxProfileLock(this.profileDir);
+    const holders = findProcessesUsingProfile(this.profileDir).filter((pid) => pidAlive(pid));
+    const markerAlive = this.markerPidAlive();
+    if ((lock.locked && lock.alive) || holders.length > 0 || markerAlive) {
+      // Our companion may still be starting or BiDi may be briefly unavailable: try to reuse it.
+      const m = this.readMarker();
+      if (m && m.port) {
+        const probe = await probeBidi(m.port, 1500);
+        if (probe) {
+          throw new ReuseRunningFirefox();
+        }
+      }
+      const pid = lock.pid ?? holders[0] ?? m?.pid;
+      throw new Error(
+        `Companion Firefox profile ${this.profileDir} is still held by a live process` +
+        (pid ? ` (pid ${pid})` : "") +
+        ", but its WebDriver BiDi endpoint is not responding. Not starting a second Firefox against the same profile.",
+      );
+    }
+    if (lock.locked && !lock.alive) {
+      const cleared = clearStaleFirefoxProfileLock(this.profileDir);
+      if (!cleared) {
+        throw new Error(`Companion Firefox profile ${this.profileDir} lock is held by a live process. Not starting a second Firefox.`);
+      }
+    }
+  }
+
+  private readBrowserLogTail(): string {
+    try {
+      const raw = fs.readFileSync(path.join(this.profileDir, "browser-companion-browser.log"), "utf8");
+      return raw.trim().split(/\n/).slice(-8).join(" | ").slice(-600);
+    } catch {
+      return "";
+    }
+  }
+
+  /** Stop a browser we just spawned, including children that left the original process group, and any process using this profile. */
+  private async terminateLaunchedBrowser(pid: number, firefox: boolean): Promise<void> {
+    const signal = (sig: NodeJS.Signals) => {
+      try { process.kill(-pid, sig); } catch { /* ignore */ }
+      try { process.kill(pid, sig); } catch { /* ignore */ }
+      if (firefox) {
+        for (const other of findProcessesUsingProfile(this.profileDir)) {
+          try { process.kill(other, sig); } catch { /* ignore */ }
+        }
+        const lockPid = readFirefoxLockPid(this.profileDir);
+        if (lockPid && pidAlive(lockPid)) {
+          const cmd = cmdlineOf(lockPid);
+          if (!cmd || cmd.includes(path.resolve(this.profileDir))) {
+            try { process.kill(lockPid, sig); } catch { /* ignore */ }
+          }
+        }
+      }
+    };
+    signal("SIGTERM");
+    let exited = await this.waitGroupExit(pid, 4000);
+    if (!exited || (firefox && findProcessesUsingProfile(this.profileDir).some((p) => pidAlive(p)))) {
+      signal("SIGKILL");
+      await this.waitGroupExit(pid, 2000);
+    }
+    if (firefox) clearStaleFirefoxProfileLock(this.profileDir);
   }
 
   /** Gracefully close the companion browser (only if verified to be ours) without forcing crash state. */

@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
+  BROWSER_KEYS,
   type BrowserKey,
   CompanionConfig,
   MARKER_FILE,
@@ -122,13 +124,26 @@ export class Companion {
         continue;
       }
       if (key === primaryKey || this.secondaryManagers.has(key)) continue;
-      const dir = secondaryProfileDir(this.browser.profileDir, key);
-      if (!fs.existsSync(path.join(dir, MARKER_FILE))) continue;
+      let dir = secondaryProfileDir(this.browser.profileDir, key);
       let binPath: string | undefined;
-      try {
-        const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as { browserBin?: string };
-        binPath = m.browserBin;
-      } catch { /* ignore */ }
+      const readBin = (d: string): string | undefined => {
+        try {
+          const m = JSON.parse(fs.readFileSync(path.join(d, MARKER_FILE), "utf8")) as { browserBin?: string };
+          return m.browserBin;
+        } catch {
+          return undefined;
+        }
+      };
+      if (fs.existsSync(path.join(dir, MARKER_FILE))) {
+        binPath = readBin(dir);
+      } else if (key === "firefox") {
+        const snapDir = path.join(os.homedir(), "browser-companion-mcp", "firefox-profile");
+        if (!fs.existsSync(path.join(snapDir, MARKER_FILE))) continue;
+        dir = snapDir;
+        binPath = readBin(snapDir);
+      } else {
+        continue;
+      }
       const mgr = this.createSecondaryManagerFn
         ? this.createSecondaryManagerFn(key, binPath ?? "", dir)
         : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
@@ -268,7 +283,25 @@ export class Companion {
   }
 
   async launch(opts: { headless?: boolean; browser?: string; restoreSession?: boolean } = {}): Promise<Record<string, unknown>> {
-    const h = await this.browser.launch({ headless: opts.headless, browserBin: opts.browser, restoreSession: opts.restoreSession });
+    const requested = opts.browser?.trim().toLowerCase();
+    const knownKey = requested && (BROWSER_KEYS as readonly string[]).includes(requested) ? (requested as BrowserKey) : undefined;
+    const primaryBefore = this.tryPrimaryBrowserKey();
+    if (knownKey && knownKey !== primaryBefore) {
+      const { manager, handle } = await this.ensureBrowserForOpenTab(knownKey);
+      const marker = manager.readMarker();
+      return {
+        launched: !handle.attached,
+        reused: handle.attached,
+        port: handle.port,
+        pid: handle.pid ?? marker?.pid,
+        browser: handle.browser,
+        browserKey: knownKey,
+        protocol: handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp"),
+        cdpHost: "127.0.0.1",
+        profileDir: manager.profileDir,
+      };
+    }
+    const h = await this.browser.launch({ headless: opts.headless, browserBin: knownKey ? undefined : opts.browser, restoreSession: opts.restoreSession });
     const marker = this.browser.readMarker();
     if (marker?.browserBin) {
       this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);

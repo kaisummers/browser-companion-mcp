@@ -24,7 +24,13 @@ import {
 } from "../src/discovery.js";
 import {
   buildFirefoxLaunchArgs,
+  clearStaleFirefoxProfileLock,
   clearStaleSessionState,
+  firefoxIsolatedEnv,
+  firefoxProfileWasUsed,
+  inspectFirefoxProfileLock,
+  readFirefoxLockPid,
+  snapSafeFirefoxProfileDir,
   writeFirefoxUserPrefs,
   type BrowserHandle,
   type BrowserManager,
@@ -452,10 +458,10 @@ test("writeFirefoxUserPrefs, clearStaleSessionState & buildFirefoxLaunchArgs con
   assert.match(restorePrefs, /browser\.sessionstore\.resume_from_crash", true/);
 
   const headlessArgs = buildFirefoxLaunchArgs({ profileDir: dir, port: 9333, headless: true, restoreSession: false });
-  assert.deepEqual(headlessArgs, ["-no-remote", "-profile", dir, "--remote-debugging-port", "9333", "-headless", "about:blank"]);
+  assert.deepEqual(headlessArgs, ["--no-remote", "-profile", dir, "--remote-debugging-port", "9333", "-headless", "about:blank"]);
 
   const headedRestore = buildFirefoxLaunchArgs({ profileDir: dir, port: 9333, headless: false, restoreSession: true });
-  assert.deepEqual(headedRestore, ["-no-remote", "-profile", dir, "--remote-debugging-port", "9333"]);
+  assert.deepEqual(headedRestore, ["--no-remote", "-profile", dir, "--remote-debugging-port", "9333"]);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -691,4 +697,81 @@ test("BidiProtocolAdapter reconnects to existing sessionId if session.new report
   } finally {
     await srv.close();
   }
+});
+
+
+test("Firefox lock inspection parses Linux lock symlink PID and clears only stale locks", () => {
+  const dir = tmp();
+  assert.equal(inspectFirefoxProfileLock(dir).locked, false);
+  fs.symlinkSync(`127.0.0.1:+${process.pid}`, path.join(dir, "lock"));
+  fs.writeFileSync(path.join(dir, ".parentlock"), "");
+  assert.equal(readFirefoxLockPid(dir), process.pid);
+  const live = inspectFirefoxProfileLock(dir);
+  assert.equal(live.locked, true);
+  assert.equal(live.alive, true);
+  assert.equal(clearStaleFirefoxProfileLock(dir), false);
+  assert.equal(fs.lstatSync(path.join(dir, "lock")).isSymbolicLink(), true);
+
+  fs.rmSync(path.join(dir, "lock"));
+  fs.symlinkSync("127.0.0.1:+999999", path.join(dir, "lock"));
+  const stale = inspectFirefoxProfileLock(dir);
+  assert.equal(stale.alive, false);
+  assert.equal(clearStaleFirefoxProfileLock(dir), true);
+  assert.throws(() => fs.lstatSync(path.join(dir, "lock")));
+  assert.equal(fs.existsSync(path.join(dir, ".parentlock")), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("Firefox dedicated profile avoids hidden home dirs and isolated env never points at personal profiles", () => {
+  const home = os.homedir();
+  const hidden = path.join(home, ".local", "share", "browser-companion-mcp", "profile", "browsers", "firefox");
+  const safe = snapSafeFirefoxProfileDir(hidden, "/usr/bin/firefox", home);
+  assert.equal(safe, path.join(home, "browser-companion-mcp", "firefox-profile"));
+  assert.equal(safe.includes(`${path.sep}.mozilla`), false);
+  const visible = path.join(home, "browser-companion-mcp", "firefox-profile");
+  assert.equal(snapSafeFirefoxProfileDir(visible, "/usr/bin/firefox", home), visible);
+  assert.equal(snapSafeFirefoxProfileDir("/tmp/bcm-ff", "/usr/bin/firefox", home), visible);
+
+  const dir = tmp();
+  const env = firefoxIsolatedEnv(dir, { HOME: home, SNAP_NAME: "firefox", PATH: "/usr/bin" });
+  assert.equal(env.HOME, path.join(dir, "companion-home"));
+  assert.notEqual(env.HOME, home);
+  assert.equal(env.MOZ_NO_REMOTE, "1");
+  assert.equal(env.SNAP_NAME, undefined);
+  assert.equal(firefoxProfileWasUsed(dir), false);
+  fs.writeFileSync(path.join(dir, "user.js"), "// managed");
+  assert.equal(firefoxProfileWasUsed(dir), false, "our own user.js is not proof Firefox opened the profile");
+  fs.writeFileSync(path.join(dir, "compatibility.ini"), "[Compatibility]\n");
+  assert.equal(firefoxProfileWasUsed(dir), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("concurrent Firefox launches are serialized and never overlap on one profile", async () => {
+  const dir = tmp();
+  const binDir = tmp();
+  const bin = path.join(binDir, "firefox");
+  const spawnLog = path.join(binDir, "spawns.log");
+  const script = [
+    "#!/bin/sh",
+    `echo "start $(date +%s%N)" >> "${spawnLog}"`,
+    `trap 'echo "end $(date +%s%N)" >> "${spawnLog}"; exit 0' TERM`,
+    'prev=""',
+    'for a in "$@"; do if [ "$prev" = "-profile" ]; then touch "$a/compatibility.ini"; fi; prev="$a"; done',
+    "sleep 30 &",
+    "wait $!",
+    "",
+  ].join("\n");
+  fs.writeFileSync(bin, script, { mode: 0o755 });
+  const { BrowserManager } = await import("../src/browser.js");
+  const mgr = new BrowserManager(loadConfig({ profileDir: dir, port: 0, browser: bin }));
+  const results = await Promise.allSettled([mgr.launch({ browserBin: bin }), mgr.launch({ browserBin: bin })]);
+  const lines = fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").trim().split(/\n/).filter(Boolean) : [];
+  assert.ok(lines.some((l) => l.startsWith("start")), "fake Firefox was spawned");
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].startsWith("start")) assert.ok(lines[i - 1].startsWith("end"), `overlapping Firefox spawns: ${lines.join(", ")}`);
+  }
+  assert.ok(results.every((r) => r.status === "rejected"), "fake Firefox never opens BiDi, so both calls fail cleanly");
+  await mgr.stop().catch(() => undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(binDir, { recursive: true, force: true });
 });
