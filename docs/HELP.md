@@ -1,12 +1,12 @@
 # User Help & FAQ
 
-This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions.
+This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions. The companion drives Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies).
 
 ## Visual Indicators: What Do They Mean?
 
 | Indicator | What it means |
 | --- | --- |
-| **Colored Tab Group** (e.g. `Agent · demo`) | Tabs created and owned by the assistant. Any tab you open yourself outside `open_tab` is never listed, read, clicked, or closed by the assistant. |
+| **Colored Tab Group** (e.g. `Agent · demo`, Chromium-family browsers) | Tabs created and owned by the assistant. Any tab you open yourself outside `open_tab` is never listed, read, clicked, or closed by the assistant. |
 | **Fading colored viewport border** | The assistant is actively interacting with that specific tab right now (moving the mouse, clicking, dragging, typing, or running a working step). It fades in smoothly during actions and fades out automatically when idle. Each tab tracks its own border independently. |
 | **Colored Bot Mouse Cursor + pill badge** | Shows where the assistant is clicking or dragging inside the page without taking over your real OS mouse pointer. Automatically hides when typing or after 1.5 seconds of inactivity. |
 | **Flipping hourglass (`⏳` / `⌛`) in tab title & favicon** | The assistant is actively working on that tab. |
@@ -26,18 +26,21 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 - **No snooping:** Detection uses only URL metadata and strictly boolean DOM presence checks (never reading input values, page text, or screenshots).
 - **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the padlock clears and the assistant can resume helping on that tab.
 
-## Using multiple browsers (Chrome, Brave, Edge, Chromium)
+## Using multiple browsers (Chrome, Brave, Edge, Chromium, Firefox)
 
 By default, `browser-companion-mcp` enforces strict single-browser isolation: only your primary startup browser is allowed.
 To let an assistant open tabs in additional browsers (Chromium-family or Firefox) from the same daemon (for example, cross-browser QA),
 start the server with `--allowed-browsers brave,chrome,firefox` or `--allowed-browsers all` (or set `BCM_ALLOWED_BROWSERS`).
 
 - Call `list_browsers` to see which browsers are installed, allowed, and currently running.
-- Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, or `"custom"`) to `open_tab`.
+- Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, `"firefox"`, or `"custom"`) to `open_tab`. `launch_browser` also accepts a browser key such as `"firefox"`.
+- Firefox is driven over native WebDriver BiDi (no `geckodriver`). Chromium Tab Groups are Chromium-only, so Firefox tabs are marked by the title prefix instead.
 - Each secondary browser launches on demand with its own isolated companion profile directory (`<profileDir>/browsers/<name>`,
-  never touching your personal browser profiles) and its own loopback `127.0.0.1` CDP port.
-- Tab ownership, Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean teardown work
-  identically across every running browser instance.
+  never touching your personal browser profiles) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).
+  When a Firefox profile path would sit under a hidden directory (such as `~/.local/share`) or under `/tmp` or `/var/tmp`,
+  Firefox uses `~/browser-companion-mcp/firefox-profile` instead, because Snap Firefox cannot open hidden directories and has a private `/tmp`.
+- Tab ownership, title-prefix labeling, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean teardown work
+  identically across every running browser instance. Native colored Tab Groups are Chromium-family only.
 
 ## Troubleshooting
 
@@ -52,8 +55,10 @@ If your personal browser has remote debugging enabled on `127.0.0.1:9222`:
 ### Which browser does it launch?
 On startup, `browser-companion-mcp` checks in order:
 1. Explicit `--browser <path>` or `BROWSER_COMPANION_BIN`
-2. Your OS system default browser (Brave, Chrome, Chromium, Edge, or Firefox)
+2. Your OS system default browser, if it is an installed Chromium-family browser (Brave, Chrome, Chromium, or Edge). A Firefox or Safari default is ignored.
 3. Static fallback order: Brave -> Chrome -> Chromium -> Edge
+
+Firefox is used as the primary browser only when you select it explicitly (`--browser` pointing at Firefox). Otherwise, enable it as a secondary browser with `--allowed-browsers` and pass `browser: "firefox"`.
 
 To force a specific browser:
 ```bash
@@ -61,7 +66,8 @@ browser-companion-launch --browser /usr/bin/chromium
 ```
 
 ### Clean Shutdown & Session Restore
-- **Stop cleanly:** Run `browser-companion-launch --stop` (or call the `stop_browser` tool). This sends CDP `Browser.close` and waits for the browser process group to exit cleanly so it records `exit_type: "Normal"`.
+- **Stop cleanly:** Run `browser-companion-launch --stop` (or call the `stop_browser` tool). This asks the browser to close (CDP `Browser.close`, or BiDi `browser.close` for Firefox) and waits for the browser process group to exit cleanly.
+  `stop_browser` also accepts an optional `browser` (stop only that browser) and `force: true` (also terminate a verified stale companion-owned process left over from a previous daemon, including Ubuntu Snap Firefox through its systemd user scope). On an attached browser that still holds your personal tabs, it closes only companion-owned tabs and leaves your tabs and the browser itself open.
 - **Fresh start by default:** Fresh launches clear stale session-restore files and suppress crash-restore bubbles so old windows never pile up unexpectedly.
 - **Opt-in session restore:** If you *want* to restore a previously terminated companion session, launch with:
   ```bash

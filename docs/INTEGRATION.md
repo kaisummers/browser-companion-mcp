@@ -1,5 +1,7 @@
 # Integration Guide
 
+`browser-companion-mcp` drives dedicated local Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies), always on loopback with an isolated companion profile.
+
 This guide covers connecting `browser-companion-mcp` to an MCP host, installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
 
 ## 1. Quick Single-Command Setup
@@ -81,11 +83,12 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
 | --- | --- | --- | --- |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` | Prefix for owned tab titles, Tab Group names, and the visible cursor pill badge |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` | Tab Group color and active viewport border accent (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
-| `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled | Disable the bundled MV3 Tab Groups helper extension |
+| `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled | Disable the bundled MV3 Tab Groups helper extension (Chromium-family only; skipped on Firefox) |
 | `--tab-groups` | – | enabled | Explicitly enable the bundled MV3 Tab Groups helper extension (overrides `BROWSER_COMPANION_TAB_GROUPS=0`) |
-| `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic OS default Chromium-family browser detection |
+| `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic browser detection (Chromium-family, or Firefox) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | Primary only | Opt-in multi-browser allowlist (`brave,chrome,chromium,edge,firefox,custom` or `all`) |
-| `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback CDP port (`127.0.0.1` only; `0` = ephemeral free port) |
+| `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback debug port for CDP or Firefox WebDriver BiDi (`127.0.0.1` only; `0` = ephemeral free port) |
+| `--process-recovery` / `--no-process-recovery` | `BCM_PROCESS_RECOVERY` (`BROWSER_COMPANION_PROCESS_RECOVERY`) | on (`true`) | Allow or refuse terminating verified stale companion-owned browser PIDs (see [section 5](#5-stale-browser-connection-failure--safe-recovery-contract)) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed | Launch the companion browser headless (`--headless=new`) |
 | `--headed` | – | headed | Explicitly launch a visible window (overrides `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `~/.local/share/browser-companion-mcp/profile` | Dedicated isolated browser profile directory |
@@ -116,10 +119,10 @@ Use these patterns whenever an agent brings a browser task to the user's attenti
 ### Foreground vs. Background Windows & Tabs
 - **Background work (`focusMode: "background"`):** Open helper tabs or secondary windows in the background so you never steal window focus while the user is reading or typing elsewhere.
 - **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step.
-- **Zero stray windows:** Fresh launches automatically clean up Chromium's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
+- **Zero stray windows:** Fresh launches automatically clean up the browser's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
 
 ### Signaling Active Work Clearly
-1. **Group related tabs with `tag`:** Pass `tag: "checkout-review"` (or a task slug) to `open_tab`. Tabs are automatically placed into a native colored Chromium Tab Group (`[Label · tag]`) and can be cleaned up together via `close_tabs_by_tag`.
+1. **Group related tabs with `tag`:** Pass `tag: "checkout-review"` (or a task slug) to `open_tab`. On Chromium-family browsers, tabs are automatically placed into a native colored Tab Group (`Label · tag`) when the bundled extension is available; Firefox tabs carry the same label and tag as a title prefix and can be cleaned up together via `close_tabs_by_tag`.
 2. **Enable persistent working state for multi-step flows:** Call `set_tab_working({ targetId, active: true })` at the start of a multi-step sequence and `active: false` when done. This keeps the animated flipping hourglass (`⏳`/`⌛`) and the fading active viewport border smoothly lit across steps without flickering.
 3. **Move visibly, not telepathically:** When demonstrating UI navigation to a user, use `move_mouse` / `click` / `drag` so the non-blocking colored Bot Cursor and active viewport border show exactly where the assistant is pointing. The cursor automatically hides when typing (`type_text` / `press_key`) or after 1.5s of idle time.
 
@@ -228,9 +231,9 @@ companion daemon or single `--relay --e2ee` session:
 
 1. Start the companion with `--allowed-browsers brave,chrome,firefox` (or `--allowed-browsers all` / `BCM_ALLOWED_BROWSERS=all`). Without this flag, only the primary startup browser is permitted.
 2. Call `list_browsers` to discover which browsers are installed, allowed, and currently running.
-3. Call `open_tab({ url: "https://app.example.com", browser: "chrome", tag: "qa-chrome" })` and `open_tab({ url: "https://app.example.com", browser: "brave", tag: "qa-brave" })`. Each secondary browser launches on demand with its own isolated profile directory (`<profileDir>/browsers/<name>`) and its own loopback `127.0.0.1` CDP port.
+3. Call `open_tab({ url: "https://app.example.com", browser: "chrome", tag: "qa-chrome" })` and `open_tab({ url: "https://app.example.com", browser: "brave", tag: "qa-brave" })`. Each secondary browser launches on demand with its own isolated profile directory (`<profileDir>/browsers/<name>`) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).
 4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
-5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes.
+5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes. Pass `browser` to stop only one browser. On an attached browser that holds the user's personal tabs, `stop_browser` closes only companion-owned tabs and leaves the browser and personal tabs open.
 
 ## 5. Stale-Browser Connection Failure & Safe Recovery Contract
 

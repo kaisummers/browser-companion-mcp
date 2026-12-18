@@ -1,19 +1,23 @@
 # browser-companion-mcp
 
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
-safe, structured control over a **dedicated local Chromium-family browser window** (Brave, Google Chrome,
-Chromium, Microsoft Edge) through the Chrome DevTools Protocol (CDP), bound to **loopback only**.
+safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
+Chromium, Microsoft Edge) through the Chrome DevTools Protocol (CDP), and **Firefox** (standard, ESR, Developer
+Edition, Nightly) through native **WebDriver BiDi** — no `geckodriver` and no extra npm dependencies. Both
+protocols are bound to **loopback only**.
 
-- **Isolated profile** – always launches with its own `--user-data-dir`; never the user's personal profile.
-- **Loopback-only CDP** – `--remote-debugging-address=127.0.0.1`; non-loopback hosts are rejected.
+- **Isolated profile** – always launches with its own dedicated profile (`--user-data-dir` for Chromium-family
+  browsers, `-profile` for Firefox); never the user's personal profile.
+- **Loopback-only control channel** – CDP is bound with `--remote-debugging-address=127.0.0.1` and Firefox BiDi
+  listens on `127.0.0.1` via `--remote-debugging-port`; non-loopback hosts are rejected.
 - **Strict tab ownership** – the assistant can only read, drive, or close tabs it opened itself via `open_tab`.
   Ownership is persisted in the dedicated profile dir, so it survives MCP server restarts. Tabs can be tagged
   (e.g. `test-run-123`) and closed as a group.
-- **Tab-scoped virtual input** – mouse and keyboard events are dispatched with CDP `Input.*` inside the owned
-  tab only. The OS pointer is never moved and events cannot leave the browser tab.
+- **Tab-scoped virtual input** – mouse and keyboard events are dispatched inside the owned tab only
+  (CDP `Input.*` on Chromium-family browsers, BiDi `input.performActions` on Firefox). The OS pointer is never moved and events cannot leave the browser tab.
 - **DOM-first extraction, vision fallback** – `extract_page` returns structured, low-token page content with
   CSS selectors and bounding boxes; `screenshot_tab` returns an image for complex or canvas-heavy pages.
-- Minimal dependencies: `@modelcontextprotocol/sdk` + `zod`; CDP uses Node's built-in `fetch` and `WebSocket`.
+- Minimal dependencies: `@modelcontextprotocol/sdk` + `zod`; CDP and WebDriver BiDi use Node's built-in `fetch` and `WebSocket`.
 
 MIT licensed.
 
@@ -31,7 +35,7 @@ npm install
 npm run build
 ```
 
-Or, once published to npm: `npm install -g browser-companion-mcp`.
+Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
 
 ## MCP client configuration
 
@@ -101,12 +105,13 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
-| `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension) |
+| `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension; Chromium-family only, skipped on Firefox) |
 | `--tab-groups` | – | enabled (explicitly enables the Tab Groups helper, overriding `BROWSER_COMPANION_TAB_GROUPS=0`) |
 | `--restore-session` | `BROWSER_COMPANION_RESTORE_SESSION=1` | off (fresh start; clears stale session-restore state) |
 | `--no-restore-session` | – | off (explicitly starts fresh, overriding `--restore-session` / `BROWSER_COMPANION_RESTORE_SESSION=1`) |
+| `--process-recovery` / `--no-process-recovery` | `BCM_PROCESS_RECOVERY` (`BROWSER_COMPANION_PROCESS_RECOVERY`) | on (`true`); `0`/`false` refuses terminating stale companion-owned browser PIDs (see [User Help](docs/HELP.md#stale-browser-connection-errors--process-recovery)) |
 | – | `BROWSER_COMPANION_HOST` | must be `127.0.0.1`/`localhost`/`::1`; anything else is refused |
-| – | `BROWSER_COMPANION_EXTRA_ARGS` | extra Chromium flags (cannot override debugging/profile flags), e.g. `--no-sandbox` in restricted containers |
+| – | `BROWSER_COMPANION_EXTRA_ARGS` | extra browser flags (cannot override debugging/profile flags), e.g. `--no-sandbox` in restricted containers |
 | `--http` | `BCM_HTTP=1` | off (default `stdio`) |
 | `--http-port <n>` (`0` = auto) | `BCM_HTTP_PORT` | `3847` |
 | `--http-host <host>` / `--host <host>` | `BCM_HTTP_HOST` | `127.0.0.1` |
@@ -168,7 +173,7 @@ The dedicated isolated profile is always used regardless of which browser is cho
 
 Companion-owned tabs are visually marked in two layers so you can always tell them apart from tabs you open yourself:
 
-1. **Tab title prefixes (always on, pure CDP):** Owned tabs prefix `document.title` with `[<label>] ` (or `[<label> · <tag>] ` when tagged),
+1. **Tab title prefixes (always on, via CDP or WebDriver BiDi):** Owned tabs prefix `document.title` with `[<label>] ` (or `[<label> · <tag>] ` when tagged),
    temporarily showing `[<label> · working] ` (or `[<label> · <tag> · working] `) while an action is running and restoring the idle prefix even on error.
    `extract_page` strips the companion prefix so page extraction sees the real page title.
 2. **Native colored Chromium Tab Groups (minimal bundled MV3 extension):** By default, the companion loads `extension/`, a tiny unpacked MV3 extension
@@ -176,6 +181,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
    into a colored Tab Group named `<label>` (or `<label> · <tag>`), reusing an existing group of the same name in the window. If the extension is
    disabled (`--no-tab-groups` / `BROWSER_COMPANION_TAB_GROUPS=0`) or unavailable (e.g. headless mode or a browser that blocks `--load-extension`),
    the server degrades silently to Layer 1 title prefixes.
+
 ## Tools
 
 The server exposes 23 MCP tools:
@@ -183,11 +189,12 @@ The server exposes 23 MCP tools:
 | Tool | Purpose |
 | --- | --- |
 | `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
-| `launch_browser` | Launch or reuse the dedicated companion browser |
-| `stop_browser` | Gracefully close the companion browser (only if verified to use the companion profile); no orphans |
+| `list_browsers` | Installed supported browsers with protocol (`cdp` or `bidi`), allowlist status, running state, loopback debug port and owned tab counts |
+| `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`) |
+| `stop_browser` | Gracefully close companion browsers (only if verified to use the companion profile); no orphans. Optional `browser` stops one browser; optional `force: true` also terminates a verified stale companion-owned PID left over from a previous daemon (Snap Firefox via its systemd user scope when direct signals are denied). On an attached browser that holds personal tabs, only companion-owned tabs are closed |
 | `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand |
 | `list_owned_tabs` | List owned tabs across all running browser instances (with `targetId`, `browser`, `tag`, URL, title; optional `browser` filter) |
-| `focus_tab` | Bring an owned tab to the foreground |
+| `focus_tab` | Bring an owned tab to the foreground. Returns `focused`, `visibilityState`, `hasFocus`, `windowRaised`, `raiseMethod`, and optionally `notified` / `caveat` so callers can tell whether the OS window actually came to the front |
 | `navigate_tab` | Navigate an owned tab |
 | `close_tab` | Close an owned tab (errors for unowned tabs) |
 | `close_tabs_by_tag` | Close all owned tabs with a given tag |
@@ -209,7 +216,7 @@ All tab tools accept `targetId`; it may be omitted when exactly one owned tab is
 
 ## Companion launcher
 
-`browser-companion-launch` starts the dedicated loopback-CDP browser (or reuses it if already running),
+`browser-companion-launch` starts the dedicated companion browser over loopback CDP or WebDriver BiDi (or reuses it if already running),
 prints the endpoint and exits, leaving the browser running detached.
 
 ```bash
@@ -240,7 +247,7 @@ assistant and the launcher share one dedicated window.
 
 By default, `browser-companion-mcp` enforces strict single-browser isolation: only the primary startup browser is
 allowed. To run cross-browser workflows (such as opening an app under test and a testing checklist in Chrome, Brave,
-Edge, or Chromium from a single daemon and single `e2ee_v1` relay connection), opt in with `--allowed-browsers` or
+Edge, Chromium, or Firefox from a single daemon and single `e2ee_v1` relay connection), opt in with `--allowed-browsers` or
 `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`):
 
 ```bash
@@ -252,8 +259,15 @@ BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/c
 ```
 
 - **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, `firefox`, plus `custom` when `--browser` points to a non-standard binary), their protocol (`cdp` or `bidi`), which ones are allowed, which ones are running, their loopback debug ports, and owned tab counts.
-- **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"custom"`) to `open_tab`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` CDP port. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
-- **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance.
+- **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"firefox"`, `"custom"`) to `open_tab` or `launch_browser`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox). When a Firefox profile path would sit under a hidden directory (such as `~/.local/share`) or under `/tmp` or `/var/tmp`, Firefox uses `~/browser-companion-mcp/firefox-profile` instead, because Snap Firefox cannot open hidden directories and has a private `/tmp`. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
+- **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), title-prefix labeling, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance. Native colored Tab Groups are Chromium-family only; Firefox tabs are marked by the title prefix.
+
+
+## Stale-browser connection errors & process recovery
+
+If the companion daemon restarts while an older companion-launched browser is still running, a tool call that cannot reach CDP or WebDriver BiDi returns an MCP tool error (`isError: true`) whose text is a structured JSON payload. The payload includes `code` (`STALE_BIDI_SESSION`, `CDP_UNREACHABLE`, or `BROWSER_CONNECTION_FAILED`), `browser`, `port`, `ownedPid` (the verified companion-owned PID, or `null`), `processRecoveryEnabled`, `canStopOwnedBrowser`, `maxRetries: 1`, and `recoveryAction`.
+
+Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrowser` is `true`, call `stop_browser({ browser, force: true })` once and retry the failed tool call at most once; if that retry fails, or if `canStopOwnedBrowser` is `false`, report the failure and stand down. Only browsers the companion launched with its own isolated profile are recorded (`owned-browsers.json`, mode `0600`), and the live process command line is re-checked against that profile before any PID is signaled. Disable forced stale-process recovery with `--no-process-recovery` or `BCM_PROCESS_RECOVERY=0`. See the [User Help](docs/HELP.md#stale-browser-connection-errors--process-recovery) and the [Integration Guide](docs/INTEGRATION.md#5-stale-browser-connection-failure--safe-recovery-contract).
 
 ## GNOME Wayland Priority Window Focus Helper (Linux)
 
@@ -275,11 +289,11 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 
 ## Security model
 
-- **Profile isolation.** The browser always runs with a dedicated `--user-data-dir`. Paths that are, contain,
+- **Profile isolation.** The browser always runs with a dedicated profile (`--user-data-dir`, or `-profile` for Firefox). Paths that are, contain,
   or live inside well-known personal browser profiles (Linux `~/.config/google-chrome`, `~/.config/chromium`,
   `~/.config/BraveSoftware`, `~/.config/microsoft-edge`; macOS and Windows equivalents), the home directory
   and filesystem roots are refused.
-- **Loopback only.** CDP is bound with `--remote-debugging-address=127.0.0.1`. The server refuses to start if
+- **Loopback only.** CDP is bound with `--remote-debugging-address=127.0.0.1`, and Firefox WebDriver BiDi listens on loopback only. The server refuses to start if
   `BROWSER_COMPANION_HOST` names a non-loopback host and refuses CDP WebSocket URLs that are not loopback.
 - **Attach only to our own instance.** Whoever launches the companion writes a marker
   (`browser-companion-instance.json`: pid, port, profile) in the profile dir. Before attaching, the server
@@ -290,8 +304,8 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
   `browser-companion-owned-tabs.json` inside the dedicated profile dir. A corrupt state file fails closed.
 - **URL policy.** Only `http://` and `https://` are allowed; `file:`, `chrome:`, `javascript:`, `data:` etc.
   require explicit `--allow-unsafe-urls`. URLs with embedded credentials are always rejected.
-- **Input confinement.** Input uses CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` on the owned
-  tab's session, so it stays within that tab's viewport.
+- **Input confinement.** Input uses CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` (Chromium-family)
+  or BiDi `input.performActions` (Firefox) on the owned tab, so it stays within that tab's viewport.
 - **Sensitive-page privacy stand-off (hard server-side lockout).** Whenever an owned tab is on a sensitive
   screen — Cloudflare Access (`*.cloudflareaccess.com`, `/cdn-cgi/access`), Turnstile/CAPTCHA challenges,
   OAuth/SSO/login/MFA URLs, or pages containing `input[type="password"]`, `autocomplete="one-time-code"`, or
@@ -307,7 +321,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
   accent border fades in around that tab's viewport and fades out smoothly when idle or on privacy stand-off.
   Owned tabs track their active border independently.
 - **Clean shutdown & opt-in session restore.** `browser-companion-launch --stop` closes the browser gracefully
-  via CDP `Browser.close` so Chromium exits with `exit_type: "Normal"`. By default, fresh launches clear stale
+  via CDP `Browser.close` (or BiDi `browser.close` for Firefox) so the browser exits cleanly. By default, fresh launches clear stale
   session-restore files and clean up the initial empty `about:blank` starter window when `open_tab` runs.
   Pass `--restore-session` (or `BROWSER_COMPANION_RESTORE_SESSION=1`) to explicitly restore the previous session.
 - **Not a sandbox for untrusted sites.** Pages run with the browser's normal privileges inside the isolated
@@ -327,8 +341,9 @@ npm run build
 npm test          # builds, then runs unit + live headless-browser integration tests (node:test)
 ```
 
-The integration test starts a local HTTP server on `127.0.0.1`, drives a headless Chromium-family browser
-through the MCP stdio interface, and checks clean shutdown.
+The tests cover unit checks, Firefox WebDriver BiDi parity (against a local mock BiDi server), E2EE, and the
+`stdio` / `--http` / `--relay` transports. `scripts/ci-cross-platform-test.mjs` additionally drives every
+installed supported browser live through the MCP stdio interface.
 
 ## License
 
