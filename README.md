@@ -1,6 +1,7 @@
 # browser-companion-mcp
 
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
+(local desktop clients such as Cursor and Claude Desktop, and remote agents such as Grok Bot)
 safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
 Chromium, Microsoft Edge) through the Chrome DevTools Protocol (CDP), and **Firefox** (standard, ESR, Developer
 Edition, Nightly) through native **WebDriver BiDi** — no `geckodriver` and no extra npm dependencies. Both
@@ -61,7 +62,7 @@ The assistant calls `launch_browser` (or a launcher starts the window beforehand
 `browser-companion-mcp` supports three transport modes. In **all** modes, the local padlock privacy stand-off (`src/privacy.ts`) runs inside your local companion process and hard-blocks sensitive screens (passwords, MFA/OTP, CAPTCHA, Cloudflare Access) before any data leaves your machine.
 
 ### 1. Local `stdio` (default)
-Standard MCP over stdin/stdout for local desktop clients (Cursor, Claude Desktop, etc.).
+Standard MCP over stdin/stdout for local desktop clients (Cursor, Claude Desktop, Grok Bot, etc.).
 
 ### 2. Direct self-hosted Streamable HTTP (`--http` — zero-relay option)
 Expose an MCP Streamable HTTP endpoint (`/mcp` + `/healthz`) directly from your machine — ideal for local HTTP clients or privacy-maximalist remote access via your own **Cloudflare Tunnel** or **Tailscale Funnel** with zero third-party relay:
@@ -76,6 +77,7 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 - Enforces constant-time Bearer token verification (`Authorization: Bearer <token>`) and rejects cross-origin browser requests (`Origin` check) to prevent CSRF / DNS rebinding against localhost.
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
+Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee`).
 Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or managed, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
@@ -331,7 +333,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 
 ## Documentation
 
-- [Integration Guide](docs/INTEGRATION.md) — single-approval setup, MCP client configs (Cursor, Claude Desktop, stdio), and graceful task focus / privacy handoff patterns.
+- [Integration Guide](docs/INTEGRATION.md) — single-approval setup, MCP client configs (Cursor, Claude Desktop, Grok Bot, stdio), and graceful task focus / privacy handoff patterns.
 - [User Help & FAQ](docs/HELP.md) — visual indicators (border, hourglass, padlock, Tab Groups), privacy stand-off explained, port `9222` troubleshooting, and profile reset.
 
 ## Development

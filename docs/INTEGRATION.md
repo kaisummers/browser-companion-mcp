@@ -2,7 +2,7 @@
 
 `browser-companion-mcp` drives dedicated local Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies), always on loopback with an isolated companion profile.
 
-This guide covers connecting `browser-companion-mcp` to an MCP host, installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
+This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
 
 ## 1. Quick Single-Command Setup
 
@@ -65,6 +65,9 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
   }
 }
 ```
+
+### Grok Bot (remote, via E2EE relay)
+Grok Bot is a first-class supported client. Because it runs remotely, it reaches the local companion over the outbound WebSocket relay with end-to-end encryption (`--relay <url> --e2ee`; see [Option B: Outbound WebSocket Relay](#option-b-outbound-websocket-relay---relay-url)) rather than a local stdio config. Its calling-agent brand is detected automatically, so the bot cursor badge shows `Grok` without any `--label` setting.
 
 ### Generic stdio MCP Client (local binary)
 ```json
@@ -167,6 +170,7 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
+This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee` so the relay only forwards ciphertext.
 Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
