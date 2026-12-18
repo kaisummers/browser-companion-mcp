@@ -15,6 +15,7 @@
 //   BCM_CI_REPORT=<file>            write the JSON report here (default: bcm-ci-report.json in cwd)
 //   BCM_CI_STRICT_OS_FOCUS=1        treat an OS focus mismatch as a failure on every platform (default: fail on Windows only)
 //   BCM_CI_HEADLESS=1               launch browsers headless (skips OS focus checks)
+//   BCM_CI_SCREENSHOT_DIR=<dir>     where step PNG screenshots are saved (default: bcm-ci-screenshots in cwd)
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -32,6 +33,9 @@ const HEADLESS = /^(1|true|yes)$/i.test(process.env.BCM_CI_HEADLESS ?? "");
 const STRICT_OS_FOCUS = PLATFORM === "win32" || /^(1|true|yes)$/i.test(process.env.BCM_CI_STRICT_OS_FOCUS ?? "");
 const PROFILE_DIR = path.resolve(process.env.BCM_CI_PROFILE_DIR ?? path.join(ROOT, "bcm-ci-profile-" + process.pid));
 const REPORT = path.resolve(process.env.BCM_CI_REPORT ?? path.join(process.cwd(), "bcm-ci-report.json"));
+const SCREENSHOT_DIR = path.resolve(process.env.BCM_CI_SCREENSHOT_DIR ?? path.join(process.cwd(), "bcm-ci-screenshots"));
+const OS_NAME = { win32: "Windows", darwin: "macOS", linux: "Linux" }[PLATFORM] ?? PLATFORM;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ORDER = ["chrome", "edge", "firefox", "brave", "chromium"];
 const OS_PROCESS_NAMES = {
   chrome: ["chrome", "google chrome", "google-chrome"],
@@ -42,7 +46,7 @@ const OS_PROCESS_NAMES = {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const report = { platform: PLATFORM, arch: process.arch, node: process.version, headless: HEADLESS, profileDir: PROFILE_DIR, browsers: {}, checks: [], safari: null, orphans: null };
+const report = { platform: PLATFORM, arch: process.arch, node: process.version, headless: HEADLESS, profileDir: PROFILE_DIR, browsers: {}, checks: [], safari: null, orphans: null, screenshotDir: SCREENSHOT_DIR, screenshots: [] };
 const failures = [];
 
 function log(msg) { console.log("[bcm-ci] " + msg); }
@@ -225,6 +229,51 @@ function formScript(name) {
 const FORM_STATE = "({ name: document.getElementById('test-name')?.value, email: document.getElementById('test-email')?.value, notes: document.getElementById('test-notes')?.value," +
   " status: document.getElementById('test-status')?.textContent, submitted: window.__bcmSubmitted, active: document.activeElement?.id, title: document.title })";
 
+
+// ---------------------------------------------------------------- step screenshots + visual badge
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+/**
+ * Draw a high-contrast badge pill in the top-right corner of the page (inset so it never covers the
+ * active border edges, the centered form, or the bot cursor elsewhere on the page).
+ * Text: "<Browser> · <OS> · <Step Name>" plus a timestamp; optional detail lines underneath.
+ */
+function badgeScript(browser, stepName, lines = []) {
+  const text = cap(browser) + " \u00b7 " + OS_NAME + " \u00b7 " + stepName;
+  return "(() => { const ID = '__bcm-ci-step-badge'; document.getElementById(ID)?.remove();" +
+    " const el = document.createElement('div'); el.id = ID;" +
+    " el.style.cssText = 'position:fixed;top:14px;right:14px;z-index:2147483646;pointer-events:none;max-width:46vw;'" +
+    " + 'background:#111827;color:#fde047;border:3px solid #fde047;border-radius:14px;padding:8px 14px;'" +
+    " + 'font:700 14px/1.35 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.45);text-align:right';" +
+    " const t = document.createElement('div'); t.textContent = " + JSON.stringify(text) + "; el.appendChild(t);" +
+    " const ts = document.createElement('div'); ts.style.cssText = 'font-weight:600;font-size:12px;color:#fff'; ts.textContent = new Date().toISOString(); el.appendChild(ts);" +
+    " for (const line of " + JSON.stringify(lines) + ") { const d = document.createElement('div'); d.style.cssText = 'font-weight:600;font-size:12px;color:#e5e7eb;white-space:normal'; d.textContent = line; el.appendChild(d); }" +
+    " document.documentElement.appendChild(el); const r = el.getBoundingClientRect();" +
+    " return { badge: t.textContent, timestamp: ts.textContent, rect: { top: r.top, right: r.right, width: r.width, height: r.height } }; })()";
+}
+function pngInfo(file) {
+  try {
+    const buf = fs.readFileSync(file);
+    const png = buf.length >= 24 && buf.subarray(0, 8).equals(PNG_MAGIC);
+    return { exists: true, bytes: buf.length, png, width: png ? buf.readUInt32BE(16) : null, height: png ? buf.readUInt32BE(20) : null };
+  } catch {
+    return { exists: false, bytes: 0, png: false, width: null, height: null };
+  }
+}
+/** Update the badge, capture a PNG through screenshot_tab, and assert the file is a valid non-empty PNG (> 1 KB). */
+async function captureStep(browser, targetId, fileName, stepName, lines = []) {
+  const file = path.join(SCREENSHOT_DIR, fileName);
+  try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+  let badge = null;
+  if (targetId) badge = await evaluate(targetId, badgeScript(browser, stepName, lines));
+  const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: file }) : { ok: false, text: "no targetId" };
+  const infoP = pngInfo(file);
+  const entry = { browser, step: stepName, file: fileName, path: file, ...infoP, badge: badge?.badge ?? null, badgeTimestamp: badge?.timestamp ?? null };
+  report.screenshots.push(entry);
+  check(browser, "screenshot " + fileName, shot.ok && infoP.exists && infoP.bytes > 1024 && infoP.png,
+    { file: fileName, bytes: infoP.bytes, png: infoP.png, width: infoP.width, height: infoP.height, badge: entry.badge, ...(shot.ok ? {} : { error: shot.text.slice(0, 300) }) });
+  return entry;
+}
+
 // ---------------------------------------------------------------- per-browser scenario
 async function testBrowser(browser, base) {
   const R = (report.browsers[browser] = {});
@@ -254,11 +303,14 @@ async function testBrowser(browser, base) {
     const bgState = await evaluate(bgId, "({ visibility: document.visibilityState, hasFocus: document.hasFocus() })");
     R.backgroundState = bgState;
     check(browser, "background window is not focused", bgState && bgState.hasFocus === false, { state: bgState });
+    await captureStep(browser, bgId, "01-" + browser + "-background.png", cap(browser) + " — Background",
+      ["focusMode: background", "hasFocus: " + bgState?.hasFocus + ", visibility: " + bgState?.visibility]);
   }
 
   // Title prefix on the priority tab
   const before = await evaluate(prId, OVERLAY_PROBE);
   check(browser, "tab title prefix [" + LABEL + "]", typeof before?.title === "string" && before.title.startsWith("[" + LABEL), { title: before?.title });
+  await captureStep(browser, prId, "02-" + browser + "-priority.png", cap(browser) + " — Priority", ["focusMode: foreground", "title: " + (before?.title ?? "")]);
 
   // Mouse sweep
   const W = before?.w || 1024, H = before?.h || 720;
@@ -280,6 +332,8 @@ async function testBrowser(browser, base) {
   check(browser, "cursor overlay #__bcm-bot-cursor present", after?.cursor === true, { overlays: after });
   check(browser, "active border #__bcm-active-border present", after?.border === true, { overlays: after });
   check(browser, "title prefix kept after sweep", typeof after?.title === "string" && after.title.startsWith("[" + LABEL), { title: after?.title });
+  await captureStep(browser, prId, "03-" + browser + "-overlays.png", cap(browser) + " — Mouse Sweep & Overlays",
+    ["cursor: " + !!after?.cursor + ", border: " + !!after?.border, "title: " + (after?.title ?? "")]);
 
   // Fake-form tab: DOM creation, click / type_text / press_key fill, submit
   const ft = await call("open_tab", { browser, url: base + "/form", newWindow: false, focusMode: "foreground", tag: TAG });
@@ -315,7 +369,10 @@ async function testBrowser(browser, base) {
     check(browser, "form values retained", st?.name === "Kai Summers" && st?.email === "ci@example.com" && st?.notes === "CI cross-platform test on " + browser, { state: st });
     check(browser, "form submitted", st?.submitted > 0 && /^Submitted for Kai Summers \(ci@example\.com\)$/.test(st?.status ?? ""), { state: st, submittedVia });
     info(browser, "form submit method", { submittedVia });
+    await captureStep(browser, formId, "04-" + browser + "-form-submitted.png", cap(browser) + " — Form Filled & Submitted",
+      ["submitted: " + (st?.submitted ?? 0) + " via " + submittedVia, "status: " + (st?.status ?? "")]);
   }
+  if (!formId) check(browser, "screenshot 04-" + browser + "-form-submitted.png", false, { error: "form tab not opened" });
 
   // focus_tab on the priority tab + OS foreground check
   const f = await call("focus_tab", { targetId: prId });
@@ -333,6 +390,13 @@ async function testBrowser(browser, base) {
     else info(browser, "OS foreground window " + (match ? "matches " : "does NOT match ") + browser + " (reported, non-strict on " + PLATFORM + ")", { os: fg });
   }
 
+  const osSummary = !fg.supported
+    ? "OS foreground: skipped (" + (fg.reason ?? "unsupported") + ")"
+    : "OS foreground: " + (fg.process ?? "?") + (foregroundMatches(fg, browser) ? " (matches " + browser + ")" : " (does NOT match " + browser + ")");
+  await captureStep(browser, prId, "05-" + browser + "-focus-return.png", cap(browser) + " — Focus Return",
+    ["focus_tab: focused=" + (f.json?.focused === true) + (f.ok ? "" : " (error)"), osSummary,
+     "page: hasFocus=" + pageFocus?.hasFocus + ", visibility=" + pageFocus?.visibility]);
+
   // Clean up this browser's tabs and stop only this browser.
   const closed = await call("close_tabs_by_tag", { tag: TAG });
   info(browser, "close_tabs_by_tag", { res: closed.json ?? closed.text });
@@ -345,8 +409,9 @@ async function testBrowser(browser, base) {
 
 // ---------------------------------------------------------------- main
 async function main() {
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
   const { server, base } = await startServer();
-  log("local test server at " + base + "; profile dir " + PROFILE_DIR + "; platform " + PLATFORM);
+  log("local test server at " + base + "; profile dir " + PROFILE_DIR + "; platform " + PLATFORM + "; screenshots " + SCREENSHOT_DIR);
   report.safari = safariReport();
   if (PLATFORM === "darwin") {
     console.log("[bcm-ci] Safari/safaridriver capability report:\n" + JSON.stringify(report.safari, null, 2));

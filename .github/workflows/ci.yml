@@ -82,3 +82,10 @@ jobs:
           name: bcm-ci-report-${{ matrix.os }}
           path: bcm-ci-report.json
           if-no-files-found: warn
+      - name: Upload CI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-screenshots-${{ matrix.os }}
+          path: bcm-ci-screenshots/
+          if-no-files-found: warn

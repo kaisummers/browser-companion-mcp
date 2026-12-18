@@ -3,3 +3,4 @@ dist/
 *.log
 bcm-ci-profile-*/
 bcm-ci-report.json
+bcm-ci-screenshots/
