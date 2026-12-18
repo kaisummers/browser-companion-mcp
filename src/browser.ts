@@ -7,7 +7,7 @@ import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, norm
 import { type BrowserProtocol, CdpClient, type ProtocolClient } from "./cdp.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
-import { BrowserConnectionError } from "./owned-state.js";
+import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
 
 export interface InstanceMarker {
   pid: number;
@@ -686,6 +686,26 @@ export class BrowserManager {
     };
     signal("SIGTERM");
     let exited = await this.waitGroupExit(pid, 4000);
+    if ((!exited || (firefox && findProcessesUsingProfile(this.profileDir).some((p) => pidAlive(p)))) && process.platform === "linux") {
+      const candidatePids = [pid, ...(firefox ? findProcessesUsingProfile(this.profileDir) : [])];
+      const scopes = new Set<string>();
+      for (const p of candidatePids) {
+        const sc = parseSnapUserScopeFromCgroup(defaultReadCgroup(p));
+        if (sc) scopes.add(sc);
+      }
+      for (const sc of scopes) {
+        defaultRunSystemctl(["--user", "stop", sc], 8000);
+      }
+      if (scopes.size > 0) {
+        exited = await this.waitGroupExit(pid, 3000);
+        if (!exited) {
+          for (const sc of scopes) {
+            defaultRunSystemctl(["--user", "kill", "--signal=SIGKILL", sc], 5000);
+          }
+          exited = await this.waitGroupExit(pid, 2000);
+        }
+      }
+    }
     if (!exited || (firefox && findProcessesUsingProfile(this.profileDir).some((p) => pidAlive(p)))) {
       signal("SIGKILL");
       await this.waitGroupExit(pid, 2000);

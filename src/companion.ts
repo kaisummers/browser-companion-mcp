@@ -10,7 +10,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
-import { BrowserManager, BrowserHandle, clearStaleFirefoxProfileLock } from "./browser.js";
+import { BrowserManager, BrowserHandle, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
   OwnedBrowserStore,
@@ -385,7 +385,7 @@ export class Companion {
   private lookupVerifiedOwnedRecord(key: BrowserKey): OwnedBrowserRecord | null {
     const stored = this.ownedBrowsers.getVerified(key);
     if (stored) return stored;
-    // Fallback: check dedicated companion marker file (for browsers started before owned-browsers.json existed)
+    // Fallback 1: check dedicated companion marker file (for browsers started before owned-browsers.json existed)
     const mgr = this.getManagerForKey(key);
     const marker = mgr?.readMarker();
     if (
@@ -404,7 +404,91 @@ export class Companion {
         startedAt: marker.startedAt,
       };
     }
+    // Fallback 2 (Firefox): inspect dedicated companion Firefox profile lock symlink (e.g. 10.0.3.1:+<pid>)
+    // and apply the exact same verifyPidMatchesCompanionProfile guard so personal Firefox is never matched.
+    if (key === "firefox") {
+      const candidates = [
+        ...(mgr ? [mgr.profileDir] : []),
+        secondaryProfileDir(this.browser.profileDir, "firefox"),
+        path.join(os.homedir(), "browser-companion-mcp", "firefox-profile"),
+      ];
+      const seen = new Set<string>();
+      for (const dir of candidates) {
+        const resolved = path.resolve(dir);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        const lockPid = readFirefoxLockPid(resolved);
+        if (lockPid && verifyPidMatchesCompanionProfile(lockPid, resolved)) {
+          let port = marker?.port ?? 0;
+          try {
+            const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { port?: number };
+            if (typeof m.port === "number" && m.port > 0) port = m.port;
+          } catch { /* ignore */ }
+          return {
+            browser: "firefox",
+            pid: lockPid,
+            profileDir: resolved,
+            port,
+            protocol: "bidi",
+            startedAt: marker?.startedAt ?? new Date().toISOString(),
+          };
+        }
+      }
+    }
     return null;
+  }
+
+  private syncOwnedTargetsToState(key: BrowserKey, primaryKey: BrowserKey): void {
+    const existing = this.ownedBrowsers.getRaw(key);
+    if (!existing) return;
+    const ownedIds = this.ownership
+      .list()
+      .filter((t) => (t.browser ?? primaryKey) === key)
+      .map((t) => t.targetId);
+    this.ownedBrowsers.record({ ...existing, ownedTargets: ownedIds });
+  }
+
+  /**
+   * Check whether a connected browser handle contains any non-companion (personal) tabs.
+   * If so, we MUST NEVER terminate the browser process — only close companion-owned tabs!
+   */
+  private async hasPersonalTabs(h: BrowserHandle): Promise<boolean> {
+    try {
+      const targets = await this.liveTargets(h);
+      return targets.some(
+        (t) => t.type === "page" && !this.ownership.isOwned(t.targetId) && !STARTER_URLS.has((t.url ?? "").trim()),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Close only companion-owned tabs on an attached browser, leaving personal tabs 100% untouched. */
+  private async cleanupAttachedOwnedTabs(
+    h: BrowserHandle,
+    key: BrowserKey,
+    primaryKey: BrowserKey,
+  ): Promise<{ browser: BrowserKey; stopped: boolean; closedTabs: number; method: string; message: string }> {
+    const ownedForBrowser = this.ownership.list().filter((t) => (t.browser ?? primaryKey) === key);
+    let closedTabs = 0;
+    for (const tab of ownedForBrowser) {
+      try {
+        await h.client.send("Target.closeTarget", { targetId: tab.targetId });
+        closedTabs += 1;
+      } catch {
+        // tab may already be closed
+      }
+      this.ownership.remove([tab.targetId]);
+    }
+    this.clearTabRuntimeState(key, primaryKey);
+    this.syncOwnedTargetsToState(key, primaryKey);
+    return {
+      browser: key,
+      stopped: true,
+      closedTabs,
+      method: "attached-cleanup",
+      message: `Closed ${closedTabs} companion-owned tab(s) in attached ${key}; personal tabs left untouched.`,
+    };
   }
 
   private clearTabRuntimeState(key: BrowserKey, primaryKey: BrowserKey): void {
@@ -501,6 +585,66 @@ export class Companion {
     });
   }
 
+  private async stopSingleManager(
+    key: BrowserKey,
+    mgr: BrowserManager | undefined,
+    primaryKey: BrowserKey,
+    force: boolean,
+  ): Promise<{ browser: BrowserKey; stopped: boolean; pid?: number; closedTabs?: number; method?: string; processRecoveryEnabled?: boolean; message: string }> {
+    // Safety first: if connected and the browser has personal/unowned tabs (e.g. attached primary Brave),
+    // NEVER terminate the browser process — close only companion-owned tabs!
+    if (mgr) {
+      try {
+        const h = await mgr.connect();
+        if (h.attached && (await this.hasPersonalTabs(h))) {
+          return await this.cleanupAttachedOwnedTabs(h, key, primaryKey);
+        }
+      } catch {
+        // not connectable -> proceed to normal stop / stale-PID recovery
+      }
+    }
+
+    if (force && !this.config.processRecoveryEnabled) {
+      const rec = this.lookupVerifiedOwnedRecord(key);
+      if (!mgr || rec) {
+        return {
+          browser: key,
+          stopped: false,
+          ...(rec ? { pid: rec.pid } : {}),
+          processRecoveryEnabled: false,
+          message: `Process recovery is disabled (--no-process-recovery / BCM_PROCESS_RECOVERY=0); refusing forced termination for ${key}.`,
+        };
+      }
+    }
+
+    const r = mgr ? await mgr.stop() : { stopped: false, message: "Companion browser is not running." };
+    if (r.stopped) {
+      // Remove owned tabs & state only when confirmed stopped
+      for (const t of this.ownership.list()) {
+        if ((t.browser ?? primaryKey) === key) this.ownership.remove([t.targetId]);
+      }
+      this.ownedBrowsers.remove(key);
+      this.clearTabRuntimeState(key, primaryKey);
+      return { browser: key, ...r, method: "managed" };
+    }
+
+    if (force || this.config.processRecoveryEnabled) {
+      const recovered = await this.recoverStaleOwnedBrowser(key, force);
+      if (recovered) {
+        if (recovered.stopped) {
+          for (const t of this.ownership.list()) {
+            if ((t.browser ?? primaryKey) === key) this.ownership.remove([t.targetId]);
+          }
+          this.clearTabRuntimeState(key, primaryKey);
+        }
+        return recovered;
+      }
+    }
+
+    this.clearTabRuntimeState(key, primaryKey);
+    return { browser: key, ...r };
+  }
+
   async stop(opts: { browser?: string; force?: boolean } = {}): Promise<Record<string, unknown>> {
     this.discoverExistingSecondaryManagers();
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
@@ -509,50 +653,25 @@ export class Companion {
     if (opts.browser) {
       const key = normalizeBrowserKey(opts.browser);
       const mgr = key === primaryKey ? this.browser : this.secondaryManagers.get(key);
-      if (force && !this.config.processRecoveryEnabled) {
-        const rec = this.lookupVerifiedOwnedRecord(key);
-        if (!mgr || rec) {
-          return {
-            browser: key,
-            stopped: false,
-            ...(rec ? { pid: rec.pid } : {}),
-            processRecoveryEnabled: false,
-            message: `Process recovery is disabled (--no-process-recovery / BCM_PROCESS_RECOVERY=0); refusing forced termination for ${key}.`,
-          };
-        }
-      }
-      const r = mgr ? await mgr.stop() : { stopped: false, message: "Companion browser is not running." };
-      if (r.stopped) {
-        this.ownedBrowsers.remove(key);
-        this.clearTabRuntimeState(key, primaryKey);
-        return { browser: key, ...r, method: "managed" };
-      }
-      if (force) {
-        const recovered = await this.recoverStaleOwnedBrowser(key, true);
-        if (recovered) {
-          if (recovered.stopped) this.clearTabRuntimeState(key, primaryKey);
-          return recovered;
-        }
-      }
-      this.clearTabRuntimeState(key, primaryKey);
-      return { browser: key, ...r };
+      return await this.stopSingleManager(key, mgr, primaryKey, force);
     }
 
-    const primaryRes = await this.browser.stop();
-    if (primaryRes.stopped) this.ownedBrowsers.remove(primaryKey);
-    const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; method?: string; message: string }> = [
-      { browser: primaryKey, ...primaryRes, ...(primaryRes.stopped ? { method: "managed" } : {}) },
+    const primaryRes = await this.stopSingleManager(primaryKey, this.browser, primaryKey, force);
+    const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; closedTabs?: number; method?: string; message: string }> = [
+      primaryRes,
     ];
     for (const [key, mgr] of this.secondaryManagers.entries()) {
       if (key === primaryKey) continue;
-      const r = await mgr.stop();
-      if (r.stopped) this.ownedBrowsers.remove(key);
-      instances.push({ browser: key, ...r, ...(r.stopped ? { method: "managed" } : {}) });
+      instances.push(await this.stopSingleManager(key, mgr, primaryKey, force));
     }
-    if (force) {
-      for (const rec of this.ownedBrowsers.listVerified()) {
-        if (instances.some((i) => i.browser === rec.browser && i.stopped)) continue;
-        const recovered = await this.recoverStaleOwnedBrowser(rec.browser, true);
+
+    // Also recover any remaining verified stale companion browsers from persisted state or Firefox lock symlink
+    if (this.config.processRecoveryEnabled) {
+      const candidateKeys = new Set<BrowserKey>(this.ownedBrowsers.listVerified().map((r) => r.browser));
+      candidateKeys.add("firefox");
+      for (const key of candidateKeys) {
+        if (instances.some((i) => i.browser === key && i.stopped)) continue;
+        const recovered = await this.recoverStaleOwnedBrowser(key, force);
         if (recovered) instances.push(recovered);
       }
     }
@@ -1188,6 +1307,7 @@ export class Companion {
 
     const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey };
     this.ownership.add(tab);
+    this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
 
     // Clean up any initial empty starter about:blank window now that our real tab/window exists.
     await this.cleanupStarterWindows(manager, h, targetId);
@@ -1402,19 +1522,17 @@ export class Companion {
   }
 
   /**
-   * Minimize all currently non-minimized windows of a companion browser handle (CDP or BiDi).
-   * Used on Linux native Wayland when focus_tab switches across multiple companion-managed browsers
-   * so GNOME Shell yields the foreground to the target browser without violating xdg-activation.
+   * Minimize ONLY windows of a companion browser where every page tab in the window is companion-owned.
+   * Never touches windows containing personal/unowned tabs.
    */
-  private async minimizeAllWindows(h: BrowserHandle): Promise<number> {
-    let targets: Array<{ targetId: string; type: string }>;
+  private async minimizeOwnedWindows(h: BrowserHandle): Promise<number> {
+    let targets: Array<{ targetId: string; type: string; url: string }>;
     try {
       targets = await this.liveTargets(h);
     } catch {
       return 0;
     }
-    const seen = new Set<string>();
-    let minimized = 0;
+    const windowTabs = new Map<string, { windowId: number | string; state: string; hasPersonal: boolean }>();
     for (const t of targets) {
       if (t.type !== "page") continue;
       try {
@@ -1424,21 +1542,34 @@ export class Companion {
         );
         if (win?.windowId === undefined || win.windowId === null || win.windowId === "") continue;
         const key = String(win.windowId);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (win.bounds?.windowState === "minimized") continue;
-        await h.client.send("Browser.setWindowBounds", {
+        const entry = windowTabs.get(key) ?? {
           windowId: win.windowId,
-          bounds: { windowState: "minimized" },
-        });
-        minimized += 1;
+          state: win.bounds?.windowState ?? "normal",
+          hasPersonal: false,
+        };
+        if (!this.ownership.isOwned(t.targetId) && !STARTER_URLS.has((t.url ?? "").trim())) {
+          entry.hasPersonal = true;
+        }
+        windowTabs.set(key, entry);
       } catch {
         // ignore unsupported targets/windows
       }
     }
+    let minimized = 0;
+    for (const entry of windowTabs.values()) {
+      if (entry.hasPersonal || entry.state === "minimized") continue;
+      try {
+        await h.client.send("Browser.setWindowBounds", {
+          windowId: entry.windowId,
+          bounds: { windowState: "minimized" },
+        });
+        minimized += 1;
+      } catch {
+        // ignore
+      }
+    }
     return minimized;
   }
-
   private async waitForLoad(h: BrowserHandle, browserKey: BrowserKey, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
     let sessionId = await this.session(h, browserKey, targetId);
     const expectNavigation = !!expectedUrl && expectedUrl !== "about:blank";
@@ -1475,24 +1606,16 @@ export class Companion {
     const protocol = h.protocol ?? h.client.protocol;
     const onWayland = isLinuxWayland(this.platform, this.env);
 
-    // 1. On Linux native Wayland, yield other companion-managed browsers' visible windows so
-    //    the compositor immediately brings the target companion browser to the foreground.
-    const yieldedBrowsers: BrowserKey[] = [];
-    if (onWayland) {
-      const running = await this.getRunningInstances().catch(() => []);
-      for (const inst of running) {
-        if (inst.browserKey === browserKey) continue;
-        const count = await this.minimizeAllWindows(inst.handle).catch(() => 0);
-        if (count > 0) yieldedBrowsers.push(inst.browserKey);
-      }
-    }
+    // 1. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
+    //    NOTE: On native Linux Wayland, xdg-shell has set_minimized and NO unset_minimized request —
+    //    so we never minimize other companion browsers' active windows on Wayland (which would trap
+    //    them minimized) and we track whether this target window started minimized.
+    const wasMinimized = await this.restoreWindowIfMinimized(h, id);
 
-    // 2. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
-    await this.restoreWindowIfMinimized(h, id);
-
-    // 3. Protocol-level activation (deduplicated on BiDi so browsingContext.activate runs once).
+    // 2. Protocol-level activation (deduplicated on BiDi so browsingContext.activate runs once).
     await h.client.send("Target.activateTarget", { targetId: id });
     let extFocused = false;
+    let extReparented = false;
     let infoUrl = this.ownership.get(id)?.url ?? "";
     let infoTitle = "";
     if (protocol !== "bidi") {
@@ -1502,16 +1625,19 @@ export class Companion {
         const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
         if (info?.url) infoUrl = info.url;
         if (info?.title) infoTitle = info.title;
-        const r = await this.evaluate<{ focused?: boolean }>(
+        const r = await this.evaluate<{ focused?: boolean; reparented?: boolean }>(
           h,
           swSession,
-          "globalThis.__browserCompanion.focusTab(" + JSON.stringify({ url: infoUrl, title: infoTitle }) + ")",
+          "globalThis.__browserCompanion.focusTab(" +
+            JSON.stringify({ url: infoUrl, title: infoTitle, reparentWindow: onWayland }) +
+            ")",
         ).catch(() => undefined);
         extFocused = Boolean(r?.focused);
+        extReparented = Boolean(r?.reparented);
       }
     }
 
-    // 4. Best-effort OS-level window raise (macOS osascript, Windows PowerShell, Linux X11 wmctrl/xdotool).
+    // 3. Best-effort OS-level window raise (macOS osascript, Windows PowerShell, Linux X11 wmctrl/xdotool).
     const osRaise = await this.raiseWindowOsFn({
       pid: h.pid,
       browserKey,
@@ -1520,11 +1646,11 @@ export class Companion {
       env: this.env,
     }).catch(() => ({ attempted: false, raised: false, method: "protocol" }));
 
-    if (yieldedBrowsers.length > 0 || osRaise.raised) {
+    if (extReparented || osRaise.raised) {
       await sleep(50);
     }
 
-    // 5. Honest visibility/focus inspection (never script privacy-locked tabs!).
+    // 4. Honest visibility/focus inspection (never script privacy-locked tabs!).
     const isLocked = Boolean(this.privacyLocks.get(id)?.locked);
     let visibilityState: "visible" | "hidden" | "unknown" = "unknown";
     let hasFocus: boolean | null = null;
@@ -1546,19 +1672,28 @@ export class Companion {
       }
     }
 
+    const runningCount = onWayland ? (await this.getRunningInstances().catch(() => [])).length : 1;
     const raiseMethod = osRaise.raised
       ? osRaise.method
-      : yieldedBrowsers.length > 0
-        ? "wayland-companion-yield"
+      : extReparented
+        ? "extension-reparent"
         : extFocused
           ? "extension"
           : "protocol";
 
-    const windowRaised = osRaise.raised
-      ? visibilityState !== "hidden"
-      : yieldedBrowsers.length > 0
-        ? visibilityState !== "hidden"
-        : visibilityState === "visible" && hasFocus === true;
+    let windowRaised: boolean;
+    let caveat: string | undefined;
+    if (osRaise.raised || extReparented) {
+      windowRaised = visibilityState !== "hidden";
+    } else if (onWayland && wasMinimized) {
+      windowRaised = false;
+      caveat = "Wayland xdg-shell has no unset_minimized; a minimized window cannot be unminimized programmatically without the companion extension or user click.";
+    } else if (onWayland && runningCount > 1) {
+      windowRaised = false;
+      caveat = "GNOME Wayland xdg-activation prevents background native-Wayland apps from stealing OS focus without an activation token.";
+    } else {
+      windowRaised = visibilityState === "visible" && hasFocus === true;
+    }
 
     return {
       targetId: id,
@@ -1567,10 +1702,9 @@ export class Companion {
       hasFocus,
       windowRaised,
       raiseMethod,
-      ...(yieldedBrowsers.length > 0 ? { yieldedBrowsers } : {}),
+      ...(caveat ? { caveat } : {}),
     };
   }
-
   async navigateTab(targetId: string | undefined, url: string): Promise<Record<string, unknown>> {
     const safe = validateUrl(url, this.config.allowUnsafeUrls);
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "navigate");

@@ -23,7 +23,7 @@ globalThis.__browserCompanion = {
     return { windowId: win?.id, tabId: tab?.id, focused: wantFocus };
   },
 
-  async focusTab({ url, title }) {
+  async focusTab({ url, title, reparentWindow }) {
     const tabs = await chrome.tabs.query({});
     const normUrl = normalizeUrl(url);
     const byIdDesc = (a, b) => (b.id ?? 0) - (a.id ?? 0);
@@ -36,11 +36,22 @@ globalThis.__browserCompanion = {
     if (!match || typeof match.id !== 'number') {
       return { focused: false, reason: 'tab-not-found' };
     }
+    if (reparentWindow) {
+      try {
+        const win = await chrome.windows.create({ tabId: match.id, focused: true });
+        if (win && typeof win.id === 'number') {
+          await chrome.windows.update(win.id, { focused: true, drawAttention: true }).catch(() => undefined);
+          return { focused: true, reparented: true, tabId: match.id, windowId: win.id };
+        }
+      } catch {
+        // fall through to standard tabs.update + windows.update
+      }
+    }
     await chrome.tabs.update(match.id, { active: true }).catch(() => undefined);
     if (typeof match.windowId === 'number') {
       await chrome.windows.update(match.windowId, { focused: true, drawAttention: true }).catch(() => undefined);
     }
-    return { focused: true, tabId: match.id, windowId: match.windowId };
+    return { focused: true, reparented: false, tabId: match.id, windowId: match.windowId };
   },
 
   async assignTabToGroup({ tabId, url, title, groupTitle, color }) {

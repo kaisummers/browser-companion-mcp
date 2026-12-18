@@ -909,17 +909,17 @@ test("focusTab on Linux Wayland yields other companion browsers, restores target
   comp.ownership.add({ targetId: "C-prio", browser: "chrome", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
   comp.ownership.add({ targetId: "F-prio", browser: "firefox", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
 
-  // Focus Firefox on Wayland -> Brave (window 10) & Chrome (window 20) yield (minimize), Firefox restores win-ff-1
+  // Focus Firefox on Wayland -> does NOT trap Brave/Chrome minimized (xdg-shell has no unset_minimized!),
+  // restores Firefox target window, deduplicates BiDi activate, and reports honest windowRaised: false + caveat
   const res = (await comp.focusTab("F-prio")) as any;
   assert.equal(res.focused, true);
   assert.equal(res.visibilityState, "visible");
   assert.equal(res.hasFocus, true);
-  assert.equal(res.windowRaised, true);
-  assert.equal(res.raiseMethod, "wayland-companion-yield");
-  assert.deepEqual(res.yieldedBrowsers.sort(), ["brave", "chrome"]);
-  assert.equal(winStates["brave-10"], "minimized");
-  assert.equal(winStates["brave-11"], "minimized");
-  assert.equal(winStates["chrome-20"], "minimized");
+  assert.equal(res.windowRaised, false);
+  assert.equal(res.raiseMethod, "protocol");
+  assert.ok(String(res.caveat ?? "").includes("xdg-shell"));
+  assert.equal(winStates["brave-10"], "normal", "must NOT trap other companion browsers minimized on Wayland");
+  assert.equal(winStates["chrome-20"], "normal", "must NOT trap other companion browsers minimized on Wayland");
   assert.equal(winStates["firefox-win-ff-1"], "normal");
 
   // BiDi activation must NOT be duplicated (Target.activateTarget called once, Page.bringToFront NOT called)
@@ -1258,4 +1258,220 @@ test("simulated daemon restart: detects verified stale companion PID, emits STAL
     try { process.kill(child.pid!, "SIGKILL"); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Snap systemd user scope parsing & EPERM fallback in terminateVerifiedOwnedProcess (and keeping state when still alive)", async () => {
+  const { parseSnapUserScopeFromCgroup, terminateVerifiedOwnedProcess, OwnedBrowserStore, ownedBrowsersStatePath } = await import("../src/owned-state.js");
+
+  const cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-55fa6ff3-b2c0-473a-a557-7552f68a20f4.scope\n";
+  assert.equal(
+    parseSnapUserScopeFromCgroup(cgroup),
+    "snap.firefox.firefox-55fa6ff3-b2c0-473a-a557-7552f68a20f4.scope",
+  );
+  assert.equal(parseSnapUserScopeFromCgroup("0::/user.slice/user-1000.slice/session-2.scope"), null);
+
+  const dir = tmp();
+  const ffProfile = path.join(dir, "firefox-profile");
+  fs.mkdirSync(ffProfile, { recursive: true });
+  const rec = {
+    browser: "firefox" as const,
+    pid: 3722623,
+    profileDir: ffProfile,
+    port: 34971,
+    protocol: "bidi" as const,
+    startedAt: new Date().toISOString(),
+  };
+
+  // 1. Direct SIGTERM returns EPERM -> falls back to systemctl --user stop <snap scope> -> succeeds!
+  let alive = true;
+  const systemctlCalls: string[][] = [];
+  const resOk = await terminateVerifiedOwnedProcess(rec, {
+    force: true,
+    platform: "linux",
+    isAlive: () => alive,
+    getCmdline: () => `/snap/firefox/current/usr/lib/firefox/firefox --no-remote -profile ${ffProfile}`,
+    signalFn: () => {
+      const err: NodeJS.ErrnoException = new Error("Operation not permitted");
+      err.code = "EPERM";
+      throw err;
+    },
+    readCgroup: () => cgroup,
+    runSystemctl: (args) => {
+      systemctlCalls.push(args);
+      if (args.includes("stop")) alive = false;
+      return true;
+    },
+    waitMs: 200,
+  });
+  assert.equal(resOk.stopped, true);
+  assert.equal(resOk.method, "systemd-snap-scope");
+  assert.deepEqual(systemctlCalls[0], ["--user", "stop", "snap.firefox.firefox-55fa6ff3-b2c0-473a-a557-7552f68a20f4.scope"]);
+
+  // 2. If stop fails and PID is STILL alive -> owned-browsers.json entry MUST NOT be pruned!
+  const store = new OwnedBrowserStore(ownedBrowsersStatePath(dir), {
+    isAlive: () => true,
+    getCmdline: () => `/snap/firefox/current/usr/lib/firefox/firefox --no-remote -profile ${ffProfile}`,
+  });
+  store.record(rec);
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, processRecoveryEnabled: true }), {
+    primaryBrowserKey: "brave",
+    ownedBrowsers: store,
+    terminateOwnedProcess: async () => ({ stopped: false, pid: rec.pid, method: "systemd-snap-scope", message: "did not exit" }),
+  });
+  const failStop = (await comp.stop({ browser: "firefox", force: true })) as any;
+  assert.equal(failStop.stopped, false);
+  assert.equal(store.getVerified("firefox")?.pid, rec.pid, "must NOT delete owned-browsers.json entry when PID is still alive");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("Firefox profile lock symlink fallback discovers verified companion PID when owned-browsers.json has no entry", async () => {
+  const { spawn } = await import("node:child_process");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "browsers", "firefox");
+  fs.mkdirSync(ffProfile, { recursive: true });
+
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+    stdio: "ignore",
+    detached: true,
+  });
+  assert.ok(child.pid && child.pid > 0);
+  if (process.platform === "linux") {
+    fs.symlinkSync(`10.0.3.1:+${child.pid}`, path.join(ffProfile, "lock"));
+  }
+
+  try {
+    const comp = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), {
+      primaryBrowserKey: "brave",
+    });
+    // owned-browsers.json does NOT exist yet — lock symlink fallback must find & verify child.pid!
+    if (process.platform === "linux") {
+      const payload = comp.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
+      assert.ok(payload);
+      assert.equal(payload.code, "STALE_BIDI_SESSION");
+      assert.equal(payload.ownedPid, child.pid);
+      assert.equal(payload.canStopOwnedBrowser, true);
+    }
+  } finally {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+    try { process.kill(child.pid!, "SIGKILL"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop_browser on attached browser closes ONLY companion-owned tabs and leaves personal tabs untouched", async () => {
+  const dir = tmp();
+  const closedIds: string[] = [];
+  let stopCalled = false;
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: [
+            { targetId: "PERSONAL-1", type: "page", title: "Inside the Signal", url: "https://example.org/personal" },
+            { targetId: "OWNED-1", type: "page", title: "[Agent] Test 1", url: "https://kaisummers.com/" },
+            { targetId: "OWNED-2", type: "page", title: "[Agent] Test 2", url: "https://a.genticly.com/" },
+          ],
+        };
+      }
+      if (method === "Target.closeTarget") {
+        closedIds.push(params.targetId);
+        return { success: true };
+      }
+      return {};
+    },
+    close() {},
+  };
+
+  const handle = { port: 9222, pid: process.pid, browser: "Chrome/159", client, attached: true, protocol: "cdp" as const };
+  const mgr = {
+    profileDir: dir,
+    readMarker: () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    connect: async () => handle,
+    stop: async () => { stopCalled = true; return { stopped: true, message: "killed" }; },
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0 }), {
+    primaryManager: mgr,
+    primaryBrowserKey: "brave",
+  });
+  comp.ownership.add({ targetId: "OWNED-1", browser: "brave", url: "https://kaisummers.com/", openedAt: new Date().toISOString() });
+  comp.ownership.add({ targetId: "OWNED-2", browser: "brave", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
+
+  const res = (await comp.stop({ browser: "brave" })) as any;
+  assert.equal(res.stopped, true);
+  assert.equal(res.method, "attached-cleanup");
+  assert.equal(res.closedTabs, 2);
+  assert.equal(stopCalled, false, "must NEVER kill an attached browser with personal tabs");
+  assert.deepEqual(closedIds.sort(), ["OWNED-1", "OWNED-2"]);
+  assert.equal(closedIds.includes("PERSONAL-1"), false, "personal tab must NEVER be closed");
+  assert.equal(comp.ownership.list().length, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("focusTab on Linux Wayland with companion extension reparents live tab into fresh window (windowRaised: true)", async () => {
+  const dir = tmp();
+  const extCalls: string[] = [];
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: [
+            { targetId: "SW-1", type: "service_worker", title: "BCM", url: "chrome-extension://abc/background.js" },
+            { targetId: "B-1", type: "page", title: "a.genticly", url: "https://a.genticly.com/" },
+          ],
+        };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "S-" + params.targetId };
+      if (method === "Browser.getWindowForTarget") return { windowId: 10, bounds: { windowState: "normal" } };
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes('typeof globalThis.__browserCompanion')) return { result: { value: true } };
+        if (expr.includes("globalThis.__browserCompanion.focusTab")) {
+          extCalls.push(expr);
+          return { result: { value: { focused: true, reparented: true, tabId: 42, windowId: 99 } } };
+        }
+        if (expr.includes("document.visibilityState")) return { result: { value: { visibilityState: "visible", hasFocus: true } } };
+        return { result: { value: null } };
+      }
+      return {};
+    },
+    close() {},
+  };
+
+  const handle = { port: 9222, pid: process.pid, browser: "Chrome/159", client, attached: false, protocol: "cdp" as const };
+  const mgr = {
+    profileDir: dir,
+    readMarker: () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    connect: async () => handle,
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0 }), {
+    primaryManager: mgr,
+    primaryBrowserKey: "brave",
+    platform: "linux",
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    raiseWindowOs: async () => ({ attempted: false, raised: false, method: "protocol" }),
+  });
+  comp.ownership.add({ targetId: "B-1", browser: "brave", url: "https://a.genticly.com/", openedAt: new Date().toISOString() });
+
+  const res = (await comp.focusTab("B-1")) as any;
+  assert.equal(res.focused, true);
+  assert.equal(res.windowRaised, true);
+  assert.equal(res.raiseMethod, "extension-reparent");
+  assert.ok(extCalls[0]?.includes('"reparentWindow":true'));
+  fs.rmSync(dir, { recursive: true, force: true });
 });

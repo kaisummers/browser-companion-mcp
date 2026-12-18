@@ -14,6 +14,7 @@ export interface OwnedBrowserRecord {
   port: number;
   protocol: BrowserProtocol;
   startedAt: string;
+  ownedTargets?: string[];
 }
 
 export type ConnectionErrorCode =
@@ -290,11 +291,44 @@ export class OwnedBrowserStore {
   }
 }
 
+/**
+ * Parse a Linux /proc/<pid>/cgroup file for a transient systemd user Snap scope
+ * (e.g. "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-<uuid>.scope").
+ * Returns the scope unit name or null if not a user Snap scope.
+ */
+export function parseSnapUserScopeFromCgroup(cgroupContent: string): string | null {
+  for (const line of cgroupContent.split(/\r?\n/)) {
+    const m = line.match(/user@\d+\.service\/[^\s]*\/(snap\.[^/\s]+\.scope)\b/);
+    if (m && m[1]) return m[1];
+  }
+  return null;
+}
+
+export function defaultReadCgroup(pid: number): string {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return "";
+  try {
+    return fs.readFileSync(`/proc/${pid}/cgroup`, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+export function defaultRunSystemctl(args: string[], timeoutMs = 8000): boolean {
+  try {
+    execFileSync("systemctl", args, { stdio: "ignore", timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Safely terminate a verified companion-owned browser PID (SIGTERM, then SIGKILL if force=true and still alive).
+ * Safely terminate a verified companion-owned browser PID.
  * Re-verifies cmdline against profileDir immediately before signaling. Never touches non-companion processes.
+ * On Linux Snap browsers (e.g. Ubuntu Snap Firefox under AppArmor enforce where direct kill returns EPERM),
+ * falls back to `systemctl --user stop <snap.*.scope>` (and `kill --signal=SIGKILL` if force=true).
  */
 export async function terminateVerifiedOwnedProcess(
   rec: OwnedBrowserRecord,
@@ -303,13 +337,17 @@ export async function terminateVerifiedOwnedProcess(
     isAlive?: (pid: number) => boolean;
     getCmdline?: (pid: number) => string;
     signalFn?: (pid: number, sig: NodeJS.Signals) => void;
+    readCgroup?: (pid: number) => string;
+    runSystemctl?: (args: string[], timeoutMs?: number) => boolean;
+    platform?: NodeJS.Platform;
     onConfirmedDead?: () => void;
     waitMs?: number;
   } = {},
-): Promise<{ stopped: boolean; pid: number; message: string }> {
+): Promise<{ stopped: boolean; pid: number; method?: string; message: string }> {
   const isAlive = opts.isAlive ?? defaultIsPidAlive;
   const getCmdline = opts.getCmdline ?? defaultGetCmdline;
-  if (!verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, { isAlive, getCmdline })) {
+  const platform = opts.platform ?? process.platform;
+  if (!verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, { isAlive, getCmdline, platform })) {
     return {
       stopped: false,
       pid: rec.pid,
@@ -317,10 +355,19 @@ export async function terminateVerifiedOwnedProcess(
     };
   }
 
-  const sendSig = opts.signalFn ?? ((pid: number, sig: NodeJS.Signals) => {
-    try { process.kill(-pid, sig); } catch { /* ignore */ }
-    try { process.kill(pid, sig); } catch { /* ignore */ }
-  });
+  let gotEperm = false;
+  const sendSig = (pid: number, sig: NodeJS.Signals): void => {
+    if (opts.signalFn) {
+      try {
+        opts.signalFn(pid, sig);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === "EPERM") gotEperm = true;
+      }
+      return;
+    }
+    try { process.kill(-pid, sig); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "EPERM") gotEperm = true; }
+    try { process.kill(pid, sig); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "EPERM") gotEperm = true; }
+  };
 
   const waitExit = async (ms: number): Promise<boolean> => {
     const end = Date.now() + ms;
@@ -332,14 +379,43 @@ export async function terminateVerifiedOwnedProcess(
   };
 
   sendSig(rec.pid, "SIGTERM");
-  let dead = await waitExit(opts.waitMs ?? 3000);
-  if (!dead && opts.force) {
+  let dead = gotEperm ? !isAlive(rec.pid) : await waitExit(opts.waitMs ?? 3000);
+  let method = "signal";
+
+  // Linux Snap AppArmor fallback: stop the transient systemd user scope cleanly
+  if (!dead && platform === "linux") {
+    const readCgroup = opts.readCgroup ?? defaultReadCgroup;
+    const runSystemctl = opts.runSystemctl ?? defaultRunSystemctl;
+    const scope = parseSnapUserScopeFromCgroup(readCgroup(rec.pid));
+    if (scope) {
+      method = "systemd-snap-scope";
+      runSystemctl(["--user", "stop", scope], 8000);
+      dead = await waitExit(opts.waitMs ?? 3000);
+      if (!dead && opts.force) {
+        runSystemctl(["--user", "kill", "--signal=SIGKILL", scope], 5000);
+        dead = await waitExit(Math.min(opts.waitMs ?? 2000, 2000));
+      }
+    }
+  }
+
+  if (!dead && opts.force && !gotEperm) {
     sendSig(rec.pid, "SIGKILL");
     dead = await waitExit(Math.min(opts.waitMs ?? 2000, 2000));
   }
-  if (dead) {
+
+  if (dead && !isAlive(rec.pid)) {
     try { opts.onConfirmedDead?.(); } catch { /* ignore */ }
-    return { stopped: true, pid: rec.pid, message: `Terminated stale companion ${rec.browser} process (PID ${rec.pid}).` };
+    return {
+      stopped: true,
+      pid: rec.pid,
+      method,
+      message: `Terminated stale companion ${rec.browser} process (PID ${rec.pid}) via ${method}.`,
+    };
   }
-  return { stopped: false, pid: rec.pid, message: `Companion ${rec.browser} process (PID ${rec.pid}) did not exit.` };
+  return {
+    stopped: false,
+    pid: rec.pid,
+    method,
+    message: `Companion ${rec.browser} process (PID ${rec.pid}) did not exit${gotEperm ? " (EPERM)" : ""}.`,
+  };
 }
