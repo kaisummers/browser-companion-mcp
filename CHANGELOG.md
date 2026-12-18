@@ -4,12 +4,12 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [Unreleased]
 
-### Planned for v0.2.1
+### Planned for v0.3.1
 - Window sizing & maximise: new `set_window_bounds` tool, plus optional `width` / `height` / `windowState` on `open_tab`, across Chromium-family CDP and Firefox WebDriver BiDi.
 
-### Firefox integration & cross-platform focus (prepared as v0.2.0 on `feat/firefox-integration`)
+## [0.3.0] - 2026-12-18
 
-> **Version note:** `0.2.0` was already released on 2026-12-18 from `main` (`2649628`, multi-browser support) and is published on npm as `latest`. The changes below are not yet released; the release version for them is still to be decided (no version bump has been made).
+Firefox BiDi integration, cross-platform focus with the GNOME Focus Helper, stale-browser recovery, and cross-platform CI.
 
 #### Added
 - **Native Firefox WebDriver BiDi integration** for Firefox / Firefox ESR / Developer Edition / Nightly (standard, no geckodriver), alongside Chromium-family CDP, from a single daemon and `e2ee_v1` relay connection.

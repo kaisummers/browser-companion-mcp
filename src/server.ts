@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
