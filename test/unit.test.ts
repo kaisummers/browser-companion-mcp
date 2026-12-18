@@ -634,3 +634,197 @@ test("Companion list_browsers, allowlist enforcement, multi-instance routing, la
   assert.equal(chromeMock.stopCalls, 1);
   assert.equal(stopRes.instances.length, 2);
 });
+
+test("titlePrefixGuardScript is valid JS and guards against animated/SPA document.title overwrites", async () => {
+  const { titlePrefixGuardScript } = await import("../src/labels.js");
+  const script = titlePrefixGuardScript({ label: "agenticly Beta", tag: "demo", working: false });
+  assert.doesNotThrow(() => new Function(script));
+  assert.ok(script.includes("MutationObserver"));
+  assert.ok(script.includes("__bcmTitlePrefix"));
+  assert.ok(script.includes("__bcmTitleGuard"));
+  assert.ok(script.includes("[agenticly Beta"));
+});
+
+test("waitForLoad retries past transient navigation errors & placeholder newtab URLs, and moveMouse recovers from stale sessions", async () => {
+  const dir = tmp();
+  const targets: Array<{ targetId: string; type: string; title: string; url: string }> = [];
+  let attachCount = 0;
+  let loadPolls = 0;
+  let borderInjections = 0;
+  let cursorInjections = 0;
+  let failNextBorderWithStaleSession = false;
+  const listeners = new Set<(m: string, p: any, sid?: string) => void>();
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent(fn: (m: string, p: any, sid?: string) => void) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    async send(method: string, params: any = {}, sessionId?: string) {
+      if (method === "Target.getTargets") return { targetInfos: targets };
+      if (method === "Target.getTargetInfo") {
+        const found = targets.find((t) => t.targetId === params.targetId);
+        return { targetInfo: found };
+      }
+      if (method === "Target.createTarget") {
+        const id = "T-brave-1";
+        targets.push({ targetId: id, type: "page", title: "a.genticly", url: params.url });
+        return { targetId: id };
+      }
+      if (method === "Target.attachToTarget") {
+        attachCount++;
+        return { sessionId: "S-" + attachCount };
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes("document.readyState") && expr.includes("location.href")) {
+          loadPolls++;
+          if (loadPolls === 1) throw new Error("CDP Runtime.evaluate failed: Execution context was destroyed");
+          if (loadPolls === 2) return { result: { value: { ready: "complete", href: "brave://newtab/" } } };
+          return { result: { value: { ready: "complete", href: "https://a.genticly.com/" } } };
+        }
+        if (expr.includes("__bcm-active-border")) {
+          if (failNextBorderWithStaleSession) {
+            failNextBorderWithStaleSession = false;
+            throw new Error("CDP Runtime.evaluate failed: Session with given id not found");
+          }
+          borderInjections++;
+          return { result: { value: true } };
+        }
+        if (expr.includes("__bcm-bot-cursor")) {
+          cursorInjections++;
+          return { result: { value: true } };
+        }
+        if (expr.includes("__bcmTitleGuard")) {
+          return { result: { value: "[Agent] a.genticly" } };
+        }
+        return { result: { value: { reason: null } } };
+      }
+      return {};
+    },
+    close() {},
+  };
+
+  const handle = { port: 19401, browser: "Brave/1.0", client, attached: false, reused: false, protocol: "cdp" as const };
+  const manager = {
+    profileDir: dir,
+    readMarker: () => ({ port: 19401, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 19401, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    launch: async () => handle,
+    connect: async () => handle,
+    stop: async () => ({ stopped: true, message: "stopped" }),
+    isRunning: async () => ({ running: true, port: 19401, pid: process.pid }),
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false }), {
+    primaryManager: manager,
+    primaryBrowserKey: "brave",
+  });
+  await comp.launch();
+  const opened = (await comp.openTab({ url: "https://a.genticly.com/", newWindow: true, focusMode: "foreground" })) as any;
+  assert.equal(loadPolls, 3, "waitForLoad must retry past destroyed context and brave://newtab/");
+  assert.equal(opened.labeledTitle, "[Agent] a.genticly");
+
+  // Simulate stale session during moveMouse: borderPulse must re-attach and retry cleanly
+  failNextBorderWithStaleSession = true;
+  await comp.moveMouse(opened.targetId, { x: 120, y: 140 });
+  assert.equal(attachCount, 2, "stale session must trigger re-attach");
+  assert.equal(borderInjections, 1, "border overlay must succeed after session recovery");
+  assert.equal(cursorInjections, 1, "cursor overlay must succeed on refreshed session");
+
+  // Target.detachedFromTarget event clears cached session so next call re-attaches cleanly
+  for (const l of listeners) l("Target.detachedFromTarget", { sessionId: "S-2" });
+  await comp.moveMouse(opened.targetId, { x: 180, y: 200 });
+  assert.equal(attachCount, 3, "detachedFromTarget must clear cached session");
+});
+
+test("CDP background newWindow minimizes via Browser.setWindowBounds, focusTab restores it, and screenshot handles minimized windows", async () => {
+  const dir = tmp();
+  const targets: Array<{ targetId: string; type: string; title: string; url: string }> = [];
+  const winStates = new Map<number, string>([[777, "normal"]]);
+  const boundsCalls: Array<{ windowId: number; windowState: string }> = [];
+  let captureAttempts = 0;
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") return { targetInfos: targets };
+      if (method === "Target.getTargetInfo") return { targetInfo: targets.find((t) => t.targetId === params.targetId) };
+      if (method === "Target.createTarget") {
+        const id = "T-chrome-bg";
+        targets.push({ targetId: id, type: "page", title: "Kai Summers", url: params.url });
+        return { targetId: id };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "S-bg" };
+      if (method === "Browser.getWindowForTarget") {
+        return { windowId: 777, bounds: { windowState: winStates.get(777) ?? "normal" } };
+      }
+      if (method === "Browser.setWindowBounds") {
+        const st = params.bounds?.windowState;
+        if (st) {
+          winStates.set(params.windowId, st);
+          boundsCalls.push({ windowId: params.windowId, windowState: st });
+        }
+        return {};
+      }
+      if (method === "Page.captureScreenshot") {
+        captureAttempts++;
+        if (captureAttempts === 1 && winStates.get(777) === "minimized") {
+          throw new Error("CDP Page.captureScreenshot timed out after 1500ms");
+        }
+        return { data: Buffer.from("png-bytes").toString("base64") };
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes("document.readyState")) return { result: { value: { ready: "complete", href: "https://kaisummers.com/" } } };
+        if (expr.includes("__bcmTitleGuard")) return { result: { value: "[Agent] Kai Summers" } };
+        return { result: { value: { reason: null } } };
+      }
+      return {};
+    },
+    close() {},
+  };
+
+  const handle = { port: 19402, browser: "Chrome/157.0", client, attached: false, reused: false, protocol: "cdp" as const };
+  const manager = {
+    profileDir: dir,
+    readMarker: () => ({ port: 19402, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/google-chrome", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 19402, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/google-chrome", protocol: "cdp" as const }),
+    launch: async () => handle,
+    connect: async () => handle,
+    stop: async () => ({ stopped: true, message: "stopped" }),
+    isRunning: async () => ({ running: true, port: 19402, pid: process.pid }),
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false }), {
+    primaryManager: manager,
+    primaryBrowserKey: "chrome",
+  });
+  await comp.launch();
+
+  // 1. Background newWindow via CDP fallback minimizes the window and reports windowId
+  const tab = (await comp.openTab({ url: "https://kaisummers.com/", newWindow: true, focusMode: "background" })) as any;
+  assert.equal(tab.windowId, 777);
+  assert.equal(winStates.get(777), "minimized");
+
+  // 2. screenshot on freshly minimized window recovers by briefly restoring, capturing, and re-minimizing
+  const shot = await comp.screenshot(tab.targetId, { format: "png" });
+  assert.ok(shot.base64.length > 0);
+  assert.equal(winStates.get(777), "minimized", "window must be re-minimized after screenshot");
+
+  // 3. focusTab restores minimized window to normal before activating
+  await comp.focusTab(tab.targetId);
+  assert.equal(winStates.get(777), "normal");
+  assert.deepEqual(
+    boundsCalls.map((c) => c.windowState),
+    ["minimized", "normal", "minimized", "normal"],
+  );
+});

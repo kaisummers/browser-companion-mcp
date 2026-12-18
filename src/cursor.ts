@@ -2,15 +2,19 @@
 export function ensureBotCursorScript(label: string): string {
   const lbl = JSON.stringify(label);
   return `(() => {
-    if (window.__bcmCursor && document.getElementById('__bcm-bot-cursor')) {
+    const existing = document.getElementById('__bcm-bot-cursor');
+    if (window.__bcmCursor && existing && existing.isConnected) {
       const b = document.getElementById('__bcm-bot-cursor-badge');
       if (b) b.textContent = ${lbl};
       return true;
     }
+    const host = document.documentElement || document.body;
+    if (!host) return false;
     const root = document.createElement('div');
     root.id = '__bcm-bot-cursor';
     root.setAttribute('aria-hidden', 'true');
     Object.assign(root.style, {
+      display: 'block',
       position: 'fixed',
       left: '0px',
       top: '0px',
@@ -81,7 +85,7 @@ export function ensureBotCursorScript(label: string): string {
     });
     root.appendChild(badge);
 
-    (document.documentElement || document.body).appendChild(root);
+    host.appendChild(root);
 
     let fadeTimer = null;
     let isVisible = false;

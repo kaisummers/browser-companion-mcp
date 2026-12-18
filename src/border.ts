@@ -32,16 +32,19 @@ export function ensureActiveBorderScript(color: TabGroupColor): string {
   const glowCol = JSON.stringify(accent.glow);
   return `(() => {
     const existing = document.getElementById('__bcm-active-border');
-    if (window.__bcmBorder && existing) {
+    if (window.__bcmBorder && existing && existing.isConnected) {
       existing.style.borderColor = ${borderCol};
       existing.style.boxShadow = 'inset 0 0 18px ' + ${glowCol} + ', inset 0 0 4px ' + ${borderCol};
       return true;
     }
+    const host = document.documentElement || document.body;
+    if (!host) return false;
     const el = document.createElement('div');
     el.id = '__bcm-active-border';
     el.setAttribute('aria-hidden', 'true');
     el.dataset.active = 'false';
     Object.assign(el.style, {
+      display: 'block',
       position: 'fixed',
       inset: '0',
       zIndex: '2147483646',
@@ -54,7 +57,7 @@ export function ensureActiveBorderScript(color: TabGroupColor): string {
       transition: 'opacity 220ms ease',
       willChange: 'opacity',
     });
-    (document.documentElement || document.body).appendChild(el);
+    host.appendChild(el);
 
     let fadeTimer = null;
     let held = false;

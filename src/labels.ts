@@ -41,6 +41,48 @@ export function applyCompanionPrefix(title: string, opts: TitleLabelOptions): st
   return clean ? prefix + ' ' + clean : prefix;
 }
 
+/**
+ * Idempotent in-page script that applies the companion title prefix and installs a lightweight
+ * MutationObserver on <title> so animated-title / SPA pages (e.g. brand.js title tickers) keep
+ * the companion prefix intact without ever double-prefixing or looping.
+ */
+export function titlePrefixGuardScript(opts: TitleLabelOptions): string {
+  const prefix = JSON.stringify(formatTitlePrefix(opts));
+  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(opts.label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  return `(() => {
+    const stripRe = new RegExp(${stripReSrc});
+    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    const apply = () => {
+      const p = window.__bcmTitlePrefix;
+      if (!p) return document.title;
+      const clean = strip(document.title);
+      const next = clean ? p + ' ' + clean : p;
+      if (document.title !== next) document.title = next;
+      return document.title;
+    };
+    window.__bcmTitlePrefix = ${prefix};
+    apply();
+    if (!window.__bcmTitleGuard && typeof MutationObserver === 'function') {
+      const observeTitle = () => {
+        const titleEl = document.querySelector('title');
+        if (!titleEl) return false;
+        const obs = new MutationObserver(() => { apply(); });
+        obs.observe(titleEl, { childList: true, characterData: true, subtree: true });
+        window.__bcmTitleGuard = obs;
+        return true;
+      };
+      if (!observeTitle() && document.head) {
+        const headObs = new MutationObserver(() => {
+          if (observeTitle()) headObs.disconnect();
+        });
+        headObs.observe(document.head, { childList: true });
+        window.__bcmTitleGuard = headObs;
+      }
+    }
+    return document.title;
+  })()`;
+}
+
 function svgDataUri(svg: string): string {
   return 'data:image/svg+xml,' + encodeURIComponent(svg);
 }
@@ -106,6 +148,7 @@ export function workingIndicatorStartScript(label: string, tag?: string): string
       const sym = symbols[Math.floor(idx / 2) % symbols.length];
       const clean = strip(document.title);
       const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ' \u00b7 ' + sym + ']';
+      window.__bcmTitlePrefix = prefix;
       document.title = clean ? prefix + ' ' + clean : prefix;
     };
     tick();
@@ -138,6 +181,7 @@ export function workingIndicatorStopScript(label: string, tag?: string): string 
     }
     const clean = strip(document.title);
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ']';
+    window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;
     return document.title;
   })()`;
@@ -190,6 +234,7 @@ export function privacyPadlockStartScript(label: string, tag?: string): string {
     }
     const clean = strip(document.title);
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ' \u00b7 \u{1f512}]';
+    window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;
     return true;
   })()`;
@@ -219,6 +264,7 @@ export function privacyPadlockStopScript(label: string, tag?: string): string {
     }
     const clean = strip(document.title);
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ']';
+    window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;
     return document.title;
   })()`;

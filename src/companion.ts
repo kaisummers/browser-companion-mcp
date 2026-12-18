@@ -25,6 +25,7 @@ import {
   privacyPadlockStartScript,
   privacyPadlockStopScript,
   stripCompanionPrefix,
+  titlePrefixGuardScript,
   workingIndicatorStartScript,
   workingIndicatorStopScript,
 } from "./labels.js";
@@ -383,6 +384,15 @@ export class Companion {
   private ensureClientEventHooks(h: BrowserHandle, browserKey: BrowserKey): void {
     if (this.hookedClients.has(h.client)) return;
     this.hookedClients.add(h.client);
+    // Clear any stale cached sessions belonging to an earlier ProtocolClient for this browser.
+    const prefix = browserKey + ":";
+    for (const [k, tid] of Array.from(this.sessionToTarget.entries())) {
+      if (k.startsWith(prefix)) {
+        this.sessionToTarget.delete(k);
+        this.sessions.delete(tid);
+      }
+    }
+    this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -405,6 +415,11 @@ export class Companion {
         if (tid && sessionId && this.ownership.isOwned(tid)) {
           this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true }).catch(() => undefined);
         }
+      } else if (method === "Target.detachedFromTarget" && typeof params?.sessionId === "string") {
+        const detachedSid = params.sessionId as string;
+        const tid = this.sessionToTarget.get(browserKey + ":" + detachedSid);
+        this.sessionToTarget.delete(browserKey + ":" + detachedSid);
+        if (tid && this.sessions.get(tid) === detachedSid) this.sessions.delete(tid);
       } else if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         const tid = params.targetId as string;
         const sid = this.sessions.get(tid);
@@ -454,8 +469,53 @@ export class Companion {
     return found?.url;
   }
 
-  /** Apply or clear the active-working indicator on an owned tab's document.title via CDP. Never throws. */
-  private async setTabTitle(h: BrowserHandle, sessionId: string, tag: string | undefined, working: boolean): Promise<string | undefined> {
+  /**
+   * Run a non-fatal visual-overlay script with single-retry recovery for stale/detached CDP sessions
+   * or transient navigation context swaps (e.g. chrome.windows.create -> cross-origin commit).
+   */
+  private async evaluateOverlay<T>(
+    h: BrowserHandle,
+    sessionId: string,
+    expression: string,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<T | undefined> {
+    try {
+      return await this.evaluate<T>(h, sessionId, expression);
+    } catch (err) {
+      if (!ctx) return undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const sessionLost = /session.*not found|target closed|detached|invalid session/i.test(msg);
+      if (sessionLost) {
+        const oldSid = this.sessions.get(ctx.targetId);
+        if (oldSid) this.sessionToTarget.delete(ctx.browserKey + ":" + oldSid);
+        this.sessions.delete(ctx.targetId);
+      } else {
+        await sleep(50);
+      }
+      try {
+        const freshSid = sessionLost ? await this.session(h, ctx.browserKey, ctx.targetId) : sessionId;
+        return await this.evaluate<T>(h, freshSid, expression);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  /** Apply or clear the active-working indicator on an owned tab's document.title and install title guard. Never throws. */
+  private async setTabTitle(
+    h: BrowserHandle,
+    sessionId: string,
+    tag: string | undefined,
+    working: boolean,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<string | undefined> {
+    const guarded = await this.evaluateOverlay<string>(
+      h,
+      sessionId,
+      titlePrefixGuardScript({ label: this.config.label, tag, working }),
+      ctx,
+    );
+    if (typeof guarded === "string" && guarded.length > 0) return guarded;
     try {
       const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
       const next = applyCompanionPrefix(cur, { label: this.config.label, tag, working });
@@ -475,26 +535,35 @@ export class Companion {
   }
 
   /** Pulse the active-action fading viewport border (fades in smoothly, fades out after graceMs). Never throws. */
-  private async borderPulse(h: BrowserHandle, sessionId: string, graceMs = 450): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, ensureActiveBorderScript(this.config.groupColor));
-      await this.evaluate(h, sessionId, `window.__bcmBorder && window.__bcmBorder.pulse(${Math.max(50, Math.round(graceMs))})`);
-    } catch { /* ignore */ }
+  private async borderPulse(
+    h: BrowserHandle,
+    sessionId: string,
+    graceMs = 450,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    const ms = Math.max(50, Math.round(graceMs));
+    const script = `(() => { (${ensureActiveBorderScript(this.config.groupColor)}); return Boolean(window.__bcmBorder && (window.__bcmBorder.pulse(${ms}), true)); })()`;
+    await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
   /** Hold the active-action viewport border visible (e.g. during set_tab_working or drag) or fade it out immediately. */
-  private async borderHold(h: BrowserHandle, sessionId: string, active: boolean): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, ensureActiveBorderScript(this.config.groupColor));
-      await this.evaluate(h, sessionId, `window.__bcmBorder && window.__bcmBorder.hold(${active ? "true" : "false"})`);
-    } catch { /* ignore */ }
+  private async borderHold(
+    h: BrowserHandle,
+    sessionId: string,
+    active: boolean,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    const script = `(() => { (${ensureActiveBorderScript(this.config.groupColor)}); return Boolean(window.__bcmBorder && (window.__bcmBorder.hold(${active ? "true" : "false"}), true)); })()`;
+    await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
   /** Immediately fade out the active-action viewport border. */
-  private async borderHideNow(h: BrowserHandle, sessionId: string): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, "window.__bcmBorder && window.__bcmBorder.hideNow()");
-    } catch { /* ignore */ }
+  private async borderHideNow(
+    h: BrowserHandle,
+    sessionId: string,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    await this.evaluateOverlay(h, sessionId, "window.__bcmBorder && window.__bcmBorder.hideNow()", ctx);
   }
 
   // ---------- privacy stand-off ----------
@@ -579,7 +648,7 @@ export class Companion {
   private async requireInteractiveOwned(
     targetId: string | undefined,
     action: string,
-  ): Promise<{ h: BrowserHandle; targetId: string; sessionId: string }> {
+  ): Promise<{ h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey }> {
     const ctx = await this.requireOwned(targetId, action);
     const p = await this.reconcilePrivacy(ctx.h, ctx.targetId, ctx.sessionId);
     if (p.locked) {
@@ -685,24 +754,36 @@ export class Companion {
 
   // ---------- visible bot mouse cursor ----------
 
-  private async cursorMove(h: BrowserHandle, sessionId: string, x: number, y: number, autoFade = true): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, ensureBotCursorScript(this.config.label));
-      await this.evaluate(h, sessionId, `window.__bcmCursor && window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"})`);
-    } catch { /* ignore */ }
+  private async cursorMove(
+    h: BrowserHandle,
+    sessionId: string,
+    x: number,
+    y: number,
+    autoFade = true,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    const script = `(() => { (${ensureBotCursorScript(this.config.label)}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
-  private async cursorPress(h: BrowserHandle, sessionId: string, x: number, y: number, down: boolean): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, ensureBotCursorScript(this.config.label));
-      await this.evaluate(h, sessionId, `window.__bcmCursor && window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"})`);
-    } catch { /* ignore */ }
+  private async cursorPress(
+    h: BrowserHandle,
+    sessionId: string,
+    x: number,
+    y: number,
+    down: boolean,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    const script = `(() => { (${ensureBotCursorScript(this.config.label)}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
-  private async cursorHide(h: BrowserHandle, sessionId: string): Promise<void> {
-    try {
-      await this.evaluate(h, sessionId, "window.__bcmCursor && window.__bcmCursor.hide()");
-    } catch { /* ignore */ }
+  private async cursorHide(
+    h: BrowserHandle,
+    sessionId: string,
+    ctx?: { browserKey: BrowserKey; targetId: string },
+  ): Promise<void> {
+    await this.evaluateOverlay(h, sessionId, "window.__bcmCursor && window.__bcmCursor.hide()", ctx);
   }
 
   async hideCursor(targetId?: string): Promise<Record<string, unknown>> {
@@ -862,6 +943,7 @@ export class Companion {
     let targetId: string | undefined;
     let extWindowId: number | undefined;
     let extTabId: number | undefined;
+    let cdpWindowId: number | undefined;
 
     if (opts.newWindow) {
       const beforeIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
@@ -888,6 +970,9 @@ export class Companion {
       if (!targetId) {
         const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
         targetId = r.targetId;
+        if (!wantForeground) {
+          cdpWindowId = await this.minimizeTargetWindow(h, targetId);
+        }
       }
     } else {
       const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
@@ -911,7 +996,7 @@ export class Companion {
     const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
     let labeledTitle: string | undefined;
     if (!privacy.locked) {
-      labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false);
+      labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
     }
     const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
     const finalUrl = info?.url ?? url;
@@ -927,7 +1012,7 @@ export class Companion {
       labeledTitle: labeledTitle ?? info?.title ?? "",
       newWindow: Boolean(opts.newWindow),
       focusMode,
-      windowId: extWindowId ?? tabGroup.windowId,
+      windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
       tabGroup,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
@@ -1079,22 +1164,69 @@ export class Companion {
     return sessionId;
   }
 
+  /**
+   * Minimize a newly created CDP background window so compositors like GNOME Wayland do not raise
+   * raw Target.createTarget({ newWindow: true, background: true }) windows over foreground apps.
+   */
+  private async minimizeTargetWindow(h: BrowserHandle, targetId: string): Promise<number | undefined> {
+    if ((h.protocol ?? h.client.protocol) === "bidi") return undefined;
+    try {
+      const win = await h.client.send<{ windowId?: number }>("Browser.getWindowForTarget", { targetId });
+      if (typeof win?.windowId === "number") {
+        await h.client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
+        return win.windowId;
+      }
+    } catch { /* unsupported on older/mock CDP servers */ }
+    return undefined;
+  }
+
+  /** Restore a minimized CDP window back to normal state before focusing its tab. */
+  private async restoreWindowIfMinimized(h: BrowserHandle, targetId: string): Promise<void> {
+    if ((h.protocol ?? h.client.protocol) === "bidi") return;
+    try {
+      const win = await h.client.send<{ windowId?: number; bounds?: { windowState?: string } }>("Browser.getWindowForTarget", { targetId });
+      if (typeof win?.windowId === "number" && win.bounds?.windowState === "minimized") {
+        await h.client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "normal" } });
+      }
+    } catch { /* ignore if unsupported */ }
+  }
+
   private async waitForLoad(h: BrowserHandle, browserKey: BrowserKey, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
-    const sessionId = await this.session(h, browserKey, targetId);
+    let sessionId = await this.session(h, browserKey, targetId);
     const expectNavigation = !!expectedUrl && expectedUrl !== "about:blank";
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
-      const r = await h.client.send<{ result: { value?: { ready: string; href: string } } }>(
-        "Runtime.evaluate", { expression: "({ ready: document.readyState, href: location.href })", returnByValue: true }, sessionId);
-      const v = r.result.value;
-      if (v && v.ready === "complete" && (!expectNavigation || v.href !== "about:blank")) return;
+      try {
+        const r = await h.client.send<{ result: { value?: { ready: string; href: string } } }>(
+          "Runtime.evaluate", { expression: "({ ready: document.readyState, href: location.href })", returnByValue: true }, sessionId);
+        const v = r.result.value;
+        const href = v?.href ?? "";
+        const isPlaceholder =
+          !href ||
+          href === "about:blank" ||
+          href === "about:newtab" ||
+          href.startsWith("chrome://newtab") ||
+          href.startsWith("brave://newtab") ||
+          href.startsWith("edge://newtab");
+        if (v && v.ready === "complete" && (!expectNavigation || !isPlaceholder)) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/session.*not found|detached|invalid session/i.test(msg)) {
+          const oldSid = this.sessions.get(targetId);
+          if (oldSid) this.sessionToTarget.delete(browserKey + ":" + oldSid);
+          this.sessions.delete(targetId);
+          sessionId = await this.session(h, browserKey, targetId);
+        }
+      }
       await sleep(100);
     }
   }
 
   async focusTab(targetId?: string): Promise<Record<string, unknown>> {
-    const { h, targetId: id } = await this.requireOwned(targetId, "focus");
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "focus");
+    await this.restoreWindowIfMinimized(h, id);
     await h.client.send("Target.activateTarget", { targetId: id });
+    await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
     return { targetId: id, focused: true };
   }
 
@@ -1119,7 +1251,7 @@ export class Companion {
     const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;
-      await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id));
+      await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id), { browserKey, targetId: id });
     }
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
@@ -1232,28 +1364,34 @@ export class Companion {
   }
 
   async moveMouse(targetId: string | undefined, p: { x?: number; y?: number; selector?: string }): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "move mouse in");
-    await this.borderPulse(h, sessionId, 450);
-    const pt = await this.point(h, sessionId, p);
-    await this.cursorMove(h, sessionId, pt.x, pt.y, true);
-    await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "move mouse in");
+    const ctx = { browserKey, targetId: id };
+    await this.borderPulse(h, sessionId, 450, ctx);
+    const activeSid = this.sessions.get(id) ?? sessionId;
+    const pt = await this.point(h, activeSid, p);
+    await this.cursorMove(h, activeSid, pt.x, pt.y, true, ctx);
+    const finalSid = this.sessions.get(id) ?? activeSid;
+    await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
     return { targetId: id, ...pt };
   }
 
   async click(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; button?: "left" | "right" | "middle"; clickCount?: number }): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "click in");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "click in");
+    const ctx = { browserKey, targetId: id };
     return this.withWorkingTitle(h, id, sessionId, async () => {
-      await this.borderPulse(h, sessionId, 450);
-      const pt = await this.point(h, sessionId, p);
+      await this.borderPulse(h, sessionId, 450, ctx);
+      const activeSid = this.sessions.get(id) ?? sessionId;
+      const pt = await this.point(h, activeSid, p);
       const button = p.button ?? "left";
       const clickCount = p.clickCount ?? 1;
-      await this.cursorMove(h, sessionId, pt.x, pt.y, false);
-      await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
-      await this.cursorPress(h, sessionId, pt.x, pt.y, true);
-      await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button, clickCount }, sessionId);
+      await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
+      const finalSid = this.sessions.get(id) ?? activeSid;
+      await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
+      await this.cursorPress(h, finalSid, pt.x, pt.y, true, ctx);
+      await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button, clickCount }, finalSid);
       await sleep(70);
-      await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, sessionId);
-      await this.cursorPress(h, sessionId, pt.x, pt.y, false);
+      await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, finalSid);
+      await this.cursorPress(h, finalSid, pt.x, pt.y, false, ctx);
       return { targetId: id, ...pt, button, clickCount };
     });
   }
@@ -1428,7 +1566,31 @@ export class Companion {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
-      const { data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId);
+      let data: string;
+      let minimizedWinId: number | undefined;
+      if ((h.protocol ?? h.client.protocol) !== "bidi") {
+        try {
+          const win = await h.client.send<{ windowId?: number; bounds?: { windowState?: string } }>("Browser.getWindowForTarget", { targetId: id });
+          if (typeof win?.windowId === "number" && win.bounds?.windowState === "minimized") {
+            minimizedWinId = win.windowId;
+          }
+        } catch { /* ignore */ }
+      }
+      if (minimizedWinId !== undefined) {
+        try {
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId, 1500));
+        } catch {
+          // Freshly minimized windows may not have produced a first compositor frame yet; restore briefly, capture, and re-minimize.
+          await h.client.send("Browser.setWindowBounds", { windowId: minimizedWinId, bounds: { windowState: "normal" } }).catch(() => undefined);
+          try {
+            ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+          } finally {
+            await h.client.send("Browser.setWindowBounds", { windowId: minimizedWinId, bounds: { windowState: "minimized" } }).catch(() => undefined);
+          }
+        }
+      } else {
+        ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+      }
       let savedTo: string | undefined;
       if (opts.savePath) {
         savedTo = path.resolve(opts.savePath);
