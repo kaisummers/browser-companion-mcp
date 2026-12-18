@@ -52,9 +52,11 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   server.registerTool("stop_browser", {
     title: "Stop companion browser",
     description: "Gracefully close all running companion browser instances (primary and any on-demand secondary browsers, only if verified to use isolated companion profiles) and ensure no orphan processes remain.",
-    inputSchema: {},
+    inputSchema: {
+      browser: z.string().optional().describe('Optional canonical browser key (e.g. "firefox") to stop only that on-demand secondary browser. Omit to stop all companion browsers.'),
+    },
     annotations: { destructiveHint: true },
-  }, async () => run(async () => json(await companion.stop())));
+  }, async ({ browser }) => run(async () => json(await companion.stop({ browser }))));
 
   // ---------- tabs ----------
   server.registerTool("open_tab", {

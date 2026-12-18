@@ -321,9 +321,24 @@ export class Companion {
     };
   }
 
-  async stop(): Promise<Record<string, unknown>> {
+  async stop(opts: { browser?: string } = {}): Promise<Record<string, unknown>> {
     this.discoverExistingSecondaryManagers();
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    if (opts.browser) {
+      const key = normalizeBrowserKey(opts.browser);
+      if (key !== primaryKey) {
+        const mgr = this.secondaryManagers.get(key);
+        const r = mgr ? await mgr.stop() : { stopped: false, message: "Companion browser is not running." };
+        for (const t of this.ownership.list()) {
+          if ((t.browser ?? primaryKey) !== key) continue;
+          this.sessions.delete(t.targetId);
+          this.privacyLocks.delete(t.targetId);
+          this.privacyCheckedUrl.delete(t.targetId);
+          this.workingTabs.delete(t.targetId);
+        }
+        return { browser: key, ...r };
+      }
+    }
     const primaryRes = await this.browser.stop();
     const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; message: string }> = [
       { browser: primaryKey, ...primaryRes },
@@ -403,6 +418,27 @@ export class Companion {
   }
 
   // ---------- tabs & visual indicators ----------
+
+  /**
+   * Firefox BiDi browsingContext.getTree carries no title, so read document.title for tabs that are
+   * not privacy-locked. Locked tabs are never scripted and keep an empty title.
+   */
+  private async fillMissingTitle(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    info: { targetId: string; title: string; url: string } | undefined,
+    privacyLocked: boolean,
+  ): Promise<string> {
+    if (!info) return "";
+    if (info.title || privacyLocked || (h.protocol ?? h.client.protocol) !== "bidi") return info.title ?? "";
+    try {
+      const sid = await this.session(h, browserKey, info.targetId);
+      const t = await this.evaluate<string>(h, sid, 'document.title || ""');
+      return typeof t === "string" ? t : "";
+    } catch {
+      return "";
+    }
+  }
 
   private async liveTargets(h: BrowserHandle) {
     const { targetInfos } = await h.client.send<{ targetInfos: { targetId: string; type: string; title: string; url: string }[] }>("Target.getTargets");
@@ -948,6 +984,7 @@ export class Companion {
         }
         const refreshedInfo = (await this.liveTargets(h)).find((t) => t.targetId === o.targetId) ?? info;
         const privacyLocked = Boolean(lock?.locked || urlReason);
+        refreshedInfo.title = await this.fillMissingTitle(h, tabBrowser, refreshedInfo, privacyLocked);
         const privacyReason = lock?.reason ?? urlReason;
         tabs.push({
           targetId: o.targetId,
@@ -1086,7 +1123,7 @@ export class Companion {
     }
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
-    const rawTitle = info?.title ?? "";
+    const rawTitle = info ? await this.fillMissingTitle(h, browserKey, info, privacy.locked) : "";
     return {
       targetId: id,
       url: info?.url ?? safe,
@@ -1290,8 +1327,21 @@ export class Companion {
       const deltaY = p.deltaY ?? 600;
       await h.client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: pt.x, y: pt.y, deltaX, deltaY }, sessionId);
       await sleep(150);
-      const scroll = await this.evaluate<{ x: number; y: number }>(h, sessionId, "({ x: scrollX, y: scrollY })");
-      return { targetId: id, at: pt, deltaX, deltaY, scroll };
+      let scroll = await this.evaluate<{ x: number; y: number }>(h, sessionId, "({ x: scrollX, y: scrollY })");
+      let method = "wheel";
+      // Firefox ignores wheel actions on background (hidden) tabs, so fall back to a scripted scroll there.
+      if ((h.protocol ?? h.client.protocol) === "bidi" && (deltaX !== 0 || deltaY !== 0)) {
+        const before = scroll;
+        const hidden = await this.evaluate<boolean>(h, sessionId, "document.visibilityState !== 'visible'").catch(() => false);
+        if (hidden) {
+          scroll = await this.evaluate<{ x: number; y: number }>(
+            h, sessionId,
+            `(() => { window.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: "instant" }); return { x: scrollX, y: scrollY }; })()`,
+          );
+          method = "script";
+        }
+      }
+      return { targetId: id, at: pt, deltaX, deltaY, scroll, method };
     });
   }
 
