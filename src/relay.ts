@@ -1,0 +1,414 @@
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { CompanionConfig } from "./config.js";
+import { Companion } from "./companion.js";
+import { createServer, VERSION } from "./server.js";
+import { E2eeEnvelope, E2eeSession, isE2eeEnvelope } from "./e2ee.js";
+import { isLoopbackHost } from "./http.js";
+
+export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
+export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
+
+export interface RelayClientOptions {
+  relayUrl: string;
+  token?: string;
+  e2ee?: boolean;
+  e2eePeerPubKey?: string;
+  pingIntervalMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  log?: (line: string) => void;
+  onPermanentClose?: (code: number, reason: string) => void;
+}
+
+export interface RelayClientHandle {
+  companion: Companion;
+  e2ee?: E2eeSession;
+  readonly connected: boolean;
+  readonly sessionId?: string;
+  readonly permanentCloseCode?: number;
+  waitForOpen: (timeoutMs?: number) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+interface RelayReadyFrame {
+  type: "ready";
+  sessionId?: string;
+  e2eeSupported?: boolean;
+}
+
+interface RelayKeyExchangeFrame {
+  type: "key_exchange";
+  pubKey: string;
+  salt?: string;
+}
+
+interface RelayMcpRequestFrame {
+  type: "mcp_request";
+  id: string | number;
+  payload?: JSONRPCMessage;
+  e2ee?: E2eeEnvelope;
+}
+
+/** Validate that a relay URL uses wss:// (or ws:// on loopback only for local testing). */
+export function validateRelayUrl(rawUrl: string): URL {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid relay URL: "${rawUrl}"`);
+  }
+  if (u.protocol === "wss:") return u;
+  if (u.protocol === "ws:" && isLoopbackHost(u.hostname)) return u;
+  throw new Error(
+    `Refusing insecure relay URL "${rawUrl}". Use wss:// (ws:// is only permitted on loopback hosts 127.0.0.1/localhost/::1).`,
+  );
+}
+
+/**
+ * In-process MCP Transport bridging the local McpServer to outbound relay frames.
+ * Every relayed call passes through the exact same McpServer + Companion + src/privacy.ts stand-off.
+ */
+class RelayMcpTransport implements Transport {
+  onmessage?: (message: JSONRPCMessage) => void;
+  onclose?: () => void;
+  onerror?: (error: Error) => void;
+
+  private readonly pendingResponses = new Map<string, (msg: JSONRPCMessage) => void>();
+  private fallbackSend?: (msg: JSONRPCMessage) => void;
+
+  setFallbackSender(fn: (msg: JSONRPCMessage) => void): void {
+    this.fallbackSend = fn;
+  }
+
+  async start(): Promise<void> {
+    // Managed by RelayClient
+  }
+
+  async send(message: JSONRPCMessage): Promise<void> {
+    const id = "id" in message && message.id !== undefined ? String(message.id) : undefined;
+    if (id !== undefined) {
+      const resolver = this.pendingResponses.get(id);
+      if (resolver) {
+        this.pendingResponses.delete(id);
+        resolver(message);
+        return;
+      }
+    }
+    this.fallbackSend?.(message);
+  }
+
+  async close(): Promise<void> {
+    this.pendingResponses.clear();
+    this.onclose?.();
+  }
+
+  /** Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request). */
+  dispatch(message: JSONRPCMessage, timeoutMs = 60_000): Promise<JSONRPCMessage | null> {
+    const isRequest = "id" in message && message.id !== undefined && "method" in message;
+    if (!isRequest) {
+      this.onmessage?.(message);
+      return Promise.resolve(null);
+    }
+    const key = String(message.id);
+    return new Promise<JSONRPCMessage | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingResponses.delete(key);
+        reject(new Error(`Timed out waiting for MCP response to request ${key}`));
+      }, timeoutMs);
+      this.pendingResponses.set(key, (resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      });
+      try {
+        this.onmessage?.(message);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingResponses.delete(key);
+        reject(err as Error);
+      }
+    });
+  }
+}
+
+/**
+ * Connect outbound to any compatible WebSocket MCP relay (--relay <url> mode).
+ * 100% vendor-neutral; supports plaintext-over-TLS and optional e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM).
+ */
+export async function startRelayClient(
+  config: CompanionConfig,
+  options: RelayClientOptions,
+): Promise<RelayClientHandle> {
+  const relayUrl = validateRelayUrl(options.relayUrl);
+  const log = options.log ?? ((line: string) => process.stderr.write(line + "\n"));
+  const pingIntervalMs = options.pingIntervalMs ?? 60_000;
+  const initialBackoffMs = options.initialBackoffMs ?? 1_000;
+  const maxBackoffMs = options.maxBackoffMs ?? 30_000;
+  const e2eeEnabled = Boolean(options.e2ee || options.e2eePeerPubKey);
+
+  const e2ee = e2eeEnabled
+    ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })
+    : undefined;
+
+  const { server, companion } = createServer(config);
+  const transport = new RelayMcpTransport();
+  await server.connect(transport);
+
+  let ws: WebSocket | undefined;
+  let closed = false;
+  let connected = false;
+  let sessionId: string | undefined;
+  let permanentCloseCode: number | undefined;
+  let pingTimer: NodeJS.Timeout | undefined;
+  let reconnectTimer: NodeJS.Timeout | undefined;
+  let backoffMs = initialBackoffMs;
+  let openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+
+  const sendFrame = (obj: unknown): void => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  };
+
+  transport.setFallbackSender((msg) => {
+    if (e2ee) {
+      if (!e2ee.isReady) return;
+      sendFrame({ type: "mcp_notification", e2ee: e2ee.encrypt(msg) });
+    } else {
+      sendFrame({ type: "mcp_notification", payload: msg });
+    }
+  });
+
+  const clearTimers = () => {
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = undefined; }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+  };
+
+  const handleMessage = async (raw: string): Promise<void> => {
+    if (raw === "pong") return;
+    if (raw === "ping") {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send("pong");
+      return;
+    }
+
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      log("Relay sent invalid JSON frame; ignoring.");
+      return;
+    }
+
+    const type = frame.type;
+
+    if (type === "pong") return;
+    if (type === "ping") {
+      sendFrame({ type: "pong", ts: Date.now() });
+      return;
+    }
+
+    if (type === "ready") {
+      const r = frame as unknown as RelayReadyFrame;
+      sessionId = r.sessionId;
+      log(`Relay ready (sessionId=${sessionId ?? "none"}, e2ee=${e2ee ? "enabled" : "off"})`);
+      if (e2ee) {
+        sendFrame({ type: "key_exchange", pubKey: e2ee.publicKeyBase64Url });
+      }
+      return;
+    }
+
+    if (type === "key_exchange") {
+      if (!e2ee) return;
+      const kx = frame as unknown as RelayKeyExchangeFrame;
+      if (typeof kx.pubKey !== "string") return;
+      try {
+        const wasReady = e2ee.isReady && e2ee.peerPublicKeyBase64Url === kx.pubKey;
+        e2ee.setPeerPublicKey(kx.pubKey, kx.salt);
+        if (!wasReady) {
+          sendFrame({ type: "key_exchange", pubKey: e2ee.publicKeyBase64Url });
+        }
+      } catch (err) {
+        sendFrame({ type: "error", code: "E2EE_KEY_EXCHANGE_FAILED", message: (err as Error).message });
+      }
+      return;
+    }
+
+    if (type === "mcp_request") {
+      const req = frame as unknown as RelayMcpRequestFrame;
+      const corrId = req.id;
+      const aad = String(corrId);
+
+      if (e2ee) {
+        if (!isE2eeEnvelope(req.e2ee)) {
+          sendFrame({
+            type: "error",
+            id: corrId,
+            code: "E2EE_REQUIRED",
+            message: "Companion requires e2ee_v1 encrypted envelopes; plaintext mcp_request rejected.",
+          });
+          return;
+        }
+        try {
+          if (!e2ee.isReady && req.e2ee.senderPubKey) {
+            e2ee.setPeerPublicKey(req.e2ee.senderPubKey);
+          }
+          const plaintext = e2ee.decrypt(req.e2ee, aad);
+          const msg = JSON.parse(plaintext) as JSONRPCMessage;
+          const resp = await transport.dispatch(msg);
+          if (resp) {
+            sendFrame({ type: "mcp_response", id: corrId, e2ee: e2ee.encrypt(resp, aad) });
+          } else {
+            sendFrame({ type: "mcp_ack", id: corrId });
+          }
+        } catch (err) {
+          sendFrame({
+            type: "error",
+            id: corrId,
+            code: "E2EE_DECRYPT_FAILED",
+            message: (err as Error).message,
+          });
+        }
+        return;
+      }
+
+      // Plaintext-over-TLS mode
+      if (!req.payload || typeof req.payload !== "object") {
+        sendFrame({ type: "error", id: corrId, code: "INVALID_PAYLOAD", message: "Missing JSON-RPC payload" });
+        return;
+      }
+      try {
+        const resp = await transport.dispatch(req.payload);
+        if (resp) {
+          sendFrame({ type: "mcp_response", id: corrId, payload: resp });
+        } else {
+          sendFrame({ type: "mcp_ack", id: corrId });
+        }
+      } catch (err) {
+        sendFrame({ type: "error", id: corrId, code: "MCP_ERROR", message: (err as Error).message });
+      }
+      return;
+    }
+
+    // Minimal raw JSON-RPC fallback (only when E2EE is disabled)
+    if (!e2ee && frame.jsonrpc === "2.0") {
+      try {
+        const resp = await transport.dispatch(frame as unknown as JSONRPCMessage);
+        if (resp) sendFrame(resp);
+      } catch (err) {
+        log(`Relay raw JSON-RPC dispatch error: ${(err as Error).message}`);
+      }
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    const headers: Record<string, string> = {};
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`;
+    }
+    // Node 22+ native WebSocket (undici) supports { protocols, headers }
+    const wsOptions = {
+      protocols: [RELAY_SUBPROTOCOL],
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+    };
+    const socket = new WebSocket(relayUrl.toString(), wsOptions as unknown as string[]);
+    ws = socket;
+
+    socket.addEventListener("open", () => {
+      connected = true;
+      backoffMs = initialBackoffMs;
+      log(`browser-companion-mcp ${VERSION} connected to relay ${relayUrl.origin}${relayUrl.pathname}`);
+      if (e2ee) {
+        log(`E2EE (e2ee_v1) active — companion X25519 pubkey: ${e2ee.publicKeyBase64Url}`);
+      }
+      const waiters = openWaiters;
+      openWaiters = [];
+      for (const w of waiters) w.resolve();
+
+      if (pingIntervalMs > 0) {
+        pingTimer = setInterval(() => {
+          sendFrame({ type: "ping", ts: Date.now() });
+        }, pingIntervalMs);
+        pingTimer.unref?.();
+      }
+    });
+
+    socket.addEventListener("message", (ev) => {
+      const raw = typeof ev.data === "string" ? ev.data : String(ev.data);
+      void handleMessage(raw);
+    });
+
+    socket.addEventListener("error", () => {
+      // Close event handles reconnect / reporting
+    });
+
+    socket.addEventListener("close", (ev) => {
+      connected = false;
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = undefined; }
+      const code = ev.code;
+      const reason = ev.reason || "";
+
+      if (closed) return;
+
+      if (PERMANENT_CLOSE_CODES.has(code)) {
+        permanentCloseCode = code;
+        closed = true;
+        log(`Relay closed permanently (code ${code}${reason ? `: ${reason}` : ""}); not reconnecting.`);
+        const waiters = openWaiters;
+        openWaiters = [];
+        for (const w of waiters) w.reject(new Error(`Relay closed permanently (${code}: ${reason})`));
+        options.onPermanentClose?.(code, reason);
+        return;
+      }
+
+      const delay = backoffMs;
+      backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+      log(`Relay disconnected (code ${code}); reconnecting in ${delay}ms...`);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        connect();
+      }, delay);
+      reconnectTimer.unref?.();
+    });
+  };
+
+  connect();
+
+  const waitForOpen = (timeoutMs = 10_000): Promise<void> => {
+    if (connected) return Promise.resolve();
+    if (permanentCloseCode !== undefined) {
+      return Promise.reject(new Error(`Relay closed permanently (${permanentCloseCode})`));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        openWaiters = openWaiters.filter((w) => w.resolve !== wrappedResolve);
+        reject(new Error("Timed out waiting for relay WebSocket connection"));
+      }, timeoutMs);
+      const wrappedResolve = () => { clearTimeout(timer); resolve(); };
+      const wrappedReject = (err: Error) => { clearTimeout(timer); reject(err); };
+      openWaiters.push({ resolve: wrappedResolve, reject: wrappedReject });
+    });
+  };
+
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    connected = false;
+    clearTimers();
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try { ws.close(1000, "Companion shutting down"); } catch { /* ignore */ }
+    }
+    await transport.close();
+    companion.browser.disconnect();
+  };
+
+  return {
+    companion,
+    e2ee,
+    get connected() { return connected; },
+    get sessionId() { return sessionId; },
+    get permanentCloseCode() { return permanentCloseCode; },
+    waitForOpen,
+    close,
+  };
+}

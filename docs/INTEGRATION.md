@@ -115,3 +115,49 @@ When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloud
    }
    ```
 3. `wait_for_privacy_release` polls only safe URL metadata while the user types their credentials or completes MFA. The moment the user navigates away to a non-sensitive page, the padlock clears automatically, `wait_for_privacy_release` resolves with `{ "released": true }`, and normal automation resumes cleanly.
+
+## 4. Remote & Self-Hosted Transports (`--http` and `--relay`)
+
+In addition to local `stdio`, `browser-companion-mcp` supports direct self-hosted Streamable HTTP and vendor-neutral outbound WebSocket relays. In every mode, the local padlock privacy stand-off (`src/privacy.ts`) stays enforced inside your local companion process before any response leaves your machine.
+
+### Option A: Zero-Relay Self-Hosting (`--http` + Cloudflare Tunnel or Tailscale Funnel)
+Run the Streamable HTTP server bound to loopback with Bearer authentication:
+
+```bash
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)"
+browser-companion-mcp --http --http-port 3847
+```
+
+Then expose `http://127.0.0.1:3847` privately through your own tunnel:
+
+- **Cloudflare Tunnel:**
+  ```bash
+  cloudflared tunnel --url http://127.0.0.1:3847
+  ```
+- **Tailscale Funnel:**
+  ```bash
+  tailscale funnel 3847
+  ```
+
+Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
+
+### Option B: Outbound WebSocket Relay (`--relay <url>`)
+Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted or managed, such as `wss://a.genticly.com/bot-companion-mcp/connect`):
+
+```bash
+browser-companion-mcp \
+  --relay wss://your-relay.example/connect \
+  --relay-token "$BCM_RELAY_TOKEN" \
+  --e2ee
+```
+
+#### Open Relay Wire Contract (`mcp-relay-v1`)
+- **Upgrade headers:** `Sec-WebSocket-Protocol: mcp-relay-v1`, `Authorization: Bearer <token>`.
+- **Control frames:**
+  - Relay → Companion: `{ "type": "ready", "sessionId": "...", "e2eeSupported": true }`
+  - Heartbeat: `{ "type": "ping", "ts": 1700000000000 }` ↔ `{ "type": "pong", "ts": 1700000000000 }`
+  - Optional E2EE key exchange (pass-through): `{ "type": "key_exchange", "pubKey": "<base64url-32-byte-x25519>", "salt": "<optional-base64url>" }`
+- **MCP frames:**
+  - Plaintext-over-TLS: `{ "type": "mcp_request", "id": "<corr-id>", "payload": <JSON-RPC> }` → `{ "type": "mcp_response", "id": "<corr-id>", "payload": <JSON-RPC> }` (or `{ "type": "mcp_ack", "id": "<corr-id>" }` for notifications).
+  - `e2ee_v1` encrypted: `{ "type": "mcp_request", "id": "<corr-id>", "e2ee": { "v": "e2ee_v1", "nonce": "<b64url-12B>", "ciphertext": "<b64url>", "tag": "<b64url-16B>" } }` → `{ "type": "mcp_response", "id": "<corr-id>", "e2ee": { ... } }`, with HKDF-SHA256 info `"mcp-relay-e2ee-v1"` and AES-256-GCM AAD bound to `String(id)`.
+- **Permanent close codes (stop reconnecting):** `4001` (Key Revoked / Unauthorized), `4003` (Forbidden), `4004` (Invalid Endpoint), `1008` (Policy Violation).

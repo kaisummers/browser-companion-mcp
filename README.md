@@ -52,6 +52,41 @@ Or, once published to npm: `npm install -g browser-companion-mcp`.
 The assistant calls `launch_browser` (or a launcher starts the window beforehand, see below), then
 `open_tab`, `extract_page`, `click`, `type_text`, and so on.
 
+## Transport modes
+
+`browser-companion-mcp` supports three transport modes. In **all** modes, the local padlock privacy stand-off (`src/privacy.ts`) runs inside your local companion process and hard-blocks sensitive screens (passwords, MFA/OTP, CAPTCHA, Cloudflare Access) before any data leaves your machine.
+
+### 1. Local `stdio` (default)
+Standard MCP over stdin/stdout for local desktop clients (Cursor, Claude Desktop, etc.).
+
+### 2. Direct self-hosted Streamable HTTP (`--http` — zero-relay option)
+Expose an MCP Streamable HTTP endpoint (`/mcp` + `/healthz`) directly from your machine — ideal for local HTTP clients or privacy-maximalist remote access via your own **Cloudflare Tunnel** or **Tailscale Funnel** with zero third-party relay:
+
+```bash
+browser-companion-mcp --http --http-port 3847 --require-auth
+# Or with an explicit token:
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 3847
+```
+
+- Binds to `127.0.0.1` by default (pass `--host` / `--http-host` to override; non-loopback binds automatically enforce Bearer auth and generate a random token if none is provided).
+- Enforces constant-time Bearer token verification (`Authorization: Bearer <token>`) and rejects cross-origin browser requests (`Origin` check) to prevent CSRF / DNS rebinding against localhost.
+
+### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
+Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted or managed, e.g. `wss://a.genticly.com/bot-companion-mcp/connect`):
+
+```bash
+# Plaintext-over-TLS 1.3 pass-through
+browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$BCM_RELAY_TOKEN"
+
+# Optional end-to-end encryption (e2ee_v1: X25519 + HKDF-SHA256 + AES-256-GCM)
+browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$BCM_RELAY_TOKEN" --e2ee
+```
+
+- Uses subprotocol `mcp-relay-v1` and `Authorization: Bearer <token>`.
+- Refuses cleartext `ws://` on non-loopback hosts.
+- Reconnects with exponential backoff and stops cleanly on permanent auth/revocation close codes (`4001`, `4003`, `4004`, `1008`).
+- When `--e2ee` (or `--e2ee-peer-pubkey <base64url>`) is enabled, all MCP payloads are encrypted end-to-end with `e2ee_v1` (X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and plaintext `mcp_request` frames are refused.
+
 ## Configuration
 
 | CLI flag | Environment variable | Default |
@@ -66,6 +101,16 @@ The assistant calls `launch_browser` (or a launcher starts the window beforehand
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension) |
 | – | `BROWSER_COMPANION_HOST` | must be `127.0.0.1`/`localhost`/`::1`; anything else is refused |
 | – | `BROWSER_COMPANION_EXTRA_ARGS` | extra Chromium flags (cannot override debugging/profile flags), e.g. `--no-sandbox` in restricted containers |
+| `--http` | `BCM_HTTP=1` | off (default `stdio`) |
+| `--http-port <n>` (`0` = auto) | `BCM_HTTP_PORT` | `3847` |
+| `--http-host <host>` / `--host <host>` | `BCM_HTTP_HOST` | `127.0.0.1` |
+| `--auth-token <tok>` / `--token <tok>` | `BCM_AUTH_TOKEN` | none (auto-generated when `--require-auth` or non-loopback) |
+| `--require-auth` | `BCM_REQUIRE_AUTH=1` | off on loopback, always on for non-loopback |
+| `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only |
+| `--relay <wss-url>` | `BCM_RELAY_URL` | none (outbound `wss://` relay; `ws://` loopback-only) |
+| `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
+| `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM) |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins 32-byte peer X25519 pubkey; implies `--e2ee`) |
 
 ## Browser resolution
 

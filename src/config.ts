@@ -70,8 +70,34 @@ export function validateGroupColor(raw: string): TabGroupColor {
   throw new Error('Invalid group color "' + raw + '". Must be one of: ' + TAB_GROUP_COLORS.join(", "));
 }
 
-export function parseArgs(argv: string[]): CliOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } {
-  const out: CliOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } = {};
+export interface TransportOverrides {
+  http?: boolean;
+  httpPort?: number;
+  httpHost?: string;
+  authToken?: string;
+  requireAuth?: boolean;
+  allowedOrigins?: string[];
+  relay?: string;
+  relayToken?: string;
+  e2ee?: boolean;
+  e2eePeerPubKey?: string;
+}
+
+export interface TransportConfig {
+  mode: "stdio" | "http" | "relay";
+  httpHost: string;
+  httpPort: number;
+  authToken?: string;
+  requireAuth: boolean;
+  allowedOrigins: string[];
+  relayUrl?: string;
+  relayToken?: string;
+  e2ee: boolean;
+  e2eePeerPubKey?: string;
+}
+
+export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } {
+  const out: CliOverrides & TransportOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const eq = a.indexOf("=");
@@ -99,6 +125,28 @@ export function parseArgs(argv: string[]): CliOverrides & { help?: boolean; json
       case "--tab-groups": out.tabGroups = true; break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
+      case "--http": out.http = true; break;
+      case "--http-port": {
+        const p = Number(val());
+        if (!Number.isInteger(p) || p < 0 || p > 65535) throw new Error("--http-port must be an integer 0-65535 (0 = auto)");
+        out.httpPort = p;
+        break;
+      }
+      case "--http-host":
+      case "--host": out.httpHost = val(); break;
+      case "--auth-token":
+      case "--token": out.authToken = val(); break;
+      case "--require-auth": out.requireAuth = true; break;
+      case "--allowed-origins":
+        out.allowedOrigins = val().split(",").map((s) => s.trim()).filter(Boolean);
+        break;
+      case "--relay": out.relay = val(); break;
+      case "--relay-token": out.relayToken = val(); break;
+      case "--e2ee": out.e2ee = true; break;
+      case "--e2ee-peer-pubkey":
+        out.e2ee = true;
+        out.e2eePeerPubKey = val();
+        break;
       case "--json": out.json = true; break;
       case "--stop": out.stop = true; break;
       case "--status": out.status = true; break;
@@ -204,4 +252,56 @@ function normalizeLoopbackHostStrict(host: string): void {
   if (h !== "127.0.0.1" && h !== "::1" && h !== "localhost") {
     throw new Error(`Refusing CDP endpoint on non-loopback host "${host}"`);
   }
+}
+
+export function loadTransportConfig(
+  overrides: TransportOverrides = {},
+  env: NodeJS.ProcessEnv = process.env,
+): TransportConfig {
+  const relayUrl = overrides.relay ?? env.BCM_RELAY_URL ?? env.BROWSER_COMPANION_RELAY_URL ?? undefined;
+  const httpMode = overrides.http ?? truthy(env.BCM_HTTP ?? env.BROWSER_COMPANION_HTTP);
+  if (httpMode && relayUrl) {
+    throw new Error("Cannot use --http and --relay together; choose one transport mode.");
+  }
+  const mode: TransportConfig["mode"] = relayUrl ? "relay" : httpMode ? "http" : "stdio";
+
+  const httpPortRaw =
+    overrides.httpPort ??
+    (env.BCM_HTTP_PORT !== undefined
+      ? Number(env.BCM_HTTP_PORT)
+      : env.BROWSER_COMPANION_HTTP_PORT !== undefined
+        ? Number(env.BROWSER_COMPANION_HTTP_PORT)
+        : 3847);
+  if (!Number.isInteger(httpPortRaw) || httpPortRaw < 0 || httpPortRaw > 65535) {
+    throw new Error("HTTP port must be an integer 0-65535 (0 = auto)");
+  }
+
+  const httpHost = (overrides.httpHost ?? env.BCM_HTTP_HOST ?? env.BROWSER_COMPANION_HTTP_HOST ?? LOOPBACK).trim() || LOOPBACK;
+  const authToken = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
+  const requireAuth = overrides.requireAuth ?? truthy(env.BCM_REQUIRE_AUTH);
+  const allowedOrigins =
+    overrides.allowedOrigins ??
+    (env.BCM_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+
+  const relayToken =
+    overrides.relayToken ??
+    overrides.authToken ??
+    env.BCM_RELAY_TOKEN ??
+    env.BROWSER_COMPANION_RELAY_TOKEN ??
+    undefined;
+  const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
+  const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
+
+  return {
+    mode,
+    httpHost,
+    httpPort: httpPortRaw,
+    authToken,
+    requireAuth,
+    allowedOrigins,
+    relayUrl,
+    relayToken,
+    e2ee,
+    e2eePeerPubKey,
+  };
 }

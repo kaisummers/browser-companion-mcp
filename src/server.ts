@@ -20,8 +20,8 @@ async function run(fn: () => Promise<ToolResult>): Promise<ToolResult> {
 
 const targetId = z.string().min(1).optional().describe("Owned tab targetId from open_tab / list_owned_tabs. May be omitted only if exactly one owned tab is open.");
 
-export function createServer(config: CompanionConfig): { server: McpServer; companion: Companion } {
-  const companion = new Companion(config);
+export function createServer(config: CompanionConfig, existingCompanion?: Companion): { server: McpServer; companion: Companion } {
+  const companion = existingCompanion ?? new Companion(config);
   const server = new McpServer({ name: "browser-companion-mcp", version: VERSION });
 
   // ---------- lifecycle ----------
