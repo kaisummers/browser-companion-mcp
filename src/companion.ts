@@ -1270,9 +1270,10 @@ export class Companion {
     let extWindowId: number | undefined;
     let extTabId: number | undefined;
     let cdpWindowId: number | string | undefined;
+    let beforeIdsForWindow = new Set<string>();
 
     if (opts.newWindow) {
-      const beforeIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+      beforeIdsForWindow = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
       const swSession = await this.extensionWorkerSession(h, browserKey);
       if (swSession) {
         try {
@@ -1283,7 +1284,7 @@ export class Companion {
           extTabId = created?.tabId;
           const deadline = Date.now() + 5000;
           while (Date.now() < deadline && !targetId) {
-            const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !beforeIds.has(t.targetId));
+            const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !beforeIdsForWindow.has(t.targetId));
             if (pages.length) {
               const exact = pages.find((p) => p.url === url || p.url.startsWith(url));
               targetId = (exact ?? pages[pages.length - 1]).targetId;
@@ -1297,8 +1298,11 @@ export class Companion {
         const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
         targetId = r.targetId;
         if (!wantForeground) {
-          cdpWindowId = await this.minimizeTargetWindow(h, targetId);
+          cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
         }
+      } else if (!wantForeground) {
+        // Extension-created background window: apply the same Wayland-safe minimize.
+        cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
       }
     } else {
       const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
@@ -1313,6 +1317,9 @@ export class Companion {
     await this.cleanupStarterWindows(manager, h, targetId);
 
     await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
+    if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
+      await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
+    }
     const sessionId = await this.session(h, browserKey, targetId);
     if (wantForeground) {
       await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
@@ -1495,15 +1502,82 @@ export class Companion {
    * Minimize a newly created background window (CDP or BiDi) so compositors like GNOME Wayland do not raise
    * raw Target.createTarget({ newWindow: true, background: true }) windows over foreground apps.
    */
-  private async minimizeTargetWindow(h: BrowserHandle, targetId: string): Promise<number | string | undefined> {
-    try {
-      const win = await h.client.send<{ windowId?: number | string }>("Browser.getWindowForTarget", { targetId });
-      if (typeof win?.windowId === "number" || (typeof win?.windowId === "string" && win.windowId.length > 0)) {
-        await h.client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
-        return win.windowId;
-      }
-    } catch { /* unsupported on older/mock servers */ }
+  private async windowIdOf(h: BrowserHandle, targetId: string): Promise<number | string | undefined> {
+    const win = await h.client.send<{ windowId?: number | string }>("Browser.getWindowForTarget", { targetId });
+    if (typeof win?.windowId === "number" || (typeof win?.windowId === "string" && win.windowId.length > 0)) return win.windowId;
     return undefined;
+  }
+
+  /** Current windowState of a window; falls back to Browser.getWindowForTarget when Browser.getWindowBounds is unsupported (e.g. BiDi adapter). */
+  private async windowStateOf(h: BrowserHandle, windowId: number | string, targetId: string): Promise<string | undefined> {
+    try {
+      const r = await h.client.send<{ bounds?: { windowState?: string } }>("Browser.getWindowBounds", { windowId });
+      if (r?.bounds?.windowState) return r.bounds.windowState;
+    } catch { /* fall through */ }
+    try {
+      const r = await h.client.send<{ bounds?: { windowState?: string } }>("Browser.getWindowForTarget", { targetId });
+      return r?.bounds?.windowState;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * SAFETY GUARD (attached browsers such as Kai's primary Brave): the window of a newly created
+   * newWindow target must be brand new and hold no pre-existing tab. If any other live page target
+   * shares the window, it is NOT ours to minimize (it may hold the user's personal tabs).
+   */
+  private async isExclusiveNewWindow(h: BrowserHandle, targetId: string, windowId: number | string, beforeIds: Set<string>): Promise<boolean> {
+    let targets: Array<{ targetId: string; type: string }>;
+    try {
+      targets = await this.liveTargets(h);
+    } catch {
+      return false;
+    }
+    for (const t of targets) {
+      if (t.type !== "page" || t.targetId === targetId) continue;
+      let other: number | string | undefined;
+      try { other = await this.windowIdOf(h, t.targetId); } catch { continue; }
+      if (other === undefined || String(other) !== String(windowId)) continue;
+      // Shared window: refuse if the other tab existed before, or is not companion-owned.
+      if (beforeIds.has(t.targetId) || !this.ownership.isOwned(t.targetId)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Minimize a newly created background window (CDP or BiDi) so compositors like GNOME Wayland do not raise
+   * raw Target.createTarget({ newWindow: true, background: true }) windows over foreground apps.
+   * Verifies the result and retries (Wayland map race: an early set_minimized can be ignored before the
+   * xdg_toplevel is mapped). Never minimizes a window that also holds pre-existing/personal tabs.
+   */
+  private async minimizeTargetWindow(
+    h: BrowserHandle,
+    targetId: string,
+    beforeIds: Set<string> = new Set(),
+    attempts = 3,
+  ): Promise<number | string | undefined> {
+    let windowId: number | string | undefined;
+    try {
+      windowId = await this.windowIdOf(h, targetId);
+    } catch { /* unsupported on older/mock servers */ }
+    if (windowId === undefined) return undefined;
+    if (!(await this.isExclusiveNewWindow(h, targetId, windowId, beforeIds))) return undefined;
+
+    for (let i = 0; i < attempts; i++) {
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
+      await sleep(160);
+      const state = await this.windowStateOf(h, windowId, targetId);
+      if (state === undefined || state === "minimized") break; // unknown state: don't loop blindly
+    }
+    return windowId;
+  }
+
+  /** After load, re-minimize a background newWindow if it popped back to normal (only if still exclusive to companion tabs). */
+  private async reminimizeBackgroundWindow(h: BrowserHandle, targetId: string, windowId: number | string, beforeIds: Set<string>): Promise<void> {
+    const state = await this.windowStateOf(h, windowId, targetId);
+    if (state === undefined || state === "minimized") return;
+    await this.minimizeTargetWindow(h, targetId, beforeIds, 2);
   }
 
   /** Restore a minimized window (CDP or BiDi) back to normal state before focusing its tab. */

@@ -1627,3 +1627,80 @@ test("focusTab on privacy-locked tab NEVER leaks tab title to D-Bus ActivateWind
   assert.ok(flatArgs.includes("Protected browser tab"), "notification body uses safe generic placeholder");
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("openTab background newWindow on an attached browser retries Wayland minimize race and never minimizes the personal window", async () => {
+  const dir = tmp();
+  const winOf: Record<string, number> = { "PERSONAL-1": 100, "PERSONAL-2": 100, "BG-NEW": 200 };
+  const winStates: Record<number, string> = { 100: "normal", 200: "normal" };
+  const targets = [
+    { targetId: "PERSONAL-1", type: "page", title: "Inside the Signal", url: "https://example.org/personal" },
+    { targetId: "PERSONAL-2", type: "page", title: "Personal 2", url: "https://example.org/two" },
+  ];
+  const setCalls: Array<{ windowId: number; state: string }> = [];
+  let ignoredFirstMinimize = true;
+  let sharedWindowMode = false;
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") return { targetInfos: targets };
+      if (method === "Target.createTarget") {
+        targets.push({ targetId: "BG-NEW", type: "page", title: "Kai Summers", url: params.url });
+        if (sharedWindowMode) winOf["BG-NEW"] = 100;
+        return { targetId: "BG-NEW" };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "S-" + params.targetId };
+      if (method === "Browser.getWindowForTarget") {
+        const w = winOf[params.targetId];
+        return { windowId: w, bounds: { windowState: winStates[w] } };
+      }
+      if (method === "Browser.getWindowBounds") return { bounds: { windowState: winStates[params.windowId] } };
+      if (method === "Browser.setWindowBounds") {
+        setCalls.push({ windowId: params.windowId, state: params.bounds?.windowState });
+        // Simulate Wayland map race: first minimize on the new window is ignored by the compositor.
+        if (params.windowId === 200 && ignoredFirstMinimize) { ignoredFirstMinimize = false; return {}; }
+        if (params.bounds?.windowState) winStates[params.windowId] = params.bounds.windowState;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes("document.readyState")) return { result: { value: { ready: "complete", href: "https://kaisummers.com/" } } };
+        if (expr.includes("__bcmTitleGuard")) return { result: { value: "[Agent] Kai Summers" } };
+        return { result: { value: { reason: null } } };
+      }
+      return {};
+    },
+    close() {},
+  };
+  const handle = { port: 9222, pid: process.pid, browser: "Chrome/159", client, attached: true, protocol: "cdp" as const };
+  const mgr = {
+    profileDir: dir,
+    readMarker: () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 9222, pid: process.pid, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    connect: async () => handle,
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false }), { primaryManager: mgr, primaryBrowserKey: "brave" });
+  const tab = (await comp.openTab({ url: "https://kaisummers.com/", newWindow: true, focusMode: "background" })) as any;
+  assert.equal(tab.targetId, "BG-NEW");
+  assert.equal(tab.windowId, 200);
+  assert.equal(winStates[200], "minimized", "new background window must end minimized after retry");
+  assert.ok(setCalls.filter((c) => c.windowId === 200 && c.state === "minimized").length >= 2, "retried minimize after ignored first attempt");
+  assert.equal(winStates[100], "normal", "personal window must never be minimized");
+  assert.equal(setCalls.some((c) => c.windowId === 100), false, "no setWindowBounds on personal window");
+
+  // Safety: if createTarget ever lands the new tab inside the personal window, refuse to minimize it.
+  targets.splice(targets.findIndex((t) => t.targetId === "BG-NEW"), 1);
+  winStates[200] = "normal";
+  sharedWindowMode = true;
+  setCalls.length = 0;
+  const shared = (await comp.openTab({ url: "https://kaisummers.com/", newWindow: true, focusMode: "background" })) as any;
+  assert.equal(shared.windowId, undefined, "shared personal window is not reported as a minimized companion window");
+  assert.equal(winStates[100], "normal");
+  assert.equal(setCalls.some((c) => c.windowId === 100), false, "must never minimize a window holding personal tabs");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
