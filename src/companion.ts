@@ -5,6 +5,7 @@ import {
   BROWSER_KEYS,
   type BrowserKey,
   CompanionConfig,
+  DEFAULT_LABEL,
   MARKER_FILE,
   normalizeBrowserKey,
   resolveAllowedBrowsers,
@@ -41,6 +42,7 @@ import {
   workingIndicatorStopScript,
 } from "./labels.js";
 import { ensureBotCursorScript } from "./cursor.js";
+import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand } from "./agent-brand.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
@@ -102,6 +104,10 @@ export class Companion {
   private privacyLocks = new Map<string, PrivacyState>();
   private privacyCheckedUrl = new Map<string, string>();
   private hookedClients = new WeakSet<object>();
+  /** Per-tab cursor label override set via open_tab agentName (raw value). */
+  private tabAgentNames = new Map<string, string>();
+  /** Every companion label ever applied to a tab title in this process (so brand changes never stack prefixes). */
+  private appliedTitleLabels = new Set<string>();
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
@@ -835,16 +841,18 @@ export class Companion {
     working: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<string | undefined> {
+    const titleLabel = this.tabLabel(ctx?.targetId);
+    this.appliedTitleLabels.add(titleLabel);
     const guarded = await this.evaluateOverlay<string>(
       h,
       sessionId,
-      titlePrefixGuardScript({ label: this.config.label, tag, working }),
+      titlePrefixGuardScript({ label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) }),
       ctx,
     );
     if (typeof guarded === "string" && guarded.length > 0) return guarded;
     try {
       const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
-      const next = applyCompanionPrefix(cur, { label: this.config.label, tag, working });
+      const next = applyCompanionPrefix(cur, { label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) });
       await this.evaluate(h, sessionId, 'document.title = ' + JSON.stringify(next));
       return next;
     } catch {
@@ -853,9 +861,12 @@ export class Companion {
   }
 
   /** Start or stop the animated flipping hourglass favicon + title indicator on an owned tab. Never throws. */
-  private async setWorkingIndicator(h: BrowserHandle, sessionId: string, tag: string | undefined, active: boolean): Promise<void> {
+  private async setWorkingIndicator(h: BrowserHandle, sessionId: string, tag: string | undefined, active: boolean, targetId?: string): Promise<void> {
     try {
-      const script = active ? workingIndicatorStartScript(this.config.label, tag) : workingIndicatorStopScript(this.config.label, tag);
+      const label = this.tabLabel(targetId);
+      this.appliedTitleLabels.add(label);
+      const prev = this.previousTitleLabels(label);
+      const script = active ? workingIndicatorStartScript(label, tag, prev) : workingIndicatorStopScript(label, tag, prev);
       await this.evaluate(h, sessionId, script);
     } catch { /* ignore */ }
   }
@@ -905,7 +916,7 @@ export class Companion {
     this.workingTabs.delete(targetId);
     const tag = this.ownership.get(targetId)?.tag;
     try {
-      await this.evaluate(h, sessionId, privacyPadlockStartScript(this.config.label, tag));
+      await this.evaluate(h, sessionId, privacyPadlockStartScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
     } catch { /* page may be mid-navigation */ }
     return state;
   }
@@ -914,7 +925,7 @@ export class Companion {
     this.privacyLocks.delete(targetId);
     const tag = this.ownership.get(targetId)?.tag;
     try {
-      await this.evaluate(h, sessionId, privacyPadlockStopScript(this.config.label, tag));
+      await this.evaluate(h, sessionId, privacyPadlockStopScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
     } catch { /* ignore */ }
     return { locked: false };
   }
@@ -1001,7 +1012,7 @@ export class Companion {
         released: true,
         wasLocked: false,
         url: info?.url,
-        title: stripCompanionPrefix(info?.title ?? "", this.config.label),
+        title: stripCompanionPrefix(info?.title ?? "", this.stripLabels(this.tabLabel(id))),
         waitedMs: 0,
       };
     }
@@ -1025,7 +1036,7 @@ export class Companion {
           released: true,
           wasLocked: true,
           url: info?.url ?? curUrl,
-          title: stripCompanionPrefix(info?.title ?? "", this.config.label),
+          title: stripCompanionPrefix(info?.title ?? "", this.stripLabels(this.tabLabel(id))),
           waitedMs: Date.now() - started,
         };
       }
@@ -1047,7 +1058,7 @@ export class Companion {
       const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "mark as working");
       const tag = this.ownership.get(id)?.tag;
       this.workingTabs.add(id);
-      await this.setWorkingIndicator(h, sessionId, tag, true);
+      await this.setWorkingIndicator(h, sessionId, tag, true, id);
       await this.borderHold(h, sessionId, true);
       return { targetId: id, working: true };
     }
@@ -1056,7 +1067,7 @@ export class Companion {
     const locked = this.privacyLocks.get(id)?.locked;
     if (!locked) {
       const tag = this.ownership.get(id)?.tag;
-      await this.setWorkingIndicator(h, sessionId, tag, false);
+      await this.setWorkingIndicator(h, sessionId, tag, false, id);
       await this.borderHold(h, sessionId, false);
     } else {
       await this.borderHideNow(h, sessionId);
@@ -1068,17 +1079,63 @@ export class Companion {
   private async withWorkingTitle<T>(h: BrowserHandle, targetId: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
     const tag = this.ownership.get(targetId)?.tag;
     const persistent = this.workingTabs.has(targetId);
-    if (!persistent) await this.setWorkingIndicator(h, sessionId, tag, true);
+    if (!persistent) await this.setWorkingIndicator(h, sessionId, tag, true, targetId);
     try {
       return await fn();
     } finally {
       if (!persistent && !this.privacyLocks.get(targetId)?.locked) {
-        await this.setWorkingIndicator(h, sessionId, tag, false);
+        await this.setWorkingIndicator(h, sessionId, tag, false, targetId);
       }
     }
   }
 
   // ---------- visible bot mouse cursor ----------
+
+  /**
+   * Cursor badge label for the current call:
+   * per-call agentName > per-tab agentName (open_tab) > launch_browser session agentName >
+   * X-Agent-Name header > MCP clientInfo.name > --agent-name / BCM_AGENT_NAME > custom --label > "Agent".
+   */
+  cursorLabel(targetId?: string): string {
+    const call = agentCallStore.getStore();
+    const tabName = targetId ? this.tabAgentNames.get(targetId) : undefined;
+    return pickAgentLabel({
+      paramName: call?.paramName ?? tabName ?? call?.sessionParamName,
+      headerName: call?.headerName,
+      clientInfoName: call?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL,
+    });
+  }
+
+  /**
+   * Tab title / Tab Group label: an explicitly configured --label / BROWSER_COMPANION_LABEL always wins;
+   * otherwise the resolved calling-agent brand (falling back to "Agent").
+   */
+  tabLabel(targetId?: string): string {
+    if (this.config.labelExplicit) return this.config.label;
+    return this.cursorLabel(targetId);
+  }
+
+  /** Labels whose leading title prefix must be stripped: the current one, the configured one, and any applied earlier. */
+  private stripLabels(current: string): string[] {
+    return [...new Set([current, this.config.label, ...this.appliedTitleLabels])];
+  }
+
+  private titleLabelFor(targetId: string): string {
+    const label = this.tabLabel(targetId);
+    this.appliedTitleLabels.add(label);
+    return label;
+  }
+
+  private previousTitleLabels(current: string): string[] {
+    return this.stripLabels(current).filter((l) => l !== current);
+  }
+
+  /** Remember a per-tab cursor label override (open_tab agentName). Ignored if it resolves to nothing. */
+  setTabAgentName(targetId: string, raw: string | undefined): void {
+    if (raw !== undefined && resolveAgentBrand(raw)) this.tabAgentNames.set(targetId, raw);
+  }
 
   private async cursorMove(
     h: BrowserHandle,
@@ -1088,7 +1145,7 @@ export class Companion {
     autoFade = true,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.config.label)}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1100,7 +1157,7 @@ export class Companion {
     down: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.config.label)}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1152,7 +1209,7 @@ export class Companion {
   private async assignTabGroup(
     h: BrowserHandle,
     browserKey: BrowserKey,
-    opts: { tabId?: number; url: string; title?: string; tag?: string },
+    opts: { tabId?: number; url: string; title?: string; tag?: string; targetId?: string },
   ): Promise<{ grouped: boolean; tabId?: number; windowId?: number; groupId?: number; title?: string; color?: string; reason?: string }> {
     if (!this.config.tabGroups) return { grouped: false, reason: "disabled" };
     if (h.protocol === "bidi" || h.client.protocol === "bidi") return { grouped: false, reason: "unsupported-browser" };
@@ -1162,7 +1219,7 @@ export class Companion {
       tabId: opts.tabId,
       url: opts.url,
       title: opts.title,
-      groupTitle: formatGroupTitle(this.config.label, opts.tag),
+      groupTitle: formatGroupTitle(this.tabLabel(opts.targetId), opts.tag),
       color: this.config.groupColor,
     };
     try {
@@ -1335,8 +1392,8 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
     const finalUrl = info?.url ?? url;
     if (info) this.ownership.update(targetId, { url: finalUrl });
-    const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag });
-    const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.config.label);
+    const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
+    const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
     return {
       targetId,
       browser: browserKey,
@@ -1410,7 +1467,7 @@ export class Companion {
           browser: tabBrowser,
           tag: o.tag,
           url: info.url,
-          title: stripCompanionPrefix(refreshedInfo.title, this.config.label),
+          title: stripCompanionPrefix(refreshedInfo.title, this.stripLabels(this.tabLabel(o.targetId))),
           labeledTitle: refreshedInfo.title,
           openedAt: o.openedAt,
           privacyLocked,
@@ -1822,7 +1879,7 @@ export class Companion {
     return {
       targetId: id,
       url: info?.url ?? safe,
-      title: stripCompanionPrefix(rawTitle, this.config.label),
+      title: stripCompanionPrefix(rawTitle, this.stripLabels(this.tabLabel(id))),
       labeledTitle: rawTitle,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
@@ -1963,7 +2020,8 @@ export class Companion {
     targetId: string | undefined,
     p: { fromX: number; fromY: number; toX: number; toY: number; steps?: number; durationMs?: number; mode?: "mouse" | "touch" },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "drag in");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "drag in");
+    const ctx = { browserKey, targetId: id };
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const steps = Math.max(2, Math.min(p.steps ?? 14, 60));
       const durationMs = Math.max(40, Math.min(p.durationMs ?? 280, 3000));
@@ -1971,9 +2029,9 @@ export class Companion {
       const stepDelay = Math.max(8, Math.round(durationMs / steps));
       await this.borderHold(h, sessionId, true);
       try {
-        await this.cursorMove(h, sessionId, p.fromX, p.fromY, false);
+        await this.cursorMove(h, sessionId, p.fromX, p.fromY, false, ctx);
         if (mode === "touch") {
-          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true);
+          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true, ctx);
           await h.client.send("Input.dispatchTouchEvent", {
             type: "touchStart",
             touchPoints: [{ x: Math.round(p.fromX), y: Math.round(p.fromY), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
@@ -1981,7 +2039,7 @@ export class Companion {
           for (let i = 1; i <= steps; i++) {
             const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
             const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
-            await this.cursorMove(h, sessionId, x, y, false);
+            await this.cursorMove(h, sessionId, x, y, false, ctx);
             await h.client.send("Input.dispatchTouchEvent", {
               type: "touchMove",
               touchPoints: [{ x: Math.round(x), y: Math.round(y), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
@@ -1989,20 +2047,20 @@ export class Companion {
             await sleep(stepDelay);
           }
           await h.client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }, sessionId);
-          await this.cursorPress(h, sessionId, p.toX, p.toY, false);
+          await this.cursorPress(h, sessionId, p.toX, p.toY, false, ctx);
         } else {
           await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.fromX, y: p.fromY }, sessionId);
-          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true);
+          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true, ctx);
           await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: p.fromX, y: p.fromY, button: "left", buttons: 1, clickCount: 1 }, sessionId);
           for (let i = 1; i <= steps; i++) {
             const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
             const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
-            await this.cursorMove(h, sessionId, x, y, false);
+            await this.cursorMove(h, sessionId, x, y, false, ctx);
             await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 }, sessionId);
             await sleep(stepDelay);
           }
           await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p.toX, y: p.toY, button: "left", buttons: 0, clickCount: 1 }, sessionId);
-          await this.cursorPress(h, sessionId, p.toX, p.toY, false);
+          await this.cursorPress(h, sessionId, p.toX, p.toY, false, ctx);
         }
         return { targetId: id, fromX: p.fromX, fromY: p.fromY, toX: p.toX, toY: p.toY, steps, durationMs, mode };
       } finally {
@@ -2118,7 +2176,7 @@ export class Companion {
       const maxText = Math.max(200, Math.min(opts.maxTextChars ?? 6000, 50_000));
       const maxEls = Math.max(10, Math.min(opts.maxElements ?? 100, 500));
       const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
-      if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.config.label);
+      if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.stripLabels(this.tabLabel(id)));
       return { targetId: id, ...data };
     });
   }

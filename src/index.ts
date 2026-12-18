@@ -20,6 +20,8 @@ Browser & CDP Options:
   --headless                   Launch headless (env BROWSER_COMPANION_HEADLESS=1)
   --allow-unsafe-urls          Allow file:, chrome:, javascript: etc. (env BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1)
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
+  --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
+                               MCP client name when omitted, falls back to "Agent"
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
   --no-process-recovery        Refuse terminating stale companion-owned browser PIDs (env BCM_PROCESS_RECOVERY=0)

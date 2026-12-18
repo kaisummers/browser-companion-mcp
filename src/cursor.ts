@@ -1,5 +1,5 @@
 /** Build an idempotent in-page script that ensures window.__bcmCursor exists for the given label. */
-export function ensureBotCursorScript(label: string): string {
+export function ensureBotCursorScript(label: string = "Agent"): string {
   const lbl = JSON.stringify(label);
   return `(() => {
     const existing = document.getElementById('__bcm-bot-cursor');

@@ -3,10 +3,18 @@ export interface TitleLabelOptions {
   tag?: string;
   working?: boolean;
   privacyLocked?: boolean;
+  /** Other companion labels previously applied to this tab (e.g. an earlier agent brand); stripped too so prefixes never stack. */
+  previousLabels?: readonly string[];
 }
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+}
+
+/** Regex source matching a leading companion prefix for any of the given labels. */
+function prefixStripSource(labels: readonly string[]): string {
+  const uniq = [...new Set(labels)];
+  return '^\\[(?:' + uniq.map(escapeRegExp).join('|') + ')(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?';
 }
 
 /** Format the bracketed prefix for an owned tab's document.title, e.g. "[Agent · demo]". */
@@ -24,9 +32,10 @@ export function formatGroupTitle(label: string, tag?: string): string {
 }
 
 /** Strip any leading companion prefix for label (repeatedly, so double-prefixing is impossible). */
-export function stripCompanionPrefix(title: string, label: string): string {
+export function stripCompanionPrefix(title: string, label: string | readonly string[]): string {
   if (!title) return '';
-  const re = new RegExp('^\\[' + escapeRegExp(label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const labels = typeof label === 'string' ? [label] : [...new Set(label)];
+  const re = new RegExp('^\\[(?:' + labels.map(escapeRegExp).join('|') + ')(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
   let cur = title;
   while (re.test(cur)) {
     cur = cur.replace(re, '');
@@ -36,7 +45,7 @@ export function stripCompanionPrefix(title: string, label: string): string {
 
 /** Apply the companion prefix cleanly to a page title without ever double-prefixing. */
 export function applyCompanionPrefix(title: string, opts: TitleLabelOptions): string {
-  const clean = stripCompanionPrefix(title, opts.label);
+  const clean = stripCompanionPrefix(title, [opts.label, ...(opts.previousLabels ?? [])]);
   const prefix = formatTitlePrefix(opts);
   return clean ? prefix + ' ' + clean : prefix;
 }
@@ -48,10 +57,10 @@ export function applyCompanionPrefix(title: string, opts: TitleLabelOptions): st
  */
 export function titlePrefixGuardScript(opts: TitleLabelOptions): string {
   const prefix = JSON.stringify(formatTitlePrefix(opts));
-  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(opts.label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const stripReSrc = JSON.stringify(prefixStripSource([opts.label, ...(opts.previousLabels ?? [])]));
   return `(() => {
-    const stripRe = new RegExp(${stripReSrc});
-    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    window.__bcmTitleStrip = ${stripReSrc};
+    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const apply = () => {
       const p = window.__bcmTitlePrefix;
       if (!p) return document.title;
@@ -105,17 +114,17 @@ export const PADLOCK_FAVICON_URI: string = svgDataUri(
 );
 
 /** In-page script to start the animated flipping hourglass favicon + title indicator on an owned tab. */
-export function workingIndicatorStartScript(label: string, tag?: string): string {
+export function workingIndicatorStartScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
   const frames = JSON.stringify(HOURGLASS_FAVICON_FRAMES);
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
-  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const stripReSrc = JSON.stringify(prefixStripSource([label, ...previousLabels]));
   return `(() => {
     const frames = ${frames};
     const label = ${lbl};
     const tag = ${tg};
-    const stripRe = new RegExp(${stripReSrc});
-    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    window.__bcmTitleStrip = ${stripReSrc};
+    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const symbols = ['\u23f3', '\u231b'];
     const head = document.head || document.documentElement;
     const oldLock = document.getElementById('__bcm-privacy-icon');
@@ -158,15 +167,15 @@ export function workingIndicatorStartScript(label: string, tag?: string): string
 }
 
 /** In-page script to stop the animated hourglass, restore original favicon(s), and restore idle title prefix. */
-export function workingIndicatorStopScript(label: string, tag?: string): string {
+export function workingIndicatorStopScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
-  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const stripReSrc = JSON.stringify(prefixStripSource([label, ...previousLabels]));
   return `(() => {
     const label = ${lbl};
     const tag = ${tg};
-    const stripRe = new RegExp(${stripReSrc});
-    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    window.__bcmTitleStrip = ${stripReSrc};
+    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const st = window.__bcmWorking;
     if (st) {
       st.active = false;
@@ -192,18 +201,18 @@ export function workingIndicatorStopScript(label: string, tag?: string): string 
  * immediately fades out active border and bot cursor, stops the hourglass,
  * installs the SVG padlock favicon, and prefixes document.title with 🔒.
  */
-export function privacyPadlockStartScript(label: string, tag?: string): string {
+export function privacyPadlockStartScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
   const padlockUri = JSON.stringify(PADLOCK_FAVICON_URI);
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
-  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const stripReSrc = JSON.stringify(prefixStripSource([label, ...previousLabels]));
   return `(() => {
     if (window.__bcmBorder) window.__bcmBorder.hideNow();
     if (window.__bcmCursor) window.__bcmCursor.hide();
     const label = ${lbl};
     const tag = ${tg};
-    const stripRe = new RegExp(${stripReSrc});
-    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    window.__bcmTitleStrip = ${stripReSrc};
+    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const head = document.head || document.documentElement;
     let savedIcons = [];
     if (window.__bcmWorking) {
@@ -243,15 +252,15 @@ export function privacyPadlockStartScript(label: string, tag?: string): string {
 /**
  * In-page script to clear the privacy padlock favicon/title when privacy stand-off releases.
  */
-export function privacyPadlockStopScript(label: string, tag?: string): string {
+export function privacyPadlockStopScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
-  const stripReSrc = JSON.stringify('^\\[' + escapeRegExp(label) + '(?: \\u00b7 [^\\]\\r\\n]+)*\\] ?');
+  const stripReSrc = JSON.stringify(prefixStripSource([label, ...previousLabels]));
   return `(() => {
     const label = ${lbl};
     const tag = ${tg};
-    const stripRe = new RegExp(${stripReSrc});
-    const strip = (t) => { let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    window.__bcmTitleStrip = ${stripReSrc};
+    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const link = document.getElementById('__bcm-privacy-icon');
     if (link && link.parentNode) link.parentNode.removeChild(link);
     const st = window.__bcmPrivacy;

@@ -4,6 +4,7 @@ import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { createServer, VERSION } from "./server.js";
 import { E2eeEnvelope, E2eeSession, isE2eeEnvelope } from "./e2ee.js";
+import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
@@ -48,6 +49,16 @@ interface RelayMcpRequestFrame {
   id: string | number;
   payload?: JSONRPCMessage;
   e2ee?: E2eeEnvelope;
+  /** Optional relay-forwarded request metadata (e.g. the caller's X-Agent-Name header). */
+  agentName?: string;
+  headers?: Record<string, unknown>;
+}
+
+/** Extract a relay-forwarded X-Agent-Name from an mcp_request frame, if the relay includes one. */
+export function relayFrameAgentName(frame: Record<string, unknown>): string | undefined {
+  if (typeof frame.agentName === "string") return frame.agentName;
+  const h = frame.headers;
+  return h && typeof h === "object" ? headerValue(h as Record<string, unknown>, "x-agent-name") : undefined;
 }
 
 /** Validate that a relay URL uses wss:// (or ws:// on loopback only for local testing). */
@@ -150,7 +161,19 @@ export async function startRelayClient(
     ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })
     : undefined;
 
-  const { server, companion } = createServer(config);
+  const relayAgentNames = new Map<string, string | undefined>();
+  const { server, companion } = createServer(config, undefined, {
+    getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relayAgentNames.get(String(requestId))),
+  });
+  const dispatchFrame = async (msg: JSONRPCMessage, name: string | undefined): Promise<JSONRPCMessage | null> => {
+    const key = "id" in msg && msg.id !== undefined ? String(msg.id) : undefined;
+    if (key !== undefined) relayAgentNames.set(key, name);
+    try {
+      return await transport.dispatch(msg);
+    } finally {
+      if (key !== undefined) relayAgentNames.delete(key);
+    }
+  };
   const transport = new RelayMcpTransport();
   await server.connect(transport);
 
@@ -235,6 +258,7 @@ export async function startRelayClient(
 
     if (type === "mcp_request") {
       const req = frame as unknown as RelayMcpRequestFrame;
+      const frameAgentName = relayFrameAgentName(frame);
       const corrId = req.id;
       const aad = String(corrId);
 
@@ -254,7 +278,7 @@ export async function startRelayClient(
           }
           const plaintext = e2ee.decrypt(req.e2ee, aad);
           const msg = JSON.parse(plaintext) as JSONRPCMessage;
-          const resp = await transport.dispatch(msg);
+          const resp = await dispatchFrame(msg, frameAgentName);
           if (resp) {
             sendFrame({ type: "mcp_response", id: corrId, e2ee: e2ee.encrypt(resp, aad) });
           } else {
@@ -277,7 +301,7 @@ export async function startRelayClient(
         return;
       }
       try {
-        const resp = await transport.dispatch(req.payload);
+        const resp = await dispatchFrame(req.payload, frameAgentName);
         if (resp) {
           sendFrame({ type: "mcp_response", id: corrId, payload: resp });
         } else {
@@ -292,7 +316,7 @@ export async function startRelayClient(
     // Minimal raw JSON-RPC fallback (only when E2EE is disabled)
     if (!e2ee && frame.jsonrpc === "2.0") {
       try {
-        const resp = await transport.dispatch(frame as unknown as JSONRPCMessage);
+        const resp = await dispatchFrame(frame as unknown as JSONRPCMessage, relayFrameAgentName(frame));
         if (resp) sendFrame(resp);
       } catch (err) {
         log(`Relay raw JSON-RPC dispatch error: ${(err as Error).message}`);

@@ -39,6 +39,10 @@ export interface CompanionConfig {
   allowedBrowsers: AllowedBrowsersSpec;
   /** Allow terminating stale verified companion-owned browser processes on force stop / recovery (default true). */
   processRecoveryEnabled: boolean;
+  /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
+  agentName?: string;
+  /** True when --label / BROWSER_COMPANION_LABEL was explicitly provided (then tab titles keep that label instead of the agent brand). */
+  labelExplicit?: boolean;
 }
 
 export interface CliOverrides {
@@ -53,6 +57,7 @@ export interface CliOverrides {
   restoreSession?: boolean;
   allowedBrowsers?: AllowedBrowsersSpec;
   processRecoveryEnabled?: boolean;
+  agentName?: string;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -178,6 +183,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
       case "--label": out.label = validateLabel(val()); break;
+      case "--agent-name": out.agentName = val(); break;
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
@@ -240,6 +246,8 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
     label,
+    labelExplicit: (overrides.label ?? env.BROWSER_COMPANION_LABEL) !== undefined,
+    agentName: (overrides.agentName ?? env.BCM_AGENT_NAME)?.trim() || undefined,
     groupColor,
     tabGroups,
     restoreSession,

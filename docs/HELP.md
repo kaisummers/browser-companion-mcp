@@ -147,3 +147,17 @@ npx browser-companion-mcp install-gnome-helper
 - **No reboot or computer restart is required.**
 - **Works immediately in the meantime:** Until you log out and back in (or if you prefer not to install the helper), `browser-companion-mcp` automatically fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
 - To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
+
+## Calling-agent brand labels
+
+The bot cursor badge shows the brand of the AI harness driving the companion. When `--label` / `BROWSER_COMPANION_LABEL` is **not** set explicitly, owned tab title prefixes (e.g. `[Claude]`) and Chromium Tab Group names use the same brand; an explicit `--label` always keeps the tab titles and groups unchanged.
+
+Resolution order (first non-empty wins):
+
+1. Optional `agentName` parameter on `open_tab` (kept for that tab) or `launch_browser` (session default).
+2. `X-Agent-Name` request header in `--http` mode (or `agentName` / `headers["x-agent-name"]` metadata on a relay `mcp_request` frame, if the relay forwards it).
+3. MCP `initialize` `clientInfo.name` (e.g. `claude-code` -> `Claude`, `cursor-vscode` -> `Cursor`, `grok-bot` -> `Grok`).
+4. `--agent-name <name>` or `BCM_AGENT_NAME`.
+5. `Agent`.
+
+Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.

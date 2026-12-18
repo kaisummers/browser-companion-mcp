@@ -104,6 +104,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
 | `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
+| `--agent-name <name>` | `BCM_AGENT_NAME` | auto-detected calling-agent brand (cursor badge; tab titles/groups unless `--label` is explicit) |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension; Chromium-family only, skipped on Firefox) |
 | `--tab-groups` | – | enabled (explicitly enables the Tab Groups helper, overriding `BROWSER_COMPANION_TAB_GROUPS=0`) |
@@ -348,3 +349,17 @@ installed supported browser live through the MCP stdio interface.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Calling-agent brand labels
+
+The bot cursor badge shows the brand of the AI harness driving the companion. When `--label` / `BROWSER_COMPANION_LABEL` is **not** set explicitly, owned tab title prefixes (e.g. `[Claude]`) and Chromium Tab Group names use the same brand; an explicit `--label` always keeps the tab titles and groups unchanged.
+
+Resolution order (first non-empty wins):
+
+1. Optional `agentName` parameter on `open_tab` (kept for that tab) or `launch_browser` (session default).
+2. `X-Agent-Name` request header in `--http` mode (or `agentName` / `headers["x-agent-name"]` metadata on a relay `mcp_request` frame, if the relay forwards it).
+3. MCP `initialize` `clientInfo.name` (e.g. `claude-code` -> `Claude`, `cursor-vscode` -> `Cursor`, `grok-bot` -> `Grok`).
+4. `--agent-name <name>` or `BCM_AGENT_NAME`.
+5. `Agent`.
+
+Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.

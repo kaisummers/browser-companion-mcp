@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
+import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
 export const VERSION = "0.3.0";
 
@@ -28,9 +29,47 @@ async function run(
 
 const targetId = z.string().min(1).optional().describe("Owned tab targetId from open_tab / list_owned_tabs. May be omitted only if exactly one owned tab is open.");
 
-export function createServer(config: CompanionConfig, existingCompanion?: Companion): { server: McpServer; companion: Companion } {
+export interface ServerOptions {
+  /** Supplies the relay-forwarded X-Agent-Name for the request currently being dispatched (relay mode). */
+  getRelayAgentName?: (requestId: string | number | undefined) => string | undefined;
+}
+
+export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
   const companion = existingCompanion ?? new Companion(config);
   const server = new McpServer({ name: "browser-companion-mcp", version: VERSION });
+
+  // Calling-agent brand for the cursor label: capture MCP initialize clientInfo.name for this session.
+  let clientInfoName: string | undefined;
+  let sessionParamName: string | undefined;
+  server.server.oninitialized = () => {
+    clientInfoName = server.server.getClientVersion()?.name ?? clientInfoName;
+  };
+
+  // Wrap every tool handler so cursor rendering sees this request's agent identity (AsyncLocalStorage).
+  const registerTool = server.registerTool.bind(server);
+  (server as unknown as { registerTool: (name: string, def: unknown, cb: (...a: unknown[]) => unknown) => unknown }).registerTool = (name: string, def: unknown, cb: (...a: unknown[]) => unknown) =>
+    registerTool(name as never, def as never, (async (args: Record<string, unknown> | undefined, extra: { requestId?: string | number; requestInfo?: { headers?: Record<string, unknown> } } | undefined) => {
+      const param = typeof args?.agentName === "string" ? args.agentName : undefined;
+      const headerName = headerValue(extra?.requestInfo?.headers, "x-agent-name") ?? serverOptions.getRelayAgentName?.(extra?.requestId);
+      const ctx = {
+        paramName: param,
+        headerName,
+        clientInfoName: clientInfoName ?? server.server.getClientVersion()?.name,
+        sessionParamName,
+      };
+      if ((name === "launch_browser" || name === "open_tab") && param !== undefined && resolveAgentBrand(param)) {
+        if (name === "launch_browser") sessionParamName = param;
+      }
+      const result = await agentCallStore.run(ctx, () => cb(args, extra));
+      if (name === "open_tab" && param !== undefined && result && typeof result === "object" && !(result as { isError?: boolean }).isError) {
+        const text = (result as { content?: { type: string; text?: string }[] }).content?.find((c) => c.type === "text")?.text;
+        try {
+          const id = text ? (JSON.parse(text) as { targetId?: unknown }).targetId : undefined;
+          if (typeof id === "string") companion.setTabAgentName(id, param);
+        } catch { /* non-JSON result: ignore */ }
+      }
+      return result;
+    }) as never);
 
   // ---------- lifecycle ----------
   server.registerTool("browser_status", {
@@ -53,6 +92,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: {
       headless: z.boolean().optional().describe("Launch headless (default: configured value / headed)."),
       browser: z.string().optional().describe("Path or name of the browser binary to use (overrides auto-detection)."),
+      agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this session (e.g. Grok, Cursor)."),
       restoreSession: z.boolean().optional().describe("Opt-in: restore previous browser session instead of starting fresh (default false)."),
     },
   }, async ({ headless, browser, restoreSession }) => run(companion, async () => json(await companion.launch({ headless, browser, restoreSession })), { browser }));
@@ -78,6 +118,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       newWindow: z.boolean().optional().describe("Open in a separate browser window instead of a tab in the existing window."),
       focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
+      agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this tab (e.g. Grok, Claude)."),
     },
   }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser })), { browser }));
 
