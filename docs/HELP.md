@@ -65,3 +65,42 @@ To start completely fresh (clears companion cookies, logins, and tab state):
 browser-companion-launch --stop
 rm -rf ~/.local/share/browser-companion-mcp/profile
 ```
+
+## Connecting Remotely: `--http` and `--relay`
+
+Besides the default local `stdio` mode, the companion can be reached in two remote ways. The privacy stand-off described
+above always runs locally inside the companion process, whichever way you connect.
+
+### `--http`: direct Streamable HTTP (self-hosted, no relay)
+`browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
+privately with your own Cloudflare Tunnel or Tailscale Funnel.
+
+- `--require-auth` makes every `/mcp` request send `Authorization: Bearer <token>`. Set the token with `BCM_AUTH_TOKEN`;
+  if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
+  requires auth.
+- Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
+  `--allowed-origins <csv>` only to allow specific extra origins.
+- `401 Unauthorized` means the Bearer token is missing or wrong.
+
+### `--relay`: outbound WebSocket relay
+`browser-companion-mcp --relay wss://relay.example.com/connect` connects **outbound** to any compatible `mcp-relay-v1`
+relay, so no inbound port needs to be opened. Authenticate with `BCM_RELAY_TOKEN`. Plain `ws://` is only allowed on
+loopback; remote relays must use `wss://`.
+
+### End-to-end encryption (`--e2ee`, `--e2ee-peer-pubkey`)
+Without `--e2ee`, relay traffic is protected by TLS between the companion and the relay, and the relay can read MCP
+payloads. With `--e2ee`, payloads are encrypted end-to-end (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) between your
+companion and your MCP client, so the relay only forwards ciphertext, and plaintext requests are refused.
+`--e2ee-peer-pubkey <base64url>` additionally pins the client's public key (and turns on `--e2ee`), so a relay cannot
+substitute its own key.
+
+### Relay disconnects and close codes
+After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
+These close codes are **permanent**: the companion stops reconnecting, logs `Relay closed permanently`, and exits with code 1.
+
+| Close code | Meaning | What to do |
+| --- | --- | --- |
+| `4001` | Key revoked / unauthorized | Check `BCM_RELAY_TOKEN`; if the key was revoked, register or issue a new one |
+| `4003` | Forbidden | The key is valid but not allowed for this relay route; check the owner/application the key is scoped to |
+| `4004` | Invalid endpoint | Check the relay URL path for typos |
+| `1008` | Policy violation | The relay rejected the connection under its policy (e.g. protocol or quota rules); check the relay's message and your relay account |

@@ -1,6 +1,6 @@
 {
   "name": "browser-companion-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for safe, tab-owned control of a dedicated local Chromium-family browser over loopback CDP",
   "main": "dist/src/index.js",
   "scripts": {
@@ -48,7 +48,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://gitlab.com/kjsdigitalmedia/browser-companion-mcp.git"
+    "url": "git+https://gitlab.com/kjsdigitalmedia/browser-companion-mcp.git"
   },
   "homepage": "https://gitlab.com/kjsdigitalmedia/browser-companion-mcp#readme",
   "bugs": {

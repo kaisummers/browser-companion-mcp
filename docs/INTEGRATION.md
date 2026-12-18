@@ -82,10 +82,31 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` | Prefix for owned tab titles, Tab Group names, and the visible cursor pill badge |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` | Tab Group color and active viewport border accent (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled | Disable the bundled MV3 Tab Groups helper extension |
+| `--tab-groups` | – | enabled | Explicitly enable the bundled MV3 Tab Groups helper extension (overrides `BROWSER_COMPANION_TAB_GROUPS=0`) |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic OS default Chromium-family browser detection |
 | `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback CDP port (`127.0.0.1` only; `0` = ephemeral free port) |
+| `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed | Launch the companion browser headless (`--headless=new`) |
+| `--headed` | – | headed | Explicitly launch a visible window (overrides `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `~/.local/share/browser-companion-mcp/profile` | Dedicated isolated browser profile directory |
 | `--restore-session` | `BROWSER_COMPANION_RESTORE_SESSION=1` | `false` | Opt-in: restore the previous companion browser session instead of starting fresh |
+| `--no-restore-session` | – | `false` | Explicitly start fresh (overrides `--restore-session` / `BROWSER_COMPANION_RESTORE_SESSION=1`) |
+
+**Precedence:** when both the positive and negative form are given (`--headless`/`--headed`, `--tab-groups`/`--no-tab-groups`, `--restore-session`/`--no-restore-session`), the last one on the command line wins. Any CLI flag overrides its environment variable.
+
+#### Transport flags & environment variables
+
+| CLI Flag | Environment Variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--http` | `BCM_HTTP=1` (alias `BROWSER_COMPANION_HTTP`) | off (stdio) | Serve MCP Streamable HTTP directly (`POST/GET/DELETE /mcp`, `GET /healthz`) |
+| `--http-port <n>` | `BCM_HTTP_PORT` (alias `BROWSER_COMPANION_HTTP_PORT`) | `3847` | HTTP listen port (`0` = ephemeral free port) |
+| `--http-host <host>` / `--host <host>` | `BCM_HTTP_HOST` (alias `BROWSER_COMPANION_HTTP_HOST`) | `127.0.0.1` | HTTP bind host; non-loopback binds always require Bearer auth |
+| `--auth-token <tok>` / `--token <tok>` | `BCM_AUTH_TOKEN` (alias `BROWSER_COMPANION_AUTH_TOKEN`) | none | Bearer token for `--http` (the CLI `--auth-token`/`--token` value is also used as the relay token when no `--relay-token` is given). Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
+| `--require-auth` | `BCM_REQUIRE_AUTH=1` | off on loopback | Require `Authorization: Bearer <token>` on `/mcp` even on loopback; a random 32-byte token is generated and printed to stderr if none is configured |
+| `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only | Extra browser `Origin` values allowed to call `/mcp`; requests with any other `Origin` get `403` (requests without `Origin`, i.e. non-browser clients, are allowed) |
+| `--relay <wss-url>` | `BCM_RELAY_URL` (alias `BROWSER_COMPANION_RELAY_URL`) | none | Connect outbound to a vendor-neutral `mcp-relay-v1` WebSocket relay (`ws://` only on loopback); cannot be combined with `--http` |
+| `--relay-token <tok>` | `BCM_RELAY_TOKEN` (alias `BROWSER_COMPANION_RELAY_TOKEN`) | none | Sent as `Authorization: Bearer <token>` on the relay upgrade. Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
+| `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay` |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none | Pin the peer's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected |
 
 ## 3. Graceful Task Focus & User Handoff
 
@@ -142,12 +163,12 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
-Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted or managed, such as `wss://a.genticly.com/bot-companion-mcp/connect`):
+Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
+# Token comes from the BCM_RELAY_TOKEN environment variable (see Secret Hygiene below)
 browser-companion-mcp \
   --relay wss://your-relay.example/connect \
-  --relay-token "$BCM_RELAY_TOKEN" \
   --e2ee
 ```
 
@@ -161,3 +182,40 @@ browser-companion-mcp \
   - Plaintext-over-TLS: `{ "type": "mcp_request", "id": "<corr-id>", "payload": <JSON-RPC> }` → `{ "type": "mcp_response", "id": "<corr-id>", "payload": <JSON-RPC> }` (or `{ "type": "mcp_ack", "id": "<corr-id>" }` for notifications).
   - `e2ee_v1` encrypted: `{ "type": "mcp_request", "id": "<corr-id>", "e2ee": { "v": "e2ee_v1", "nonce": "<b64url-12B>", "ciphertext": "<b64url>", "tag": "<b64url-16B>" } }` → `{ "type": "mcp_response", "id": "<corr-id>", "e2ee": { ... } }`, with HKDF-SHA256 info `"mcp-relay-e2ee-v1"` and AES-256-GCM AAD bound to `String(id)`.
 - **Permanent close codes (stop reconnecting):** `4001` (Key Revoked / Unauthorized), `4003` (Forbidden), `4004` (Invalid Endpoint), `1008` (Policy Violation).
+
+### Secret Hygiene
+
+Anything passed as a CLI argument (`--relay-token <tok>`, `--auth-token <tok>`, `--token <tok>`) is visible to other local
+users and processes through `ps`, and may be recorded in shell history or launcher logs. Prefer environment variables:
+
+- `BCM_RELAY_TOKEN` for the `--relay` Bearer token.
+- `BCM_AUTH_TOKEN` for the `--http` Bearer token.
+
+Load them from your OS keyring at launch instead of writing them into scripts or config files:
+
+```bash
+# Linux (Secret Service / GNOME Keyring via libsecret): store once with
+#   secret-tool store --label="browser-companion-mcp relay" service browser-companion-mcp account relay
+export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)"
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+
+# macOS (Keychain): store once with
+#   security add-generic-password -s browser-companion-mcp -a relay -w
+export BCM_RELAY_TOKEN="$(security find-generic-password -s browser-companion-mcp -a relay -w)"
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+```
+
+```powershell
+# Windows (Credential Manager): store once with
+#   cmdkey /generic:browser-companion-mcp/relay /user:relay /pass
+$cred = Get-StoredCredential -Target "browser-companion-mcp/relay"   # from the community "CredentialManager" PowerShell module
+$env:BCM_RELAY_TOKEN = $cred.GetNetworkCredential().Password
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+Remove-Item Env:BCM_RELAY_TOKEN
+```
+
+For MCP client configs, avoid putting tokens in `args`; use the `env` block only when the config file is private to your
+user, or launch through a small wrapper that reads the keyring and exports the variable. If `--http` generates a token
+itself (`--require-auth` or a non-loopback bind without a configured token), the generated token is printed once to
+stderr, so treat that log output as sensitive. Rotate a token (revoke it at the relay/gateway and store a new one) if it
+may have been exposed.

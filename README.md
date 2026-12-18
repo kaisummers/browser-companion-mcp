@@ -72,14 +72,15 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 - Enforces constant-time Bearer token verification (`Authorization: Bearer <token>`) and rejects cross-origin browser requests (`Origin` check) to prevent CSRF / DNS rebinding against localhost.
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
-Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted or managed, e.g. `wss://a.genticly.com/bot-companion-mcp/connect`):
+Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or managed, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
 # Plaintext-over-TLS 1.3 pass-through
-browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$BCM_RELAY_TOKEN"
+# Token comes from the BCM_RELAY_TOKEN environment variable (never pass it as a CLI argument; see Secret hygiene)
+browser-companion-mcp --relay wss://your-relay.example/connect
 
 # Optional end-to-end encryption (e2ee_v1: X25519 + HKDF-SHA256 + AES-256-GCM)
-browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$BCM_RELAY_TOKEN" --e2ee
+browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
 ```
 
 - Uses subprotocol `mcp-relay-v1` and `Authorization: Bearer <token>`.
@@ -95,10 +96,14 @@ browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$B
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (falls back to a free loopback port if 9222 is taken by something else) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
+| `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension) |
+| `--tab-groups` | – | enabled (explicitly enables the Tab Groups helper, overriding `BROWSER_COMPANION_TAB_GROUPS=0`) |
+| `--restore-session` | `BROWSER_COMPANION_RESTORE_SESSION=1` | off (fresh start; clears stale session-restore state) |
+| `--no-restore-session` | – | off (explicitly starts fresh, overriding `--restore-session` / `BROWSER_COMPANION_RESTORE_SESSION=1`) |
 | – | `BROWSER_COMPANION_HOST` | must be `127.0.0.1`/`localhost`/`::1`; anything else is refused |
 | – | `BROWSER_COMPANION_EXTRA_ARGS` | extra Chromium flags (cannot override debugging/profile flags), e.g. `--no-sandbox` in restricted containers |
 | `--http` | `BCM_HTTP=1` | off (default `stdio`) |
@@ -111,6 +116,36 @@ browser-companion-mcp --relay wss://your-relay.example/connect --relay-token "$B
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
 | `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM) |
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins 32-byte peer X25519 pubkey; implies `--e2ee`) |
+
+## Secret hygiene (relay & HTTP tokens)
+
+Command-line arguments are visible to other local users and processes via `ps` (and are often kept in shell history).
+**Do not pass `--relay-token`, `--auth-token`, or `--token` on the command line in normal use.** Supply tokens through the
+environment instead: `BCM_RELAY_TOKEN` for `--relay`, and `BCM_AUTH_TOKEN` for `--http` Bearer auth. Load them at launch
+from your OS keyring so the secret never appears in arguments, scripts, or MCP client config files:
+
+```bash
+# Linux (Secret Service / GNOME Keyring via libsecret)
+BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" \
+  browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+
+# macOS (Keychain)
+BCM_AUTH_TOKEN="$(security find-generic-password -s browser-companion-mcp -a http -w)" \
+  browser-companion-mcp --http --require-auth
+```
+
+```powershell
+# Windows (Credential Manager): read a stored generic credential and pass it via the environment only
+$cred = Get-StoredCredential -Target "browser-companion-mcp/relay"   # from the community "CredentialManager" PowerShell module
+$env:BCM_RELAY_TOKEN = $cred.GetNetworkCredential().Password
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+Remove-Item Env:BCM_RELAY_TOKEN
+```
+
+In MCP client config, put the token in the `env` block only if the config file is private to your user; otherwise have the
+client launch a small wrapper script that reads the keyring and exports `BCM_RELAY_TOKEN` / `BCM_AUTH_TOKEN`.
+If `--http` has to generate a token itself (`--require-auth` or a non-loopback bind with no token set), it prints the
+generated token once to stderr, so treat that log output as sensitive.
 
 ## Browser resolution
 
@@ -142,6 +177,8 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
    the server degrades silently to Layer 1 title prefixes.
 ## Tools
 
+The server exposes 22 MCP tools:
+
 | Tool | Purpose |
 | --- | --- |
 | `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
@@ -154,6 +191,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 | `close_tab` | Close an owned tab (errors for unowned tabs) |
 | `close_tabs_by_tag` | Close all owned tabs with a given tag |
 | `close_all_owned_tabs` | Close all owned tabs; user tabs untouched |
+| `wait_for_privacy_release` | Wait (metadata-only polling) until the user finishes a privacy-locked screen (login, password, MFA/OTP, CAPTCHA) and navigates away; optional `timeoutMs` (1000–600000, default 240000) and `pollMs` (100–5000, default 500) |
 | `click` | Click by `selector` or viewport `x`,`y` (`button`, `clickCount`) |
 | `drag` | Smooth press → move → release drag/swipe from `(fromX, fromY)` to `(toX, toY)` with the colored bot cursor |
 | `hide_cursor` | Immediately hide the in-page colored bot cursor overlay |
