@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Core test suite (unit, firefox, e2ee, transports)
+        run: node --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js
+
+  live:
+    name: live browsers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Installed browsers
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows)
+              for p in "$PROGRAMFILES/Google/Chrome/Application/chrome.exe" "$(printenv "PROGRAMFILES(X86)")/Microsoft/Edge/Application/msedge.exe" "$PROGRAMFILES/Mozilla Firefox/firefox.exe"; do
+                if [ -f "$p" ]; then echo "found: $p"; else echo "missing: $p"; fi
+              done ;;
+            macOS)
+              for a in "Google Chrome" "Microsoft Edge" "Firefox" "Safari"; do
+                if [ -d "/Applications/$a.app" ]; then echo "found: $a"; else echo "missing: $a"; fi
+              done
+              sw_vers || true ;;
+            *)
+              for b in google-chrome google-chrome-stable microsoft-edge firefox chromium; do
+                if command -v "$b" >/dev/null 2>&1; then echo "found: $b -> $(command -v "$b")"; fi
+              done ;;
+          esac
+      - name: Live cross-platform browser test (Linux, headed under Xvfb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: xvfb-run -a --server-args="-screen 0 1440x900x24" node scripts/ci-cross-platform-test.mjs
+      - name: Live cross-platform browser test (Windows / macOS, headed)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: node scripts/ci-cross-platform-test.mjs
+      - name: Upload CI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcm-ci-report-${{ matrix.os }}
+          path: bcm-ci-report.json
+          if-no-files-found: warn
