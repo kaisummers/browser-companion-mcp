@@ -117,3 +117,14 @@ These close codes are **permanent**: the companion stops reconnecting, logs `Rel
 | `4003` | Forbidden | The key is valid but not allowed for this relay route; check the owner/application the key is scoped to |
 | `4004` | Invalid endpoint | Check the relay URL path for typos |
 | `1008` | Policy violation | The relay rejected the connection under its policy (e.g. protocol or quota rules); check the relay's message and your relay account |
+
+### Stale Browser Connection Errors & Process Recovery
+
+If the companion daemon restarts while an older companion browser is still open (for example, a Firefox window holding an old WebDriver BiDi session), tool calls return a structured `isError: true` JSON payload with:
+- `code`: `STALE_BIDI_SESSION`, `CDP_UNREACHABLE`, or `BROWSER_CONNECTION_FAILED`
+- `ownedPid`: verified PID of the companion-owned browser (or `null` if not verified)
+- `canStopOwnedBrowser` & `recoveryAction`: tells the assistant whether it may call `stop_browser({ browser, force: true })` and retry once (`maxRetries: 1`), or stand down immediately and ask you.
+
+**Safety guarantee:** The companion records only browsers it launched with its own isolated profile directory (in `owned-browsers.json`, mode `0600`) and re-verifies the live process command line against that exact profile path before ever signaling a PID. Your personal browser is never touched.
+
+To opt out of forced stale-process recovery completely, start the server with `--no-process-recovery` or `BCM_PROCESS_RECOVERY=0`.

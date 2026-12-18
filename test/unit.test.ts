@@ -1045,3 +1045,217 @@ test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS
   assert.equal(rX.method, "wmctrl");
   assert.deepEqual(xCalls[1], { file: "wmctrl", args: ["-i", "-a", "0x02a00003"] });
 });
+
+test("OwnedBrowserStore persists with 0600 mode, verifies live cmdline against companion profileDir, and prunes reused/personal PIDs", async () => {
+  const { OwnedBrowserStore, ownedBrowsersStatePath, terminateVerifiedOwnedProcess } = await import("../src/owned-state.js");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "firefox-profile");
+  fs.mkdirSync(ffProfile, { recursive: true });
+  const statePath = ownedBrowsersStatePath(dir);
+
+  let fakeCmd = `/usr/bin/firefox --no-remote -profile ${ffProfile} --remote-debugging-port 34971`;
+  let alive = true;
+  const store = new OwnedBrowserStore(statePath, {
+    isAlive: () => alive,
+    getCmdline: () => fakeCmd,
+  });
+
+  store.record({
+    browser: "firefox",
+    pid: 99991,
+    profileDir: ffProfile,
+    port: 34971,
+    protocol: "bidi",
+    startedAt: new Date().toISOString(),
+  });
+
+  const stat = fs.statSync(statePath);
+  assert.equal(stat.mode & 0o777, 0o600, "owned-browsers.json must have 0600 permissions");
+  assert.equal(store.getVerified("firefox")?.pid, 99991);
+
+  // PID reuse / personal browser profile -> MUST refuse and prune!
+  fakeCmd = "/usr/bin/firefox -profile /home/user/.mozilla/firefox/example.default-release";
+  const signals: Array<{ pid: number; sig: string }> = [];
+  const refused = await terminateVerifiedOwnedProcess(
+    { browser: "firefox", pid: 99991, profileDir: ffProfile, port: 34971, protocol: "bidi", startedAt: new Date().toISOString() },
+    { force: true, isAlive: () => true, getCmdline: () => fakeCmd, signalFn: (pid, sig) => signals.push({ pid, sig }) },
+  );
+  assert.equal(refused.stopped, false);
+  assert.equal(signals.length, 0, "must never signal a process whose cmdline does not match companion profileDir");
+  assert.equal(store.getVerified("firefox"), null, "mismatched PID must be pruned");
+  assert.equal(store.getRaw("firefox"), undefined, "pruned PID must be removed from disk");
+});
+
+test("--process-recovery / --no-process-recovery and BCM_PROCESS_RECOVERY config precedence", () => {
+  assert.equal(loadConfig({}, {}).processRecoveryEnabled, true);
+  assert.equal(loadConfig({}, { BCM_PROCESS_RECOVERY: "0" }).processRecoveryEnabled, false);
+  assert.equal(loadConfig(parseArgs(["--no-process-recovery"]), {}).processRecoveryEnabled, false);
+  assert.equal(loadConfig(parseArgs(["--process-recovery"]), { BCM_PROCESS_RECOVERY: "0" }).processRecoveryEnabled, true);
+});
+
+test("structured connection-failure payloads (STALE_BIDI_SESSION & CDP_UNREACHABLE) honor processRecoveryEnabled", async () => {
+  const { BrowserConnectionError, OwnedBrowserStore, ownedBrowsersStatePath } = await import("../src/owned-state.js");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "browsers", "firefox");
+  fs.mkdirSync(ffProfile, { recursive: true });
+
+  const store = new OwnedBrowserStore(ownedBrowsersStatePath(dir), {
+    isAlive: (pid) => pid === 44441,
+    getCmdline: (pid) => (pid === 44441 ? `/usr/bin/firefox -profile ${ffProfile} --remote-debugging-port 34971` : ""),
+  });
+  store.record({
+    browser: "firefox",
+    pid: 44441,
+    profileDir: ffProfile,
+    port: 34971,
+    protocol: "bidi",
+    startedAt: new Date().toISOString(),
+  });
+
+  // 1. processRecoveryEnabled: true -> canStopOwnedBrowser: true + 1-retry-then-stand-down recoveryAction
+  const compEnabled = new Companion(loadConfig({ profileDir: dir, port: 0, processRecoveryEnabled: true }), {
+    primaryBrowserKey: "brave",
+    ownedBrowsers: store,
+  });
+  const bidiErr = new BrowserConnectionError({
+    code: "STALE_BIDI_SESSION",
+    message: "Failed to connect to WebDriver BiDi WebSocket on port 34971: session already exists",
+    browser: "firefox",
+    port: 34971,
+  });
+  const payload1 = compEnabled.formatToolError(bidiErr);
+  assert.ok(payload1);
+  assert.equal(payload1.error, true);
+  assert.equal(payload1.code, "STALE_BIDI_SESSION");
+  assert.equal(payload1.browser, "firefox");
+  assert.equal(payload1.port, 34971);
+  assert.equal(payload1.ownedPid, 44441);
+  assert.equal(payload1.processRecoveryEnabled, true);
+  assert.equal(payload1.canStopOwnedBrowser, true);
+  assert.equal(payload1.maxRetries, 1);
+  assert.ok(payload1.recoveryAction.includes('stop_browser({ browser: "firefox", force: true })'));
+  assert.ok(payload1.recoveryAction.includes("maxRetries: 1"));
+
+  // 2. processRecoveryEnabled: false -> canStopOwnedBrowser: false + stand-down recoveryAction + stop(force) refused
+  const compDisabled = new Companion(loadConfig({ profileDir: dir, port: 0, processRecoveryEnabled: false }), {
+    primaryBrowserKey: "brave",
+    ownedBrowsers: store,
+  });
+  const cdpErr = new Error("Companion browser on port 9222 is not responding (ECONNREFUSED)");
+  const payload2 = compDisabled.formatToolError(cdpErr, { browser: "firefox" });
+  assert.ok(payload2);
+  assert.equal(payload2.code, "CDP_UNREACHABLE");
+  assert.equal(payload2.processRecoveryEnabled, false);
+  assert.equal(payload2.canStopOwnedBrowser, false);
+  assert.ok(payload2.recoveryAction.includes("Do not terminate browser processes automatically"));
+
+  const refusedStop = (await compDisabled.stop({ browser: "firefox", force: true })) as any;
+  assert.equal(refusedStop.stopped, false);
+  assert.equal(refusedStop.processRecoveryEnabled, false);
+});
+
+test("simulated daemon restart: detects verified stale companion PID, emits STALE_BIDI_SESSION, recovers via stop_browser(force:true), and retries once", async () => {
+  const { spawn } = await import("node:child_process");
+  const { BrowserConnectionError, OwnedBrowserStore, ownedBrowsersStatePath } = await import("../src/owned-state.js");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "browsers", "firefox");
+  fs.mkdirSync(ffProfile, { recursive: true });
+
+  // Spawn a real dummy child process whose /proc/<pid>/cmdline genuinely contains ffProfile
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+    stdio: "ignore",
+    detached: true,
+  });
+  assert.ok(child.pid && child.pid > 0);
+  // Create a stale Firefox lock symlink pointing at child.pid
+  if (process.platform === "linux") {
+    try { fs.symlinkSync(`127.0.0.1:+${child.pid}`, path.join(ffProfile, "lock")); } catch {}
+  }
+
+  try {
+    // Persist owned state as if an earlier daemon launched Firefox before restarting
+    const prevStore = new OwnedBrowserStore(ownedBrowsersStatePath(dir));
+    prevStore.record({
+      browser: "firefox",
+      pid: child.pid,
+      profileDir: ffProfile,
+      port: 34971,
+      protocol: "bidi",
+      startedAt: new Date().toISOString(),
+    });
+
+    // Fresh Companion instance after daemon restart (zero in-memory secondary managers!)
+    let recovered = false;
+    const fakeSecondaryMgr = {
+      profileDir: ffProfile,
+      readMarker: () => undefined,
+      findRunning: async () => undefined,
+      stop: async () => ({ stopped: false, message: "Companion browser is not running." }),
+      launch: async () => {
+        if (!recovered) {
+          throw new BrowserConnectionError({
+            code: "STALE_BIDI_SESSION",
+            message: "Failed to connect to WebDriver BiDi WebSocket on port 34971",
+            browser: "firefox",
+            port: 34971,
+          });
+        }
+        return {
+          port: 34972,
+          pid: process.pid,
+          browser: "Firefox/162.0",
+          protocol: "bidi" as const,
+          attached: false,
+          reused: false,
+          client: { protocol: "bidi" as const, isClosed: false, onEvent: () => () => {}, send: async () => ({}), close() {} },
+        };
+      },
+      connect: async () => { throw new Error("not connected"); },
+      getStarterTargetIds: () => [],
+      clearStarterTargetIds: () => {},
+    } as any;
+
+    const comp = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), {
+      primaryBrowserKey: "brave",
+      detectBrowsers: () => [
+        { browser: "brave", installed: true, executablePath: "/usr/bin/brave-browser" },
+        { browser: "firefox", installed: true, executablePath: "/usr/bin/firefox" },
+      ],
+      createSecondaryManager: () => fakeSecondaryMgr,
+    });
+
+    // Attempt 1 fails with structured STALE_BIDI_SESSION pointing to verified child.pid
+    let firstErr: unknown;
+    try {
+      await comp.launch({ browser: "firefox" });
+    } catch (e) {
+      firstErr = e;
+    }
+    const structured = comp.formatToolError(firstErr, { browser: "firefox" });
+    assert.ok(structured);
+    assert.equal(structured.code, "STALE_BIDI_SESSION");
+    assert.equal(structured.ownedPid, child.pid);
+    assert.equal(structured.canStopOwnedBrowser, true);
+    assert.equal(structured.maxRetries, 1);
+
+    // Recovery: stop_browser({ browser: "firefox", force: true }) terminates the real child PID
+    const stopRes = (await comp.stop({ browser: "firefox", force: true })) as any;
+    assert.equal(stopRes.stopped, true);
+    assert.equal(stopRes.pid, child.pid);
+    assert.equal(stopRes.method, "owned-state-recovery");
+    assert.equal(comp.ownedBrowsers.getVerified("firefox"), null, "state file pruned after recovery");
+    if (process.platform === "linux") {
+      assert.equal(fs.existsSync(path.join(ffProfile, "lock")), false, "stale Firefox lock symlink cleaned once PID confirmed dead");
+    }
+
+    // Retry once -> succeeds cleanly
+    recovered = true;
+    const retryRes = (await comp.launch({ browser: "firefox" })) as any;
+    assert.equal(retryRes.launched, true);
+    assert.equal(retryRes.browserKey, "firefox");
+  } finally {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+    try { process.kill(child.pid!, "SIGKILL"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -20,6 +20,7 @@ Browser & CDP Options:
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
+  --no-process-recovery        Refuse terminating stale companion-owned browser PIDs (env BCM_PROCESS_RECOVERY=0)
 
 Transport Modes (default: stdio):
   --http                       Enable direct self-hosted Streamable HTTP MCP mode (/mcp and /healthz)

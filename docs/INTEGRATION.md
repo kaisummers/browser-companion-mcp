@@ -231,3 +231,41 @@ companion daemon or single `--relay --e2ee` session:
 3. Call `open_tab({ url: "https://app.example.com", browser: "chrome", tag: "qa-chrome" })` and `open_tab({ url: "https://app.example.com", browser: "brave", tag: "qa-brave" })`. Each secondary browser launches on demand with its own isolated profile directory (`<profileDir>/browsers/<name>`) and its own loopback `127.0.0.1` CDP port.
 4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
 5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes.
+
+## 5. Stale-Browser Connection Failure & Safe Recovery Contract
+
+When a companion daemon restarts while an older companion-launched browser process is still running (for example, a Firefox instance holding an open WebDriver BiDi session), any tool call that fails to reach CDP or WebDriver BiDi returns an MCP tool error (`isError: true`) with a structured JSON text payload:
+
+```json
+{
+  "error": true,
+  "code": "STALE_BIDI_SESSION",
+  "message": "Failed to connect to WebDriver BiDi WebSocket on port 34971: ...",
+  "browser": "firefox",
+  "port": 34971,
+  "ownedPid": 123456,
+  "processRecoveryEnabled": true,
+  "canStopOwnedBrowser": true,
+  "maxRetries": 1,
+  "recoveryAction": "Process recovery is enabled for this companion-owned browser (PID 123456). Call stop_browser({ browser: \"firefox\", force: true }) to terminate the stale companion process, then retry the failed tool call once (maxRetries: 1). If the second attempt also fails, report the failure to the user and stand down — do not retry in a loop."
+}
+```
+
+### Error Codes
+- `STALE_BIDI_SESSION` — WebDriver BiDi WebSocket/session connection failed (typically a stale Firefox session from before a daemon restart).
+- `CDP_UNREACHABLE` — Chromium-family CDP HTTP/WebSocket endpoint did not respond or refused connection.
+- `BROWSER_CONNECTION_FAILED` — Generic browser transport connection failure.
+
+### 1-Retry-Then-Stand-Down Protocol (for Calling MCP Agents)
+1. **If `canStopOwnedBrowser` is `true`** (`processRecoveryEnabled === true` and `ownedPid !== null`):
+   - Call `stop_browser({ browser: "<browser>", force: true })` once to terminate the verified stale companion process.
+   - Retry the failed tool call **at most once** (`maxRetries: 1`).
+   - If the second attempt also fails, report the failure to the user and **stand down** — never retry in a loop.
+2. **If `canStopOwnedBrowser` is `false`:**
+   - Do **not** attempt to terminate any browser process.
+   - Advise the user that `<browser>` on `<port>` is unreachable and **stand down** immediately.
+
+### Personal-Browser Safety Guarantee & Opt-Out
+- Companion-owned PIDs are persisted in `owned-browsers.json` (mode `0600`) alongside the companion profile directory.
+- Before reporting `ownedPid` or ever signaling a PID, `browser-companion-mcp` verifies both that the PID is alive **and** that its live OS command line still contains the exact dedicated companion `profileDir`. Dead or reused PIDs are pruned automatically, and a user's personal browser is **never** matched or signaled.
+- To disable automatic stale-process termination completely, pass `--no-process-recovery` or set `BCM_PROCESS_RECOVERY=0` (`processRecoveryEnabled: false`).

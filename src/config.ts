@@ -37,6 +37,8 @@ export interface CompanionConfig {
   extraArgs: string[];
   /** Opt-in multi-browser allowlist: "primary" (default, single-browser isolation), "all", or explicit browser keys. */
   allowedBrowsers: AllowedBrowsersSpec;
+  /** Allow terminating stale verified companion-owned browser processes on force stop / recovery (default true). */
+  processRecoveryEnabled: boolean;
 }
 
 export interface CliOverrides {
@@ -50,6 +52,7 @@ export interface CliOverrides {
   tabGroups?: boolean;
   restoreSession?: boolean;
   allowedBrowsers?: AllowedBrowsersSpec;
+  processRecoveryEnabled?: boolean;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -180,6 +183,8 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--tab-groups": out.tabGroups = true; break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
+      case "--process-recovery": out.processRecoveryEnabled = true; break;
+      case "--no-process-recovery": out.processRecoveryEnabled = false; break;
       case "--http": out.http = true; break;
       case "--http-port": {
         const p = Number(val());
@@ -240,6 +245,13 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     restoreSession,
     extraArgs: extra,
     allowedBrowsers,
+    processRecoveryEnabled:
+      overrides.processRecoveryEnabled ??
+      (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)
+        ? false
+        : truthy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)
+          ? true
+          : true),
   };
 }
 

@@ -10,7 +10,18 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
-import { BrowserManager, BrowserHandle } from "./browser.js";
+import { BrowserManager, BrowserHandle, clearStaleFirefoxProfileLock } from "./browser.js";
+import {
+  BrowserConnectionError,
+  OwnedBrowserStore,
+  buildConnectionErrorPayload,
+  classifyConnectionError,
+  ownedBrowsersStatePath,
+  terminateVerifiedOwnedProcess,
+  verifyPidMatchesCompanionProfile,
+  type ConnectionErrorPayload,
+  type OwnedBrowserRecord,
+} from "./owned-state.js";
 import {
   type InstalledBrowserInfo,
   browserKeyFromBinary,
@@ -64,12 +75,18 @@ export interface CompanionOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable OS-level window raise helper (tests). */
   raiseWindowOs?: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  /** Injectable owned-browser PID state store (tests). */
+  ownedBrowsers?: OwnedBrowserStore;
+  /** Injectable companion-owned PID termination helper (tests). */
+  terminateOwnedProcess?: typeof terminateVerifiedOwnedProcess;
 }
 
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
   readonly ownership: OwnershipStore;
+  readonly ownedBrowsers: OwnedBrowserStore;
+  private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
   private readonly createSecondaryManagerFn?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
   private readonly platform: NodeJS.Platform;
@@ -90,6 +107,8 @@ export class Companion {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
     this.ownership = new OwnershipStore(this.browser.profileDir);
+    this.ownedBrowsers = opts.ownedBrowsers ?? new OwnedBrowserStore(ownedBrowsersStatePath(this.browser.profileDir));
+    this.terminateOwnedProcessFn = opts.terminateOwnedProcess ?? terminateVerifiedOwnedProcess;
     this.detectBrowsersFn = opts.detectBrowsers ?? (() => detectInstalledBrowsers(this.config.browserBin));
     this.createSecondaryManagerFn = opts.createSecondaryManager;
     this.primaryKeyCache = opts.primaryBrowserKey;
@@ -308,6 +327,18 @@ export class Companion {
     if (knownKey && knownKey !== primaryBefore) {
       const { manager, handle } = await this.ensureBrowserForOpenTab(knownKey);
       const marker = manager.readMarker();
+      const pid = handle.pid ?? marker?.pid;
+      const protocol = handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp");
+      if (typeof pid === "number" && pid > 0) {
+        this.ownedBrowsers.record({
+          browser: knownKey,
+          pid,
+          profileDir: manager.profileDir,
+          port: handle.port,
+          protocol,
+          startedAt: marker?.startedAt ?? new Date().toISOString(),
+        });
+      }
       return {
         launched: !handle.attached,
         reused: handle.attached,
@@ -327,6 +358,17 @@ export class Companion {
     }
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     this.ensureClientEventHooks(h, primaryKey);
+    const primaryPid = h.pid ?? marker?.pid;
+    if (typeof primaryPid === "number" && primaryPid > 0) {
+      this.ownedBrowsers.record({
+        browser: primaryKey,
+        pid: primaryPid,
+        profileDir: this.browser.profileDir,
+        port: h.port,
+        protocol: h.protocol ?? h.client.protocol ?? "cdp",
+        startedAt: marker?.startedAt ?? new Date().toISOString(),
+      });
+    }
     return {
       launched: !h.reused,
       reused: h.reused,
@@ -340,33 +382,181 @@ export class Companion {
     };
   }
 
-  async stop(opts: { browser?: string } = {}): Promise<Record<string, unknown>> {
-    this.discoverExistingSecondaryManagers();
+  private lookupVerifiedOwnedRecord(key: BrowserKey): OwnedBrowserRecord | null {
+    const stored = this.ownedBrowsers.getVerified(key);
+    if (stored) return stored;
+    // Fallback: check dedicated companion marker file (for browsers started before owned-browsers.json existed)
+    const mgr = this.getManagerForKey(key);
+    const marker = mgr?.readMarker();
+    if (
+      mgr &&
+      marker &&
+      typeof marker.pid === "number" &&
+      marker.pid > 0 &&
+      verifyPidMatchesCompanionProfile(marker.pid, mgr.profileDir)
+    ) {
+      return {
+        browser: key,
+        pid: marker.pid,
+        profileDir: mgr.profileDir,
+        port: marker.port,
+        protocol: marker.protocol ?? (key === "firefox" ? "bidi" : "cdp"),
+        startedAt: marker.startedAt,
+      };
+    }
+    return null;
+  }
+
+  private clearTabRuntimeState(key: BrowserKey, primaryKey: BrowserKey): void {
+    for (const t of this.ownership.list()) {
+      if ((t.browser ?? primaryKey) !== key) continue;
+      this.sessions.delete(t.targetId);
+      this.privacyLocks.delete(t.targetId);
+      this.privacyCheckedUrl.delete(t.targetId);
+      this.workingTabs.delete(t.targetId);
+    }
+  }
+
+  private async recoverStaleOwnedBrowser(
+    key: BrowserKey,
+    force: boolean,
+  ): Promise<{ browser: BrowserKey; stopped: boolean; pid?: number; method?: string; processRecoveryEnabled?: boolean; message: string } | null> {
+    const rec = this.lookupVerifiedOwnedRecord(key);
+    if (!rec) return null;
+    if (!this.config.processRecoveryEnabled) {
+      return {
+        browser: key,
+        stopped: false,
+        pid: rec.pid,
+        processRecoveryEnabled: false,
+        message: `Process recovery is disabled (--no-process-recovery / BCM_PROCESS_RECOVERY=0); refusing to terminate stale companion ${key} process (PID ${rec.pid}).`,
+      };
+    }
+    const term = await this.terminateOwnedProcessFn(rec, {
+      force,
+      onConfirmedDead: () => {
+        if (rec.protocol === "bidi") clearStaleFirefoxProfileLock(rec.profileDir);
+        try { fs.rmSync(path.join(rec.profileDir, MARKER_FILE), { force: true }); } catch { /* ignore */ }
+      },
+    });
+    if (term.stopped) {
+      this.ownedBrowsers.remove(key);
+    }
+    return {
+      browser: key,
+      stopped: term.stopped,
+      pid: rec.pid,
+      method: "owned-state-recovery",
+      message: term.message,
+    };
+  }
+
+  /**
+   * Convert any CDP/BiDi connection failure into the structured ConnectionErrorPayload
+   * (with verified companion-only ownedPid and 1-retry-then-stand-down recoveryAction).
+   * Returns null for non-connection errors so they remain ordinary error strings.
+   */
+  formatToolError(err: unknown, context?: { browser?: string; targetId?: string }): ConnectionErrorPayload | null {
+    if (err instanceof BrowserConnectionError && err.payload) {
+      return err.payload;
+    }
+    const code = classifyConnectionError(err);
+    if (!code) return null;
+
+    const rawMessage = err instanceof Error ? err.message : String(err);
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
-    if (opts.browser) {
-      const key = normalizeBrowserKey(opts.browser);
-      if (key !== primaryKey) {
-        const mgr = this.secondaryManagers.get(key);
-        const r = mgr ? await mgr.stop() : { stopped: false, message: "Companion browser is not running." };
-        for (const t of this.ownership.list()) {
-          if ((t.browser ?? primaryKey) !== key) continue;
-          this.sessions.delete(t.targetId);
-          this.privacyLocks.delete(t.targetId);
-          this.privacyCheckedUrl.delete(t.targetId);
-          this.workingTabs.delete(t.targetId);
-        }
-        return { browser: key, ...r };
+    let browserKey: BrowserKey = primaryKey;
+    const rawBrowser =
+      (err instanceof BrowserConnectionError ? err.browser : undefined) ??
+      context?.browser ??
+      (context?.targetId ? this.ownership.get(context.targetId)?.browser : undefined) ??
+      (code === "STALE_BIDI_SESSION" ? "firefox" : undefined);
+    if (rawBrowser) {
+      try {
+        browserKey = normalizeBrowserKey(rawBrowser);
+      } catch {
+        browserKey = code === "STALE_BIDI_SESSION" ? "firefox" : primaryKey;
       }
     }
+
+    const verified = this.lookupVerifiedOwnedRecord(browserKey);
+    const mgr = this.getManagerForKey(browserKey);
+    const marker = mgr?.readMarker();
+    const portFromMsgMatch = rawMessage.match(/(?:port\s+|127\.0\.0\.1:)(\d{2,5})/i);
+    const portFromMsg = portFromMsgMatch ? Number(portFromMsgMatch[1]) : null;
+    const port: number | null =
+      (err instanceof BrowserConnectionError && err.port !== null ? err.port : null) ??
+      (portFromMsg && Number.isInteger(portFromMsg) ? portFromMsg : null) ??
+      verified?.port ??
+      marker?.port ??
+      null;
+
+    return buildConnectionErrorPayload({
+      code,
+      message: rawMessage,
+      browser: browserKey,
+      port,
+      ownedPid: verified?.pid ?? null,
+      processRecoveryEnabled: this.config.processRecoveryEnabled,
+    });
+  }
+
+  async stop(opts: { browser?: string; force?: boolean } = {}): Promise<Record<string, unknown>> {
+    this.discoverExistingSecondaryManagers();
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const force = Boolean(opts.force);
+
+    if (opts.browser) {
+      const key = normalizeBrowserKey(opts.browser);
+      const mgr = key === primaryKey ? this.browser : this.secondaryManagers.get(key);
+      if (force && !this.config.processRecoveryEnabled) {
+        const rec = this.lookupVerifiedOwnedRecord(key);
+        if (!mgr || rec) {
+          return {
+            browser: key,
+            stopped: false,
+            ...(rec ? { pid: rec.pid } : {}),
+            processRecoveryEnabled: false,
+            message: `Process recovery is disabled (--no-process-recovery / BCM_PROCESS_RECOVERY=0); refusing forced termination for ${key}.`,
+          };
+        }
+      }
+      const r = mgr ? await mgr.stop() : { stopped: false, message: "Companion browser is not running." };
+      if (r.stopped) {
+        this.ownedBrowsers.remove(key);
+        this.clearTabRuntimeState(key, primaryKey);
+        return { browser: key, ...r, method: "managed" };
+      }
+      if (force) {
+        const recovered = await this.recoverStaleOwnedBrowser(key, true);
+        if (recovered) {
+          if (recovered.stopped) this.clearTabRuntimeState(key, primaryKey);
+          return recovered;
+        }
+      }
+      this.clearTabRuntimeState(key, primaryKey);
+      return { browser: key, ...r };
+    }
+
     const primaryRes = await this.browser.stop();
-    const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; message: string }> = [
-      { browser: primaryKey, ...primaryRes },
+    if (primaryRes.stopped) this.ownedBrowsers.remove(primaryKey);
+    const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; method?: string; message: string }> = [
+      { browser: primaryKey, ...primaryRes, ...(primaryRes.stopped ? { method: "managed" } : {}) },
     ];
     for (const [key, mgr] of this.secondaryManagers.entries()) {
       if (key === primaryKey) continue;
       const r = await mgr.stop();
-      instances.push({ browser: key, ...r });
+      if (r.stopped) this.ownedBrowsers.remove(key);
+      instances.push({ browser: key, ...r, ...(r.stopped ? { method: "managed" } : {}) });
     }
+    if (force) {
+      for (const rec of this.ownedBrowsers.listVerified()) {
+        if (instances.some((i) => i.browser === rec.browser && i.stopped)) continue;
+        const recovered = await this.recoverStaleOwnedBrowser(rec.browser, true);
+        if (recovered) instances.push(recovered);
+      }
+    }
+
     this.sessions.clear();
     this.sessionToTarget.clear();
     this.extWorkerSessions.clear();
@@ -392,7 +582,6 @@ export class Companion {
       instances,
     };
   }
-
   private async conn(): Promise<BrowserHandle> {
     const h = await this.browser.connect();
     this.ensureClientEventHooks(h, this.tryPrimaryBrowserKey() ?? "custom");

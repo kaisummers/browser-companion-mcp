@@ -10,10 +10,18 @@ type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; 
 
 const json = (v: unknown): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(v, null, 2) }] });
 
-async function run(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+async function run(
+  companion: Companion,
+  fn: () => Promise<ToolResult>,
+  context?: { browser?: string; targetId?: string },
+): Promise<ToolResult> {
   try {
     return await fn();
   } catch (e) {
+    const structured = companion.formatToolError(e, context);
+    if (structured) {
+      return { isError: true, content: [{ type: "text", text: JSON.stringify(structured, null, 2) }] };
+    }
     return { isError: true, content: [{ type: "text", text: (e as Error).message ?? String(e) }] };
   }
 }
@@ -30,14 +38,14 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "Report whether the dedicated companion browser is running, its loopback CDP port, binary, isolated profile directory and owned-tab counts.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
-  }, async () => run(async () => json(await companion.status())));
+  }, async () => run(companion, async () => json(await companion.status())));
 
   server.registerTool("list_browsers", {
     title: "List available browsers",
     description: "Report installed supported browsers (brave, chrome, chromium, edge, firefox, plus custom --browser if configured), their protocol (cdp or bidi), which ones are allowed by --allowed-browsers, which ones are currently running, their loopback debug port, and owned tab counts.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
-  }, async () => run(async () => json(await companion.listBrowsers())));
+  }, async () => run(companion, async () => json(await companion.listBrowsers())));
 
   server.registerTool("launch_browser", {
     title: "Launch companion browser",
@@ -47,16 +55,17 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       browser: z.string().optional().describe("Path or name of the browser binary to use (overrides auto-detection)."),
       restoreSession: z.boolean().optional().describe("Opt-in: restore previous browser session instead of starting fresh (default false)."),
     },
-  }, async ({ headless, browser, restoreSession }) => run(async () => json(await companion.launch({ headless, browser, restoreSession }))));
+  }, async ({ headless, browser, restoreSession }) => run(companion, async () => json(await companion.launch({ headless, browser, restoreSession })), { browser }));
 
   server.registerTool("stop_browser", {
     title: "Stop companion browser",
     description: "Gracefully close all running companion browser instances (primary and any on-demand secondary browsers, only if verified to use isolated companion profiles) and ensure no orphan processes remain.",
     inputSchema: {
-      browser: z.string().optional().describe('Optional canonical browser key (e.g. "firefox") to stop only that on-demand secondary browser. Omit to stop all companion browsers.'),
+      browser: z.string().optional().describe('Optional canonical browser key (e.g. "firefox") to stop only that browser. Omit to stop all companion browsers.'),
+      force: z.boolean().optional().describe("When true and process recovery is enabled, terminate a verified stale companion-owned browser PID from persisted state even if it is not attached to the current daemon."),
     },
     annotations: { destructiveHint: true },
-  }, async ({ browser }) => run(async () => json(await companion.stop({ browser }))));
+  }, async ({ browser, force }) => run(companion, async () => json(await companion.stop({ browser, force })), { browser }));
 
   // ---------- tabs ----------
   server.registerTool("open_tab", {
@@ -70,7 +79,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser }))));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser })), { browser }));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",
@@ -79,40 +88,40 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", or "custom") to filter tabs by.'),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ browser }) => run(async () => json(await companion.listOwnedTabs({ browser }))));
+  }, async ({ browser }) => run(companion, async () => json(await companion.listOwnedTabs({ browser })), { browser }));
 
   server.registerTool("focus_tab", {
     title: "Focus owned tab",
     description: "Bring an owned tab to the foreground. Refuses tabs not owned by this companion.",
     inputSchema: { targetId },
-  }, async ({ targetId }) => run(async () => json(await companion.focusTab(targetId))));
+  }, async ({ targetId }) => run(companion, async () => json(await companion.focusTab(targetId))));
 
   server.registerTool("navigate_tab", {
     title: "Navigate owned tab",
     description: "Navigate an owned tab to an http(s) URL. Refuses tabs not owned by this companion.",
     inputSchema: { targetId, url: z.string().describe("http(s) URL.") },
-  }, async ({ targetId, url }) => run(async () => json(await companion.navigateTab(targetId, url))));
+  }, async ({ targetId, url }) => run(companion, async () => json(await companion.navigateTab(targetId, url))));
 
   server.registerTool("close_tab", {
     title: "Close owned tab",
     description: "Close an owned tab. Returns an error for any tab not opened via open_tab.",
     inputSchema: { targetId: z.string().min(1).describe("Owned tab targetId.") },
     annotations: { destructiveHint: true },
-  }, async ({ targetId }) => run(async () => json(await companion.closeTab(targetId))));
+  }, async ({ targetId }) => run(companion, async () => json(await companion.closeTab(targetId))));
 
   server.registerTool("close_tabs_by_tag", {
     title: "Close owned tabs by tag",
     description: "Close every owned tab that was opened with the given tag (e.g. all tabs of one test run).",
     inputSchema: { tag: z.string().min(1) },
     annotations: { destructiveHint: true },
-  }, async ({ tag }) => run(async () => json(await companion.closeTabsByTag(tag))));
+  }, async ({ tag }) => run(companion, async () => json(await companion.closeTabsByTag(tag))));
 
   server.registerTool("close_all_owned_tabs", {
     title: "Close all owned tabs",
     description: "Close every tab owned by this companion. Never touches tabs the user opened.",
     inputSchema: {},
     annotations: { destructiveHint: true },
-  }, async () => run(async () => json(await companion.closeAllOwnedTabs())));
+  }, async () => run(companion, async () => json(await companion.closeAllOwnedTabs())));
 
   server.registerTool("wait_for_privacy_release", {
     title: "Wait for privacy stand-off release",
@@ -123,7 +132,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       pollMs: z.number().int().min(100).max(5000).optional().describe("Metadata polling interval in ms (default 500)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, pollMs }) => run(async () => json(await companion.waitForPrivacyRelease(targetId, { timeoutMs, pollMs }))));
+  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, { timeoutMs, pollMs }))));
 
   // ---------- input ----------
   const point = {
@@ -136,7 +145,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     title: "Click in owned tab",
     description: "Click by CSS selector or viewport (x, y) using CDP mouse events dispatched only inside the owned tab. Never moves the OS pointer.",
     inputSchema: { targetId, ...point, button: z.enum(["left", "right", "middle"]).optional(), clickCount: z.number().int().min(1).max(3).optional() },
-  }, async ({ targetId, selector, x, y, button, clickCount }) => run(async () => json(await companion.click(targetId, { selector, x, y, button, clickCount }))));
+  }, async ({ targetId, selector, x, y, button, clickCount }) => run(companion, async () => json(await companion.click(targetId, { selector, x, y, button, clickCount }))));
 
   server.registerTool("drag", {
     title: "Drag/swipe in owned tab",
@@ -151,13 +160,13 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       durationMs: z.number().int().min(0).max(5000).optional().describe("Total drag duration in ms (default 400)."),
       mode: z.enum(["mouse", "touch"]).optional().describe('Input mode: "mouse" (default, CDP mouse events with buttons:1) or "touch" (CDP touch swipe events).'),
     },
-  }, async ({ targetId, fromX, fromY, toX, toY, steps, durationMs, mode }) => run(async () => json(await companion.drag(targetId, { fromX, fromY, toX, toY, steps, durationMs, mode }))));
+  }, async ({ targetId, fromX, fromY, toX, toY, steps, durationMs, mode }) => run(companion, async () => json(await companion.drag(targetId, { fromX, fromY, toX, toY, steps, durationMs, mode }))));
 
   server.registerTool("hide_cursor", {
     title: "Hide bot cursor overlay",
     description: "Immediately hide the in-page colored bot mouse cursor overlay on an owned tab.",
     inputSchema: { targetId },
-  }, async ({ targetId }) => run(async () => json(await companion.hideCursor(targetId))));
+  }, async ({ targetId }) => run(companion, async () => json(await companion.hideCursor(targetId))));
 
   server.registerTool("set_tab_working", {
     title: "Set animated working indicator",
@@ -166,19 +175,19 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       targetId,
       active: z.boolean().describe("true to start the animated hourglass; false to stop and restore the original favicon and idle title."),
     },
-  }, async ({ targetId, active }) => run(async () => json(await companion.setTabWorking(targetId, active))));
+  }, async ({ targetId, active }) => run(companion, async () => json(await companion.setTabWorking(targetId, active))));
 
   server.registerTool("move_mouse", {
     title: "Move virtual mouse in owned tab",
     description: "Dispatch a mouse-move (hover) inside the owned tab by selector or (x, y).",
     inputSchema: { targetId, ...point },
-  }, async ({ targetId, selector, x, y }) => run(async () => json(await companion.moveMouse(targetId, { selector, x, y }))));
+  }, async ({ targetId, selector, x, y }) => run(companion, async () => json(await companion.moveMouse(targetId, { selector, x, y }))));
 
   server.registerTool("scroll", {
     title: "Scroll owned tab",
     description: "Scroll the owned tab with a CDP mouse-wheel event. Positive deltaY scrolls down. Defaults to 600px down at the viewport centre.",
     inputSchema: { targetId, ...point, deltaX: z.number().optional(), deltaY: z.number().optional() },
-  }, async ({ targetId, selector, x, y, deltaX, deltaY }) => run(async () => json(await companion.scroll(targetId, { selector, x, y, deltaX, deltaY }))));
+  }, async ({ targetId, selector, x, y, deltaX, deltaY }) => run(companion, async () => json(await companion.scroll(targetId, { selector, x, y, deltaX, deltaY }))));
 
   server.registerTool("type_text", {
     title: "Type text in owned tab",
@@ -190,13 +199,13 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       clear: z.boolean().optional().describe("Select existing content and delete it before typing."),
       submit: z.boolean().optional().describe("Press Enter after typing."),
     },
-  }, async ({ targetId, text, selector, clear, submit }) => run(async () => json(await companion.typeText(targetId, { text, selector, clear, submit }))));
+  }, async ({ targetId, text, selector, clear, submit }) => run(companion, async () => json(await companion.typeText(targetId, { text, selector, clear, submit }))));
 
   server.registerTool("press_key", {
     title: "Press key in owned tab",
     description: "Press a key (e.g. Enter, Tab, Escape, ArrowDown, or a single character) with optional modifiers (ctrl, alt, shift, meta) in the owned tab.",
     inputSchema: { targetId, key: z.string().min(1), modifiers: z.array(z.string()).optional() },
-  }, async ({ targetId, key, modifiers }) => run(async () => json(await companion.pressKey(targetId, key, modifiers ?? []))));
+  }, async ({ targetId, key, modifiers }) => run(companion, async () => json(await companion.pressKey(targetId, key, modifiers ?? []))));
 
   // ---------- extraction ----------
   server.registerTool("evaluate_page", {
@@ -206,7 +215,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       targetId,
       expression: z.string().min(1).max(50_000).describe("JavaScript expression (may return a Promise) evaluated in the owned tab."),
     },
-  }, async ({ targetId, expression }) => run(async () => json(await companion.evaluatePage(targetId, expression))));
+  }, async ({ targetId, expression }) => run(companion, async () => json(await companion.evaluatePage(targetId, expression))));
 
   server.registerTool("extract_page", {
     title: "Extract structured page content",
@@ -217,7 +226,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       maxElements: z.number().int().optional().describe("Max items per list (default 100)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, maxTextChars, maxElements }) => run(async () => json(await companion.extractPage(targetId, { maxTextChars, maxElements }))));
+  }, async ({ targetId, maxTextChars, maxElements }) => run(companion, async () => json(await companion.extractPage(targetId, { maxTextChars, maxElements }))));
 
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
@@ -230,7 +239,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, format, fullPage, savePath, quality }) => run(async () => {
+  }, async ({ targetId, format, fullPage, savePath, quality }) => run(companion, async () => {
     const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));

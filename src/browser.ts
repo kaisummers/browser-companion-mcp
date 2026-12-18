@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
 import { type BrowserProtocol, CdpClient, type ProtocolClient } from "./cdp.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
-import { findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { BrowserConnectionError } from "./owned-state.js";
 
 export interface InstanceMarker {
   pid: number;
@@ -414,8 +415,20 @@ export class BrowserManager {
 
   private async attach(m: InstanceMarker, launchedNow = false): Promise<BrowserHandle> {
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
+    const browserKey = browserKeyFromBinary(m.browserBin) ?? (protocol === "bidi" ? "firefox" : "custom");
     if (protocol === "bidi") {
-      const adapter = await BidiProtocolAdapter.connect(m.port, { sessionId: m.bidiSessionId, timeoutMs: 5000 });
+      let adapter: BidiProtocolAdapter;
+      try {
+        adapter = await BidiProtocolAdapter.connect(m.port, { sessionId: m.bidiSessionId, timeoutMs: 5000 });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new BrowserConnectionError({
+          code: "STALE_BIDI_SESSION",
+          message: `Failed to connect to WebDriver BiDi WebSocket on port ${m.port}: ${msg}`,
+          browser: browserKey,
+          port: m.port,
+        });
+      }
       await adapter.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
       if (adapter.sessionId && adapter.sessionId !== m.bidiSessionId) {
         try { this.writeMarker({ ...m, protocol: "bidi", bidiSessionId: adapter.sessionId }); } catch {}
@@ -431,8 +444,26 @@ export class BrowserManager {
       return this.handle;
     }
     const v = await probeCdp(m.port, 3000);
-    if (!v) throw new Error(`Companion browser on port ${m.port} is not responding`);
-    const client = await CdpClient.connect(v.webSocketDebuggerUrl);
+    if (!v) {
+      throw new BrowserConnectionError({
+        code: "CDP_UNREACHABLE",
+        message: `Companion browser (${browserKey}) on port ${m.port} is not responding`,
+        browser: browserKey,
+        port: m.port,
+      });
+    }
+    let client: CdpClient;
+    try {
+      client = await CdpClient.connect(v.webSocketDebuggerUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new BrowserConnectionError({
+        code: "CDP_UNREACHABLE",
+        message: `Failed to connect to CDP WebSocket for ${browserKey} on port ${m.port}: ${msg}`,
+        browser: browserKey,
+        port: m.port,
+      });
+    }
     await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     this.handle = { client, protocol: "cdp", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
     return this.handle;
