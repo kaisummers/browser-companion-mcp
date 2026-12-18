@@ -93,6 +93,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
 | CLI flag | Environment variable | Default |
 | --- | --- | --- |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | auto-detect (see [Browser resolution](#browser-resolution)) |
+| `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (falls back to a free loopback port if 9222 is taken by something else) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
@@ -177,15 +178,15 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
    the server degrades silently to Layer 1 title prefixes.
 ## Tools
 
-The server exposes 22 MCP tools:
+The server exposes 23 MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
 | `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
 | `launch_browser` | Launch or reuse the dedicated companion browser |
 | `stop_browser` | Gracefully close the companion browser (only if verified to use the companion profile); no orphans |
-| `open_tab` | Open a tab (`url`, optional `tag`, optional `focus`) and record ownership |
-| `list_owned_tabs` | List owned tabs with `targetId`, tag, URL, title |
+| `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand |
+| `list_owned_tabs` | List owned tabs across all running browser instances (with `targetId`, `browser`, `tag`, URL, title; optional `browser` filter) |
 | `focus_tab` | Bring an owned tab to the foreground |
 | `navigate_tab` | Navigate an owned tab |
 | `close_tab` | Close an owned tab (errors for unowned tabs) |
@@ -233,6 +234,26 @@ exec my-assistant-app "$@"
 
 The MCP server later attaches to that already-running companion instance (same profile dir), so the
 assistant and the launcher share one dedicated window.
+
+
+## Multi-browser mode (opt-in)
+
+By default, `browser-companion-mcp` enforces strict single-browser isolation: only the primary startup browser is
+allowed. To run cross-browser workflows (such as opening an app under test and a testing checklist in Chrome, Brave,
+Edge, or Chromium from a single daemon and single `e2ee_v1` relay connection), opt in with `--allowed-browsers` or
+`BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`):
+
+```bash
+# Allow specific Chromium-family browsers (primary is always included)
+browser-companion-mcp --allowed-browsers brave,chrome,edge
+
+# Or allow all installed Chromium-family browsers
+BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+```
+
+- **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, plus `custom` when `--browser` points to a non-standard binary), which ones are allowed, which ones are running, their loopback CDP ports, and owned tab counts.
+- **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"custom"`) to `open_tab`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` CDP port. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
+- **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance.
 
 ## Security model
 

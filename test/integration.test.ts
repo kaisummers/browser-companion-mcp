@@ -97,7 +97,7 @@ test("MCP server exposes the expected tools", async () => {
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "focus_tab", "hide_cursor", "launch_browser",
-    "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key", "screenshot_tab", "scroll", "set_tab_working", "stop_browser", "type_text", "wait_for_privacy_release",
+    "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key", "screenshot_tab", "scroll", "set_tab_working", "stop_browser", "type_text", "wait_for_privacy_release",
   ]);
 });
 
@@ -565,3 +565,129 @@ test("stop_browser exits cleanly with no orphan processes", async () => {
 });
 
 void spawn;
+
+test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand secondary browser, cross-instance parity & clean teardown", async () => {
+  // Create a custom wrapper binary pointing to the installed Chrome binary so we have two distinct
+  // browser keys ("custom" as primary + "chrome" as secondary) on any Linux box with Chrome installed.
+  const chromeBin = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((p) => fs.existsSync(p));
+  assert.ok(chromeBin, "expected a Chromium-family binary on this machine");
+  const secondaryKey = chromeBin!.includes("chromium") ? "chromium" : "chrome";
+
+  const mbDir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mb-it-"));
+  const binDir = path.join(mbDir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const customBin = path.join(binDir, "custom-companion-browser");
+  fs.writeFileSync(customBin, "#!/bin/sh\nexec " + JSON.stringify(chromeBin) + ' "$@"\n', { mode: 0o755 });
+  const mbProfile = path.join(mbDir, "profile");
+
+  const startMbClient = async (extraArgs: string[]) => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--browser", customBin, ...extraArgs],
+      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
+      stderr: "pipe",
+    });
+    const c = new Client({ name: "bcm-mb-test", version: "0.0.0" });
+    await c.connect(transport);
+    return c;
+  };
+  const callOn = async (c: Client, name: string, args: Record<string, unknown> = {}) => {
+    const r = (await c.callTool({ name, arguments: args })) as any;
+    const text = (r.content ?? []).filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n");
+    let json: any;
+    try { json = JSON.parse(text); } catch { json = undefined; }
+    return { isError: !!r.isError, text, json };
+  };
+
+  // Part A: default (no --allowed-browsers) refuses secondary browser
+  const restrictedClient = await startMbClient([]);
+  try {
+    const lb0 = await callOn(restrictedClient, "list_browsers");
+    assert.equal(lb0.isError, false, lb0.text);
+    assert.equal(lb0.json.primaryBrowser, "custom");
+    assert.deepEqual(lb0.json.allowedBrowsers, ["custom"]);
+    const denied = await callOn(restrictedClient, "open_tab", { url: baseUrl + "/safe", browser: secondaryKey });
+    assert.equal(denied.isError, true);
+    assert.match(denied.text, /--allowed-browsers/);
+  } finally {
+    await restrictedClient.close();
+  }
+
+  // Part B: opt-in with --allowed-browsers all
+  const mbClient = await startMbClient(["--allowed-browsers", "all"]);
+  try {
+    const launched = await callOn(mbClient, "launch_browser", { headless: true });
+    assert.equal(launched.isError, false, launched.text);
+    const primaryPort = launched.json.port;
+
+    const tPrimary = await callOn(mbClient, "open_tab", { url: baseUrl + "/safe", tag: "mb-primary" });
+    assert.equal(tPrimary.isError, false, tPrimary.text);
+    assert.equal(tPrimary.json.browser, "custom");
+
+    // Launch secondary browser on demand via open_tab({ browser: secondaryKey })
+    const tSecondary = await callOn(mbClient, "open_tab", { url: baseUrl + "/other", browser: secondaryKey, tag: "mb-secondary" });
+    assert.equal(tSecondary.isError, false, tSecondary.text);
+    assert.equal(tSecondary.json.browser, secondaryKey);
+
+    // list_browsers shows both running on distinct loopback CDP ports with tabCount: 1 each
+    const lb = await callOn(mbClient, "list_browsers");
+    assert.equal(lb.isError, false, lb.text);
+    const customRow = lb.json.browsers.find((b: any) => b.browser === "custom");
+    const secRow = lb.json.browsers.find((b: any) => b.browser === secondaryKey);
+    assert.equal(customRow.running, true);
+    assert.equal(customRow.cdpPort, primaryPort);
+    assert.equal(customRow.tabCount, 1);
+    assert.equal(secRow.running, true);
+    assert.ok(typeof secRow.cdpPort === "number" && secRow.cdpPort !== primaryPort, "secondary must use its own loopback CDP port");
+    assert.equal(secRow.tabCount, 1);
+    assert.ok(fs.existsSync(path.join(mbProfile, "browsers", secondaryKey)), "secondary browser has isolated profile dir");
+
+    // list_owned_tabs returns tabs across both instances with browser field
+    const tabsAll = await callOn(mbClient, "list_owned_tabs");
+    assert.equal(tabsAll.json.count, 2);
+    assert.deepEqual(tabsAll.json.tabs.map((t: any) => t.browser).sort(), ["custom", secondaryKey].sort());
+    const tabsSecOnly = await callOn(mbClient, "list_owned_tabs", { browser: secondaryKey });
+    assert.equal(tabsSecOnly.json.count, 1);
+    assert.equal(tabsSecOnly.json.tabs[0].targetId, tSecondary.json.targetId);
+
+    // Cross-instance tab operations route cleanly to each browser
+    const exPrimary = await callOn(mbClient, "extract_page", { targetId: tPrimary.json.targetId });
+    assert.equal(exPrimary.isError, false, exPrimary.text);
+    assert.match(exPrimary.json.text, /Welcome back/);
+    const exSec = await callOn(mbClient, "extract_page", { targetId: tSecondary.json.targetId });
+    assert.equal(exSec.isError, false, exSec.text);
+    assert.match(exSec.json.text, /Other page/);
+
+    // Privacy stand-off works identically on the secondary browser instance
+    const navPw = await callOn(mbClient, "navigate_tab", { targetId: tSecondary.json.targetId, url: baseUrl + "/pw-page" });
+    assert.equal(navPw.isError, false, navPw.text);
+    assert.equal(navPw.json.privacyLocked, true);
+    assert.equal(navPw.json.privacyReason, "password-field");
+    const blocked = await callOn(mbClient, "extract_page", { targetId: tSecondary.json.targetId });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /Privacy stand-off active/i);
+
+    // Navigate secondary tab back to /safe and verify privacy release
+    const navSafe = await callOn(mbClient, "navigate_tab", { targetId: tSecondary.json.targetId, url: baseUrl + "/safe" });
+    assert.equal(navSafe.json.privacyLocked, false);
+    const released = await callOn(mbClient, "wait_for_privacy_release", { targetId: tSecondary.json.targetId, timeoutMs: 2000 });
+    assert.equal(released.json.released, true);
+
+    // stop_browser cleanly shuts down BOTH primary and secondary instances
+    const stopped = await callOn(mbClient, "stop_browser");
+    assert.equal(stopped.isError, false, stopped.text);
+    assert.equal(stopped.json.stopped, true, stopped.text);
+    await sleep(500);
+
+    // Confirm zero orphaned processes for both primary and secondary profiles
+    const psOut = execFileSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
+    const orphans = psOut.split("\n").filter((l) => l.includes("--user-data-dir=" + mbProfile));
+    assert.deepEqual(orphans, [], "no browser processes left using primary or secondary companion profiles");
+    assert.equal(await probeCdp(primaryPort), undefined);
+    assert.equal(await probeCdp(secRow.cdpPort), undefined);
+  } finally {
+    try { await callOn(mbClient, "stop_browser"); } catch {}
+    await mbClient.close();
+    fs.rmSync(mbDir, { recursive: true, force: true });
+  }
+});

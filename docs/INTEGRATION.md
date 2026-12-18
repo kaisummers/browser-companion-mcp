@@ -84,6 +84,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled | Disable the bundled MV3 Tab Groups helper extension |
 | `--tab-groups` | – | enabled | Explicitly enable the bundled MV3 Tab Groups helper extension (overrides `BROWSER_COMPANION_TAB_GROUPS=0`) |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic OS default Chromium-family browser detection |
+| `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | Primary only | Opt-in multi-browser allowlist (`brave,chrome,chromium,edge,custom` or `all`) |
 | `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback CDP port (`127.0.0.1` only; `0` = ephemeral free port) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed | Launch the companion browser headless (`--headless=new`) |
 | `--headed` | – | headed | Explicitly launch a visible window (overrides `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
@@ -219,3 +220,14 @@ user, or launch through a small wrapper that reads the keyring and exports the v
 itself (`--require-auth` or a non-loopback bind without a configured token), the generated token is printed once to
 stderr, so treat that log output as sensitive. Rotate a token (revoke it at the relay/gateway and store a new one) if it
 may have been exposed.
+
+## Cross-Browser QA Workflow (Multi-Browser Mode)
+
+When testing an application across multiple Chromium-family browsers (e.g. Brave, Chrome, Edge, Chromium) from a single
+companion daemon or single `--relay --e2ee` session:
+
+1. Start the companion with `--allowed-browsers brave,chrome,edge` (or `--allowed-browsers all` / `BCM_ALLOWED_BROWSERS=all`). Without this flag, only the primary startup browser is permitted.
+2. Call `list_browsers` to discover which browsers are installed, allowed, and currently running.
+3. Call `open_tab({ url: "https://app.example.com", browser: "chrome", tag: "qa-chrome" })` and `open_tab({ url: "https://app.example.com", browser: "brave", tag: "qa-brave" })`. Each secondary browser launches on demand with its own isolated profile directory (`<profileDir>/browsers/<name>`) and its own loopback `127.0.0.1` CDP port.
+4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
+5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes.

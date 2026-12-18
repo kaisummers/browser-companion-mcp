@@ -12,6 +12,11 @@ export const DEFAULT_LABEL = "Agent";
 export const TAB_GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"] as const;
 export type TabGroupColor = (typeof TAB_GROUP_COLORS)[number];
 export const DEFAULT_GROUP_COLOR: TabGroupColor = "blue";
+export const BROWSER_FAMILIES = ["brave", "chrome", "chromium", "edge"] as const;
+export type BrowserFamily = (typeof BROWSER_FAMILIES)[number];
+export const BROWSER_KEYS = ["brave", "chrome", "chromium", "edge", "custom"] as const;
+export type BrowserKey = (typeof BROWSER_KEYS)[number];
+export type AllowedBrowsersSpec = "primary" | "all" | BrowserKey[];
 
 export interface CompanionConfig {
   browserBin?: string;
@@ -29,6 +34,8 @@ export interface CompanionConfig {
   restoreSession: boolean;
   /** Extra Chromium flags (e.g. --no-sandbox in restricted containers). Never allowed to override security-relevant flags. */
   extraArgs: string[];
+  /** Opt-in multi-browser allowlist: "primary" (default, single-browser isolation), "all", or explicit browser keys. */
+  allowedBrowsers: AllowedBrowsersSpec;
 }
 
 export interface CliOverrides {
@@ -41,6 +48,7 @@ export interface CliOverrides {
   groupColor?: TabGroupColor;
   tabGroups?: boolean;
   restoreSession?: boolean;
+  allowedBrowsers?: AllowedBrowsersSpec;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -68,6 +76,51 @@ export function validateGroupColor(raw: string): TabGroupColor {
   const c = raw.trim().toLowerCase();
   if ((TAB_GROUP_COLORS as readonly string[]).includes(c)) return c as TabGroupColor;
   throw new Error('Invalid group color "' + raw + '". Must be one of: ' + TAB_GROUP_COLORS.join(", "));
+}
+
+export function normalizeBrowserKey(raw: string): BrowserKey {
+  const k = raw.trim().toLowerCase();
+  if ((BROWSER_KEYS as readonly string[]).includes(k)) return k as BrowserKey;
+  throw new Error(`Unknown browser "${raw}". Supported browsers: ${BROWSER_KEYS.join(", ")}.`);
+}
+
+export function parseAllowedBrowsers(raw: string | undefined, opts: { allowEmpty?: boolean } = {}): AllowedBrowsersSpec {
+  if (raw === undefined) return "primary";
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (opts.allowEmpty) return "primary";
+    throw new Error(`Invalid --allowed-browsers value: specify a comma-separated list (${BROWSER_KEYS.join(", ")}) or "all".`);
+  }
+  const tokens = trimmed.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (tokens.length === 0) {
+    if (opts.allowEmpty) return "primary";
+    throw new Error(`Invalid --allowed-browsers value: specify a comma-separated list (${BROWSER_KEYS.join(", ")}) or "all".`);
+  }
+  if (tokens.includes("all")) return "all";
+  const seen = new Set<BrowserKey>();
+  for (const tok of tokens) {
+    if (!(BROWSER_KEYS as readonly string[]).includes(tok)) {
+      throw new Error(`Invalid browser "${tok}" in --allowed-browsers. Supported values: ${BROWSER_KEYS.join(", ")}, or all.`);
+    }
+    seen.add(tok as BrowserKey);
+  }
+  return BROWSER_KEYS.filter((k) => seen.has(k));
+}
+
+export function resolveAllowedBrowsers(
+  spec: AllowedBrowsersSpec,
+  primaryBrowser: BrowserKey | undefined,
+  hasCustomBinary = false,
+): BrowserKey[] {
+  if (spec === "all") {
+    return hasCustomBinary || primaryBrowser === "custom" ? [...BROWSER_FAMILIES, "custom"] : [...BROWSER_FAMILIES];
+  }
+  if (spec === "primary") {
+    return primaryBrowser ? [primaryBrowser] : [];
+  }
+  const set = new Set<BrowserKey>(spec);
+  if (primaryBrowser) set.add(primaryBrowser);
+  return BROWSER_KEYS.filter((k) => set.has(k));
 }
 
 export interface TransportOverrides {
@@ -109,6 +162,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
     };
     switch (flag) {
       case "--browser": out.browser = val(); break;
+      case "--allowed-browsers": out.allowedBrowsers = parseAllowedBrowsers(val(), { allowEmpty: false }); break;
       case "--profile-dir": out.profileDir = val(); break;
       case "--port": {
         const p = Number(val());
@@ -170,6 +224,9 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const groupColor = validateGroupColor(overrides.groupColor ?? env.BROWSER_COMPANION_GROUP_COLOR ?? DEFAULT_GROUP_COLOR);
   const tabGroups = overrides.tabGroups ?? (env.BROWSER_COMPANION_TAB_GROUPS !== undefined ? !falsy(env.BROWSER_COMPANION_TAB_GROUPS) : true);
   const restoreSession = overrides.restoreSession ?? truthy(env.BROWSER_COMPANION_RESTORE_SESSION);
+  const allowedBrowsers =
+    overrides.allowedBrowsers ??
+    parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
   return {
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
     profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? defaultProfileDir(env)),
@@ -181,6 +238,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     tabGroups,
     restoreSession,
     extraArgs: extra,
+    allowedBrowsers,
   };
 }
 
@@ -229,6 +287,22 @@ export function assertDedicatedProfileDir(dir: string, env: NodeJS.ProcessEnv = 
     }
   }
   return resolved;
+}
+
+/**
+ * Derive an isolated companion profile directory for a secondary browser instance.
+ * Enforces the exact same personal-profile overlap and root/home guards as the primary profile.
+ */
+export function secondaryProfileDir(
+  primaryProfileDir: string,
+  browserKey: BrowserKey,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const safePrimary = assertDedicatedProfileDir(primaryProfileDir, env, platform);
+  const safeKey = normalizeBrowserKey(browserKey);
+  const dir = path.join(safePrimary, "browsers", safeKey);
+  return assertDedicatedProfileDir(dir, env, platform);
 }
 
 /** Enforce loopback-only CDP. Only 127.0.0.1, ::1 and localhost are accepted; everything is normalised to 127.0.0.1. */

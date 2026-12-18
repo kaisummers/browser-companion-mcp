@@ -26,6 +26,19 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 - **No snooping:** Detection uses only URL metadata and strictly boolean DOM presence checks (never reading input values, page text, or screenshots).
 - **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the padlock clears and the assistant can resume helping on that tab.
 
+## Using multiple browsers (Chrome, Brave, Edge, Chromium)
+
+By default, `browser-companion-mcp` enforces strict single-browser isolation: only your primary startup browser is allowed.
+To let an assistant open tabs in additional Chromium-family browsers from the same daemon (for example, cross-browser QA),
+start the server with `--allowed-browsers brave,chrome,edge` or `--allowed-browsers all` (or set `BCM_ALLOWED_BROWSERS`).
+
+- Call `list_browsers` to see which browsers are installed, allowed, and currently running.
+- Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, or `"custom"`) to `open_tab`.
+- Each secondary browser launches on demand with its own isolated companion profile directory (`<profileDir>/browsers/<name>`,
+  never touching your personal browser profiles) and its own loopback `127.0.0.1` CDP port.
+- Tab ownership, Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean teardown work
+  identically across every running browser instance.
+
 ## Troubleshooting
 
 ### Port `9222` is already in use (e.g., personal Brave or Chrome)

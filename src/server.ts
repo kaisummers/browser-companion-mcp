@@ -32,6 +32,13 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     annotations: { readOnlyHint: true },
   }, async () => run(async () => json(await companion.status())));
 
+  server.registerTool("list_browsers", {
+    title: "List available browsers",
+    description: "Report installed Chromium-family browsers (brave, chrome, chromium, edge, plus custom --browser if configured), which ones are allowed by --allowed-browsers, which ones are currently running, their loopback CDP port, and owned tab counts.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => run(async () => json(await companion.listBrowsers())));
+
   server.registerTool("launch_browser", {
     title: "Launch companion browser",
     description: "Launch (or reuse) the dedicated Chromium-family companion browser with an isolated profile directory and CDP bound to 127.0.0.1 only.",
@@ -44,7 +51,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("stop_browser", {
     title: "Stop companion browser",
-    description: "Gracefully close the dedicated companion browser (only if verified to use the companion's isolated profile) and ensure no orphan processes remain.",
+    description: "Gracefully close all running companion browser instances (primary and any on-demand secondary browsers, only if verified to use isolated companion profiles) and ensure no orphan processes remain.",
     inputSchema: {},
     annotations: { destructiveHint: true },
   }, async () => run(async () => json(await companion.stop())));
@@ -59,15 +66,18 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       focus: z.boolean().optional().describe("Bring the new tab to the foreground (default false)."),
       newWindow: z.boolean().optional().describe("Open in a separate browser window instead of a tab in the existing window."),
       focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
+      browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode }) => run(async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode }))));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser }))));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",
-    description: "List tabs opened by this companion (with targetId, tag, URL and title). Tabs opened by the user are never listed or controlled.",
-    inputSchema: {},
+    description: "List tabs opened by this companion across all running browser instances (with targetId, browser, tag, URL and title). Tabs opened by the user are never listed or controlled.",
+    inputSchema: {
+      browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", or "custom") to filter tabs by.'),
+    },
     annotations: { readOnlyHint: true },
-  }, async () => run(async () => json(await companion.listOwnedTabs())));
+  }, async ({ browser }) => run(async () => json(await companion.listOwnedTabs({ browser }))));
 
   server.registerTool("focus_tab", {
     title: "Focus owned tab",
@@ -230,7 +240,7 @@ export async function startStdioServer(config: CompanionConfig): Promise<void> {
   const { server, companion } = createServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const shutdown = () => { companion.browser.disconnect(); process.exit(0); };
+  const shutdown = () => { companion.disconnectAll(); process.exit(0); };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   process.stdin.on("close", shutdown);

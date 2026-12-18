@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { LOOPBACK } from "./config.js";
+import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
+export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
   path: string;
@@ -73,8 +74,7 @@ export function candidateBinaries(env: NodeJS.ProcessEnv = process.env, platform
 // OS system-default browser detection
 // ---------------------------------------------------------------------------
 
-/** A Chromium-family browser brand we know how to launch. */
-export type BrowserFamily = "brave" | "chrome" | "chromium" | "edge";
+// BrowserFamily & BrowserKey are imported and re-exported from ./config.js above.
 
 /** Map a Linux .desktop file id (e.g. "google-chrome.desktop") to a Chromium family, or undefined for non-Chromium. */
 export function familyFromDesktopId(id: string): BrowserFamily | undefined {
@@ -115,7 +115,7 @@ const FAMILY_BINARIES: Record<BrowserFamily, RegExp> = {
   edge: /^(microsoft-edge(-stable|-beta|-dev)?|microsoft edge|msedge)(\.exe)?$/i,
 };
 
-function familyOfBinary(binPath: string): BrowserFamily | undefined {
+export function familyOfBinary(binPath: string): BrowserFamily | undefined {
   // Windows Chromium installs ship "chrome.exe" inside a Chromium directory.
   if (/[\\/]chromium[\\/]/i.test(binPath)) return "chromium";
   const base = binPath.split(/[\\/]/).pop() ?? "";
@@ -280,6 +280,70 @@ export function resolveBrowserBinary(explicit?: string, opts: ResolveOptions = {
 export function findBrowserBinary(explicit?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): BrowserBinary {
   const { path: p, name } = resolveBrowserBinary(explicit, { env, platform });
   return { path: p, name };
+}
+
+export function browserKeyFromBinary(binPath: string): BrowserKey {
+  return familyOfBinary(binPath) ?? "custom";
+}
+
+export interface InstalledBrowserInfo {
+  browser: BrowserKey;
+  installed: boolean;
+  executablePath: string | null;
+}
+
+/**
+ * Detect installed Chromium-family browsers (brave, chrome, chromium, edge) plus an optional
+ * custom --browser binary if it does not match a standard family.
+ */
+export function detectInstalledBrowsers(explicit?: string, opts: ResolveOptions = {}): InstalledBrowserInfo[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const exec = opts.isExecutable ?? isExecutable;
+  const find = (name: string) => which(name, env);
+
+  let explicitPath: string | undefined;
+  let explicitFamily: BrowserFamily | undefined;
+  if (explicit) {
+    const candidate = explicit.includes("/") || explicit.includes("\\") ? path.resolve(explicit) : find(explicit) ?? explicit;
+    if (exec(candidate)) {
+      explicitPath = candidate;
+      explicitFamily = familyOfBinary(candidate);
+    }
+  }
+
+  const out: InstalledBrowserInfo[] = [];
+  for (const fam of BROWSER_FAMILIES) {
+    if (explicitPath && explicitFamily === fam) {
+      out.push({ browser: fam, installed: true, executablePath: explicitPath });
+      continue;
+    }
+    const found = familyCandidates(fam, env, platform).find((c) => exec(c));
+    out.push({ browser: fam, installed: Boolean(found), executablePath: found ?? null });
+  }
+
+  if (explicitPath && !explicitFamily) {
+    out.push({ browser: "custom", installed: true, executablePath: explicitPath });
+  }
+
+  return out;
+}
+
+/** Resolve the executable binary for a specific canonical browser key, or undefined if not installed. */
+export function findBrowserBinaryForKey(key: BrowserKey, explicit?: string, opts: ResolveOptions = {}): BrowserBinary | undefined {
+  const entry = detectInstalledBrowsers(explicit, opts).find((b) => b.browser === key);
+  if (!entry?.installed || !entry.executablePath) return undefined;
+  return { path: entry.executablePath, name: path.basename(entry.executablePath) };
+}
+
+/** Resolve the canonical browser key for the primary startup browser, or undefined if none installed. */
+export function resolvePrimaryBrowserKey(explicit?: string, opts: ResolveOptions = {}): BrowserKey | undefined {
+  try {
+    const resolved = resolveBrowserBinary(explicit, opts);
+    return browserKeyFromBinary(resolved.path);
+  } catch {
+    return undefined;
+  }
 }
 
 export interface VersionInfo {

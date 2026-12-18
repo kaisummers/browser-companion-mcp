@@ -329,3 +329,301 @@ test("clearStaleSessionState resets crashed Preferences and clears stale Session
   assert.equal(fs.existsSync(path.join(def, "Cookies")), true, "non-session files preserved");
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ---- Multi-browser allowlist, isolated profiles, discovery & orchestration ----
+import {
+  normalizeBrowserKey,
+  parseAllowedBrowsers,
+  resolveAllowedBrowsers,
+  secondaryProfileDir,
+  type BrowserKey,
+} from "../src/config.js";
+import { detectInstalledBrowsers, findBrowserBinaryForKey, browserKeyFromBinary } from "../src/discovery.js";
+import type { BrowserManager, BrowserHandle, InstanceMarker } from "../src/browser.js";
+
+test("--allowed-browsers and BCM_ALLOWED_BROWSERS parsing, defaults and validation", () => {
+  // Default is strict primary-only isolation
+  assert.equal(loadConfig({}, {}).allowedBrowsers, "primary");
+  assert.deepEqual(resolveAllowedBrowsers("primary", "brave"), ["brave"]);
+  assert.deepEqual(resolveAllowedBrowsers("primary", undefined), []);
+
+  // Comma-separated list (case-insensitive, trimmed, deduplicated)
+  assert.deepEqual(parseAllowedBrowsers("Brave, chrome , EDGE, chrome"), ["brave", "chrome", "edge"]);
+  assert.deepEqual(parseArgs(["--allowed-browsers", "chrome,edge"]).allowedBrowsers, ["chrome", "edge"]);
+  assert.deepEqual(parseArgs(["--allowed-browsers=brave,chromium"]).allowedBrowsers, ["brave", "chromium"]);
+
+  // "all" opt-in
+  assert.equal(parseAllowedBrowsers("all"), "all");
+  assert.equal(parseAllowedBrowsers("ALL"), "all");
+  assert.equal(parseArgs(["--allowed-browsers", "all"]).allowedBrowsers, "all");
+  assert.deepEqual(resolveAllowedBrowsers("all", "chrome", false), ["brave", "chrome", "chromium", "edge"]);
+  assert.deepEqual(resolveAllowedBrowsers("all", "custom", true), ["brave", "chrome", "chromium", "edge", "custom"]);
+
+  // Primary browser is always included in the effective allowlist
+  assert.deepEqual(resolveAllowedBrowsers(["edge"], "brave"), ["brave", "edge"]);
+  assert.deepEqual(resolveAllowedBrowsers(["chrome"], "custom"), ["chrome", "custom"]);
+
+  // Env var support & precedence (CLI > BCM_ALLOWED_BROWSERS > BROWSER_COMPANION_ALLOWED_BROWSERS)
+  assert.deepEqual(loadConfig({}, { BCM_ALLOWED_BROWSERS: "brave,chrome" }).allowedBrowsers, ["brave", "chrome"]);
+  assert.deepEqual(loadConfig({}, { BROWSER_COMPANION_ALLOWED_BROWSERS: "edge" }).allowedBrowsers, ["edge"]);
+  assert.deepEqual(
+    loadConfig({}, { BCM_ALLOWED_BROWSERS: "brave", BROWSER_COMPANION_ALLOWED_BROWSERS: "edge" }).allowedBrowsers,
+    ["brave"],
+  );
+  assert.deepEqual(
+    loadConfig({ allowedBrowsers: ["chromium"] }, { BCM_ALLOWED_BROWSERS: "all" }).allowedBrowsers,
+    ["chromium"],
+  );
+  assert.equal(loadConfig({}, { BCM_ALLOWED_BROWSERS: "   " }).allowedBrowsers, "primary");
+
+  // Invalid names rejected cleanly at startup
+  assert.throws(() => parseAllowedBrowsers("firefox"), /Invalid browser "firefox"/);
+  assert.throws(() => parseAllowedBrowsers("brave,safari"), /Invalid browser "safari"/);
+  assert.throws(() => parseArgs(["--allowed-browsers", ""]), /Invalid --allowed-browsers/);
+  assert.throws(() => normalizeBrowserKey("opera"), /Unknown browser "opera"/);
+});
+
+test("secondaryProfileDir derives isolated dir and enforces personal-profile guards", () => {
+  const home = os.homedir();
+  const baseDir = path.join(home, ".local", "share", "browser-companion-mcp", "profile");
+  const sec = secondaryProfileDir(baseDir, "chrome", {}, "linux");
+  assert.equal(sec, path.join(baseDir, "browsers", "chrome"));
+
+  // Personal profile roots and home/root dirs are rejected
+  assert.throws(
+    () => secondaryProfileDir(path.join(home, ".config", "google-chrome"), "brave", {}, "linux"),
+    /personal browser profile/,
+  );
+  assert.throws(
+    () => secondaryProfileDir(path.join(home, "Library", "Application Support", "Google", "Chrome"), "edge", {}, "darwin"),
+    /personal browser profile/,
+  );
+  assert.throws(() => secondaryProfileDir(home, "chrome", {}, "linux"), /Refusing/);
+  assert.throws(() => secondaryProfileDir(baseDir, "../escape" as BrowserKey, {}, "linux"), /Unknown browser/);
+});
+
+test("detectInstalledBrowsers reports Chromium-family browsers and custom --browser", () => {
+  const present = new Set(["/usr/bin/brave-browser", "/usr/bin/google-chrome", "/opt/custom/my-fork"]);
+  const opts = { env: { PATH: "/usr/bin" }, platform: "linux" as NodeJS.Platform, isExecutable: (p: string) => present.has(p) };
+
+  const std = detectInstalledBrowsers(undefined, opts);
+  assert.deepEqual(std, [
+    { browser: "brave", installed: true, executablePath: "/usr/bin/brave-browser" },
+    { browser: "chrome", installed: true, executablePath: "/usr/bin/google-chrome" },
+    { browser: "chromium", installed: false, executablePath: null },
+    { browser: "edge", installed: false, executablePath: null },
+  ]);
+
+  const withCustom = detectInstalledBrowsers("/opt/custom/my-fork", opts);
+  assert.equal(withCustom.length, 5);
+  assert.deepEqual(withCustom[4], { browser: "custom", installed: true, executablePath: "/opt/custom/my-fork" });
+  assert.equal(browserKeyFromBinary("/opt/custom/my-fork"), "custom");
+  assert.equal(browserKeyFromBinary("/usr/bin/google-chrome"), "chrome");
+  assert.equal(findBrowserBinaryForKey("chrome", undefined, opts)?.path, "/usr/bin/google-chrome");
+  assert.equal(findBrowserBinaryForKey("edge", undefined, opts), undefined);
+});
+
+// Helper: lightweight mock BrowserManager + CdpClient for deterministic multi-browser orchestration unit tests
+function makeMockManager(browserKey: BrowserKey, port: number, profileDir: string, launchDelayMs = 0) {
+  let running = false;
+  let launchCalls = 0;
+  let stopCalls = 0;
+  let nextId = 1;
+  const targets = new Map<string, { targetId: string; type: string; title: string; url: string }>();
+  const closedTargets: string[] = [];
+  const activatedTargets: string[] = [];
+
+  const mockClient = {
+    isClosed: false,
+    onEvent() {},
+    close() { this.isClosed = true; },
+    async send(method: string, params: Record<string, any> = {}) {
+      if (method === "Target.createTarget") {
+        const targetId = browserKey.toUpperCase() + "-T" + nextId++;
+        const url = String(params.url ?? "about:blank");
+        targets.set(targetId, { targetId, type: "page", title: "Mock " + browserKey, url });
+        return { targetId };
+      }
+      if (method === "Target.getTargets") {
+        return { targetInfos: [...targets.values()] };
+      }
+      if (method === "Target.getTargetInfo") {
+        const t = targets.get(String(params.targetId));
+        return { targetInfo: t };
+      }
+      if (method === "Target.attachToTarget") {
+        return { sessionId: "S-" + params.targetId };
+      }
+      if (method === "Target.activateTarget") {
+        activatedTargets.push(String(params.targetId));
+        return {};
+      }
+      if (method === "Target.closeTarget") {
+        const id = String(params.targetId);
+        closedTargets.push(id);
+        targets.delete(id);
+        return { success: true };
+      }
+      if (method === "Page.navigate") {
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes("readyState")) return { result: { value: { ready: "complete", href: "https://example.com/" } } };
+        if (expr.includes("document.title ||")) return { result: { value: "Mock " + browserKey } };
+        return { result: { value: { reason: null } } };
+      }
+      return {};
+    },
+  };
+
+  const handle: BrowserHandle = {
+    client: mockClient as any,
+    port,
+    pid: 10000 + port,
+    attached: false,
+    browser: "Mock/" + browserKey,
+  };
+
+  const manager = {
+    profileDir,
+    readMarker(): InstanceMarker | undefined {
+      return running ? { pid: handle.pid!, port, profileDir, browserBin: "/usr/bin/" + browserKey, headless: true, startedAt: "t" } : undefined;
+    },
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+    async findRunning() { return running ? { pid: handle.pid!, port, profileDir, browserBin: "/usr/bin/" + browserKey, headless: true, startedAt: "t" } : undefined; },
+    async connect() {
+      if (!running) throw new Error("Companion browser is not running.");
+      return handle;
+    },
+    async launch() {
+      launchCalls++;
+      if (launchDelayMs > 0) await new Promise((r) => setTimeout(r, launchDelayMs));
+      running = true;
+      return { ...handle, reused: launchCalls > 1 };
+    },
+    async stop() {
+      stopCalls++;
+      const was = running;
+      running = false;
+      targets.clear();
+      return { stopped: was, pid: was ? handle.pid : undefined, message: was ? "Stopped." : "Companion browser is not running." };
+    },
+    disconnect() { mockClient.close(); },
+    async status() { return { running, port, profileDir }; },
+  } as unknown as BrowserManager;
+
+  return {
+    manager,
+    get launchCalls() { return launchCalls; },
+    get stopCalls() { return stopCalls; },
+    closedTargets,
+    activatedTargets,
+  };
+}
+
+test("Companion list_browsers, allowlist enforcement, multi-instance routing, launch dedupe & clean stop", async () => {
+  const dir = tmp();
+  const primaryMock = makeMockManager("brave", 19222, dir);
+  const secondaryMocks = new Map<BrowserKey, ReturnType<typeof makeMockManager>>();
+
+  const detected = [
+    { browser: "brave" as const, installed: true, executablePath: "/usr/bin/brave-browser" },
+    { browser: "chrome" as const, installed: true, executablePath: "/usr/bin/google-chrome" },
+    { browser: "chromium" as const, installed: false, executablePath: null },
+    { browser: "edge" as const, installed: false, executablePath: null },
+  ];
+
+  // 1. Default single-browser isolation: secondary browser rejected on open_tab
+  const restricted = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false }), {
+    primaryManager: primaryMock.manager,
+    primaryBrowserKey: "brave",
+    detectBrowsers: () => detected,
+  });
+  const b0 = (await restricted.listBrowsers()) as any;
+  assert.equal(b0.primaryBrowser, "brave");
+  assert.deepEqual(b0.allowedBrowsers, ["brave"]);
+  assert.equal(b0.browsers.find((x: any) => x.browser === "brave").allowed, true);
+  assert.equal(b0.browsers.find((x: any) => x.browser === "chrome").allowed, false);
+  await assert.rejects(
+    restricted.openTab({ url: "https://example.com", browser: "chrome" }),
+    /--allowed-browsers/,
+  );
+
+  // 2. Opt-in multi-browser (--allowed-browsers brave,chrome,edge)
+  const dir2 = tmp();
+  const primary2 = makeMockManager("brave", 19223, dir2);
+  const multi = new Companion(
+    loadConfig({ profileDir: dir2, port: 0, tabGroups: false, allowedBrowsers: ["chrome", "edge"] }),
+    {
+      primaryManager: primary2.manager,
+      primaryBrowserKey: "brave",
+      detectBrowsers: () => detected,
+      createSecondaryManager: (key, _bin, secDir) => {
+        const m = makeMockManager(key, 19300, secDir, 30);
+        secondaryMocks.set(key, m);
+        return m.manager;
+      },
+    },
+  );
+
+  // Not-installed allowed browser fails with clear error
+  await assert.rejects(
+    multi.openTab({ url: "https://example.com", browser: "edge" }),
+    /not installed/i,
+  );
+
+  // Launch primary and open a tab in primary (default)
+  await multi.launch();
+  const tBrave = (await multi.openTab({ url: "https://example.com/a", tag: "qa" })) as any;
+  assert.equal(tBrave.browser, "brave");
+
+  // Concurrent on-demand launches of chrome must deduplicate to a SINGLE launch() call
+  const [tChrome1, tChrome2] = (await Promise.all([
+    multi.openTab({ url: "https://example.com/b", browser: "chrome", tag: "qa" }),
+    multi.openTab({ url: "https://example.com/c", browser: "chrome", tag: "qa" }),
+  ])) as any[];
+  assert.equal(tChrome1.browser, "chrome");
+  assert.equal(tChrome2.browser, "chrome");
+  const chromeMock = secondaryMocks.get("chrome")!;
+  assert.equal(chromeMock.launchCalls, 1, "concurrent open_tab calls must share one on-demand browser launch");
+
+  // list_browsers reports both running with accurate ports & tab counts
+  const b1 = (await multi.listBrowsers()) as any;
+  assert.equal(b1.primaryBrowser, "brave");
+  assert.deepEqual(b1.allowedBrowsers, ["brave", "chrome", "edge"]);
+  const braveInfo = b1.browsers.find((x: any) => x.browser === "brave");
+  const chromeInfo = b1.browsers.find((x: any) => x.browser === "chrome");
+  assert.equal(braveInfo.running, true);
+  assert.equal(braveInfo.cdpPort, 19223);
+  assert.equal(braveInfo.tabCount, 1);
+  assert.equal(chromeInfo.running, true);
+  assert.equal(chromeInfo.cdpPort, 19300);
+  assert.equal(chromeInfo.tabCount, 2);
+
+  // list_owned_tabs returns tabs across both instances with browser field, and supports optional browser filter
+  const allTabs = (await multi.listOwnedTabs()) as any;
+  assert.equal(allTabs.count, 3);
+  assert.deepEqual(allTabs.tabs.map((t: any) => t.browser).sort(), ["brave", "chrome", "chrome"]);
+  const chromeOnly = (await multi.listOwnedTabs({ browser: "chrome" })) as any;
+  assert.equal(chromeOnly.count, 2);
+  assert.ok(chromeOnly.tabs.every((t: any) => t.browser === "chrome"));
+
+  // Tab operations route to the exact owning browser instance
+  await multi.focusTab(tBrave.targetId);
+  await multi.focusTab(tChrome1.targetId);
+  assert.deepEqual(primary2.activatedTargets, [tBrave.targetId]);
+  assert.deepEqual(chromeMock.activatedTargets, [tChrome1.targetId]);
+
+  // close_tab routes to chrome instance
+  await multi.closeTab(tChrome2.targetId);
+  assert.deepEqual(chromeMock.closedTargets, [tChrome2.targetId]);
+
+  // stop() cleanly shuts down BOTH primary and secondary instances
+  const stopRes = (await multi.stop()) as any;
+  assert.equal(stopRes.stopped, true);
+  assert.equal(primary2.stopCalls, 1);
+  assert.equal(chromeMock.stopCalls, 1);
+  assert.equal(stopRes.instances.length, 2);
+});

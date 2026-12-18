@@ -1,7 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
-import { CompanionConfig } from "./config.js";
+import {
+  type BrowserKey,
+  CompanionConfig,
+  MARKER_FILE,
+  normalizeBrowserKey,
+  resolveAllowedBrowsers,
+  secondaryProfileDir,
+} from "./config.js";
 import { BrowserManager, BrowserHandle } from "./browser.js";
+import {
+  type InstalledBrowserInfo,
+  browserKeyFromBinary,
+  detectInstalledBrowsers,
+  resolvePrimaryBrowserKey,
+} from "./discovery.js";
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { validateUrl } from "./urls.js";
 import {
@@ -27,71 +40,298 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const STARTER_URLS = new Set(["", "about:blank", "chrome://newtab/", "brave://newtab/"]);
 
+export interface CompanionOptions {
+  /** Injectable browser detector (tests). */
+  detectBrowsers?: () => InstalledBrowserInfo[];
+  /** Injectable primary BrowserManager (tests). */
+  primaryManager?: BrowserManager;
+  /** Injectable secondary BrowserManager factory (tests). */
+  createSecondaryManager?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
+  /** Injectable primary browser key override (tests). */
+  primaryBrowserKey?: BrowserKey;
+}
+
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
   readonly ownership: OwnershipStore;
+  private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
+  private readonly createSecondaryManagerFn?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
+  private primaryKeyCache?: BrowserKey;
+  private secondaryManagers = new Map<BrowserKey, BrowserManager>();
+  private launchingBrowsers = new Map<BrowserKey, Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }>>();
   private sessions = new Map<string, string>();
   private sessionToTarget = new Map<string, string>();
-  private extWorkerSession?: { targetId: string; sessionId: string };
+  private extWorkerSessions = new Map<BrowserKey, { targetId: string; sessionId: string }>();
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
   private privacyCheckedUrl = new Map<string, string>();
-  private hookedClient?: unknown;
+  private hookedClients = new WeakSet<object>();
 
-  constructor(readonly config: CompanionConfig) {
-    this.browser = new BrowserManager(config);
+  constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
+    this.browser = opts.primaryManager ?? new BrowserManager(config);
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
     this.ownership = new OwnershipStore(this.browser.profileDir);
+    this.detectBrowsersFn = opts.detectBrowsers ?? (() => detectInstalledBrowsers(this.config.browserBin));
+    this.createSecondaryManagerFn = opts.createSecondaryManager;
+    this.primaryKeyCache = opts.primaryBrowserKey;
+  }
+
+  private tryPrimaryBrowserKey(): BrowserKey | undefined {
+    if (this.primaryKeyCache) return this.primaryKeyCache;
+    const marker = this.browser.readMarker();
+    if (marker?.browserBin) {
+      this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
+      return this.primaryKeyCache;
+    }
+    const resolved = resolvePrimaryBrowserKey(this.config.browserBin);
+    if (resolved) {
+      this.primaryKeyCache = resolved;
+      return resolved;
+    }
+    const firstInstalled = this.detectBrowsersFn().find((b) => b.installed);
+    if (firstInstalled) {
+      this.primaryKeyCache = firstInstalled.browser;
+      return firstInstalled.browser;
+    }
+    return undefined;
+  }
+
+  private getAllowedBrowsers(): BrowserKey[] {
+    const installed = this.detectBrowsersFn();
+    const hasCustom = installed.some((b) => b.browser === "custom" && b.installed);
+    return resolveAllowedBrowsers(this.config.allowedBrowsers, this.tryPrimaryBrowserKey(), hasCustom);
+  }
+
+  /** Re-discover any secondary companion browser instances already running under <profileDir>/browsers/*. */
+  private discoverExistingSecondaryManagers(): void {
+    const browsersRoot = path.join(this.browser.profileDir, "browsers");
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(browsersRoot, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const primaryKey = this.tryPrimaryBrowserKey();
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      let key: BrowserKey;
+      try {
+        key = normalizeBrowserKey(ent.name);
+      } catch {
+        continue;
+      }
+      if (key === primaryKey || this.secondaryManagers.has(key)) continue;
+      const dir = secondaryProfileDir(this.browser.profileDir, key);
+      if (!fs.existsSync(path.join(dir, MARKER_FILE))) continue;
+      let binPath: string | undefined;
+      try {
+        const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as { browserBin?: string };
+        binPath = m.browserBin;
+      } catch { /* ignore */ }
+      const mgr = this.createSecondaryManagerFn
+        ? this.createSecondaryManagerFn(key, binPath ?? "", dir)
+        : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+      this.secondaryManagers.set(key, mgr);
+    }
+  }
+
+  private getOrCreateSecondaryManager(key: BrowserKey, binPath: string): BrowserManager {
+    const existing = this.secondaryManagers.get(key);
+    if (existing) return existing;
+    const dir = secondaryProfileDir(this.browser.profileDir, key);
+    const mgr = this.createSecondaryManagerFn
+      ? this.createSecondaryManagerFn(key, binPath, dir)
+      : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+    this.secondaryManagers.set(key, mgr);
+    return mgr;
+  }
+
+  private getManagerForKey(key: BrowserKey | undefined): BrowserManager | undefined {
+    const primaryKey = this.tryPrimaryBrowserKey();
+    if (!key || key === primaryKey) return this.browser;
+    this.discoverExistingSecondaryManagers();
+    return this.secondaryManagers.get(key);
+  }
+
+  private async getRunningInstances(): Promise<Array<{ browserKey: BrowserKey; manager: BrowserManager; handle: BrowserHandle }>> {
+    this.discoverExistingSecondaryManagers();
+    const out: Array<{ browserKey: BrowserKey; manager: BrowserManager; handle: BrowserHandle }> = [];
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    try {
+      const h = await this.browser.connect();
+      this.ensureClientEventHooks(h, primaryKey);
+      out.push({ browserKey: primaryKey, manager: this.browser, handle: h });
+    } catch { /* primary not running */ }
+    for (const [key, mgr] of this.secondaryManagers.entries()) {
+      if (key === primaryKey) continue;
+      try {
+        const h = await mgr.connect();
+        this.ensureClientEventHooks(h, key);
+        out.push({ browserKey: key, manager: mgr, handle: h });
+      } catch { /* secondary not running */ }
+    }
+    return out;
+  }
+
+  /** Disconnect CDP sockets for primary and all secondary browser instances without killing detached browsers. */
+  disconnectAll(): void {
+    this.browser.disconnect();
+    for (const mgr of this.secondaryManagers.values()) {
+      mgr.disconnect();
+    }
   }
 
   // ---------- lifecycle ----------
 
   async status(): Promise<Record<string, unknown>> {
     const s = await this.browser.status();
-    let live = new Set<string>();
-    if (s.running) {
-      try { live = new Set(await this.allPageTargetIds()); } catch { /* ignore */ }
+    const instances = await this.getRunningInstances();
+    const live = new Set<string>();
+    for (const inst of instances) {
+      try {
+        for (const t of await this.liveTargets(inst.handle)) {
+          if (t.type === "page") live.add(t.targetId);
+        }
+      } catch { /* ignore */ }
     }
     const owned = this.ownership.list();
     const lockedCount = [...this.privacyLocks.entries()].filter(([id, st]) => st.locked && live.has(id)).length;
+    const anyRunning = Boolean(s.running) || instances.length > 0;
     return {
       ...s,
+      primaryBrowser: this.tryPrimaryBrowserKey() ?? null,
+      allowedBrowsers: this.getAllowedBrowsers(),
+      runningBrowsers: instances.map((i) => i.browserKey),
       ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
-      staleOwnedTabs: s.running ? owned.filter((t) => !live.has(t.targetId)).length : 0,
+      staleOwnedTabs: anyRunning ? owned.filter((t) => !live.has(t.targetId)).length : 0,
       privacyLockedTabs: lockedCount,
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
     };
   }
 
+  async listBrowsers(): Promise<Record<string, unknown>> {
+    this.discoverExistingSecondaryManagers();
+    const installed = this.detectBrowsersFn();
+    const primaryKey = this.tryPrimaryBrowserKey() ?? null;
+    const allowedBrowsers = this.getAllowedBrowsers();
+    const allowedSet = new Set<BrowserKey>(allowedBrowsers);
+    const owned = this.ownership.list();
+
+    const browsers: Array<{
+      browser: BrowserKey;
+      installed: boolean;
+      executablePath: string | null;
+      allowed: boolean;
+      primary: boolean;
+      running: boolean;
+      cdpPort: number | null;
+      tabCount: number;
+    }> = [];
+
+    for (const entry of installed) {
+      const isPrimary = entry.browser === primaryKey;
+      const mgr = isPrimary ? this.browser : this.secondaryManagers.get(entry.browser);
+      const marker = mgr ? await mgr.findRunning() : undefined;
+      const running = Boolean(marker);
+      let tabCount = 0;
+      if (running && mgr) {
+        const ownedForBrowser = owned.filter((t) => (t.browser ?? primaryKey) === entry.browser);
+        try {
+          const h = await mgr.connect();
+          const liveIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+          tabCount = ownedForBrowser.filter((t) => liveIds.has(t.targetId)).length;
+        } catch {
+          tabCount = ownedForBrowser.length;
+        }
+      }
+      browsers.push({
+        browser: entry.browser,
+        installed: entry.installed,
+        executablePath: entry.executablePath,
+        allowed: allowedSet.has(entry.browser),
+        primary: isPrimary,
+        running,
+        cdpPort: marker?.port ?? null,
+        tabCount,
+      });
+    }
+
+    return {
+      primaryBrowser: primaryKey,
+      allowedBrowsers,
+      browsers,
+    };
+  }
+
   async launch(opts: { headless?: boolean; browser?: string; restoreSession?: boolean } = {}): Promise<Record<string, unknown>> {
     const h = await this.browser.launch({ headless: opts.headless, browserBin: opts.browser, restoreSession: opts.restoreSession });
-    this.ensureClientEventHooks(h);
-    return { launched: !h.reused, reused: h.reused, port: h.port, pid: h.pid, browser: h.browser, cdpHost: "127.0.0.1", profileDir: this.browser.profileDir };
+    const marker = this.browser.readMarker();
+    if (marker?.browserBin) {
+      this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
+    }
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    this.ensureClientEventHooks(h, primaryKey);
+    return {
+      launched: !h.reused,
+      reused: h.reused,
+      port: h.port,
+      pid: h.pid,
+      browser: h.browser,
+      browserKey: primaryKey,
+      cdpHost: "127.0.0.1",
+      profileDir: this.browser.profileDir,
+    };
   }
 
   async stop(): Promise<Record<string, unknown>> {
-    const r = await this.browser.stop();
+    this.discoverExistingSecondaryManagers();
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const primaryRes = await this.browser.stop();
+    const instances: Array<{ browser: BrowserKey; stopped: boolean; pid?: number; message: string }> = [
+      { browser: primaryKey, ...primaryRes },
+    ];
+    for (const [key, mgr] of this.secondaryManagers.entries()) {
+      if (key === primaryKey) continue;
+      const r = await mgr.stop();
+      instances.push({ browser: key, ...r });
+    }
     this.sessions.clear();
     this.sessionToTarget.clear();
-    this.extWorkerSession = undefined;
+    this.extWorkerSessions.clear();
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
-    this.hookedClient = undefined;
-    return r;
+    this.launchingBrowsers.clear();
+
+    const stoppedAny = instances.some((i) => i.stopped);
+    const failed = instances.filter((i) => !i.stopped && !i.message.includes("not running"));
+    if (instances.length === 1) {
+      return { ...primaryRes, instances };
+    }
+    return {
+      stopped: failed.length === 0 && stoppedAny,
+      pid: primaryRes.pid,
+      message:
+        failed.length > 0
+          ? "Some companion browsers did not exit: " + failed.map((f) => f.browser).join(", ") + "."
+          : stoppedAny
+            ? "Stopped " + instances.filter((i) => i.stopped).length + " companion browser instance(s)."
+            : "Companion browser is not running.",
+      instances,
+    };
   }
 
   private async conn(): Promise<BrowserHandle> {
     const h = await this.browser.connect();
-    this.ensureClientEventHooks(h);
+    this.ensureClientEventHooks(h, this.tryPrimaryBrowserKey() ?? "custom");
     return h;
   }
 
-  private ensureClientEventHooks(h: BrowserHandle): void {
-    if (this.hookedClient === h.client) return;
-    this.hookedClient = h.client;
+  private ensureClientEventHooks(h: BrowserHandle, browserKey: BrowserKey): void {
+    if (this.hookedClients.has(h.client)) return;
+    this.hookedClients.add(h.client);
     h.client.onEvent((method, params, sessionId) => {
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -100,9 +340,9 @@ export class Companion {
           const prev = this.privacyLocks.get(tid);
           const urlReason = detectSensitiveUrl(url);
           if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
-            this.session(h, tid).then((sid) => this.engagePrivacyLock(h, tid, sid, urlReason, url)).catch(() => undefined);
+            this.session(h, browserKey, tid).then((sid) => this.engagePrivacyLock(h, tid, sid, urlReason, url)).catch(() => undefined);
           } else if (prev?.locked && url && url !== prev.lockedUrl && !urlReason) {
-            this.session(h, tid).then((sid) => this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true })).catch(() => undefined);
+            this.session(h, browserKey, tid).then((sid) => this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true })).catch(() => undefined);
           }
         }
       } else if (
@@ -110,14 +350,14 @@ export class Companion {
         method === "Page.domContentEventFired" ||
         method === "Page.loadEventFired"
       ) {
-        const tid = sessionId ? this.sessionToTarget.get(sessionId) : undefined;
+        const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
           this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true }).catch(() => undefined);
         }
       } else if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         const tid = params.targetId as string;
         const sid = this.sessions.get(tid);
-        if (sid) this.sessionToTarget.delete(sid);
+        if (sid) this.sessionToTarget.delete(browserKey + ":" + sid);
         this.sessions.delete(tid);
         this.workingTabs.delete(tid);
         this.privacyLocks.delete(tid);
@@ -281,7 +521,7 @@ export class Companion {
     targetId?: string,
     opts: { timeoutMs?: number; pollMs?: number } = {},
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "wait for privacy release on");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "wait for privacy release on");
     const timeoutMs = Math.max(1000, Math.min(opts.timeoutMs ?? 240_000, 600_000));
     const pollMs = Math.max(100, Math.min(opts.pollMs ?? 500, 5000));
     const started = Date.now();
@@ -308,7 +548,7 @@ export class Companion {
         continue;
       }
       // URL changed to a non-sensitive URL — wait briefly for load, then run boolean-only DOM verification.
-      await this.waitForLoad(h, id, 5000, curUrl).catch(() => undefined);
+      await this.waitForLoad(h, browserKey, id, 5000, curUrl).catch(() => undefined);
       state = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
       if (!state.locked) {
         const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
@@ -401,14 +641,15 @@ export class Companion {
 
   // ---------- bundled MV3 Tab Groups extension ----------
 
-  private async extensionWorkerSession(h: BrowserHandle): Promise<string | undefined> {
+  private async extensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
     if (!this.config.tabGroups) return undefined;
-    if (this.extWorkerSession) {
+    const cached = this.extWorkerSessions.get(browserKey);
+    if (cached) {
       const live = await this.liveTargets(h);
-      if (live.some((t) => t.targetId === this.extWorkerSession!.targetId)) {
-        return this.extWorkerSession.sessionId;
+      if (live.some((t) => t.targetId === cached.targetId)) {
+        return cached.sessionId;
       }
-      this.extWorkerSession = undefined;
+      this.extWorkerSessions.delete(browserKey);
     }
     const deadline = Date.now() + 2000;
     while (Date.now() < deadline) {
@@ -419,7 +660,7 @@ export class Companion {
           const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
           const ok = await this.evaluate<boolean>(h, sessionId, 'typeof globalThis.__browserCompanion === "object"');
           if (ok) {
-            this.extWorkerSession = { targetId: sw.targetId, sessionId };
+            this.extWorkerSessions.set(browserKey, { targetId: sw.targetId, sessionId });
             return sessionId;
           }
         } catch { /* retry briefly */ }
@@ -431,10 +672,11 @@ export class Companion {
 
   private async assignTabGroup(
     h: BrowserHandle,
+    browserKey: BrowserKey,
     opts: { tabId?: number; url: string; title?: string; tag?: string },
   ): Promise<{ grouped: boolean; tabId?: number; windowId?: number; groupId?: number; title?: string; color?: string; reason?: string }> {
     if (!this.config.tabGroups) return { grouped: false, reason: "disabled" };
-    const swSession = await this.extensionWorkerSession(h);
+    const swSession = await this.extensionWorkerSession(h, browserKey);
     if (!swSession) return { grouped: false, reason: "extension-not-loaded" };
     const payload = {
       tabId: opts.tabId,
@@ -450,14 +692,14 @@ export class Companion {
         "globalThis.__browserCompanion.assignTabToGroup(" + JSON.stringify(payload) + ")",
       );
     } catch {
-      this.extWorkerSession = undefined;
+      this.extWorkerSessions.delete(browserKey);
       return { grouped: false, reason: "extension-error" };
     }
   }
 
   /** Close any unclaimed initial starter about:blank target created by fresh browser launch. */
-  private async cleanupStarterWindows(h: BrowserHandle, excludeTargetId: string): Promise<string[]> {
-    const starterIds = this.browser.getStarterTargetIds();
+  private async cleanupStarterWindows(mgr: BrowserManager, h: BrowserHandle, excludeTargetId: string): Promise<string[]> {
+    const starterIds = mgr.getStarterTargetIds();
     if (!starterIds.length) return [];
     const live = await this.liveTargets(h);
     const closed: string[] = [];
@@ -475,13 +717,73 @@ export class Companion {
       }
       toForget.push(sid);
     }
-    if (toForget.length) this.browser.clearStarterTargetIds(toForget);
+    if (toForget.length) mgr.clearStarterTargetIds(toForget);
     return closed;
   }
 
-  async openTab(opts: { url?: string; tag?: string; focus?: boolean; newWindow?: boolean; focusMode?: "foreground" | "background" }): Promise<Record<string, unknown>> {
+  /**
+   * Resolve the browser instance to open a tab in.
+   * When requestedBrowser is omitted, connects to the already-running primary browser.
+   * When specified, validates allowlist + installation and launches on demand with an in-flight lock.
+   */
+  private async ensureBrowserForOpenTab(
+    requestedBrowser?: string,
+  ): Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }> {
+    if (!requestedBrowser) {
+      const h = await this.conn();
+      const browserKey = this.tryPrimaryBrowserKey() ?? "custom";
+      return { manager: this.browser, handle: h, browserKey };
+    }
+
+    const key = normalizeBrowserKey(requestedBrowser);
+    const allowed = this.getAllowedBrowsers();
+    if (!allowed.includes(key)) {
+      throw new Error(
+        'Browser "' + key + '" is not allowed. Allowed browsers: ' + (allowed.join(", ") || "none") +
+        ". Opt in with --allowed-browsers " + key + " (or --allowed-browsers all / BCM_ALLOWED_BROWSERS).",
+      );
+    }
+
+    const inflight = this.launchingBrowsers.get(key);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }> => {
+      const primaryKey = this.tryPrimaryBrowserKey();
+      if (key === primaryKey) {
+        const h = await this.browser.launch();
+        const marker = this.browser.readMarker();
+        if (marker?.browserBin) this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
+        this.ensureClientEventHooks(h, key);
+        return { manager: this.browser, handle: h, browserKey: key };
+      }
+      const info = this.detectBrowsersFn().find((b) => b.browser === key);
+      if (!info?.installed || !info.executablePath) {
+        throw new Error('Browser "' + key + '" is not installed on this machine. Run list_browsers to see installed browsers.');
+      }
+      const mgr = this.getOrCreateSecondaryManager(key, info.executablePath);
+      const h = await mgr.launch();
+      this.ensureClientEventHooks(h, key);
+      return { manager: mgr, handle: h, browserKey: key };
+    })();
+
+    this.launchingBrowsers.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.launchingBrowsers.delete(key);
+    }
+  }
+
+  async openTab(opts: {
+    url?: string;
+    tag?: string;
+    focus?: boolean;
+    newWindow?: boolean;
+    focusMode?: "foreground" | "background";
+    browser?: string;
+  }): Promise<Record<string, unknown>> {
     const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
-    const h = await this.conn();
+    const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser);
     const focusMode: "foreground" | "background" = opts.focusMode ?? (opts.focus ? "foreground" : "background");
     const wantForeground = focusMode === "foreground";
     let targetId: string | undefined;
@@ -490,7 +792,7 @@ export class Companion {
 
     if (opts.newWindow) {
       const beforeIds = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
-      const swSession = await this.extensionWorkerSession(h);
+      const swSession = await this.extensionWorkerSession(h, browserKey);
       if (swSession) {
         try {
           const created = await this.evaluate<{ windowId?: number; tabId?: number }>(
@@ -519,14 +821,14 @@ export class Companion {
       targetId = r.targetId;
     }
 
-    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString() };
+    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey };
     this.ownership.add(tab);
 
     // Clean up any initial empty starter about:blank window now that our real tab/window exists.
-    await this.cleanupStarterWindows(h, targetId);
+    await this.cleanupStarterWindows(manager, h, targetId);
 
-    await this.waitForLoad(h, targetId, 15_000, url).catch(() => undefined);
-    const sessionId = await this.session(h, targetId);
+    await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
+    const sessionId = await this.session(h, browserKey, targetId);
     if (wantForeground) {
       await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
       await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
@@ -541,10 +843,11 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
     const finalUrl = info?.url ?? url;
     if (info) this.ownership.update(targetId, { url: finalUrl });
-    const tabGroup = await this.assignTabGroup(h, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag });
+    const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.config.label);
     return {
       targetId,
+      browser: browserKey,
       tag: opts.tag,
       url: finalUrl,
       title: cleanTitle,
@@ -558,30 +861,51 @@ export class Companion {
     };
   }
 
-  async listOwnedTabs(): Promise<Record<string, unknown>> {
-    const h = await this.conn();
-    const live = new Map((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => [t.targetId, t]));
+  async listOwnedTabs(opts: { browser?: string } = {}): Promise<Record<string, unknown>> {
+    const filterKey = opts.browser ? normalizeBrowserKey(opts.browser) : undefined;
+    const instances = await this.getRunningInstances();
+    if (instances.length === 0) {
+      throw new Error("Companion browser is not running. Call launch_browser first (or start it with browser-companion-launch).");
+    }
+
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const instanceMap = new Map(instances.map((i) => [i.browserKey, i]));
+    const liveByBrowser = new Map<BrowserKey, Map<string, { targetId: string; type: string; title: string; url: string }>>();
+    for (const inst of instances) {
+      const targets = await this.liveTargets(inst.handle);
+      liveByBrowser.set(inst.browserKey, new Map(targets.filter((t) => t.type === "page").map((t) => [t.targetId, t])));
+    }
+
     const owned = this.ownership.list();
     const tabs: Record<string, unknown>[] = [];
     const stale: string[] = [];
+
     for (const o of owned) {
+      const tabBrowser: BrowserKey = o.browser ?? primaryKey;
+      if (filterKey && tabBrowser !== filterKey) continue;
+      const inst = instanceMap.get(tabBrowser);
+      if (!inst) {
+        continue;
+      }
+      const h = inst.handle;
+      const live = liveByBrowser.get(tabBrowser)!;
       const info = live.get(o.targetId);
       if (info) {
         let lock = this.privacyLocks.get(o.targetId);
         const urlReason = detectSensitiveUrl(info.url);
         if (urlReason && (!lock?.locked || lock.lockedUrl !== info.url)) {
           try {
-            const sid = await this.session(h, o.targetId);
+            const sid = await this.session(h, tabBrowser, o.targetId);
             lock = await this.engagePrivacyLock(h, o.targetId, sid, urlReason, info.url);
           } catch { /* metadata fallback below */ }
         } else if (!lock?.locked && info.url && info.url !== "about:blank" && this.privacyCheckedUrl.get(o.targetId) !== info.url) {
           try {
-            const sid = await this.session(h, o.targetId);
+            const sid = await this.session(h, tabBrowser, o.targetId);
             lock = await this.reconcilePrivacy(h, o.targetId, sid);
           } catch { /* ignore */ }
         } else if (lock?.locked && info.url && lock.lockedUrl !== info.url && !urlReason) {
           try {
-            const sid = await this.session(h, o.targetId);
+            const sid = await this.session(h, tabBrowser, o.targetId);
             lock = await this.reconcilePrivacy(h, o.targetId, sid, { forceDomCheck: true });
           } catch { /* ignore */ }
         }
@@ -590,6 +914,7 @@ export class Companion {
         const privacyReason = lock?.reason ?? urlReason;
         tabs.push({
           targetId: o.targetId,
+          browser: tabBrowser,
           tag: o.tag,
           url: info.url,
           title: stripCompanionPrefix(refreshedInfo.title, this.config.label),
@@ -602,11 +927,14 @@ export class Companion {
         stale.push(o.targetId);
       }
     }
+
     if (stale.length) {
       this.ownership.remove(stale);
       for (const s of stale) {
         const sid = this.sessions.get(s);
-        if (sid) this.sessionToTarget.delete(sid);
+        if (sid) {
+          for (const key of instanceMap.keys()) this.sessionToTarget.delete(key + ":" + sid);
+        }
         this.sessions.delete(s);
         this.workingTabs.delete(s);
         this.privacyLocks.delete(s);
@@ -616,39 +944,69 @@ export class Companion {
     return { tabs, count: tabs.length };
   }
 
-  private async requireOwned(targetId: string | undefined, action: string): Promise<{ h: BrowserHandle; targetId: string; sessionId: string }> {
-    const h = await this.conn();
-    const live = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
-    let id = targetId;
-    if (!id) {
-      const liveOwned = this.ownership.list().filter((t) => live.has(t.targetId));
-      if (liveOwned.length === 1) id = liveOwned[0].targetId;
-      else if (liveOwned.length === 0) throw new Error("No owned tabs are open. Call open_tab first.");
-      else throw new Error("Multiple owned tabs are open; pass targetId (see list_owned_tabs).");
-    } else {
-      this.ownership.assertOwned(id, action);
+  private async requireOwned(
+    targetId: string | undefined,
+    action: string,
+  ): Promise<{ h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey }> {
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    if (targetId) {
+      const owned = this.ownership.assertOwned(targetId, action);
+      const tabBrowser: BrowserKey = owned.browser ?? primaryKey;
+      const mgr = this.getManagerForKey(tabBrowser);
+      if (!mgr) {
+        throw new Error("Companion browser (" + tabBrowser + ") is not running. Call launch_browser or open_tab first.");
+      }
+      const h = await mgr.connect();
+      this.ensureClientEventHooks(h, tabBrowser);
+      const live = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+      if (!live.has(targetId)) {
+        this.ownership.remove([targetId]);
+        const sid = this.sessions.get(targetId);
+        if (sid) this.sessionToTarget.delete(tabBrowser + ":" + sid);
+        this.sessions.delete(targetId);
+        this.privacyLocks.delete(targetId);
+        throw new Error("Owned tab " + targetId + " is no longer open.");
+      }
+      return { h, targetId, sessionId: await this.session(h, tabBrowser, targetId), browserKey: tabBrowser };
     }
-    if (!live.has(id)) {
-      this.ownership.remove([id]);
-      this.sessions.delete(id);
-      this.privacyLocks.delete(id);
-      throw new Error(`Owned tab ${id} is no longer open.`);
+
+    const instances = await this.getRunningInstances();
+    if (instances.length === 0) {
+      throw new Error("Companion browser is not running. Call launch_browser first (or start it with browser-companion-launch).");
     }
-    return { h, targetId: id, sessionId: await this.session(h, id) };
+    const owned = this.ownership.list();
+    const liveMatches: Array<{ targetId: string; browserKey: BrowserKey; handle: BrowserHandle }> = [];
+    for (const inst of instances) {
+      const liveIds = new Set((await this.liveTargets(inst.handle)).filter((t) => t.type === "page").map((t) => t.targetId));
+      for (const o of owned) {
+        if ((o.browser ?? primaryKey) === inst.browserKey && liveIds.has(o.targetId)) {
+          liveMatches.push({ targetId: o.targetId, browserKey: inst.browserKey, handle: inst.handle });
+        }
+      }
+    }
+    if (liveMatches.length === 0) throw new Error("No owned tabs are open. Call open_tab first.");
+    if (liveMatches.length > 1) throw new Error("Multiple owned tabs are open; pass targetId (see list_owned_tabs).");
+    const only = liveMatches[0];
+    return {
+      h: only.handle,
+      targetId: only.targetId,
+      sessionId: await this.session(only.handle, only.browserKey, only.targetId),
+      browserKey: only.browserKey,
+    };
   }
 
-  private async session(h: BrowserHandle, targetId: string): Promise<string> {
+  private async session(h: BrowserHandle, browserKey: BrowserKey, targetId: string): Promise<string> {
     const existing = this.sessions.get(targetId);
     if (existing) return existing;
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.sessions.set(targetId, sessionId);
-    this.sessionToTarget.set(sessionId, targetId);
+    this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     return sessionId;
   }
 
-  private async waitForLoad(h: BrowserHandle, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
-    const sessionId = await this.session(h, targetId);
+  private async waitForLoad(h: BrowserHandle, browserKey: BrowserKey, targetId: string, timeoutMs: number, expectedUrl?: string): Promise<void> {
+    const sessionId = await this.session(h, browserKey, targetId);
     const expectNavigation = !!expectedUrl && expectedUrl !== "about:blank";
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
@@ -668,14 +1026,14 @@ export class Companion {
 
   async navigateTab(targetId: string | undefined, url: string): Promise<Record<string, unknown>> {
     const safe = validateUrl(url, this.config.allowUnsafeUrls);
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "navigate");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "navigate");
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
       if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
-      await this.waitForLoad(h, id, 20_000, safe).catch(() => undefined);
+      await this.waitForLoad(h, browserKey, id, 20_000, safe).catch(() => undefined);
     };
 
     if (!wasLocked && !targetIsSensitive) {
@@ -703,21 +1061,35 @@ export class Companion {
   }
 
   private async closeIds(ids: string[]): Promise<string[]> {
-    const h = await this.conn();
-    const closed: string[] = [];
+    if (ids.length === 0) return [];
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const byBrowser = new Map<BrowserKey, string[]>();
     for (const id of ids) {
-      // Ownership re-checked right before the destructive call.
-      this.ownership.assertOwned(id, "close");
-      try {
-        await h.client.send("Target.closeTarget", { targetId: id });
-        closed.push(id);
-      } catch { /* already gone */ }
-      const sid = this.sessions.get(id);
-      if (sid) this.sessionToTarget.delete(sid);
-      this.sessions.delete(id);
-      this.workingTabs.delete(id);
-      this.privacyLocks.delete(id);
-      this.privacyCheckedUrl.delete(id);
+      const owned = this.ownership.assertOwned(id, "close");
+      const key: BrowserKey = owned.browser ?? primaryKey;
+      const list = byBrowser.get(key) ?? [];
+      list.push(id);
+      byBrowser.set(key, list);
+    }
+    const closed: string[] = [];
+    for (const [key, groupIds] of byBrowser.entries()) {
+      const mgr = this.getManagerForKey(key);
+      if (!mgr) throw new Error("Companion browser (" + key + ") is not running.");
+      const h = await mgr.connect();
+      this.ensureClientEventHooks(h, key);
+      for (const id of groupIds) {
+        this.ownership.assertOwned(id, "close");
+        try {
+          await h.client.send("Target.closeTarget", { targetId: id });
+          closed.push(id);
+        } catch { /* already gone */ }
+        const sid = this.sessions.get(id);
+        if (sid) this.sessionToTarget.delete(key + ":" + sid);
+        this.sessions.delete(id);
+        this.workingTabs.delete(id);
+        this.privacyLocks.delete(id);
+        this.privacyCheckedUrl.delete(id);
+      }
     }
     this.ownership.remove(ids);
     return closed;
@@ -743,8 +1115,18 @@ export class Companion {
   }
 
   async allPageTargetIds(): Promise<string[]> {
-    const h = await this.conn();
-    return (await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId);
+    const instances = await this.getRunningInstances();
+    if (instances.length === 0) {
+      const h = await this.conn();
+      return (await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId);
+    }
+    const ids: string[] = [];
+    for (const inst of instances) {
+      for (const t of await this.liveTargets(inst.handle)) {
+        if (t.type === "page") ids.push(t.targetId);
+      }
+    }
+    return ids;
   }
 
   // ---------- tab-scoped virtual input ----------

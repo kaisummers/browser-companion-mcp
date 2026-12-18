@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { STATE_FILE } from "./config.js";
+import { type BrowserKey, STATE_FILE } from "./config.js";
 
 export interface OwnedTab {
   targetId: string;
   tag?: string;
   url?: string;
   openedAt: string;
+  /** Canonical browser key owning this tab (e.g. "brave", "chrome", "chromium", "edge", "custom"). */
+  browser?: BrowserKey;
 }
 
 interface StateFile {

@@ -399,7 +399,7 @@ export async function startRelayClient(
       try { ws.close(1000, "Companion shutting down"); } catch { /* ignore */ }
     }
     await transport.close();
-    companion.browser.disconnect();
+    companion.disconnectAll();
   };
 
   return {

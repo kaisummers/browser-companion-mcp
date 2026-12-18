@@ -10,6 +10,8 @@ Usage: browser-companion-mcp [options]
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
+  --allowed-browsers <csv|all> Opt-in multi-browser allowlist: brave,chrome,chromium,edge,custom or all
+                               (env BCM_ALLOWED_BROWSERS; default: primary startup browser only)
   --profile-dir <path>         Dedicated profile dir (env BROWSER_COMPANION_PROFILE_DIR,
                                default $XDG_DATA_HOME/browser-companion-mcp/profile)
   --port <n>                   Loopback CDP port, 0 = auto (env BROWSER_COMPANION_PORT, default 9222)

@@ -249,7 +249,7 @@ export async function startHttpServer(
       try { await transport.close(); } catch { /* ignore */ }
     }
     sessions.clear();
-    companion.browser.disconnect();
+    companion.disconnectAll();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
 
