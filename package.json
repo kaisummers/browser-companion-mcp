@@ -44,7 +44,8 @@
     "docs",
     "README.md",
     "LICENSE",
-    "extension"
+    "extension",
+    "gnome-extension"
   ],
   "repository": {
     "type": "git",

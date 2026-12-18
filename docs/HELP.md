@@ -128,3 +128,16 @@ If the companion daemon restarts while an older companion browser is still open 
 **Safety guarantee:** The companion records only browsers it launched with its own isolated profile directory (in `owned-browsers.json`, mode `0600`) and re-verifies the live process command line against that exact profile path before ever signaling a PID. Your personal browser is never touched.
 
 To opt out of forced stale-process recovery completely, start the server with `--no-process-recovery` or `BCM_PROCESS_RECOVERY=0`.
+
+### Raising Priority Browser Windows on GNOME Wayland (Linux)
+
+On GNOME Wayland, background apps cannot steal OS focus by default. To enable automatic cross-browser window raising (Firefox, Brave, and Chrome), install the bundled scoped GNOME Shell helper once:
+
+```bash
+npx browser-companion-mcp install-gnome-helper
+```
+
+- **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
+- **No reboot or computer restart is required.**
+- **Works immediately in the meantime:** Until you log out and back in (or if you prefer not to install the helper), `browser-companion-mcp` automatically fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
+- To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.

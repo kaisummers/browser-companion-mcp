@@ -269,3 +269,11 @@ When a companion daemon restarts while an older companion-launched browser proce
 - Companion-owned PIDs are persisted in `owned-browsers.json` (mode `0600`) alongside the companion profile directory.
 - Before reporting `ownedPid` or ever signaling a PID, `browser-companion-mcp` verifies both that the PID is alive **and** that its live OS command line still contains the exact dedicated companion `profileDir`. Dead or reused PIDs are pruned automatically, and a user's personal browser is **never** matched or signaled.
 - To disable automatic stale-process termination completely, pass `--no-process-recovery` or set `BCM_PROCESS_RECOVERY=0` (`processRecoveryEnabled: false`).
+
+## 6. GNOME Wayland Cross-Browser Focus Helper
+
+On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`).
+
+- Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
+- Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
+- Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.

@@ -1,0 +1,176 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { defaultExecFile, type ExecFileFn } from "./window-focus.js";
+
+export const GNOME_HELPER_UUID = "browser-companion-focus@ksdm";
+export const GNOME_HELPER_OBJECT_PATH = "/org/gnome/Shell/Extensions/BrowserCompanionFocus";
+export const GNOME_HELPER_INTERFACE = "org.gnome.Shell.Extensions.BrowserCompanionFocus";
+
+export function bundledGnomeExtensionDir(): string {
+  return path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "gnome-extension",
+    GNOME_HELPER_UUID,
+  );
+}
+
+export function targetGnomeExtensionDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dataHome =
+    env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
+      ? env.XDG_DATA_HOME
+      : path.join(env.HOME || os.homedir(), ".local", "share");
+  return path.join(dataHome, "gnome-shell", "extensions", GNOME_HELPER_UUID);
+}
+
+function parseGsettingsStringList(raw: string): string[] {
+  const out: string[] = [];
+  const re = /'([^']+)'/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    out.push(m[1]);
+  }
+  return out;
+}
+
+function formatGsettingsStringList(items: string[]): string {
+  if (items.length === 0) return "[]";
+  return "[" + items.map((s) => "'" + s.replace(/'/g, "\'") + "'").join(", ") + "]";
+}
+
+export interface GnomeHelperInstallResult {
+  installed: boolean;
+  targetDir: string;
+  activeInCurrentSession: boolean;
+  message: string;
+}
+
+export async function installGnomeHelper(opts: {
+  env?: NodeJS.ProcessEnv;
+  exec?: ExecFileFn;
+  sourceDir?: string;
+} = {}): Promise<GnomeHelperInstallResult> {
+  const env = opts.env ?? process.env;
+  const exec = opts.exec ?? defaultExecFile;
+  const sourceDir = opts.sourceDir ?? bundledGnomeExtensionDir();
+  const targetDir = targetGnomeExtensionDir(env);
+
+  for (const file of ["metadata.json", "extension.js"]) {
+    const src = path.join(sourceDir, file);
+    if (!fs.existsSync(src)) {
+      throw new Error(`Bundled GNOME helper file missing: ${src}`);
+    }
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 });
+  for (const file of ["metadata.json", "extension.js"]) {
+    fs.copyFileSync(path.join(sourceDir, file), path.join(targetDir, file));
+  }
+
+  // Best-effort enable via gnome-extensions
+  await exec("gnome-extensions", ["enable", GNOME_HELPER_UUID], { timeout: 3000 }).catch(() => undefined);
+
+  // Best-effort add to gsettings org.gnome.shell enabled-extensions so GNOME loads it automatically on next login
+  try {
+    const { stdout } = await exec("gsettings", ["get", "org.gnome.shell", "enabled-extensions"], { timeout: 3000 });
+    const list = parseGsettingsStringList(stdout);
+    if (!list.includes(GNOME_HELPER_UUID)) {
+      list.push(GNOME_HELPER_UUID);
+      await exec(
+        "gsettings",
+        ["set", "org.gnome.shell", "enabled-extensions", formatGsettingsStringList(list)],
+        { timeout: 3000 },
+      );
+    }
+  } catch {
+    // gsettings unavailable or not in a GNOME session
+  }
+
+  // Probe whether the helper is already active in the current GNOME Shell session
+  let activeInCurrentSession = false;
+  try {
+    const { stdout } = await exec(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Shell",
+        "--object-path",
+        GNOME_HELPER_OBJECT_PATH,
+        "--method",
+        `${GNOME_HELPER_INTERFACE}.Ping`,
+      ],
+      { timeout: 2000 },
+    );
+    activeInCurrentSession = stdout.includes("1");
+  } catch {
+    activeInCurrentSession = false;
+  }
+
+  const lines = [
+    `Installed GNOME Wayland Focus Helper (${GNOME_HELPER_UUID}) to:`,
+    `  ${targetDir}`,
+    "",
+  ];
+  if (activeInCurrentSession) {
+    lines.push("Status: Active in your current GNOME Shell session — cross-browser priority window raising is live now.");
+  } else {
+    lines.push(
+      "Next step (one-time): Please log out of your desktop session and log back in to activate the helper.",
+      "Why: GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.",
+      "No reboot or computer restart is required.",
+      "In the meantime, native desktop notifications work immediately with zero logoff.",
+    );
+  }
+
+  return {
+    installed: true,
+    targetDir,
+    activeInCurrentSession,
+    message: lines.join("\n") + "\n",
+  };
+}
+
+export interface GnomeHelperUninstallResult {
+  uninstalled: boolean;
+  targetDir: string;
+  message: string;
+}
+
+export async function uninstallGnomeHelper(opts: {
+  env?: NodeJS.ProcessEnv;
+  exec?: ExecFileFn;
+} = {}): Promise<GnomeHelperUninstallResult> {
+  const env = opts.env ?? process.env;
+  const exec = opts.exec ?? defaultExecFile;
+  const targetDir = targetGnomeExtensionDir(env);
+
+  await exec("gnome-extensions", ["disable", GNOME_HELPER_UUID], { timeout: 3000 }).catch(() => undefined);
+
+  try {
+    const { stdout } = await exec("gsettings", ["get", "org.gnome.shell", "enabled-extensions"], { timeout: 3000 });
+    const list = parseGsettingsStringList(stdout);
+    const filtered = list.filter((u) => u !== GNOME_HELPER_UUID);
+    if (filtered.length !== list.length) {
+      await exec(
+        "gsettings",
+        ["set", "org.gnome.shell", "enabled-extensions", formatGsettingsStringList(filtered)],
+        { timeout: 3000 },
+      );
+    }
+  } catch {
+    // ignore if gsettings unavailable
+  }
+
+  fs.rmSync(targetDir, { recursive: true, force: true });
+
+  return {
+    uninstalled: true,
+    targetDir,
+    message: `Uninstalled GNOME Wayland Focus Helper (${GNOME_HELPER_UUID}) from ${targetDir}.\n`,
+  };
+}

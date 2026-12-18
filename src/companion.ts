@@ -1637,21 +1637,34 @@ export class Companion {
       }
     }
 
-    // 3. Best-effort OS-level window raise (macOS osascript, Windows PowerShell, Linux X11 wmctrl/xdotool).
+    // 3. Best-effort OS-level window raise (macOS osascript, Windows PowerShell, Linux X11 wmctrl/xdotool,
+    //    Linux GNOME Wayland Option A D-Bus helper + Option B desktop notification fallback).
+    //    Privacy guard: NEVER leak a privacy-locked tab's title to D-Bus or notifications!
+    const isLocked = Boolean(this.privacyLocks.get(id)?.locked);
+    if (!isLocked && !infoTitle) {
+      const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
+      if (info?.title) {
+        infoTitle = info.title;
+      } else if (protocol === "bidi") {
+        const dt = await this.evaluate<string>(h, sessionId, "document.title").catch(() => "");
+        if (typeof dt === "string" && dt.trim()) infoTitle = dt.trim();
+      }
+    }
     const osRaise = await this.raiseWindowOsFn({
       pid: h.pid,
       browserKey,
-      title: infoTitle || undefined,
+      title: isLocked ? "" : infoTitle || undefined,
+      privacyLocked: isLocked,
+      skipNotify: extReparented,
       platform: this.platform,
       env: this.env,
-    }).catch(() => ({ attempted: false, raised: false, method: "protocol" }));
+    }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
 
     if (extReparented || osRaise.raised) {
       await sleep(50);
     }
 
     // 4. Honest visibility/focus inspection (never script privacy-locked tabs!).
-    const isLocked = Boolean(this.privacyLocks.get(id)?.locked);
     let visibilityState: "visible" | "hidden" | "unknown" = "unknown";
     let hasFocus: boolean | null = null;
     if (!isLocked) {
@@ -1702,6 +1715,7 @@ export class Companion {
       hasFocus,
       windowRaised,
       raiseMethod,
+      ...(typeof osRaise.notified === "boolean" ? { notified: osRaise.notified } : {}),
       ...(caveat ? { caveat } : {}),
     };
   }

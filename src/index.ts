@@ -3,10 +3,12 @@ import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
+import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 
 const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local browsers (Chromium-family via CDP, Firefox via WebDriver BiDi)
 
 Usage: browser-companion-mcp [options]
+       browser-companion-mcp install-gnome-helper | uninstall-gnome-helper
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
@@ -40,6 +42,17 @@ Transport Modes (default: stdio):
 `;
 
 try {
+  const subcmd = process.argv[2];
+  if (subcmd === "install-gnome-helper") {
+    const res = await installGnomeHelper();
+    process.stdout.write(res.message);
+    process.exit(0);
+  }
+  if (subcmd === "uninstall-gnome-helper") {
+    const res = await uninstallGnomeHelper();
+    process.stdout.write(res.message);
+    process.exit(0);
+  }
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(HELP);

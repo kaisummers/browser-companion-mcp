@@ -255,6 +255,24 @@ BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/c
 - **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"custom"`) to `open_tab`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` CDP port. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
 - **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), Tab Groups, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance.
 
+## GNOME Wayland Priority Window Focus Helper (Linux)
+
+On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
+
+1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
+   Install the bundled minimal GNOME Shell extension (exports only `Ping()` and `ActivateWindow(pid, titleHint)` on the session bus — **no `Shell.Eval`**):
+   ```bash
+   npx browser-companion-mcp install-gnome-helper
+   ```
+   - **One-time desktop log out & log back in required:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
+   - **No reboot or computer restart is required.**
+   - Remove anytime with:
+     ```bash
+     npx browser-companion-mcp uninstall-gnome-helper
+     ```
+2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
+   If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
+
 ## Security model
 
 - **Profile isolation.** The browser always runs with a dedicated `--user-data-dir`. Paths that are, contain,

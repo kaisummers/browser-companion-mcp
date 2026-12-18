@@ -1475,3 +1475,155 @@ test("focusTab on Linux Wayland with companion extension reparents live tab into
   assert.ok(extCalls[0]?.includes('"reparentWindow":true'));
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("Wayland raiseBrowserWindowOs Option A: GNOME Shell D-Bus helper raises Firefox, Brave, and Chrome", async () => {
+  const { raiseBrowserWindowOs } = await import("../src/window-focus.js");
+
+  for (const browserKey of ["firefox", "brave", "chrome"] as const) {
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const res = await raiseBrowserWindowOs({
+      pid: 7777,
+      browserKey,
+      title: "[Agent] a.genticly",
+      platform: "linux",
+      env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+      exec: async (file, args) => {
+        calls.push({ file, args });
+        return { stdout: "(true, '[Agent] a.genticly')\n", stderr: "" };
+      },
+    });
+    assert.equal(res.raised, true);
+    assert.equal(res.method, "gnome-shell-dbus");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, "gdbus");
+    assert.ok(calls[0].args.includes("org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow"));
+    assert.ok(calls[0].args.includes("7777"));
+  }
+});
+
+test("Wayland raiseBrowserWindowOs Option B: falls back to org.freedesktop.Notifications when GNOME helper is absent", async () => {
+  const { raiseBrowserWindowOs } = await import("../src/window-focus.js");
+  const calls: Array<{ file: string; args: string[] }> = [];
+
+  const res = await raiseBrowserWindowOs({
+    pid: 8888,
+    browserKey: "chrome",
+    title: "[Agent] Checkout Review",
+    platform: "linux",
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    exec: async (file, args) => {
+      calls.push({ file, args });
+      if (args.includes("org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow")) {
+        throw new Error("GDBus.Error:org.freedesktop.DBus.Error.UnknownObject");
+      }
+      return { stdout: "(uint32 42,)\n", stderr: "" };
+    },
+  });
+
+  assert.equal(res.raised, false);
+  assert.equal(res.method, "protocol");
+  assert.equal(res.notified, true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].args.includes("org.freedesktop.Notifications.Notify"));
+  assert.ok(calls[1].args.includes("Priority task ready in Chrome"));
+  assert.ok(calls[1].args.includes("[Agent] Checkout Review"));
+});
+
+test("installGnomeHelper & uninstallGnomeHelper copy bundled extension, emit clear UX message, and clean up cleanly", async () => {
+  const { installGnomeHelper, uninstallGnomeHelper, GNOME_HELPER_UUID } = await import("../src/gnome-helper.js");
+  const fakeHome = tmp();
+  const execCalls: Array<{ file: string; args: string[] }> = [];
+  let gsettingsState = "['ubuntu-dock@ubuntu.com']";
+
+  const mockExec = async (file: string, args: string[]) => {
+    execCalls.push({ file, args });
+    if (file === "gsettings" && args[0] === "get") return { stdout: gsettingsState + "\n", stderr: "" };
+    if (file === "gsettings" && args[0] === "set") {
+      gsettingsState = args[3];
+      return { stdout: "", stderr: "" };
+    }
+    if (file === "gdbus") throw new Error("Not active yet");
+    return { stdout: "", stderr: "" };
+  };
+
+  try {
+    const inst = await installGnomeHelper({ env: { HOME: fakeHome }, exec: mockExec });
+    assert.equal(inst.installed, true);
+    assert.equal(inst.activeInCurrentSession, false);
+    assert.ok(fs.existsSync(path.join(inst.targetDir, "metadata.json")));
+    assert.ok(fs.existsSync(path.join(inst.targetDir, "extension.js")));
+    assert.ok(gsettingsState.includes(GNOME_HELPER_UUID), "gsettings enabled-extensions updated");
+    assert.ok(inst.message.toLowerCase().includes("log out"), "explains one-time log out & log back in");
+    assert.ok(inst.message.toLowerCase().includes("no reboot"), "explicitly reassures no reboot required");
+    assert.ok(inst.message.toLowerCase().includes("desktop notifications"), "notes immediate desktop notifications");
+
+    const uninst = await uninstallGnomeHelper({ env: { HOME: fakeHome }, exec: mockExec });
+    assert.equal(uninst.uninstalled, true);
+    assert.equal(fs.existsSync(inst.targetDir), false, "uninstall removes extension directory");
+    assert.equal(gsettingsState.includes(GNOME_HELPER_UUID), false, "uninstall removes UUID from gsettings");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("focusTab on privacy-locked tab NEVER leaks tab title to D-Bus ActivateWindow or desktop notification body", async () => {
+  const { raiseBrowserWindowOs } = await import("../src/window-focus.js");
+  const dir = tmp();
+  const seenGdbusArgs: string[][] = [];
+
+  const client = {
+    protocol: "cdp" as const,
+    isClosed: false,
+    onEvent: () => () => {},
+    async send(method: string, params: any = {}) {
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: [
+            { targetId: "T-secret", type: "page", title: "SUPER SECRET BANK OTP 123456", url: "https://accounts.google.com/signin" },
+          ],
+        };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "S-secret" };
+      if (method === "Browser.getWindowForTarget") return { windowId: 1, bounds: { windowState: "normal" } };
+      return {};
+    },
+    close() {},
+  };
+
+  const mgr = {
+    profileDir: dir,
+    readMarker: () => ({ port: 9222, pid: 9001, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    findRunning: async () => ({ port: 9222, pid: 9001, profileDir: dir, startedAt: new Date().toISOString(), browserBin: "/usr/bin/brave-browser", protocol: "cdp" as const }),
+    connect: async () => ({ port: 9222, pid: 9001, browser: "Chrome/159", client, attached: false, protocol: "cdp" as const }),
+    getStarterTargetIds: () => [],
+    clearStarterTargetIds: () => {},
+  } as any;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, port: 0, tabGroups: false }), {
+    primaryManager: mgr,
+    primaryBrowserKey: "brave",
+    platform: "linux",
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    raiseWindowOs: (opts) =>
+      raiseBrowserWindowOs({
+        ...opts,
+        exec: async (_file, args) => {
+          seenGdbusArgs.push(args);
+          if (args.includes("org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow")) {
+            throw new Error("not installed");
+          }
+          return { stdout: "(uint32 1,)\n", stderr: "" };
+        },
+      }),
+  });
+  comp.ownership.add({ targetId: "T-secret", browser: "brave", url: "https://accounts.google.com/signin", openedAt: new Date().toISOString() });
+  (comp as any).privacyLocks.set("T-secret", { locked: true, reason: "sensitive-url", lockedAt: new Date().toISOString() });
+
+  const res = (await comp.focusTab("T-secret")) as any;
+  assert.equal(res.focused, true);
+  assert.equal(res.notified, true);
+  const flatArgs = seenGdbusArgs.flat().join(" ");
+  assert.equal(flatArgs.includes("SUPER SECRET BANK OTP"), false, "privacy-locked tab title must NEVER leak to D-Bus or notifications");
+  assert.ok(flatArgs.includes("Protected browser tab"), "notification body uses safe generic placeholder");
+  fs.rmSync(dir, { recursive: true, force: true });
+});

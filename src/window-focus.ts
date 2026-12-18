@@ -11,6 +11,8 @@ export interface OsRaiseOptions {
   pid?: number;
   browserKey?: BrowserKey;
   title?: string;
+  privacyLocked?: boolean;
+  skipNotify?: boolean;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   exec?: ExecFileFn;
@@ -20,6 +22,7 @@ export interface OsRaiseResult {
   attempted: boolean;
   raised: boolean;
   method: string;
+  notified?: boolean;
   detail?: string;
 }
 
@@ -31,6 +34,15 @@ const MAC_APP_NAMES: Partial<Record<BrowserKey, string>> = {
   firefox: "Firefox",
 };
 
+const DISPLAY_NAMES: Partial<Record<BrowserKey, string>> = {
+  brave: "Brave",
+  chrome: "Chrome",
+  chromium: "Chromium",
+  edge: "Edge",
+  firefox: "Firefox",
+  custom: "Browser",
+};
+
 const WIN_PROCESS_NAMES: Partial<Record<BrowserKey, string[]>> = {
   brave: ["brave"],
   chrome: ["chrome"],
@@ -39,7 +51,7 @@ const WIN_PROCESS_NAMES: Partial<Record<BrowserKey, string[]>> = {
   firefox: ["firefox"],
 };
 
-function defaultExecFile(
+export function defaultExecFile(
   file: string,
   args: string[],
   options?: { timeout?: number },
@@ -68,6 +80,84 @@ export function isLinuxWayland(
   if (platform !== "linux") return false;
   const sessionType = (env.XDG_SESSION_TYPE ?? "").trim().toLowerCase();
   return sessionType === "wayland" || Boolean((env.WAYLAND_DISPLAY ?? "").trim());
+}
+
+/** Format an arbitrary string as a safe GVariant single-quoted literal for gdbus argv (no shell). */
+function gvariantString(s: string): string {
+  const clean = s.replace(/[\r\n\0]+/g, " ").slice(0, 200);
+  return "'" + clean.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+}
+
+async function notifyWaylandAttention(opts: OsRaiseOptions, exec: ExecFileFn): Promise<boolean> {
+  const browserLabel = (opts.browserKey && DISPLAY_NAMES[opts.browserKey]) || "Browser";
+  const summary = `Priority task ready in ${browserLabel}`;
+  const body = opts.privacyLocked
+    ? "Protected browser tab"
+    : (opts.title ?? "").trim() || `${browserLabel} companion tab is ready`;
+  try {
+    await exec(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.Notifications",
+        "--object-path",
+        "/org/freedesktop/Notifications",
+        "--method",
+        "org.freedesktop.Notifications.Notify",
+        "Browser Companion",
+        "0",
+        "web-browser",
+        summary,
+        body,
+        "[]",
+        "{'urgency': <byte 2>}",
+        "6000",
+      ],
+      { timeout: 2000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function raiseLinuxWayland(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
+  const pid = typeof opts.pid === "number" && opts.pid > 0 ? Math.floor(opts.pid) : 0;
+  const titleHint = opts.privacyLocked ? "" : (opts.title ?? "").trim();
+
+  // Option A: Scoped GNOME Shell Focus Helper D-Bus extension (no Shell.Eval)
+  try {
+    const { stdout } = await exec(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Shell",
+        "--object-path",
+        "/org/gnome/Shell/Extensions/BrowserCompanionFocus",
+        "--method",
+        "org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow",
+        String(pid),
+        gvariantString(titleHint),
+      ],
+      { timeout: 2000 },
+    );
+    if (/^\(\s*true\b/i.test(stdout.trim())) {
+      return { attempted: true, raised: true, method: "gnome-shell-dbus" };
+    }
+  } catch {
+    // GNOME helper extension not installed or not loaded in this session
+  }
+
+  // Option B: Immediate native desktop notification fallback (works with zero logoff)
+  if (!opts.skipNotify) {
+    const notified = await notifyWaylandAttention(opts, exec);
+    return { attempted: true, raised: false, method: "protocol", notified };
+  }
+  return { attempted: true, raised: false, method: "protocol" };
 }
 
 async function raiseMacOs(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
@@ -136,9 +226,8 @@ async function raiseWindows(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsR
 
 async function raiseLinuxX11(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
   const pid = typeof opts.pid === "number" && opts.pid > 0 ? Math.floor(opts.pid) : 0;
-  const titleNeedle = (opts.title ?? "").trim().toLowerCase();
+  const titleNeedle = opts.privacyLocked ? "" : (opts.title ?? "").trim().toLowerCase();
 
-  // Try wmctrl first (matches X11 and XWayland windows by PID or title)
   try {
     const { stdout } = await exec("wmctrl", ["-lp"]);
     const lines = stdout.split(/\r?\n/).filter(Boolean);
@@ -168,7 +257,6 @@ async function raiseLinuxX11(opts: OsRaiseOptions, exec: ExecFileFn): Promise<Os
     // wmctrl not installed or no X11 windows
   }
 
-  // Fallback to xdotool
   if (pid > 0) {
     try {
       const { stdout } = await exec("xdotool", ["search", "--onlyvisible", "--pid", String(pid)]);
@@ -187,15 +275,19 @@ async function raiseLinuxX11(opts: OsRaiseOptions, exec: ExecFileFn): Promise<Os
 }
 
 /**
- * Best-effort OS-level window raise across macOS, Windows, and Linux X11/XWayland.
- * Never throws; on native Linux Wayland where X11 tools cannot see Wayland surfaces,
- * returns { attempted: false, raised: false, method: "protocol" } cleanly.
+ * Best-effort OS-level window raise across macOS, Windows, Linux X11/XWayland,
+ * and Linux GNOME Wayland (Option A: scoped GNOME Shell D-Bus helper; Option B: desktop notification fallback).
+ * Never throws.
  */
 export async function raiseBrowserWindowOs(opts: OsRaiseOptions): Promise<OsRaiseResult> {
   const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
   const exec = opts.exec ?? defaultExecFile;
   if (platform === "darwin") return raiseMacOs(opts, exec);
   if (platform === "win32") return raiseWindows(opts, exec);
-  if (platform === "linux") return raiseLinuxX11(opts, exec);
+  if (platform === "linux") {
+    if (isLinuxWayland(platform, env)) return raiseLinuxWayland(opts, exec);
+    return raiseLinuxX11(opts, exec);
+  }
   return { attempted: false, raised: false, method: "protocol" };
 }
