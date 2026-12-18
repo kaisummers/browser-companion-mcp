@@ -235,10 +235,23 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 /**
  * Draw a high-contrast badge pill in the top-right corner of the page (inset so it never covers the
  * active border edges, the centered form, or the bot cursor elsewhere on the page).
- * Text: "<Browser> · <OS> · <Step Name>" plus a timestamp; optional detail lines underneath.
+ * Text: "<Browser> · <OS> · <Background Tab|Priority Tab> · <Step Name>" plus a timestamp; optional detail lines underneath.
+ * A badge only ever names its own browser (enforced by badgeBrowserCheck).
  */
-function badgeScript(browser, stepName, lines = []) {
-  const text = cap(browser) + " \u00b7 " + OS_NAME + " \u00b7 " + stepName;
+const BROWSER_NAMES = ["chrome", "firefox", "brave", "edge", "chromium", "safari"];
+function badgeText(browser, tabIdentity, stepName) {
+  return cap(browser) + " \u00b7 " + OS_NAME + " \u00b7 " + tabIdentity + " \u00b7 " + stepName;
+}
+/** Assert the badge (title + status lines) names its own browser and no other browser from BROWSER_NAMES. */
+function badgeBrowserCheck(browser, badge, lines) {
+  const all = [badge ?? "", ...(lines ?? [])].join("\n").toLowerCase();
+  const own = browser.toLowerCase();
+  const others = BROWSER_NAMES.filter((b) => b !== own && new RegExp("(^|[^a-z])" + b + "([^a-z]|$)").test(all));
+  const namesOwn = (badge ?? "").toLowerCase().startsWith(own + " \u00b7 ");
+  return { ok: namesOwn && others.length === 0, namesOwn, otherBrowsersMentioned: others };
+}
+function badgeScript(browser, tabIdentity, stepName, lines = []) {
+  const text = badgeText(browser, tabIdentity, stepName);
   return "(() => { const ID = '__bcm-ci-step-badge'; document.getElementById(ID)?.remove();" +
     " const el = document.createElement('div'); el.id = ID;" +
     " el.style.cssText = 'position:fixed;top:14px;right:14px;z-index:2147483646;pointer-events:none;max-width:46vw;'" +
@@ -248,7 +261,7 @@ function badgeScript(browser, stepName, lines = []) {
     " const ts = document.createElement('div'); ts.style.cssText = 'font-weight:600;font-size:12px;color:#fff'; ts.textContent = new Date().toISOString(); el.appendChild(ts);" +
     " for (const line of " + JSON.stringify(lines) + ") { const d = document.createElement('div'); d.style.cssText = 'font-weight:600;font-size:12px;color:#e5e7eb;white-space:normal'; d.textContent = line; el.appendChild(d); }" +
     " document.documentElement.appendChild(el); const r = el.getBoundingClientRect();" +
-    " return { badge: t.textContent, timestamp: ts.textContent, rect: { top: r.top, right: r.right, width: r.width, height: r.height } }; })()";
+    " return { badge: t.textContent, lines: [...el.children].slice(2).map((d) => d.textContent), fullText: el.textContent, timestamp: ts.textContent, rect: { top: r.top, right: r.right, width: r.width, height: r.height } }; })()";
 }
 function pngInfo(file) {
   try {
@@ -260,17 +273,22 @@ function pngInfo(file) {
   }
 }
 /** Update the badge, capture a PNG through screenshot_tab, and assert the file is a valid non-empty PNG (> 1 KB). */
-async function captureStep(browser, targetId, fileName, stepName, lines = []) {
+async function captureStep(browser, targetId, fileName, tabIdentity, stepName, lines = []) {
   const file = path.join(SCREENSHOT_DIR, fileName);
   try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
   let badge = null;
-  if (targetId) badge = await evaluate(targetId, badgeScript(browser, stepName, lines));
+  if (targetId) badge = await evaluate(targetId, badgeScript(browser, tabIdentity, stepName, lines));
+  // Read the badge back from the live DOM so the assertion covers what is actually rendered.
+  const rendered = targetId ? await evaluate(targetId, "(() => { const el = document.getElementById('__bcm-ci-step-badge'); return el ? { badge: el.children[0]?.textContent ?? '', lines: [...el.children].slice(2).map((d) => d.textContent) } : null; })()") : null;
   const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: file }) : { ok: false, text: "no targetId" };
   const infoP = pngInfo(file);
-  const entry = { browser, step: stepName, file: fileName, path: file, ...infoP, badge: badge?.badge ?? null, badgeTimestamp: badge?.timestamp ?? null };
+  const entry = { browser, tab: tabIdentity, step: stepName, file: fileName, path: file, ...infoP, badge: rendered?.badge ?? badge?.badge ?? null, badgeLines: rendered?.lines ?? badge?.lines ?? [], badgeTimestamp: badge?.timestamp ?? null };
+  const bc = badgeBrowserCheck(browser, entry.badge, entry.badgeLines);
+  entry.badgeBrowserCheck = bc;
   report.screenshots.push(entry);
   check(browser, "screenshot " + fileName, shot.ok && infoP.exists && infoP.bytes > 1024 && infoP.png,
     { file: fileName, bytes: infoP.bytes, png: infoP.png, width: infoP.width, height: infoP.height, badge: entry.badge, ...(shot.ok ? {} : { error: shot.text.slice(0, 300) }) });
+  check(browser, "badge names only " + browser + " (" + fileName + ")", !!rendered && bc.ok, { badge: entry.badge, lines: entry.badgeLines, ...bc });
   return entry;
 }
 
@@ -303,14 +321,14 @@ async function testBrowser(browser, base) {
     const bgState = await evaluate(bgId, "({ visibility: document.visibilityState, hasFocus: document.hasFocus() })");
     R.backgroundState = bgState;
     check(browser, "background window is not focused", bgState && bgState.hasFocus === false, { state: bgState });
-    await captureStep(browser, bgId, "01-" + browser + "-background.png", cap(browser) + " — Background",
+    await captureStep(browser, bgId, "01-" + browser + "-background.png", "Background Tab", "Background Window",
       ["focusMode: background", "hasFocus: " + bgState?.hasFocus + ", visibility: " + bgState?.visibility]);
   }
 
   // Title prefix on the priority tab
   const before = await evaluate(prId, OVERLAY_PROBE);
   check(browser, "tab title prefix [" + LABEL + "]", typeof before?.title === "string" && before.title.startsWith("[" + LABEL), { title: before?.title });
-  await captureStep(browser, prId, "02-" + browser + "-priority.png", cap(browser) + " — Priority", ["focusMode: foreground", "title: " + (before?.title ?? "")]);
+  await captureStep(browser, prId, "02-" + browser + "-priority-before-mouse.png", "Priority Tab", "Before Mouse Sweep & Overlays", ["focusMode: foreground", "title: " + (before?.title ?? "")]);
 
   // Mouse sweep
   const W = before?.w || 1024, H = before?.h || 720;
@@ -332,7 +350,7 @@ async function testBrowser(browser, base) {
   check(browser, "cursor overlay #__bcm-bot-cursor present", after?.cursor === true, { overlays: after });
   check(browser, "active border #__bcm-active-border present", after?.border === true, { overlays: after });
   check(browser, "title prefix kept after sweep", typeof after?.title === "string" && after.title.startsWith("[" + LABEL), { title: after?.title });
-  await captureStep(browser, prId, "03-" + browser + "-overlays.png", cap(browser) + " — Mouse Sweep & Overlays",
+  await captureStep(browser, prId, "03-" + browser + "-priority-after-mouse.png", "Priority Tab", "After Mouse Sweep & Overlays",
     ["cursor: " + !!after?.cursor + ", border: " + !!after?.border, "title: " + (after?.title ?? "")]);
 
   // Fake-form tab: DOM creation, click / type_text / press_key fill, submit
@@ -342,6 +360,10 @@ async function testBrowser(browser, base) {
     await sleep(500);
     const inj = await evaluate(formId, formScript(browser));
     check(browser, "fake-form DOM created", Array.isArray(inj?.fields) && inj.fields.every(Boolean), { inject: inj });
+    const pre = await evaluate(formId, FORM_STATE);
+    check(browser, "fake form is empty before fill", !pre?.name && !pre?.email && !pre?.notes && !(pre?.submitted > 0), { state: pre });
+    await captureStep(browser, formId, "04-" + browser + "-form-before.png", "Priority Tab", "Form Before",
+      ["empty form injected", "filled: " + !!(pre?.name || pre?.email || pre?.notes) + ", submitted: " + (pre?.submitted ?? 0)]);
     const fills = [["#test-name", "Kai Summers"], ["#test-email", "ci@example.com"], ["#test-notes", "CI cross-platform test on " + browser]];
     const fillLog = [];
     for (const [sel, text] of fills) {
@@ -369,10 +391,10 @@ async function testBrowser(browser, base) {
     check(browser, "form values retained", st?.name === "Kai Summers" && st?.email === "ci@example.com" && st?.notes === "CI cross-platform test on " + browser, { state: st });
     check(browser, "form submitted", st?.submitted > 0 && /^Submitted for Kai Summers \(ci@example\.com\)$/.test(st?.status ?? ""), { state: st, submittedVia });
     info(browser, "form submit method", { submittedVia });
-    await captureStep(browser, formId, "04-" + browser + "-form-submitted.png", cap(browser) + " — Form Filled & Submitted",
+    await captureStep(browser, formId, "05-" + browser + "-form-after.png", "Priority Tab", "Form After",
       ["submitted: " + (st?.submitted ?? 0) + " via " + submittedVia, "status: " + (st?.status ?? "")]);
   }
-  if (!formId) check(browser, "screenshot 04-" + browser + "-form-submitted.png", false, { error: "form tab not opened" });
+  if (!formId) for (const n of ["04-" + browser + "-form-before.png", "05-" + browser + "-form-after.png"]) check(browser, "screenshot " + n, false, { error: "form tab not opened" });
 
   // focus_tab on the priority tab + OS foreground check
   const f = await call("focus_tab", { targetId: prId });
@@ -390,10 +412,9 @@ async function testBrowser(browser, base) {
     else info(browser, "OS foreground window " + (match ? "matches " : "does NOT match ") + browser + " (reported, non-strict on " + PLATFORM + ")", { os: fg });
   }
 
-  const osSummary = !fg.supported
-    ? "OS foreground: skipped (" + (fg.reason ?? "unsupported") + ")"
-    : "OS foreground: " + (fg.process ?? "?") + (foregroundMatches(fg, browser) ? " (matches " + browser + ")" : " (does NOT match " + browser + ")");
-  await captureStep(browser, prId, "05-" + browser + "-focus-return.png", cap(browser) + " — Focus Return",
+  // Never print the foreground process/app name into the badge: only matched / mismatch / skipped.
+  const osSummary = !fg.supported ? "OS foreground: skipped" : foregroundMatches(fg, browser) ? "OS foreground: matched" : "OS foreground: mismatch";
+  await captureStep(browser, prId, "06-" + browser + "-focus-return.png", "Priority Tab", "Focus Return",
     ["focus_tab: focused=" + (f.json?.focused === true) + (f.ok ? "" : " (error)"), osSummary,
      "page: hasFocus=" + pageFocus?.hasFocus + ", visibility=" + pageFocus?.visibility]);
 
@@ -410,6 +431,7 @@ async function testBrowser(browser, base) {
 // ---------------------------------------------------------------- main
 async function main() {
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+  for (const f of fs.readdirSync(SCREENSHOT_DIR)) if (f.endsWith(".png")) fs.rmSync(path.join(SCREENSHOT_DIR, f), { force: true });
   const { server, base } = await startServer();
   log("local test server at " + base + "; profile dir " + PROFILE_DIR + "; platform " + PLATFORM + "; screenshots " + SCREENSHOT_DIR);
   report.safari = safariReport();
