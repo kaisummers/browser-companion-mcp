@@ -53,6 +53,7 @@ import {
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
+  PRIVACY_WATCH_SCRIPT,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -66,6 +67,7 @@ import {
   sanitizeText,
   sanitizeUrl,
   type DialogInfo,
+  type NetworkEntry,
   type RecordingState,
   type TabObservation,
 } from "./observe.js";
@@ -639,7 +641,13 @@ export class Companion {
       try {
         const h = await mgr.connect();
         if (h.attached && (await this.hasPersonalTabs(h))) {
-          return await this.cleanupAttachedOwnedTabs(h, key, primaryKey);
+          // "Attached" also covers a companion-launched browser that this server reconnected to (e.g. after
+          // an MCP restart). If that browser is verified as companion-owned (its process runs on the
+          // dedicated companion profile), stop it even when it holds a tab the companion does not own.
+          // A browser the companion did not launch is never terminated here.
+          const verifiedOwned = this.lookupVerifiedOwnedRecord(key);
+          const samePid = !verifiedOwned || typeof h.pid !== "number" || h.pid === verifiedOwned.pid;
+          if (!verifiedOwned || !samePid) return await this.cleanupAttachedOwnedTabs(h, key, primaryKey);
         }
       } catch {
         // not connectable -> proceed to normal stop / stale-PID recovery
@@ -960,6 +968,11 @@ export class Companion {
       lockedAt: new Date().toISOString(),
     };
     this.privacyLocks.set(targetId, state);
+    {
+      // AG-CR-024: entries captured on the sensitive page are never kept.
+      const o = this.observations.get(targetId);
+      if (o) { o.pendConsole = []; o.pendNetwork = []; }
+    }
     this.workingTabs.delete(targetId);
     const tag = this.ownership.get(targetId)?.tag;
     try {
@@ -2095,7 +2108,7 @@ export class Companion {
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
-      await this.borderPulse(h, sessionId, 450, ctx);
+    await this.borderPulse(h, sessionId, 450, ctx);
       const activeSid = this.sessions.get(id) ?? sessionId;
       const pt = await this.point(h, activeSid, p);
       const button = p.button ?? "left";
@@ -2104,7 +2117,9 @@ export class Companion {
       const finalSid = this.sessions.get(id) ?? activeSid;
       // Firefox does not deliver synthetic pointer clicks into cross-site frames, so activate
       // those elements with a scripted click inside their frame instead.
-      const xm = p.selector && this.isBidi(h) && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      // Firefox does not deliver synthetic clicks into cross-site frames; Chromium does not deliver them
+      // into cross-site frames of hidden (later / background) tabs. Activate the element inside its frame.
+      const xm = p.selector && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
       if (xm) {
         await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
         const ok = await this.evalInFrame<boolean>(h, this.sessions.get(id) ?? sessionId, xm[1], withHelpers(`
@@ -2229,6 +2244,35 @@ export class Companion {
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
+      const txm = p.selector && !this.isBidi(h) ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      const tFrame = txm && (await this.isOopif(h, sessionId, txm[1])) ? txm : null;
+      if (tFrame) {
+        // AG-CR-026: in Chromium, key events sent to the tab session never reach a cross-site frame of a
+        // hidden tab. Focus the field inside its frame and send the keys on the frame's own session.
+        const fsid = await this.oopifSession(h, tFrame[1]);
+        const ok = await this.evalInFrame<boolean>(h, sessionId, tFrame[1], withHelpers(`
+  let f; try { f = bcmFind(${jsString(tFrame[2])}); } catch { f = null; }
+  if (!f) return false;
+  f.el.focus();
+  const root = f.el.getRootNode(); return root.activeElement === f.el || f.el.contains(root.activeElement);`));
+        if (!ok) throw new Error(`Could not focus element for typing: ${p.selector}`);
+        if (p.clear) {
+          await this.evalInFrame(h, sessionId, tFrame[1], withHelpers(`
+  const f = bcmFind(${jsString(tFrame[2])});
+  if (f && typeof f.el.select === "function") f.el.select();
+  return true;`));
+          await this.pressKeyOn(h, fsid, "Delete");
+        }
+        for (const ch of Array.from(p.text)) {
+          if (ch === "\n") { await this.pressKeyOn(h, fsid, "Enter"); continue; }
+          if (ch === "\t") { await this.pressKeyOn(h, fsid, "Tab"); continue; }
+          const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
+          await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, fsid);
+          await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, fsid);
+        }
+        if (p.submit) await this.pressKeyOn(h, fsid, "Enter");
+        return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+      }
       if (p.selector) {
         const pt = await this.point(h, sessionId, { selector: p.selector });
         await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
@@ -2417,12 +2461,22 @@ export class Companion {
     if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; }
-    if (locked) return; // AG-CR-024: nothing is captured while the privacy lock is on.
+    // AG-CR-024: nothing is captured while the privacy lock is on.
+    if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+      // A main-frame navigation: entries still waiting for their privacy check cannot be attributed safely.
+      o.navSeq++;
+      o.pendConsole = [];
+      o.pendNetwork = [];
+    }
+    const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
+    if (!isLog) return;
+    if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
     if (method === "Runtime.consoleAPICalled") {
-      pushConsole(o, { at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
+      o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
     } else if (method === "Runtime.exceptionThrown") {
       const d = params?.exceptionDetails ?? {};
-      pushConsole(o, {
+      o.pendConsole.push({
         at: new Date().toISOString(), level: "pageerror",
         text: sanitizeText(String(d.exception?.description ?? d.text ?? "Uncaught error")),
         ...(d.url ? { url: sanitizeUrl(d.url) } : {}),
@@ -2430,34 +2484,114 @@ export class Companion {
       });
     } else if (method === "Log.entryAdded") {
       const e = params?.entry ?? {};
-      pushConsole(o, { at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
+      o.pendConsole.push({ at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
     } else if (method === "Network.requestWillBeSent") {
-      const id = String(params?.requestId ?? "");
-      const existing = o.network.find((n) => n.id === id);
-      if (existing && params?.redirectResponse) {
-        existing.status = params.redirectResponse.status;
-      }
-      pushNetwork(o, {
-        id, at: new Date().toISOString(), startedAt: Date.now(),
+      o.pendNetwork.push({
+        id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(),
         method: String(params?.request?.method ?? "GET"),
         url: sanitizeUrl(params?.request?.url),
         ...(params?.type ? { type: String(params.type) } : {}),
+        ...(params?.redirectResponse ? { status: params.redirectResponse.status } : {}),
       });
-    } else if (method === "Network.responseReceived") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) {
-        e.status = params?.response?.status;
-        if (params?.type) e.type = String(params.type);
-        e.durationMs = Date.now() - e.startedAt;
-      }
-    } else if (method === "Network.loadingFinished") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) e.durationMs = Date.now() - e.startedAt;
-    } else if (method === "Network.loadingFailed") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) { e.failed = sanitizeText(String(params?.errorText ?? "failed"), 200); e.durationMs = Date.now() - e.startedAt; }
+    } else {
+      o.pendNetwork.push({ id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(), method: "", url: "", failed: "__update__:" + method + ":" + JSON.stringify({ s: params?.response?.status, t: params?.type, e: params?.errorText }) });
     }
-    void h;
+    if (o.pendConsole.length > 2000) o.pendConsole.splice(0, o.pendConsole.length - 2000);
+    if (o.pendNetwork.length > 4000) o.pendNetwork.splice(0, o.pendNetwork.length - 4000);
+    o.flushCtx = { h, browserKey };
+    this.scheduleLogFlush(tid);
+    void sessionId;
+  }
+
+  private scheduleLogFlush(tid: string): void {
+    const o = this.obs(tid);
+    if (o.flush) return;
+    o.flush = (async () => {
+      await sleep(150);
+      await this.flushPendingLogs(tid);
+    })().catch(() => undefined).then(() => { o.flush = undefined; if (o.pendConsole.length || o.pendNetwork.length) this.scheduleLogFlush(tid); });
+  }
+
+  /**
+   * AG-CR-024: boolean-only privacy probe that also reports whether a private field was present at any
+   * moment since the previous probe (sticky page watch), including cross-site frames.
+   */
+  private async probePrivate(h: BrowserHandle, targetId: string, sessionId: string): Promise<{ now: boolean; seen: boolean; failed: boolean }> {
+    if (this.privacyLocks.get(targetId)?.locked) return { now: true, seen: true, failed: false };
+    if (this.observations.get(targetId)?.dialog) return { now: false, seen: false, failed: true };
+    const url = await this.getTargetUrl(h, targetId).catch(() => undefined);
+    if (detectSensitiveUrl(url)) return { now: true, seen: true, failed: false };
+    let now = false, seen = false;
+    try {
+      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
+      now = Boolean(res?.reason);
+      seen = Boolean(res?.seen) || now;
+      if (res?.crossOriginFrames?.length) {
+        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
+        if (!now) {
+          const tree = await this.frameTree(h, sessionId).catch(() => []);
+          const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
+          for (const f of kids) {
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
+            if (fr?.reason) now = true;
+            if (fr?.reason || fr?.seen) seen = true;
+          }
+        }
+      }
+    } catch {
+      return { now, seen, failed: true };
+    }
+    void targetId;
+    return { now, seen, failed: false };
+  }
+
+  private async flushPendingLogs(tid: string, attempt = 0): Promise<void> {
+    const o = this.observations.get(tid);
+    if (!o || !o.flushCtx) return;
+    if (!o.pendConsole.length && !o.pendNetwork.length) return;
+    const h = o.flushCtx.h as BrowserHandle;
+    const sid = this.sessions.get(tid);
+    const pc = o.pendConsole; const pn = o.pendNetwork;
+    o.pendConsole = []; o.pendNetwork = [];
+    const nav = o.navSeq;
+    const drop = () => { for (const n of pn) if (n.method !== "") o.droppedRequests.add(n.id); };
+    if (!sid || !this.ownership.isOwned(tid)) { drop(); return; }
+    if (this.privacyLocks.get(tid)?.locked) { drop(); return; }
+    const pr = await this.probePrivate(h, tid, sid);
+    if (o.navSeq !== nav) { drop(); return; } // navigated while checking: cannot prove these were captured on a safe page
+    if (pr.failed && this.observations.get(tid)?.dialog) {
+      // Dialog blocks page scripts; retry shortly, but never keep entries indefinitely.
+      if (attempt < 20) { o.pendConsole = pc.concat(o.pendConsole); o.pendNetwork = pn.concat(o.pendNetwork); await sleep(250); return this.flushPendingLogs(tid, attempt + 1); }
+      drop(); return;
+    }
+    if (pr.failed || pr.now || pr.seen) { drop(); return; }
+    for (const e of pc) pushConsole(o, e);
+    for (const n of pn) {
+      if (n.method !== "") {
+        const { failed, ...rest } = n;
+        const existing = o.network.find((x) => x.id === n.id);
+        if (existing && failed === undefined && n.status !== undefined && rest.status !== undefined && existing.status === undefined) existing.status = n.status;
+        pushNetwork(o, rest as NetworkEntry);
+        continue;
+      }
+      if (o.droppedRequests.has(n.id)) continue;
+      const e = [...o.network].reverse().find((x) => x.id === n.id);
+      if (!e) continue;
+      const kind = String(n.failed).split(":")[1];
+      const info = JSON.parse(String(n.failed).slice(String(n.failed).indexOf(":", String(n.failed).indexOf(":") + 1) + 1));
+      if (kind === "Network.responseReceived") { e.status = info.s; if (info.t) e.type = String(info.t); }
+      else if (kind === "Network.loadingFailed") { e.failed = sanitizeText(String(info.e ?? "failed"), 200); }
+      e.durationMs = Date.now() - e.startedAt;
+    }
+  }
+
+  /** Wait for pending log entries to be privacy-checked (bounded). */
+  private async settleLogs(tid: string): Promise<void> {
+    const o = this.obs(tid);
+    for (let i = 0; i < 40 && (o.flush || o.pendConsole.length || o.pendNetwork.length); i++) {
+      if (!o.flush && (o.pendConsole.length || o.pendNetwork.length)) await this.flushPendingLogs(tid);
+      else await sleep(100);
+    }
   }
 
   private handleDownloadEvent(method: string, params: any): void {
@@ -3147,6 +3281,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read console logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    await this.settleLogs(id);
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.console;
@@ -3166,6 +3301,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read network logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    await this.settleLogs(id);
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Network logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.network;
@@ -3271,6 +3407,9 @@ export class Companion {
       await h.client.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
       if (!this.isBidi(h)) {
         await h.client.send("Emulation.setTouchEmulationEnabled", { enabled: false }, sessionId).catch(() => undefined);
+        // AG-CR-027: hidden tabs (later tabs, background windows) do not apply a cleared override until
+        // their next frame. Capturing a screenshot forces that frame without activating or raising the tab.
+        await h.client.send("Page.captureScreenshot", { format: "png" }, this.sessions.get(id) ?? sessionId, 5000).catch(() => undefined);
       }
       o.viewport = undefined;
       const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })").catch(() => undefined);
@@ -3330,6 +3469,7 @@ export class Companion {
     const dir = path.join(this.companionDir("recordings"), new Date().toISOString().replace(/[:.]/g, "-") + "-" + id.slice(0, 8));
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const rec: RecordingState = { dir, frames: 0, startedAt: Date.now(), maxMs, paused: false, format: "png" };
+    let recBusy = false;
     o.recording = rec;
     const tick = async () => {
       if (o.recording !== rec) return;
@@ -3345,13 +3485,31 @@ export class Companion {
       const url = await this.getTargetUrl(h, id).catch(() => undefined);
       const locked = Boolean(this.privacyLocks.get(id)?.locked) || Boolean(detectSensitiveUrl(url));
       if (locked) { rec.paused = true; return; } // paused while privacy-locked: no frames captured
-      rec.paused = false;
+      if (recBusy) return;
+      recBusy = true;
       try {
-        await this.evaluate(h, sid, REC_SHOW_JS).catch(() => undefined);
-        const { data } = await h.client.send<{ data: string }>("Page.captureScreenshot", { format: "png" }, sid, 5000);
+        // AG-CR-027: check for private fields before each frame (also resets the sticky watch)...
+        const before = await this.probePrivate(h, id, sid);
+        if (before.now || before.failed || Boolean(this.privacyLocks.get(id)?.locked)) { rec.paused = true; return; }
+        rec.paused = false;
+        let data: string | undefined;
+        try {
+          await this.evaluate(h, sid, REC_SHOW_JS).catch(() => undefined);
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", { format: "png" }, sid, 5000));
+        } catch { return; /* skip frame */ }
+        // ...and again after it was taken: discard the frame if a private field appeared meanwhile.
+        const after = await this.probePrivate(h, id, this.sessions.get(id) ?? sid);
+        if (after.now || after.seen || after.failed || Boolean(this.privacyLocks.get(id)?.locked) || o.recording !== rec) {
+          rec.paused = after.now || Boolean(this.privacyLocks.get(id)?.locked);
+          rec.discarded = (rec.discarded ?? 0) + 1;
+          return;
+        }
+        if (!data) return;
         rec.frames++;
         fs.writeFileSync(path.join(dir, "frame-" + String(rec.frames).padStart(5, "0") + ".png"), Buffer.from(data, "base64"));
-      } catch { /* skip frame */ }
+      } finally {
+        recBusy = false;
+      }
     };
     rec.timer = setInterval(() => { void tick(); }, interval);
     rec.timer.unref?.();
@@ -3362,7 +3520,7 @@ export class Companion {
   private recordingStatus(id: string): Record<string, unknown> {
     const rec = this.obs(id).recording;
     if (!rec) return { targetId: id, recording: false };
-    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
+    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, discardedFrames: rec.discarded ?? 0, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
   }
 
   /** AG-CR-026: collect frames (same-origin via the page, cross-origin via the protocol frame tree) and open shadow roots. */

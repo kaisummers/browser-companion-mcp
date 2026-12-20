@@ -1035,6 +1035,8 @@ test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS
     pid: 6161,
     browserKey: "firefox",
     platform: "linux",
+    // Pin an X11 session so this case does not depend on the host (fails on Wayland hosts otherwise).
+    env: { XDG_SESSION_TYPE: "x11", DISPLAY: ":0" },
     exec: async (file, args) => {
       xCalls.push({ file, args });
       if (file === "wmctrl" && args[0] === "-lp") return { stdout: "0x02a00003  0 6161 testhost Mozilla Firefox\n", stderr: "" };

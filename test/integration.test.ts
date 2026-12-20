@@ -363,16 +363,22 @@ test("active-action fading viewport border fades in during actions, fades out wh
   const tabA = (await call("open_tab", { url: `${baseUrl}/`, tag: "border-test" })).json.targetId;
   const tabB = (await call("open_tab", { url: `${baseUrl}/safe`, tag: "border-test" })).json.targetId;
 
-  // Trigger a discrete click on tabA -> border should be created and immediately active (opacity=1)
+  // Trigger a discrete click on tabA -> border should be created and active (opacity=1).
+  // Record border state changes inside the page: on a hidden tab the click can take several seconds,
+  // longer than the 450ms the border stays lit, so reading the state after the call races the fade.
+  await call("evaluate_page", {
+    targetId: tabA,
+    expression: "(() => { window.__bcmBorderLog = []; const root = document.documentElement; new MutationObserver(() => { const el = document.getElementById('__bcm-active-border'); if (el) window.__bcmBorderLog.push(el.dataset.active + '/' + el.style.opacity); }).observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-active', 'style'] }); return true; })()",
+  });
   await call("click", { targetId: tabA, selector: "#go" });
+  const clickLog = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog" });
+  assert.ok(Array.isArray(clickLog.json.value) && clickLog.json.value.includes("true/1"), `border became active during click: ${JSON.stringify(clickLog.json.value)}`);
   const duringClick = await call("evaluate_page", {
     targetId: tabA,
     expression: "(() => { const el = document.getElementById('__bcm-active-border'); return el ? { opacity: el.style.opacity, active: el.dataset.active, pe: el.style.pointerEvents, z: el.style.zIndex } : null; })()",
   });
   assert.equal(duringClick.json.value.pe, "none");
   assert.equal(duringClick.json.value.z, "2147483646");
-  assert.equal(duringClick.json.value.opacity, "1");
-  assert.equal(duringClick.json.value.active, "true");
 
   // Wait past the 450ms grace window -> border fades out cleanly
   await sleep(600);
@@ -383,10 +389,11 @@ test("active-action fading viewport border fades in during actions, fades out wh
   assert.equal(afterIdle.json.value.opacity, "0");
   assert.equal(afterIdle.json.value.active, "false");
 
-  // type_text also pulses the border
+  // type_text also pulses the border (checked from the in-page log for the same reason)
+  await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog = []" });
   await call("type_text", { targetId: tabA, selector: "#name", text: "BorderCheck" });
-  const duringType = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" });
-  assert.equal(duringType.json.value, true, "border active during type_text");
+  const duringType = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog" });
+  assert.ok(Array.isArray(duringType.json.value) && duringType.json.value.includes("true/1"), `border active during type_text: ${JSON.stringify(duringType.json.value)}`);
   await sleep(600);
 
   // set_tab_working(true) on Tab B holds Tab B's border visible while Tab A stays idle (independent tabs)

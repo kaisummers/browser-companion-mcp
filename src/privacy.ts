@@ -118,3 +118,32 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
   const reason = checkDoc(document);
   return { reason, crossOriginFrames };
 })()`;
+
+/**
+ * AG-CR-024/027: sticky boolean privacy watch. Records (without reading values) whether a private field
+ * was present at any moment since the previous call, so entries/frames captured while a private field
+ * appeared can be discarded even if it is gone again by the time the check runs.
+ * SECURITY INVARIANT: returns booleans only; never reads input .value or page text.
+ */
+export const PRIVACY_WATCH_SCRIPT = `(() => {
+  const w = window;
+  if (!w.__bcmPrivWatch) {
+    const boolCheck = ${PRIVACY_BOOLEAN_CHECK_SCRIPT};
+    const st = { seen: false };
+    const scan = () => { try { if (!st.seen && boolCheck.reason) st.seen = true; } catch {} };
+    try {
+      const mo = new MutationObserver(scan);
+      mo.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src'] });
+    } catch {}
+    try { document.addEventListener('focusin', scan, true); } catch {}
+    st.scan = scan;
+    w.__bcmPrivWatch = st;
+  }
+  const st = w.__bcmPrivWatch;
+  st.scan();
+  const res = ${PRIVACY_BOOLEAN_CHECK_SCRIPT};
+  const seen = st.seen || Boolean(res.reason);
+  st.seen = Boolean(res.reason);
+  return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen };
+})()`;
+
