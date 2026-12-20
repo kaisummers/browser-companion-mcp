@@ -69,6 +69,8 @@ export function validateRelayUrl(rawUrl: string): URL {
   } catch {
     throw new Error(`Invalid relay URL: "${rawUrl}"`);
   }
+  // AG-INC-008: an https:// address (as printed by setup pages) means the same TLS endpoint; use wss://.
+  if (u.protocol === "https:") { u.protocol = "wss:"; return u; }
   if (u.protocol === "wss:") return u;
   if (u.protocol === "ws:" && isLoopbackHost(u.hostname)) return u;
   throw new Error(
@@ -146,12 +148,47 @@ class RelayMcpTransport implements Transport {
  * Connect outbound to any compatible WebSocket MCP relay (--relay <url> mode).
  * 100% vendor-neutral; supports plaintext-over-TLS and optional e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM).
  */
+/**
+ * AG-INC-008: ask the relay once over plain HTTP(S) whether it accepts the key, so a rejected key is
+ * reported plainly instead of an endless "Relay disconnected (code 1006); reconnecting" loop.
+ * Returns the HTTP status when the relay refuses the key (401/403), otherwise undefined.
+ * Network errors are ignored: the WebSocket connection then reports them as before.
+ */
+async function probeRelayAuth(relayUrl: URL, token: string): Promise<number | undefined> {
+  const httpUrl = new URL(relayUrl.toString());
+  httpUrl.protocol = relayUrl.protocol === "ws:" ? "http:" : "https:";
+  try {
+    const res = await fetch(httpUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    return res.status === 401 || res.status === 403 ? res.status : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function startRelayClient(
   config: CompanionConfig,
   options: RelayClientOptions,
 ): Promise<RelayClientHandle> {
   const relayUrl = validateRelayUrl(options.relayUrl);
   const log = options.log ?? ((line: string) => process.stderr.write(line + "\n"));
+  // AG-INC-008: without a key the relay just drops the connection (code 1006) and the companion retries forever.
+  if (!options.token || !String(options.token).trim()) {
+    throw new Error(
+      `No relay API key is set for ${relayUrl.origin}${relayUrl.pathname}. Set BCM_RELAY_TOKEN (for example from the system keyring) and start again.`,
+    );
+  }
+  const rejected = await probeRelayAuth(relayUrl, String(options.token));
+  if (rejected) {
+    throw new Error(
+      `The relay ${relayUrl.origin}${relayUrl.pathname} rejected the API key (HTTP ${rejected}). Check BCM_RELAY_TOKEN; the key may be wrong, revoked, or for a different relay.`,
+    );
+  }
   const pingIntervalMs = options.pingIntervalMs ?? 60_000;
   const initialBackoffMs = options.initialBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
