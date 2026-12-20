@@ -15,6 +15,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 - `set_viewport` (presets `iphone-se`, `iphone-14`, `pixel-7`, `ipad-mini`, or width/height, pixel density, mobile/touch, orientation, `reset`) and `recording` (start/stop/status; PNG frames under `<profile>/companion-recordings`, off by default, visible REC indicator, length limit, paused while privacy-locked).
 - Firefox: dialogs are left open for `handle_dialog` instead of being auto-dismissed; downloads go to the companion download folder; console events are captured.
 
+### Fixed
+- Firefox: `click` and `fill_form` on controls inside a cross-site frame (`xframe=` refs) now work; synthetic pointer and key events were not delivered into those frames, so the companion activates or sets the control inside the frame and still reads the value back.
+- Chrome: `set_viewport` phone presets now lay out at the requested phone width even on pages without a mobile viewport meta tag (previously 980px). Touch emulation is unchanged.
+- A crashed owned tab is reported immediately on the next action instead of hanging until timeout.
+
 ### Planned for v0.3.1
 - Window sizing & maximise: new `set_window_bounds` tool, plus optional `width` / `height` / `windowState` on `open_tab`, across Chromium-family CDP and Firefox WebDriver BiDi.
 - Calling-agent brand labels: the visible bot cursor badge, and (unless `--label` / `BROWSER_COMPANION_LABEL` is set explicitly) the owned tab title prefix and Tab Group name, show the calling AI harness brand (e.g. `Grok`, `Cursor`, `Claude`, `Windsurf`, `Copilot`, `ChatGPT`, `Codex`, `Gemini`). Resolved per call in this order: optional `agentName` on `launch_browser` (session) / `open_tab` (tab), `X-Agent-Name` request header (HTTP, or relay-forwarded frame metadata), MCP `initialize` `clientInfo.name`, `--agent-name` / `BCM_AGENT_NAME`, then `Agent`. Unknown names are sanitised to plain text (max 16 chars); labels are rendered with `textContent` only.

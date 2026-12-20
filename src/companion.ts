@@ -1061,6 +1061,8 @@ export class Companion {
     action: string,
   ): Promise<{ h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey }> {
     const ctx = await this.requireOwned(targetId, action);
+    // AG-CR-023: a crashed renderer never answers page commands; fail fast with a clear report.
+    if (this.observations.get(ctx.targetId)?.crashed) throw new TabCrashedError(ctx.targetId, action);
     const p = await this.reconcilePrivacy(ctx.h, ctx.targetId, ctx.sessionId);
     if (p.locked) {
       throw new PrivacyStandOffError(ctx.targetId, p.reason ?? "auth-url", action);
@@ -2100,6 +2102,19 @@ export class Companion {
       const clickCount = p.clickCount ?? 1;
       await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
       const finalSid = this.sessions.get(id) ?? activeSid;
+      // Firefox does not deliver synthetic pointer clicks into cross-site frames, so activate
+      // those elements with a scripted click inside their frame instead.
+      const xm = p.selector && this.isBidi(h) && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      if (xm) {
+        await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
+        const ok = await this.evalInFrame<boolean>(h, this.sessions.get(id) ?? sessionId, xm[1], withHelpers(`
+  let f; try { f = bcmFind(${jsString(xm[2])}); } catch { f = null; }
+  if (!f) return false;
+  for (let i = 0; i < ${Math.max(1, Math.min(p.clickCount ?? 1, 3))}; i++) f.el.click();
+  return true;`));
+        if (!ok) throw new Error(`Element not found: ${p.selector}`);
+        return { targetId: id, ...pt, button, clickCount, method: "script" };
+      }
       await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
       await this.cursorPress(h, finalSid, pt.x, pt.y, true, ctx);
       // AG-CR-025: a click that opens alert/confirm/prompt blocks the input command until the dialog is handled.
@@ -3019,6 +3034,29 @@ export class Companion {
 
     // Text-like fields: select-all + type with real key events, then read back.
     const text = String(wanted ?? "");
+    const xfill = typeof info.ref === "string" && this.isBidi(h) ? /^xframe=([^\s]+) >> /.exec(info.ref) : null;
+    if (xfill) {
+      // Firefox: key events do not reach cross-site frames; set the value inside the frame instead.
+      await this.evalInFrame(h, sid(), xfill[1], withHelpers(`
+  let f; try { f = bcmFind(${jsString(String(info.ref).replace(/^xframe=[^\s]+ >> /, ""))}); } catch { f = null; }
+  if (!f) return false;
+  const el = f.el; const v = ${jsString(text)};
+  try { el.focus(); } catch {}
+  if (el.isContentEditable) { el.textContent = v; }
+  else {
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) setter.call(el, v); else el.value = v;
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  return true;`));
+      await sleep(80);
+      const rb = await this.readBackField(h, id, info.ref).catch(() => undefined);
+      if (!rb || !rb.found) return { ...base, status: "rejected", reason: "Field disappeared after setting." };
+      const ok = rb.value === text;
+      return { ...base, status: ok ? "set" : "rejected", ...(rb.sensitive ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }), ...(!ok ? { reason: "The page did not accept the value (read-back differs)." } : {}) };
+    }
     if (!info.focused && typeof info.x === "number") {
       await this.click(id, { x: info.x, y: info.y }).catch(() => undefined);
     }
@@ -3255,7 +3293,9 @@ export class Companion {
     height = Math.max(200, Math.min(Math.round(height), 4000));
     const dsf = p.deviceScaleFactor ?? preset?.dsf ?? 1;
     const mobile = p.mobile ?? Boolean(preset);
-    await h.client.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dsf, mobile }, sessionId);
+    // Chrome lays out mobile emulation at 980px when the page has no mobile viewport meta tag.
+    // Keep the layout viewport at the requested size; touch emulation is applied separately below.
+    await h.client.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dsf, mobile: this.isBidi(h) ? mobile : false }, sessionId);
     const touch = p.touch ?? mobile;
     let touchApplied = false;
     if (!this.isBidi(h)) {
@@ -3555,4 +3595,12 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     formFields: Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, P)),
     interactive: Array.from(document.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, P)),
   };`);
+}
+
+/** AG-CR-023: raised when an action targets an owned tab whose renderer has crashed. */
+export class TabCrashedError extends Error {
+  constructor(public readonly targetId: string, action: string) {
+    super(`Owned tab ${targetId} has crashed: cannot ${action} it. Navigate it again or close it.`);
+    this.name = "TabCrashedError";
+  }
 }
