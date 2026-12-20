@@ -1,3 +1,4 @@
+import { keepNewWindowsBehindOs } from "./window-focus.js";
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -578,6 +579,8 @@ export class BrowserManager {
     fs.closeSync(logFd);
     child.unref();
     if (!child.pid) throw new Error("Failed to spawn browser");
+    // The first (starter) window must not jump in front of the user's work either.
+    if (!headless) await keepNewWindowsBehindOs(child.pid, 20_000);
     const marker: InstanceMarker = {
       pid: child.pid,
       port,

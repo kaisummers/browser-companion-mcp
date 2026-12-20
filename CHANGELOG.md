@@ -4,6 +4,10 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- GNOME Wayland: new background windows open behind the user's windows instead of minimised, so they still show in the dock and overview, and keyboard focus stays put. This needs GNOME helper v2 (new `KeepBehind(pid, milliseconds)` method): re-run `install-gnome-helper`, then log out and back in. With helper v1 or no helper, background windows are still minimised.
+- GNOME Wayland with helper v2: `focus_tab` no longer re-creates the Chromium window, which lifted the browser's other windows above the user's work.
+
 ### Added
 - `wait_for`: wait for a selector (visible, enabled, hidden or gone), text (or text gone), a URL containing a string or changed URL, and/or the page settling, with a timeout. On timeout it reports which conditions were met or unmet. Page-content conditions are not checked while the privacy lock is on.
 - `set_handover` / `wait_for_user`: advisory on-page banner ("agent working" or "your turn" with a short message) that never blocks clicks and clears on navigation, on `stop_browser`, and by itself if the agent disconnects. `wait_for_user` waits for the URL to change.

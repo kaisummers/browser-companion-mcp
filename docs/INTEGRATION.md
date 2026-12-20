@@ -283,4 +283,5 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundl
 
 - Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
 - Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
+- Background windows: with helper v2, `open_tab` with `newWindow: true` and `focusMode: "background"` opens the window behind the user's windows, not minimised. With v1 or no helper it is minimised.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.

@@ -1704,3 +1704,23 @@ test("openTab background newWindow on an attached browser retries Wayland minimi
   assert.equal(setCalls.some((c) => c.windowId === 100), false, "must never minimize a window holding personal tabs");
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("keepNewWindowsBehindOs: asks the GNOME helper on Wayland only, and reports false for old or missing helpers", async () => {
+  const { keepNewWindowsBehindOs } = await import("../src/window-focus.js");
+  const wayland = { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" };
+  const calls: string[][] = [];
+  const exec = (reply: string | Error) => async (_file: string, args: string[]) => {
+    calls.push(args);
+    if (reply instanceof Error) throw reply;
+    return { stdout: reply, stderr: "" };
+  };
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec("(true,)") as any }), true);
+  assert.deepEqual(calls[0].slice(-3), ["org.gnome.Shell.Extensions.BrowserCompanionFocus.KeepBehind", "4242", "10000"]);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec("(false,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec(new Error("UnknownMethod")) as any }), false);
+  const before = calls.length;
+  assert.equal(await keepNewWindowsBehindOs(undefined, 10_000, { platform: "linux", env: wayland, exec: exec("(true,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: { XDG_SESSION_TYPE: "x11" }, exec: exec("(true,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "darwin", env: {}, exec: exec("(true,)") as any }), false);
+  assert.equal(calls.length, before, "never calls the helper without a pid or off GNOME Wayland");
+});
