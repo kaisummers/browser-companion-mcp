@@ -5,6 +5,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 ## [Unreleased]
 
 ### Fixed
+- Relay `e2ee_v1`: `--e2ee` on `--relay` now requires the client's public key to be pinned with `--e2ee-peer-pubkey` (or `BCM_E2EE_PEER_PUBKEY`); without it the companion stops at startup with a message saying so. Existing setups that used `--e2ee` alone need the client key added.
+- Relay `e2ee_v1`: the record of used messages is kept when the key exchange is repeated or changes, so an earlier encrypted message is not accepted again.
+- Docs: README, HELP and INTEGRATION now say that `--e2ee` on `--relay` needs a pinned client key and describe what unpinned encryption does and does not protect.
 - GNOME Wayland: new background windows open behind the user's windows instead of minimised, so they still show in the dock and overview, and keyboard focus stays put. This needs GNOME helper v2 (new `KeepBehind(pid, milliseconds)` method): re-run `install-gnome-helper`, then log out and back in. With helper v1 or no helper, background windows are still minimised.
 - GNOME Wayland with helper v2: `focus_tab` no longer re-creates the Chromium window, which lifted the browser's other windows above the user's work.
 

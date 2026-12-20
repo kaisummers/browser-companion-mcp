@@ -468,6 +468,7 @@ test("--relay transport (e2ee_v1 mode): opaque ciphertext, plaintext rejected, a
     relayUrl: mockRelay.url,
     token: "relay-e2ee-key",
     e2ee: true,
+    e2eePeerPubKey: agentE2ee.publicKeyBase64Url,
     pingIntervalMs: 0,
     log: () => {},
   });

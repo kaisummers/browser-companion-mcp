@@ -219,6 +219,12 @@ export async function startRelayClient(
   const initialBackoffMs = options.initialBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
   const e2eeEnabled = Boolean(options.e2ee || options.e2eePeerPubKey);
+  // e2ee_v1 on the relay requires the peer's public key to be pinned (--e2ee-peer-pubkey / BCM_E2EE_PEER_PUBKEY).
+  if (e2eeEnabled && !(options.e2eePeerPubKey && options.e2eePeerPubKey.trim())) {
+    throw new Error(
+      "--e2ee on --relay requires the client's pinned public key. Pass --e2ee-peer-pubkey <base64url> (or set BCM_E2EE_PEER_PUBKEY) with the 32-byte X25519 public key of the MCP client, then start again.",
+    );
+  }
 
   const e2ee = e2eeEnabled
     ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })

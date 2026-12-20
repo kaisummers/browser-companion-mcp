@@ -67,7 +67,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
 ```
 
 ### Grok Bot (remote, via E2EE relay)
-Grok Bot is a first-class supported client. Because it runs remotely, it reaches the local companion over the outbound WebSocket relay with end-to-end encryption (`--relay <url> --e2ee`; see [Option B: Outbound WebSocket Relay](#option-b-outbound-websocket-relay---relay-url)) rather than a local stdio config. Its calling-agent brand is detected automatically, so the bot cursor badge shows `Grok` without any `--label` setting.
+Grok Bot is a first-class supported client. Because it runs remotely, it reaches the local companion over the outbound WebSocket relay with end-to-end encryption (`--relay <url> --e2ee --e2ee-peer-pubkey <client-pubkey>`; see [Option B: Outbound WebSocket Relay](#option-b-outbound-websocket-relay---relay-url)) rather than a local stdio config. Its calling-agent brand is detected automatically, so the bot cursor badge shows `Grok` without any `--label` setting.
 
 ### Generic stdio MCP Client (local binary)
 ```json
@@ -112,8 +112,8 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only | Extra browser `Origin` values allowed to call `/mcp`; requests with any other `Origin` get `403` (requests without `Origin`, i.e. non-browser clients, are allowed) |
 | `--relay <wss-url>` | `BCM_RELAY_URL` (alias `BROWSER_COMPANION_RELAY_URL`) | none | Connect outbound to a vendor-neutral `mcp-relay-v1` WebSocket relay (`ws://` only on loopback); cannot be combined with `--http` |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` (alias `BROWSER_COMPANION_RELAY_TOKEN`) | none | Sent as `Authorization: Bearer <token>` on the relay upgrade. Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
-| `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay` |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none | Pin the peer's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected |
+| `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay`; requires `--e2ee-peer-pubkey`, otherwise the companion stops at startup |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required with `--e2ee`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
 
 ## 3. Graceful Task Focus & User Handoff
 
@@ -170,14 +170,14 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
-This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee` so the relay only forwards ciphertext.
+This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the relay only forwards ciphertext.
 Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
 # Token comes from the BCM_RELAY_TOKEN environment variable (see Secret Hygiene below)
 browser-companion-mcp \
   --relay wss://your-relay.example/connect \
-  --e2ee
+  --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 #### Open Relay Wire Contract (`mcp-relay-v1`)
@@ -205,12 +205,12 @@ Load them from your OS keyring at launch instead of writing them into scripts or
 # Linux (Secret Service / GNOME Keyring via libsecret): store once with
 #   secret-tool store --label="browser-companion-mcp relay" service browser-companion-mcp account relay
 export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)"
-browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 
 # macOS (Keychain): store once with
 #   security add-generic-password -s browser-companion-mcp -a relay -w
 export BCM_RELAY_TOKEN="$(security find-generic-password -s browser-companion-mcp -a relay -w)"
-browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 ```powershell
@@ -218,7 +218,7 @@ browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
 #   cmdkey /generic:browser-companion-mcp/relay /user:relay /pass
 $cred = Get-StoredCredential -Target "browser-companion-mcp/relay"   # from the community "CredentialManager" PowerShell module
 $env:BCM_RELAY_TOKEN = $cred.GetNetworkCredential().Password
-browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 Remove-Item Env:BCM_RELAY_TOKEN
 ```
 
@@ -231,7 +231,7 @@ may have been exposed.
 ## Cross-Browser QA Workflow (Multi-Browser Mode)
 
 When testing an application across multiple browsers (Brave, Chrome, Edge, Chromium via CDP, and Firefox via native WebDriver BiDi) from a single
-companion daemon or single `--relay --e2ee` session:
+companion daemon or single `--relay --e2ee --e2ee-peer-pubkey <client-pubkey>` session:
 
 1. Start the companion with `--allowed-browsers brave,chrome,firefox` (or `--allowed-browsers all` / `BCM_ALLOWED_BROWSERS=all`). Without this flag, only the primary startup browser is permitted.
 2. Call `list_browsers` to discover which browsers are installed, allowed, and currently running.

@@ -77,7 +77,7 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 - Enforces constant-time Bearer token verification (`Authorization: Bearer <token>`) and rejects cross-origin browser requests (`Origin` check) to prevent CSRF / DNS rebinding against localhost.
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
-Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee`).
+Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee --e2ee-peer-pubkey <client-pubkey>`).
 Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or managed, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
@@ -85,14 +85,15 @@ Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-h
 # Token comes from the BCM_RELAY_TOKEN environment variable (never pass it as a CLI argument; see Secret hygiene)
 browser-companion-mcp --relay wss://your-relay.example/connect
 
-# Optional end-to-end encryption (e2ee_v1: X25519 + HKDF-SHA256 + AES-256-GCM)
-browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
+# End-to-end encryption (e2ee_v1: X25519 + HKDF-SHA256 + AES-256-GCM); the client public key must be pinned
+browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 - Uses subprotocol `mcp-relay-v1` and `Authorization: Bearer <token>`.
 - Refuses cleartext `ws://` on non-loopback hosts.
 - Reconnects with exponential backoff and stops cleanly on permanent auth/revocation close codes (`4001`, `4003`, `4004`, `1008`).
-- When `--e2ee` (or `--e2ee-peer-pubkey <base64url>`) is enabled, all MCP payloads are encrypted end-to-end with `e2ee_v1` (X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and plaintext `mcp_request` frames are refused.
+- With `--e2ee`, all MCP payloads are encrypted with `e2ee_v1` (X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and plaintext `mcp_request` frames are refused. `--e2ee` on `--relay` also requires `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) holding the MCP client's public key; without it the companion stops at startup. The pin matters because the key exchange passes through the relay: only a pinned client key lets the companion be sure it is talking to that client. Without a pin, encryption alone cannot rule out a relay that answers the key exchange itself.
+- The companion keeps its record of used messages across repeated key exchanges, so re-sending the client's key does not make an earlier encrypted message acceptable again. The record holds the last 10,000 messages of the running process.
 
 ## Configuration
 
@@ -123,8 +124,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only |
 | `--relay <wss-url>` | `BCM_RELAY_URL` | none (outbound `wss://` relay; `ws://` loopback-only) |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
-| `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM) |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins 32-byte peer X25519 pubkey; implies `--e2ee`) |
+| `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
 
 ## Secret hygiene (relay & HTTP tokens)
 
@@ -136,7 +137,7 @@ from your OS keyring so the secret never appears in arguments, scripts, or MCP c
 ```bash
 # Linux (Secret Service / GNOME Keyring via libsecret)
 BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" \
-  browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+  browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 
 # macOS (Keychain)
 BCM_AUTH_TOKEN="$(security find-generic-password -s browser-companion-mcp -a http -w)" \
@@ -147,7 +148,7 @@ BCM_AUTH_TOKEN="$(security find-generic-password -s browser-companion-mcp -a htt
 # Windows (Credential Manager): read a stored generic credential and pass it via the environment only
 $cred = Get-StoredCredential -Target "browser-companion-mcp/relay"   # from the community "CredentialManager" PowerShell module
 $env:BCM_RELAY_TOKEN = $cred.GetNetworkCredential().Password
-browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 Remove-Item Env:BCM_RELAY_TOKEN
 ```
 
@@ -274,7 +275,7 @@ Edge, Chromium, or Firefox from a single daemon and single `e2ee_v1` relay conne
 browser-companion-mcp --allowed-browsers brave,chrome,firefox
 
 # Or allow all installed supported browsers
-BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/connect --e2ee
+BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 - **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, `firefox`, plus `custom` when `--browser` points to a non-standard binary), their protocol (`cdp` or `bidi`), which ones are allowed, which ones are running, their loopback debug ports, and owned tab counts.

@@ -92,6 +92,7 @@ export class E2eeSession {
   private sessionKey?: Buffer;
   private readonly noncePrefix: Buffer;
   private sendCounter = 1n;
+  private sessionKeyId?: string;
   private readonly seenNonces = new Set<string>();
 
   constructor(options: { keyPair?: E2eeKeyPair; pinnedPeerPubKey?: string; salt?: Buffer | Uint8Array | string } = {}) {
@@ -124,9 +125,11 @@ export class E2eeSession {
       throw new Error("Peer X25519 public key does not match pinned --e2ee-peer-pubkey");
     }
     const peerKey = importPeerPublicKey(normalized);
+    // Used-message ids are bound to the derived session key and the list is never cleared,
+    // so repeating or changing the key exchange cannot make an earlier message acceptable again.
     this.sessionKey = deriveSessionKey(this.localKeyPair.privateKey, peerKey, salt);
     this.peerPubKeyB64 = normalized;
-    this.seenNonces.clear();
+    this.sessionKeyId = crypto.createHash("sha256").update(this.sessionKey).digest("base64url");
   }
 
   /** Encrypt a UTF-8 string or JSON-serializable payload into an e2ee_v1 envelope. */
@@ -170,7 +173,8 @@ export class E2eeSession {
     if (tag.length !== 16) {
       throw new Error(`Invalid e2ee_v1 auth tag length: expected 16 bytes, got ${tag.length}`);
     }
-    if (this.seenNonces.has(envelope.nonce)) {
+    const seenId = `${this.sessionKeyId}:${envelope.nonce}`;
+    if (this.seenNonces.has(seenId)) {
       throw new Error("Replayed e2ee_v1 nonce rejected");
     }
 
@@ -186,7 +190,7 @@ export class E2eeSession {
       const oldest = this.seenNonces.values().next().value;
       if (oldest !== undefined) this.seenNonces.delete(oldest);
     }
-    this.seenNonces.add(envelope.nonce);
+    this.seenNonces.add(seenId);
     return plaintext;
   }
 }

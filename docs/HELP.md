@@ -108,10 +108,12 @@ loopback; remote relays must use `wss://`.
 
 ### End-to-end encryption (`--e2ee`, `--e2ee-peer-pubkey`)
 Without `--e2ee`, relay traffic is protected by TLS between the companion and the relay, and the relay can read MCP
-payloads. With `--e2ee`, payloads are encrypted end-to-end (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) between your
-companion and your MCP client, so the relay only forwards ciphertext, and plaintext requests are refused.
-`--e2ee-peer-pubkey <base64url>` additionally pins the client's public key (and turns on `--e2ee`), so a relay cannot
-substitute its own key.
+payloads. With `--e2ee`, payloads are encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) and plaintext requests
+are refused. The key exchange itself passes through the relay, so `--e2ee` on `--relay` also requires
+`--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) with the MCP client's public key; without it the companion
+stops at startup. With the client's key pinned, the companion only accepts that client, and the relay only forwards
+ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
+of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
 
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
