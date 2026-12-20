@@ -11,7 +11,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
-import { BrowserManager, BrowserHandle, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
+import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
   OwnedBrowserStore,
@@ -1278,8 +1278,33 @@ export class Companion {
 
   // ---------- bundled MV3 Tab Groups extension ----------
 
+  private readonly extensionLoadTried = new WeakSet<object>();
+
+  /**
+   * Load the bundled helper extension over CDP when it is not running. Google Chrome ignores the
+   * --load-extension switch, so this is how the helper gets into the dedicated companion profile.
+   */
+  private async loadBundledExtension(h: BrowserHandle): Promise<void> {
+    if (this.extensionLoadTried.has(h.client)) return;
+    this.extensionLoadTried.add(h.client);
+    const dir = bundledExtensionDir();
+    if (!dir) return;
+    try {
+      await h.client.send("Extensions.loadUnpacked", { path: dir });
+    } catch {
+      // Not supported by this browser: callers fall back as before.
+    }
+  }
+
   private async extensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
     if (!this.config.tabGroups || h.protocol === "bidi" || h.client.protocol === "bidi") return undefined;
+    const found = await this.findExtensionWorkerSession(h, browserKey);
+    if (found) return found;
+    await this.loadBundledExtension(h);
+    return this.findExtensionWorkerSession(h, browserKey);
+  }
+
+  private async findExtensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
     const cached = this.extWorkerSessions.get(browserKey);
     if (cached) {
       const live = await this.liveTargets(h);
@@ -1291,8 +1316,9 @@ export class Companion {
     const deadline = Date.now() + 2000;
     while (Date.now() < deadline) {
       const live = await this.liveTargets(h);
-      const sw = live.find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
-      if (sw) {
+      // Several extensions can have a background.js worker; check each one for the companion marker.
+      const workers = live.filter((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
+      for (const sw of workers) {
         try {
           const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
           const ok = await this.evaluate<boolean>(h, sessionId, 'typeof globalThis.__browserCompanion === "object"');

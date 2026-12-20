@@ -563,7 +563,10 @@ export class BrowserManager {
       if (this.config.tabGroups) {
         const extDir = bundledExtensionDir();
         if (extDir) {
-          args.push("--load-extension=" + extDir, "--disable-extensions-except=" + extDir);
+          // Chrome ignores --load-extension ("--load-extension is not allowed in Google Chrome"), so the
+          // companion loads the bundled helper over CDP (Extensions.loadUnpacked) instead. That load is
+          // blocked by --disable-extensions-except, so that flag is no longer passed.
+          args.push("--load-extension=" + extDir);
         }
       }
       if (headless) args.push("--headless=new");
