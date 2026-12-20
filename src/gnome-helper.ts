@@ -90,7 +90,9 @@ export async function installGnomeHelper(opts: {
   }
 
   // Probe whether the helper is already active in the current GNOME Shell session
-  let activeInCurrentSession = false;
+  // (an upgraded helper only takes over at the next login, so compare versions).
+  const bundledVersion = Number(JSON.parse(fs.readFileSync(path.join(sourceDir, "metadata.json"), "utf8")).version) || 1;
+  let runningVersion = 0;
   try {
     const { stdout } = await exec(
       "gdbus",
@@ -106,10 +108,11 @@ export async function installGnomeHelper(opts: {
       ],
       { timeout: 2000 },
     );
-    activeInCurrentSession = stdout.includes("1");
+    runningVersion = Number(/\d+/.exec(stdout)?.[0] ?? 0);
   } catch {
-    activeInCurrentSession = false;
+    // not running in this session
   }
+  const activeInCurrentSession = runningVersion >= bundledVersion;
 
   const lines = [
     `Installed GNOME Wayland Focus Helper (${GNOME_HELPER_UUID}) to:`,
@@ -118,6 +121,10 @@ export async function installGnomeHelper(opts: {
   ];
   if (activeInCurrentSession) {
     lines.push("Status: Active in your current GNOME Shell session — cross-browser priority window raising is live now.");
+  } else if (runningVersion > 0) {
+    lines.push(
+      "Updated. The previous version keeps working until you next log out and back in, which switches to the new one.",
+    );
   } else {
     lines.push(
       "Next step (one-time): Please log out of your desktop session and log back in to activate the helper.",

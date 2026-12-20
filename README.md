@@ -293,7 +293,7 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (exports only `Ping()` and `ActivateWindow(pid, titleHint)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (exports only `Ping()`, `ActivateWindow(pid, titleHint)` and `KeepBehind(pid, milliseconds)` on the session bus — **no `Shell.Eval`**):
    ```bash
    npx browser-companion-mcp install-gnome-helper
    ```

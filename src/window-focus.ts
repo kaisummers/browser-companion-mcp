@@ -291,3 +291,27 @@ export async function raiseBrowserWindowOs(opts: OsRaiseOptions): Promise<OsRais
   }
   return { attempted: false, raised: false, method: "protocol" };
 }
+
+/**
+ * Ask the GNOME helper (v2+) to open this browser's next windows behind the user's work, without
+ * minimising them. `ms` = 0 cancels. Returns false when the helper is missing or too old. Never throws.
+ */
+export async function keepNewWindowsBehindOs(
+  pid: number | undefined,
+  ms: number,
+  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn } = {},
+): Promise<boolean> {
+  if (!pid || pid <= 1 || !isLinuxWayland(opts.platform ?? process.platform, opts.env ?? process.env)) return false;
+  const exec = opts.exec ?? defaultExecFile;
+  try {
+    const { stdout } = await exec("gdbus", [
+      "call", "--session", "--dest", "org.gnome.Shell",
+      "--object-path", "/org/gnome/Shell/Extensions/BrowserCompanionFocus",
+      "--method", "org.gnome.Shell.Extensions.BrowserCompanionFocus.KeepBehind",
+      String(Math.floor(pid)), String(Math.floor(ms)),
+    ], { timeout: 2000 });
+    return /^\(\s*true\b/i.test(stdout.trim());
+  } catch {
+    return false;
+  }
+}

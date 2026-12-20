@@ -46,6 +46,7 @@ import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand 
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
+  keepNewWindowsBehindOs,
   raiseBrowserWindowOs,
   type OsRaiseOptions,
   type OsRaiseResult,
@@ -1541,6 +1542,8 @@ export class Companion {
     let extTabId: number | undefined;
     let cdpWindowId: number | string | undefined;
     let beforeIdsForWindow = new Set<string>();
+    // Preferred: the window opens behind the user's work. Fallback without the helper: minimise it.
+    const behind = (await keepNewWindowsBehindOs(h.pid, wantForeground ? 0 : 10_000, { platform: this.platform, env: this.env })) && !wantForeground;
 
     if (opts.newWindow) {
       beforeIdsForWindow = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
@@ -1567,10 +1570,10 @@ export class Companion {
       if (!targetId) {
         const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
         targetId = r.targetId;
-        if (!wantForeground) {
+        if (!wantForeground && !behind) {
           cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
         }
-      } else if (!wantForeground) {
+      } else if (!wantForeground && !behind) {
         // Extension-created background window: apply the same Wayland-safe minimize.
         cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
       }
@@ -1597,6 +1600,8 @@ export class Companion {
       await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
       await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
     }
+
+    if (behind) await keepNewWindowsBehindOs(h.pid, 0, { platform: this.platform, env: this.env });
 
     // Check privacy stand-off immediately after load before returning.
     const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
@@ -1958,6 +1963,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "focus");
     const protocol = h.protocol ?? h.client.protocol;
     const onWayland = isLinuxWayland(this.platform, this.env);
+    const helperReady = await keepNewWindowsBehindOs(h.pid, 0, { platform: this.platform, env: this.env });
 
     // 1. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
     //    NOTE: On native Linux Wayland, xdg-shell has set_minimized and NO unset_minimized request —
@@ -1978,11 +1984,12 @@ export class Companion {
         const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
         if (info?.url) infoUrl = info.url;
         if (info?.title) infoTitle = info.title;
+        // Re-creating the window makes GNOME lift the browser's other windows, so only do it without the helper.
         const r = await this.evaluate<{ focused?: boolean; reparented?: boolean }>(
           h,
           swSession,
           "globalThis.__browserCompanion.focusTab(" +
-            JSON.stringify({ url: infoUrl, title: infoTitle, reparentWindow: onWayland }) +
+            JSON.stringify({ url: infoUrl, title: infoTitle, reparentWindow: onWayland && !helperReady }) +
             ")",
         ).catch(() => undefined);
         extFocused = Boolean(r?.focused);
