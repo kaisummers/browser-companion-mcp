@@ -283,6 +283,10 @@ async function startMockBidiServer(opts: { initialStarterContext?: boolean; acti
             }),
           });
         }
+        if (expr.includes("bcmFind(") && expr.includes("found: true")) {
+          // AG-CR-026 ref resolver (locateRef)
+          return replyOk({ type: "success", result: encodeRemoteValue({ found: true, x: 120, y: 240, visible: true, disabled: false }) });
+        }
         if (expr.includes("getBoundingClientRect")) {
           return replyOk({ type: "success", result: encodeRemoteValue({ x: 120, y: 240 }) });
         }

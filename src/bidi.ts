@@ -240,6 +240,14 @@ const BIDI_SUBSCRIBED_EVENTS = [
   "browsingContext.load",
   "browsingContext.navigationStarted",
   "browsingContext.fragmentNavigated",
+  "log.entryAdded",
+  "network.beforeRequestSent",
+  "network.responseCompleted",
+  "network.fetchError",
+  "browsingContext.userPromptOpened",
+  "browsingContext.userPromptClosed",
+  "browsingContext.downloadWillBegin",
+  "browsingContext.downloadEnd",
 ];
 
 /**
@@ -278,7 +286,19 @@ export class BidiProtocolAdapter implements ProtocolClient {
       const res = await client.send<{
         sessionId?: string;
         capabilities?: { browserName?: string; browserVersion?: string };
-      }>("session.new", { capabilities: {} }, timeoutMs);
+      }>(
+        "session.new",
+        // AG-CR-025: leave alert/confirm/prompt open ("ignore") so the companion can report
+        // them and the caller decides via handle_dialog, instead of Firefox auto-dismissing them.
+        {
+          capabilities: {
+            alwaysMatch: {
+              unhandledPromptBehavior: { alert: "ignore", confirm: "ignore", prompt: "ignore", default: "ignore" },
+            },
+          },
+        },
+        timeoutMs,
+      );
       sessionId = res?.sessionId;
       const name = res?.capabilities?.browserName ?? "firefox";
       const ver = res?.capabilities?.browserVersion;
@@ -314,7 +334,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
   }
 
   private handleBidiEvent(method: string, params: any): void {
-    const context = typeof params?.context === "string" ? params.context : undefined;
+    // AG-CR-024: BiDi log entries carry their browsing context in source.context.
+    const context = typeof params?.context === "string" ? params.context
+      : typeof params?.source?.context === "string" ? params.source.context : undefined;
     if (!context) return;
 
     if (method === "browsingContext.navigationStarted" || method === "browsingContext.fragmentNavigated") {
@@ -329,6 +351,42 @@ export class BidiProtocolAdapter implements ProtocolClient {
       this.emit("Page.loadEventFired", {}, context);
     } else if (method === "browsingContext.contextDestroyed") {
       this.emit("Target.targetDestroyed", { targetId: context });
+    } else if (method === "log.entryAdded") {
+      // Map BiDi log entries onto the CDP console / exception events used by the companion.
+      const level = String(params?.level ?? "info");
+      const text = typeof params?.text === "string" ? params.text : "";
+      if (params?.type === "javascript" && level === "error") {
+        this.emit("Runtime.exceptionThrown", { exceptionDetails: { text }, timestamp: params?.timestamp }, context);
+      } else {
+        this.emit("Runtime.consoleAPICalled", { type: params?.method ?? (params?.type === "javascript" ? "error" : level), args: [{ value: text }], timestamp: params?.timestamp }, context);
+      }
+    } else if (method === "network.beforeRequestSent") {
+      this.emit("Network.requestWillBeSent", {
+        requestId: String(params?.request?.request ?? ""),
+        type: undefined,
+        request: { url: params?.request?.url, method: params?.request?.method },
+      }, context);
+    } else if (method === "network.responseCompleted") {
+      this.emit("Network.responseReceived", {
+        requestId: String(params?.request?.request ?? ""),
+        type: undefined,
+        response: { url: params?.response?.url ?? params?.request?.url, status: params?.response?.status },
+      }, context);
+      this.emit("Network.loadingFinished", { requestId: String(params?.request?.request ?? "") }, context);
+    } else if (method === "network.fetchError") {
+      this.emit("Network.loadingFailed", { requestId: String(params?.request?.request ?? ""), errorText: params?.errorText ?? "failed" }, context);
+    } else if (method === "browsingContext.userPromptOpened") {
+      this.emit("Page.javascriptDialogOpening", { type: params?.type, message: params?.message ?? "", defaultPrompt: params?.defaultValue }, context);
+    } else if (method === "browsingContext.downloadWillBegin") {
+      this.emit("Browser.downloadWillBegin", { frameId: context, guid: String(params?.download ?? ""), url: params?.url, suggestedFilename: params?.suggestedFilename });
+    } else if (method === "browsingContext.downloadEnd") {
+      this.emit("Browser.downloadProgress", {
+        guid: String(params?.download ?? ""),
+        state: params?.status === "complete" ? "completed" : "canceled",
+        ...(typeof params?.filepath === "string" ? { filePath: params.filepath } : {}),
+      });
+    } else if (method === "browsingContext.userPromptClosed") {
+      this.emit("Page.javascriptDialogClosed", { accepted: params?.accepted }, context);
     }
   }
 
@@ -627,6 +685,93 @@ export class BidiProtocolAdapter implements ProtocolClient {
         this.browserClosed = true;
         await this.raw.send("browser.close", {}, timeoutMs);
         return {} as T;
+      }
+
+      case "Runtime.enable":
+      case "Network.enable":
+      case "DOM.enable": {
+        return {} as T;
+      }
+
+      case "Page.getFrameTree": {
+        const context = sessionId ?? "";
+        const res = await this.raw.send<{ contexts?: any[] }>("browsingContext.getTree", { root: context }, timeoutMs);
+        const conv = (c: any): any => ({
+          frame: { id: String(c.context), url: String(c.url ?? ""), parentId: c.parent ? String(c.parent) : undefined },
+          childFrames: (c.children ?? []).map(conv),
+        });
+        const root = (res.contexts ?? [])[0] ?? { context, url: "", children: [] };
+        return { frameTree: conv(root) } as T;
+      }
+
+      case "BCM.evaluateInFrame": {
+        // Evaluate in a (child) browsing context. Returns by value.
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression: String(params.expression ?? ""),
+          target: { context: String(params.frameId ?? "") },
+          awaitPromise: true,
+          resultOwnership: "none",
+        }, timeoutMs);
+        if (res.type === "exception") {
+          const text = res.exceptionDetails?.text ?? "Page script error";
+          return { result: {}, exceptionDetails: { text, exception: { description: text } } } as T;
+        }
+        return { result: { value: deserializeRemoteValue(res.result) } } as T;
+      }
+
+      case "Page.createIsolatedWorld": {
+        // Firefox: child browsing contexts are addressed directly by script.evaluate.
+        return { executionContextId: String(params.frameId ?? "") } as T;
+      }
+
+      case "Page.handleJavaScriptDialog": {
+        const context = sessionId ?? "";
+        const p: Record<string, unknown> = { context, accept: Boolean(params.accept) };
+        if (typeof params.promptText === "string") p.userText = params.promptText;
+        await this.raw.send("browsingContext.handleUserPrompt", p, timeoutMs);
+        return {} as T;
+      }
+
+      case "BCM.setFileInputFiles": {
+        const context = String(params.frameId ?? sessionId ?? "");
+        const located = await this.raw.send<any>("script.evaluate", {
+          expression: String(params.findExpression ?? ""),
+          target: { context },
+          awaitPromise: true,
+          resultOwnership: "root",
+        }, timeoutMs);
+        if (located.type === "exception" || !located.result?.sharedId) throw new BidiError(method, "no such element", "File input not found");
+        await this.raw.send("input.setFiles", {
+          context,
+          element: { sharedId: located.result.sharedId, handle: located.result.handle },
+          files: params.files ?? [],
+        }, timeoutMs);
+        return {} as T;
+      }
+
+      case "Browser.setDownloadBehavior": {
+        return {} as T;
+      }
+
+      case "Emulation.setDeviceMetricsOverride": {
+        const context = sessionId ?? "";
+        await this.raw.send("browsingContext.setViewport", {
+          context,
+          viewport: { width: Math.round(Number(params.width)), height: Math.round(Number(params.height)) },
+          devicePixelRatio: typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : null,
+        }, timeoutMs);
+        return {} as T;
+      }
+
+      case "Emulation.clearDeviceMetricsOverride": {
+        const context = sessionId ?? "";
+        await this.raw.send("browsingContext.setViewport", { context, viewport: null, devicePixelRatio: null }, timeoutMs);
+        return {} as T;
+      }
+
+      case "Emulation.setTouchEmulationEnabled":
+      case "Emulation.setEmitTouchEventsForMouse": {
+        return { unsupported: true } as T;
       }
 
       default:

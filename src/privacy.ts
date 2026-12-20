@@ -4,7 +4,8 @@ export type PrivacyReason =
   | "captcha"
   | "password-field"
   | "mfa-otp"
-  | "auth-url";
+  | "auth-url"
+  | "payment-card";
 
 export interface PrivacyState {
   locked: boolean;
@@ -74,34 +75,46 @@ export function detectSensitiveUrl(rawUrl: string | undefined): PrivacyReason | 
 }
 
 /**
- * Strictly boolean-only DOM/frame detector for sensitive screens.
+ * AG-CR-026: the boolean-only check runs in the top document, every open shadow root, and every
+ * same-origin frame (recursively). Cross-origin frames cannot be read from the page; the companion
+ * lists their URLs separately (URL metadata only). Payment card fields count as sensitive.
  * SECURITY INVARIANT: Never reads input .value, document innerText, innerHTML, or any user data.
- * Returns ONLY { reason: PrivacyReason | null }.
  */
 export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
-  const hasTurnstile = Boolean(
-    document.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')
-  );
-  if (hasTurnstile) return { reason: 'turnstile' };
-
-  const hasCaptcha = Boolean(
-    document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')
-  );
-  if (hasCaptcha) return { reason: 'captcha' };
-
-  const hasPassword = Boolean(document.querySelector('input[type="password"]:not([disabled])'));
-  if (hasPassword) return { reason: 'password-field' };
-
-  const otpRe = /(^|[-_.\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\s])/i;
-  const inputs = document.querySelectorAll('input:not([disabled])');
-  for (const inp of inputs) {
-    const t = (inp.getAttribute('type') || 'text').toLowerCase();
-    if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
-    const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
-    if (ac === 'one-time-code') return { reason: 'mfa-otp' };
-    const name = inp.getAttribute('name') || '';
-    const id = inp.getAttribute('id') || '';
-    if (otpRe.test(name) || otpRe.test(id) || otpRe.test(ac)) return { reason: 'mfa-otp' };
-  }
-  return { reason: null };
+  const otpRe = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
+  const cardRe = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
+  const crossOriginFrames = [];
+  const checkRoot = (root) => {
+    if (root.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')) return 'turnstile';
+    if (root.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')) return 'captcha';
+    if (root.querySelector('input[type="password"]:not([disabled])')) return 'password-field';
+    for (const inp of root.querySelectorAll('input:not([disabled])')) {
+      const t = (inp.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
+      const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac === 'one-time-code') return 'mfa-otp';
+      const name = inp.getAttribute('name') || '';
+      const id = inp.getAttribute('id') || '';
+      if (otpRe.test(name) || otpRe.test(id) || otpRe.test(ac)) return 'mfa-otp';
+      const acLast = ac.split(/\\s+/).pop() || '';
+      if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(acLast) || cardRe.test(name) || cardRe.test(id)) return 'payment-card';
+    }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) { const r = checkRoot(el.shadowRoot); if (r) return r; }
+    }
+    return null;
+  };
+  const checkDoc = (doc) => {
+    const r = checkRoot(doc);
+    if (r) return r;
+    for (const f of doc.querySelectorAll('iframe, frame')) {
+      let cd = null;
+      try { cd = f.contentDocument; } catch { cd = null; }
+      if (cd) { const rr = checkDoc(cd); if (rr) return rr; }
+      else { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
+    }
+    return null;
+  };
+  const reason = checkDoc(document);
+  return { reason, crossOriginFrames };
 })()`;

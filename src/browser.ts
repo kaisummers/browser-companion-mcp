@@ -138,8 +138,18 @@ export function clearStaleSessionState(profileDir: string): void {
  * first-run welcome screens, telemetry, default-browser nags, and crash-restore bubbles stay quiet.
  */
 export function writeFirefoxUserPrefs(profileDir: string, restoreSession: boolean): void {
+  // AG-CR-025: downloads from companion tabs land in the companion download folder and are never opened.
+  const downloadDir = path.join(profileDir, "companion-downloads");
+  fs.mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
   const lines = [
     "// Managed by browser-companion-mcp",
+    'user_pref("browser.download.folderList", 2);',
+    `user_pref("browser.download.dir", ${JSON.stringify(downloadDir)});`,
+    'user_pref("browser.download.useDownloadDir", true);',
+    'user_pref("browser.download.always_ask_before_handling_new_types", false);',
+    'user_pref("browser.download.manager.addToRecentDocs", false);',
+    'user_pref("browser.download.alwaysOpenPanel", false);',
+    'user_pref("pdfjs.disabled", true);',
     'user_pref("browser.shell.checkDefaultBrowser", false);',
     'user_pref("browser.startup.homepage_override.mstone", "ignore");',
     `user_pref("browser.startup.page", ${restoreSession ? 3 : 0});`,

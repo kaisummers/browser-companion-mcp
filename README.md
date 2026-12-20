@@ -187,7 +187,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes 23 MCP tools:
+The server exposes 34 MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -214,6 +214,22 @@ The server exposes 23 MCP tools:
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
 | `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements (selectors + boxes) |
 | `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath` |
+
+| `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
+| `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
+| `wait_for_user` | Wait until the URL changes (or contains `urlContains`) after handing over |
+| `fill_form` | Fill fields (`selector`/ref or `label`; `value`/`checked`) without submitting; per-field `set` / `rejected` / `not found` with read-back |
+| `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
+| `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
+| `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
+| `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
+| `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
+| `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
+| `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
+
+Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.
+
+`click`, `type_text`, `press_key` and `navigate_tab` return a `pageStatus` object. `navigate_tab` and `close_tab` accept `force: true` to proceed past the unsaved-edits warning.
 
 All tab tools accept `targetId`; it may be omitted when exactly one owned tab is open.
 

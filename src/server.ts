@@ -140,15 +140,15 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   server.registerTool("navigate_tab", {
     title: "Navigate owned tab",
     description: "Navigate an owned tab to an http(s) URL. Refuses tabs not owned by this companion.",
-    inputSchema: { targetId, url: z.string().describe("http(s) URL.") },
-  }, async ({ targetId, url }) => run(companion, async () => json(await companion.navigateTab(targetId, url))));
+    inputSchema: { targetId, url: z.string().describe("http(s) URL."), force: z.boolean().optional().describe("Proceed even if the tab has possible unsaved form edits.") },
+  }, async ({ targetId, url, force }) => run(companion, async () => json(await companion.navigateTab(targetId, url, { force }))));
 
   server.registerTool("close_tab", {
     title: "Close owned tab",
     description: "Close an owned tab. Returns an error for any tab not opened via open_tab.",
-    inputSchema: { targetId: z.string().min(1).describe("Owned tab targetId.") },
+    inputSchema: { targetId: z.string().min(1).describe("Owned tab targetId."), force: z.boolean().optional().describe("Close even if the tab has possible unsaved form edits.") },
     annotations: { destructiveHint: true },
-  }, async ({ targetId }) => run(companion, async () => json(await companion.closeTab(targetId))));
+  }, async ({ targetId, force }: { targetId: string; force?: boolean }) => run(companion, async () => json(await companion.closeTab(targetId, { force }))));
 
   server.registerTool("close_tabs_by_tag", {
     title: "Close owned tabs by tag",
@@ -284,6 +284,106 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
+
+
+  // ---------- AG-CR-020..027 ----------
+  server.registerTool("wait_for", {
+    title: "Wait for a page condition",
+    description: "Wait until conditions hold in an owned tab: a selector is visible/enabled/hidden/gone (refs from extract_page, including shadow= and frame=/xframe= refs), text appears or disappears, the URL contains a string or changes, and/or the page settles (loaded, no DOM changes for quietMs). Returns which conditions were met or unmet on timeout. Page-content conditions are not checked while the privacy lock is on.",
+    inputSchema: {
+      targetId,
+      selector: z.string().optional(),
+      state: z.enum(["visible", "enabled", "hidden", "gone"]).optional().describe("Selector state to wait for (default visible)."),
+      text: z.string().optional().describe("Visible text to wait for."),
+      textGone: z.boolean().optional().describe("Wait for the text to disappear instead."),
+      urlContains: z.string().optional(),
+      urlChanged: z.boolean().optional().describe("Wait for the URL to differ from the URL at call time."),
+      settled: z.boolean().optional().describe("Wait until document is complete and the DOM has been quiet."),
+      quietMs: z.number().int().min(100).max(5000).optional(),
+      timeoutMs: z.number().int().min(100).max(120000).optional().describe("Default 15000."),
+    },
+    annotations: { readOnlyHint: true },
+  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, a))));
+
+  server.registerTool("set_handover", {
+    title: "Show on-page handover signal",
+    description: "Show an advisory on-page banner on an owned tab: 'working' (agent working, please wait) or 'your_turn' (with a short message naming the action), or 'clear'. The banner never blocks clicks, and clears on navigation, on stop_browser, and by itself if the agent disconnects.",
+    inputSchema: { targetId, state: z.enum(["working", "your_turn", "clear"]), message: z.string().max(200).optional() },
+  }, async ({ targetId, state, message }) => run(companion, async () => json(await companion.setHandover(targetId, { state, message }))));
+
+  server.registerTool("wait_for_user", {
+    title: "Wait for the user to finish",
+    description: "After handing over with set_handover, wait until the page URL changes (or contains urlContains), using URL metadata only. Default timeout 60000 ms.",
+    inputSchema: { targetId, timeoutMs: z.number().int().min(100).max(120000).optional(), urlContains: z.string().optional() },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, { timeoutMs, urlContains }))));
+
+  server.registerTool("fill_form", {
+    title: "Fill form fields without submitting",
+    description: "Set text fields, native dropdowns, checkboxes, radio buttons and common custom pickers by selector/ref or visible label, then read back the value the page holds. Each field reports set, rejected or not found. Never submits the form and never returns password or card values.",
+    inputSchema: {
+      targetId,
+      fields: z.array(z.object({
+        selector: z.string().optional(),
+        label: z.string().optional().describe("Visible label, placeholder or name (used when selector is omitted)."),
+        value: z.union([z.string(), z.boolean()]).optional(),
+        checked: z.boolean().optional().describe("For checkboxes/radios."),
+      })).min(1).max(50),
+    },
+  }, async ({ targetId, fields }) => run(companion, async () => json(await companion.fillForm(targetId, fields))));
+
+  server.registerTool("get_console_logs", {
+    title: "Read console logs of an owned tab",
+    description: "Read-only console messages and page errors captured for an owned tab since it was attached. Filter by level or text, with a size limit. Nothing is captured or returned while the privacy lock is on; token-like text is redacted.",
+    inputSchema: { targetId, level: z.string().optional(), contains: z.string().optional(), limit: z.number().int().min(1).max(500).optional(), clear: z.boolean().optional() },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, level, contains, limit, clear }) => run(companion, async () => json(await companion.getConsoleLogs(targetId, { level, contains, limit, clear }))));
+
+  server.registerTool("get_network_logs", {
+    title: "Read network logs of an owned tab",
+    description: "Read-only network requests (method, URL, status, duration, failure) captured for an owned tab. Headers, cookies and bodies are never captured; tokens in URLs are redacted. Nothing is captured or returned while the privacy lock is on.",
+    inputSchema: {
+      targetId, urlContains: z.string().optional(), method: z.string().optional(),
+      statusMin: z.number().int().optional(), statusMax: z.number().int().optional(), failedOnly: z.boolean().optional(),
+      limit: z.number().int().min(1).max(500).optional(), clear: z.boolean().optional(),
+    },
+    annotations: { readOnlyHint: true },
+  }, async (a) => run(companion, async () => json(await companion.getNetworkLogs(a.targetId, a))));
+
+  server.registerTool("handle_dialog", {
+    title: "Report or handle a JavaScript dialog",
+    description: "Without action: report the open alert/confirm/prompt/beforeunload dialog on an owned tab. With action accept or dismiss: handle it (promptText for prompts).",
+    inputSchema: { targetId, action: z.enum(["accept", "dismiss"]).optional(), promptText: z.string().optional() },
+  }, async ({ targetId, action, promptText }) => run(companion, async () => json(await companion.handleDialog(targetId, { action, promptText }))));
+
+  server.registerTool("upload_file", {
+    title: "Upload files to a file input",
+    description: "Set files on a file input in an owned tab. Only files inside the companion uploads folder (<profile>/companion-uploads) or folders listed in BCM_UPLOAD_DIRS are allowed.",
+    inputSchema: { targetId, selector: z.string().min(1), files: z.array(z.string().min(1)).min(1).max(20) },
+  }, async ({ targetId, selector, files }) => run(companion, async () => json(await companion.uploadFile(targetId, { selector, files }))));
+
+  server.registerTool("get_downloads", {
+    title: "List downloads of an owned tab",
+    description: "List downloads started by an owned tab, saved in <profile>/companion-downloads, with state, progress and final path. Files are never opened or run.",
+    inputSchema: { targetId },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId }) => run(companion, async () => json(await companion.getDownloads(targetId))));
+
+  server.registerTool("set_viewport", {
+    title: "Emulate a phone-size viewport",
+    description: "Emulate a viewport on an owned tab by preset (iphone-se, iphone-14, pixel-7, ipad-mini) or width/height, with optional pixel density, mobile/touch and orientation. reset: true restores the normal viewport.",
+    inputSchema: {
+      targetId, preset: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(),
+      deviceScaleFactor: z.number().min(0.1).max(5).optional(), mobile: z.boolean().optional(), touch: z.boolean().optional(),
+      orientation: z.enum(["portrait", "landscape"]).optional(), reset: z.boolean().optional(),
+    },
+  }, async (a) => run(companion, async () => json(await companion.setViewport(a.targetId, a))));
+
+  server.registerTool("recording", {
+    title: "Record an owned tab to local frames",
+    description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
+    inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
+  }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
 
   return { server, companion };
 }

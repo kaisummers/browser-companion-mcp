@@ -57,6 +57,18 @@ import {
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
+import { jsString, withHelpers } from "./page-helpers.js";
+import {
+  consoleArgsText,
+  newObservation,
+  pushConsole,
+  pushNetwork,
+  sanitizeText,
+  sanitizeUrl,
+  type DialogInfo,
+  type RecordingState,
+  type TabObservation,
+} from "./observe.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -234,7 +246,31 @@ export class Companion {
   }
 
   /** Disconnect CDP sockets for primary and all secondary browser instances without killing detached browsers. */
+  /** AG-CR-021/027: remove handover banners and recording indicators, stop recordings and timers. */
+  private async clearAllSignals(): Promise<void> {
+    for (const [tid, o] of this.observations) {
+      if (o.recording?.timer) clearInterval(o.recording.timer);
+      o.recording = undefined;
+      const sid = this.sessions.get(tid);
+      if (sid && !this.privacyLocks.get(tid)?.locked) {
+        const key = this.ownership.get(tid)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom";
+        const mgr = this.getManagerForKey(key);
+        if (mgr) await mgr.connect().then((h) => h.client.send("Runtime.evaluate", { expression: REC_CLEAR_JS, returnByValue: true }, sid, 2000)).catch(() => undefined);
+      }
+    }
+    for (const id of Array.from(this.handoverTabs)) {
+      const sid = this.sessions.get(id);
+      const key = this.ownership.get(id)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom";
+      const mgr = this.getManagerForKey(key);
+      if (sid && mgr) await mgr.connect().then((h) => h.client.send("Runtime.evaluate", { expression: HANDOVER_CLEAR_JS, returnByValue: true }, sid, 2000)).catch(() => undefined);
+    }
+    this.handoverTabs.clear();
+    if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
+  }
+
   disconnectAll(): void {
+    for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
+    if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
       mgr.disconnect();
@@ -652,6 +688,8 @@ export class Companion {
   }
 
   async stop(opts: { browser?: string; force?: boolean } = {}): Promise<Record<string, unknown>> {
+    await this.clearAllSignals();
+
     this.discoverExistingSecondaryManagers();
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     const force = Boolean(opts.force);
@@ -726,6 +764,15 @@ export class Companion {
     }
     this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
+      try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
+      if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
+        const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
+        if (navTid) this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
+      }
+      if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        this.observations.delete(params.targetId);
+        this.handoverTabs.delete(params.targetId);
+      }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
         if (tid && this.ownership.isOwned(tid)) {
@@ -940,6 +987,8 @@ export class Companion {
     sessionId: string,
     opts: { forceDomCheck?: boolean } = {},
   ): Promise<PrivacyState> {
+    // AG-CR-025: never run page scripts while a dialog blocks the page.
+    if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
     const url = await this.getTargetUrl(h, targetId);
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
@@ -959,8 +1008,33 @@ export class Companion {
     // Strictly boolean-only DOM/frame check (never reads .value, innerText, innerHTML, or screenshots).
     let domReason: PrivacyReason | null = null;
     try {
-      const res = await this.evaluate<{ reason?: PrivacyReason | null }>(h, sessionId, PRIVACY_BOOLEAN_CHECK_SCRIPT);
+      const res = await this.evaluate<{ reason?: PrivacyReason | null; crossOriginFrames?: string[] }>(h, sessionId, PRIVACY_BOOLEAN_CHECK_SCRIPT);
       domReason = res?.reason ?? null;
+      // AG-CR-026: a sensitive cross-origin frame locks the whole tab (URL metadata only).
+      if (!domReason && res?.crossOriginFrames?.length) {
+        for (const src of res.crossOriginFrames) {
+          const r = detectSensitiveUrl(src);
+          if (r) { domReason = r; break; }
+        }
+        // AG-CR-026: inspect cross-site frames themselves (boolean-only) so card/password fields inside them lock the tab.
+        if (!domReason && !this.isBidi(h)) {
+          try {
+            const tree = await this.frameTree(h, sessionId);
+            for (const f of tree.filter((n) => n.oopif)) {
+              const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sessionId, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000).catch(() => null);
+              if (fr?.reason) { domReason = fr.reason; break; }
+            }
+          } catch { /* ignore */ }
+        } else if (!domReason && this.isBidi(h)) {
+          try {
+            const tree = await this.frameTree(h, sessionId);
+            for (const f of tree.filter((n) => n.depth > 0)) {
+              const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sessionId, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000).catch(() => null);
+              if (fr?.reason) { domReason = fr.reason; break; }
+            }
+          } catch { /* ignore */ }
+        }
+      }
     } catch {
       // If page is mid-transition and was already locked, fail closed (stay locked).
       if (existing?.locked) return existing;
@@ -1079,11 +1153,11 @@ export class Companion {
   private async withWorkingTitle<T>(h: BrowserHandle, targetId: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
     const tag = this.ownership.get(targetId)?.tag;
     const persistent = this.workingTabs.has(targetId);
-    if (!persistent) await this.setWorkingIndicator(h, sessionId, tag, true, targetId);
+    if (!persistent && !this.dialogBlocking(sessionId, targetId)) await this.setWorkingIndicator(h, sessionId, tag, true, targetId);
     try {
       return await fn();
     } finally {
-      if (!persistent && !this.privacyLocks.get(targetId)?.locked) {
+      if (!persistent && !this.privacyLocks.get(targetId)?.locked && !this.dialogBlocking(sessionId, targetId)) {
         await this.setWorkingIndicator(h, sessionId, tag, false, targetId);
       }
     }
@@ -1145,6 +1219,7 @@ export class Companion {
     autoFade = true,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
+    if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
@@ -1158,7 +1233,17 @@ export class Companion {
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
     const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     await this.evaluateOverlay(h, sessionId, script, ctx);
+  }
+
+  /** AG-CR-025: while a JavaScript dialog is open, page scripts hang until it is handled. */
+  private dialogBlocking(sessionId?: string, targetId?: string): boolean {
+    if (targetId && this.observations.get(targetId)?.dialog) return true;
+    if (sessionId) {
+      for (const [tid, sid] of this.sessions) if (sid === sessionId && this.observations.get(tid)?.dialog) return true;
+    }
+    return false;
   }
 
   private async cursorHide(
@@ -1551,6 +1636,8 @@ export class Companion {
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.sessions.set(targetId, sessionId);
+    this.obs(targetId).enabled = false;
+    await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     return sessionId;
   }
@@ -1850,9 +1937,13 @@ export class Companion {
       ...(caveat ? { caveat } : {}),
     };
   }
-  async navigateTab(targetId: string | undefined, url: string): Promise<Record<string, unknown>> {
+  async navigateTab(targetId: string | undefined, url: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
     const safe = validateUrl(url, this.config.allowUnsafeUrls);
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "navigate");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const warn = await this.guardUnsaved(h, id, sessionId, "navigate_tab", opts.force);
+    if (warn) return warn;
+    const before = this.privacyLocks.get(id)?.locked ? undefined : await this.pageSnapshot(h, id, sessionId);
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
@@ -1883,6 +1974,7 @@ export class Companion {
       labeledTitle: rawTitle,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+      pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
     };
   }
 
@@ -1921,9 +2013,16 @@ export class Companion {
     return closed;
   }
 
-  async closeTab(targetId: string): Promise<Record<string, unknown>> {
+  async closeTab(targetId: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
     if (!targetId) throw new Error("targetId is required");
     this.ownership.assertOwned(targetId, "close");
+    if (!opts.force) {
+      const ctx = await this.requireOwned(targetId, "close").catch(() => undefined);
+      if (ctx) {
+        const warn = await this.guardUnsaved(ctx.h, targetId, ctx.sessionId, "close_tab", false);
+        if (warn) return warn;
+      }
+    }
     const closed = await this.closeIds([targetId]);
     return { closed, count: closed.length };
   }
@@ -1965,16 +2064,9 @@ export class Companion {
   }
 
   private async resolveSelector(h: BrowserHandle, sessionId: string, selector: string): Promise<{ x: number; y: number }> {
-    const box = await this.evaluate<{ x: number; y: number } | null>(h, sessionId, `(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) return null;
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()`);
-    if (!box) throw new Error(`Element not found or has zero size: ${selector}`);
-    return box;
+    const loc = await this.locateRef(h, sessionId, selector);
+    if (!loc.found || typeof loc.x !== "number" || typeof loc.y !== "number") throw new Error(`Element not found or has zero size: ${selector}`);
+    return { x: loc.x, y: loc.y };
   }
 
   private async point(h: BrowserHandle, sessionId: string, p: { x?: number; y?: number; selector?: string }): Promise<{ x: number; y: number }> {
@@ -1998,7 +2090,9 @@ export class Companion {
   async click(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; button?: "left" | "right" | "middle"; clickCount?: number }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "click in");
     const ctx = { browserKey, targetId: id };
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const before = await this.pageSnapshot(h, id, sessionId);
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450, ctx);
       const activeSid = this.sessions.get(id) ?? sessionId;
       const pt = await this.point(h, activeSid, p);
@@ -2008,12 +2102,22 @@ export class Companion {
       const finalSid = this.sessions.get(id) ?? activeSid;
       await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
       await this.cursorPress(h, finalSid, pt.x, pt.y, true, ctx);
-      await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button, clickCount }, finalSid);
-      await sleep(70);
-      await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, finalSid);
+      // AG-CR-025: a click that opens alert/confirm/prompt blocks the input command until the dialog is handled.
+      const dialogOpened = () => Boolean(this.obs(id).dialog);
+      const untilDialog = async (p: Promise<unknown>) => {
+        let done = false;
+        const guarded = p.then(() => { done = true; }, () => { done = true; });
+        while (!done && !dialogOpened()) await Promise.race([guarded, sleep(50)]);
+      };
+      await untilDialog(h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button, clickCount }, finalSid, 30_000));
+      if (!dialogOpened()) {
+        await sleep(70);
+        await untilDialog(h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, finalSid, 30_000));
+      }
       await this.cursorPress(h, finalSid, pt.x, pt.y, false, ctx);
       return { targetId: id, ...pt, button, clickCount };
     });
+    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
   async drag(
@@ -2105,8 +2209,10 @@ export class Companion {
   }
 
   async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "type text into");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "type text into");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const before = await this.pageSnapshot(h, id, sessionId);
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       if (p.selector) {
         const pt = await this.point(h, sessionId, { selector: p.selector });
@@ -2131,16 +2237,20 @@ export class Companion {
       await this.borderPulse(h, sessionId, 450);
       return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
     });
+    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
   async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "send key to");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "send key to");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const before = await this.pageSnapshot(h, id, sessionId);
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       await this.cursorHide(h, sessionId);
       await this.pressKeyOn(h, sessionId, key, modifiers);
       return { targetId: id, key, modifiers };
     });
+    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
@@ -2177,7 +2287,8 @@ export class Companion {
       const maxEls = Math.max(10, Math.min(opts.maxElements ?? 100, 500));
       const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
       if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.stripLabels(this.tabLabel(id)));
-      return { targetId: id, ...data };
+      const embedded = await this.extractEmbedded(h, sessionId, maxText, maxEls).catch(() => ({ frames: [], shadowHosts: [] }));
+      return { targetId: id, ...data, frames: embedded.frames, shadowHosts: embedded.shadowHosts };
     });
   }
 
@@ -2225,6 +2336,1046 @@ export class Companion {
       };
     });
   }
+
+  // ============================================================================================
+  // AG-CR-020..027: waiting, handover signal, form filling, page status, logs, dialogs, files,
+  // frames / shadow DOM, phone-size viewports and recordings.
+  // ============================================================================================
+
+  private observations = new Map<string, TabObservation>();
+  private downloadConfigured = new WeakSet<object>();
+  private downloadDirs = new Map<string, string>();
+
+  private isBidi(h: BrowserHandle): boolean {
+    return (h.protocol ?? h.client.protocol) === "bidi";
+  }
+
+  private obs(targetId: string): TabObservation {
+    let o = this.observations.get(targetId);
+    if (!o) { o = newObservation(); this.observations.set(targetId, o); }
+    return o;
+  }
+
+  private companionDir(name: string): string {
+    const dir = path.join(this.browser.profileDir, "companion-" + name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  /** Enable observers (console, network, dialogs, crashes) on an owned tab session. Idempotent. */
+  private async enableObservers(h: BrowserHandle, browserKey: BrowserKey, targetId: string, sessionId: string): Promise<void> {
+    const o = this.obs(targetId);
+    if (o.enabled) return;
+    o.enabled = true;
+    if (!this.isBidi(h)) {
+      await h.client.send("Runtime.enable", {}, sessionId).catch(() => undefined);
+      await h.client.send("Network.enable", {}, sessionId).catch(() => undefined);
+      await h.client.send("Inspector.enable", {}, sessionId).catch(() => undefined);
+      if (!this.downloadConfigured.has(h.client)) {
+        this.downloadConfigured.add(h.client);
+        const dir = this.companionDir("downloads");
+        await h.client.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: dir, eventsEnabled: true }).catch(() => undefined);
+      }
+    }
+    void browserKey;
+  }
+
+  private handleObservationEvent(h: BrowserHandle, browserKey: BrowserKey, method: string, params: any, sessionId?: string): void {
+    // Browser-level download events (CDP) carry the frame id, which equals the tab target id for main frames.
+    if (method === "Browser.downloadWillBegin" || method === "Browser.downloadProgress") {
+      this.handleDownloadEvent(method, params);
+      return;
+    }
+    const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+    if (!tid || !this.ownership.isOwned(tid)) return;
+    const o = this.obs(tid);
+    const locked = Boolean(this.privacyLocks.get(tid)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(tid)?.url));
+    if (method === "Page.javascriptDialogOpening") {
+      o.dialog = {
+        type: String(params?.type ?? "alert"),
+        message: locked ? "[hidden while privacy lock is on]" : sanitizeText(String(params?.message ?? ""), 500),
+        ...(params?.defaultPrompt && !locked ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
+        openedAt: new Date().toISOString(),
+      };
+      return;
+    }
+    if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
+    if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; }
+    if (locked) return; // AG-CR-024: nothing is captured while the privacy lock is on.
+    if (method === "Runtime.consoleAPICalled") {
+      pushConsole(o, { at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
+    } else if (method === "Runtime.exceptionThrown") {
+      const d = params?.exceptionDetails ?? {};
+      pushConsole(o, {
+        at: new Date().toISOString(), level: "pageerror",
+        text: sanitizeText(String(d.exception?.description ?? d.text ?? "Uncaught error")),
+        ...(d.url ? { url: sanitizeUrl(d.url) } : {}),
+        ...(typeof d.lineNumber === "number" ? { line: d.lineNumber + 1 } : {}),
+      });
+    } else if (method === "Log.entryAdded") {
+      const e = params?.entry ?? {};
+      pushConsole(o, { at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
+    } else if (method === "Network.requestWillBeSent") {
+      const id = String(params?.requestId ?? "");
+      const existing = o.network.find((n) => n.id === id);
+      if (existing && params?.redirectResponse) {
+        existing.status = params.redirectResponse.status;
+      }
+      pushNetwork(o, {
+        id, at: new Date().toISOString(), startedAt: Date.now(),
+        method: String(params?.request?.method ?? "GET"),
+        url: sanitizeUrl(params?.request?.url),
+        ...(params?.type ? { type: String(params.type) } : {}),
+      });
+    } else if (method === "Network.responseReceived") {
+      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
+      if (e) {
+        e.status = params?.response?.status;
+        if (params?.type) e.type = String(params.type);
+        e.durationMs = Date.now() - e.startedAt;
+      }
+    } else if (method === "Network.loadingFinished") {
+      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
+      if (e) e.durationMs = Date.now() - e.startedAt;
+    } else if (method === "Network.loadingFailed") {
+      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
+      if (e) { e.failed = sanitizeText(String(params?.errorText ?? "failed"), 200); e.durationMs = Date.now() - e.startedAt; }
+    }
+    void h;
+  }
+
+  private handleDownloadEvent(method: string, params: any): void {
+    const frameId = typeof params?.frameId === "string" ? params.frameId : undefined;
+    const guid = String(params?.guid ?? "");
+    if (method === "Browser.downloadWillBegin") {
+      if (!frameId || !this.ownership.isOwned(frameId)) return; // owned tabs only
+      if (this.privacyLocks.get(frameId)?.locked) return;
+      const o = this.obs(frameId);
+      o.downloads.push({
+        id: guid, url: sanitizeUrl(params?.url), suggestedFilename: path.basename(String(params?.suggestedFilename ?? guid)),
+        state: "inProgress", receivedBytes: 0, totalBytes: 0,
+      });
+      return;
+    }
+    for (const o of this.observations.values()) {
+      const d = o.downloads.find((x) => x.id === guid);
+      if (!d) continue;
+      d.receivedBytes = Number(params?.receivedBytes ?? d.receivedBytes);
+      d.totalBytes = Number(params?.totalBytes ?? d.totalBytes);
+      const st = String(params?.state ?? "");
+      if (st === "completed" || st === "canceled") {
+        d.state = st;
+        if (st === "completed") d.path = typeof params?.filePath === "string" ? params.filePath : path.join(this.companionDir("downloads"), guid);
+      if (st === "completed") {
+        try { const stt = fs.statSync(d.path!); d.receivedBytes = stt.size; d.totalBytes = stt.size; } catch { /* file may be elsewhere */ }
+      }
+      }
+    }
+  }
+
+  // ---------- frames (AG-CR-026) ----------
+
+  /** Sessions attached to out-of-process iframe targets (CDP), keyed by iframe target id. */
+  private oopifSessions = new Map<string, string>();
+
+  private async frameTree(h: BrowserHandle, sessionId: string): Promise<FrameNode[]> {
+    const out: FrameNode[] = [];
+    try {
+      const r = await h.client.send<{ frameTree: any }>("Page.getFrameTree", {}, sessionId);
+      const walk = (n: any, parentId: string | undefined, depth: number) => {
+        out.push({ frameId: String(n.frame.id), parentId, url: String(n.frame.url ?? ""), depth });
+        for (const c of n.childFrames ?? []) walk(c, String(n.frame.id), depth + 1);
+      };
+      if (r?.frameTree) walk(r.frameTree, undefined, 0);
+    } catch { /* frame tree unavailable */ }
+    // CDP: cross-site (out-of-process) iframes are separate targets and missing from Page.getFrameTree.
+    // An iframe target belongs to this tab when the tab session can resolve its frame owner element.
+    if (out.length && !this.isBidi(h)) {
+      const rootId = out[0].frameId;
+      const known = new Set(out.map((f) => f.frameId));
+      try {
+        const t = await h.client.send<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets", {});
+        for (const ti of t.targetInfos ?? []) {
+          if (ti.type !== "iframe" || known.has(ti.targetId)) continue;
+          try {
+            await h.client.send("DOM.getFrameOwner", { frameId: ti.targetId }, sessionId);
+            out.push({ frameId: ti.targetId, parentId: rootId, url: ti.url ?? "", depth: 1, oopif: true });
+          } catch { /* belongs to another tab */ }
+        }
+      } catch { /* ignore */ }
+    }
+    return out;
+  }
+
+  private async oopifSession(h: BrowserHandle, frameId: string): Promise<string> {
+    const existing = this.oopifSessions.get(frameId);
+    if (existing) return existing;
+    const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: frameId, flatten: true });
+    this.oopifSessions.set(frameId, sessionId);
+    return sessionId;
+  }
+
+  private async isOopif(h: BrowserHandle, sessionId: string, frameId: string): Promise<boolean> {
+    if (this.isBidi(h)) return false;
+    if (this.oopifSessions.has(frameId)) return true;
+    return (await this.frameTree(h, sessionId)).some((f) => f.frameId === frameId && f.oopif);
+  }
+
+  /** Evaluate in a frame. Top frame uses the tab session; child frames use isolated worlds (CDP) or the child context (BiDi). */
+  private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000): Promise<T> {
+    let contextId: number | string | undefined;
+    let useBidiFrame = false;
+    if (frameId && this.isBidi(h)) {
+      useBidiFrame = frameId !== sessionId;
+    } else if (frameId && await this.isOopif(h, sessionId, frameId)) {
+      const fsid = await this.oopifSession(h, frameId);
+      const rr = await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, fsid, timeoutMs);
+      if (rr.exceptionDetails) throw new Error(rr.exceptionDetails.exception?.description ?? rr.exceptionDetails.text ?? "Page script error");
+      return rr.result?.value as T;
+    } else if (frameId) {
+      const w = await h.client.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId, worldName: "bcm", grantUniveralAccess: false }, sessionId);
+      contextId = w.executionContextId;
+    }
+    const r = useBidiFrame
+      ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression }, undefined, timeoutMs)
+      : await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}) }, sessionId, timeoutMs);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result?.value as T;
+  }
+
+  /**
+   * Resolve an element ref (plain selector, shadow=/frame= chain, or xframe=<frameId> >> inner) to the
+   * session/frame in which it lives and its centre point in top-level viewport coordinates.
+   */
+  private async locateRef(
+    h: BrowserHandle,
+    sessionId: string,
+    ref: string,
+    opts: { scroll?: boolean; point?: boolean } = {},
+  ): Promise<{ found: boolean; frameId?: string; localRef: string; x?: number; y?: number; visible?: boolean; disabled?: boolean; crossOrigin?: boolean }> {
+    let frameId: string | undefined;
+    let localRef = ref;
+    let offset = { x: 0, y: 0 };
+    const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(ref);
+    if (m) {
+      frameId = m[1];
+      localRef = m[2];
+      offset = await this.frameOffset(h, sessionId, frameId);
+    }
+    const expr = withHelpers(`
+  let f;
+  try { f = bcmFind(${jsString(localRef)}); } catch (e) { return { found: false, error: String(e && e.message || e) }; }
+  if (!f) return { found: false };
+  const pt = ${opts.point === false ? "null" : "bcmPoint(f, " + (opts.scroll === false ? "false" : "true") + ")"};
+  const el = f.el;
+  return { found: true, x: pt ? pt.x : undefined, y: pt ? pt.y : undefined,
+    visible: bcmVisible(el, f.win), disabled: !!(el.disabled || el.getAttribute("aria-disabled") === "true") };`);
+    const res = await this.evalInFrame<any>(h, sessionId, frameId, expr);
+    if (!res?.found) return { found: false, frameId, localRef, crossOrigin: Boolean(frameId) };
+    return {
+      found: true, frameId, localRef, crossOrigin: Boolean(frameId),
+      ...(typeof res.x === "number" ? { x: res.x + offset.x, y: res.y + offset.y } : {}),
+      visible: res.visible, disabled: res.disabled,
+    };
+  }
+
+  /** Top-viewport offset of a (cross-origin) frame's content box, walking up through parent frames. */
+  private async frameOffset(h: BrowserHandle, sessionId: string, frameId: string): Promise<{ x: number; y: number }> {
+    const tree = await this.frameTree(h, sessionId);
+    let cur = tree.find((f) => f.frameId === frameId);
+    if (!cur) throw new Error("Frame " + frameId + " is not part of this tab (it may have navigated; re-run extract_page).");
+    let x = 0, y = 0;
+    while (cur && cur.parentId) {
+      const parent: FrameNode = tree.find((f) => f.frameId === cur!.parentId)!;
+      const off = await this.childFrameOffset(h, sessionId, parent, cur);
+      x += off.x; y += off.y;
+      cur = parent;
+    }
+    return { x, y };
+  }
+
+  private async childFrameOffset(h: BrowserHandle, sessionId: string, parent: FrameNode, child: FrameNode): Promise<{ x: number; y: number }> {
+    if (!this.isBidi(h)) {
+      try {
+        const owner = await h.client.send<{ backendNodeId: number }>("DOM.getFrameOwner", { frameId: child.frameId }, sessionId);
+        const bm = await h.client.send<{ model: { content: number[]; border: number[] } }>("DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, sessionId);
+        const c = bm.model.content;
+        return { x: c[0], y: c[1] };
+      } catch { /* fall through to script-based lookup */ }
+    }
+    // Script fallback: match the iframe in the parent document by src / order.
+    const siblings = (await this.frameTree(h, sessionId)).filter((f) => f.parentId === parent.frameId);
+    const idx = siblings.findIndex((f) => f.frameId === child.frameId);
+    const expr = `(() => {
+      const fs = Array.from(document.querySelectorAll("iframe, frame"));
+      const want = ${jsString(child.url)};
+      let el = fs.filter((f) => { try { return new URL(f.src, location.href).href === want; } catch { return false; } });
+      const f = el.length === 1 ? el[0] : fs[${idx}];
+      if (!f) return null;
+      try { f.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" }); } catch {}
+      const r = f.getBoundingClientRect();
+      return { x: r.left + (f.clientLeft || 0), y: r.top + (f.clientTop || 0) };
+    })()`;
+    const off = await this.evalInFrame<{ x: number; y: number } | null>(h, sessionId, parent.depth === 0 ? undefined : parent.frameId, expr).catch(() => null);
+    return off ?? { x: 0, y: 0 };
+  }
+
+  // ---------- AG-CR-023: page status ----------
+
+  private async pageSnapshot(h: BrowserHandle, targetId: string, sessionId: string): Promise<PageSnapshot> {
+    const o = this.obs(targetId);
+    const url = (await this.getTargetUrl(h, targetId)) ?? "";
+    if (o.crashed) return { url, crashed: true };
+    if (o.dialog) return { url, dialog: o.dialog };
+    try {
+      const s = await this.evaluate<any>(h, sessionId, withHelpers(`
+  const txt = document.body ? (document.body.innerText || "") : "";
+  let hash = 5381; for (let i = 0; i < txt.length; i++) hash = ((hash << 5) + hash + txt.charCodeAt(i)) | 0;
+  let fields = 0, fv = 5381;
+  const all = [];
+  const collect = (root) => { for (const el of root.querySelectorAll("input, textarea, select")) all.push(el); for (const el of root.querySelectorAll("*")) if (el.shadowRoot) collect(el.shadowRoot); };
+  collect(document);
+  for (const el of all) { fields++; const v = el.type === "checkbox" || el.type === "radio" ? String(el.checked) : String(el.value ?? ""); for (let i = 0; i < v.length; i++) fv = ((fv << 5) + fv + v.charCodeAt(i)) | 0; }
+  const vis = (el) => bcmVisible(el);
+  const msgs = [];
+  const push = (kind, el) => { const t = (el.innerText || "").trim().replace(/\\s+/g, " "); if (t && vis(el) && msgs.length < 8) msgs.push({ kind, text: t.slice(0, 200) }); };
+  for (const el of document.querySelectorAll('[role="alert"], [aria-invalid="true"], .error, .errors, .alert-danger, .invalid-feedback, [data-error]')) push("error", el);
+  for (const el of document.querySelectorAll('[role="status"], .success, .alert-success, .notice-success')) push("success", el);
+  let unsaved = false;
+  for (const el of all) {
+    if (el.disabled || el.readOnly) continue;
+    const t = (el.type || "").toLowerCase();
+    if (t === "hidden" || t === "submit" || t === "button") continue;
+    if (el.tagName === "SELECT") { const def = Array.from(el.options).findIndex((op) => op.defaultSelected); if (el.selectedIndex !== (def < 0 ? 0 : def)) unsaved = true; }
+    else if (t === "checkbox" || t === "radio") { if (el.checked !== el.defaultChecked) unsaved = true; }
+    else if (String(el.value ?? "") !== String(el.defaultValue ?? "")) unsaved = true;
+  }
+  for (const el of document.querySelectorAll('[contenteditable="true"], [contenteditable=""]')) { if ((el.innerText || "").trim()) unsaved = true; }
+  const blank = !document.body || (txt.trim() === "" && !document.body.querySelector("img, svg, canvas, video, input, button, iframe"));
+  return { url: location.href, title: document.title, readyState: document.readyState, textHash: hash, textLength: txt.length, fieldHash: fv, fieldCount: fields, messages: msgs, unsavedEdits: unsaved, blank };`));
+      return { ...s, crashed: false };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/crash/i.test(msg)) { o.crashed = true; return { url, crashed: true }; }
+      if (o.dialog) return { url, dialog: o.dialog };
+      return { url, unavailable: msg.slice(0, 160) };
+    }
+  }
+
+  private async buildPageStatus(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    targetId: string,
+    sessionId: string,
+    before: PageSnapshot | undefined,
+  ): Promise<Record<string, unknown>> {
+    await sleep(250);
+    const o = this.obs(targetId);
+    if (o.dialog) {
+      const inf = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
+      return { url: inf?.url, dialogOpen: o.dialog, privacyLocked: Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
+    }
+    const privacy = o.crashed ? { locked: false } as PrivacyState : await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId, { forceDomCheck: true }).catch(() => ({ locked: Boolean(this.privacyLocks.get(targetId)?.locked) } as PrivacyState));
+    const sid = this.sessions.get(targetId) ?? sessionId;
+    const after = await this.pageSnapshot(h, targetId, sid);
+    const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
+    const status: Record<string, unknown> = {
+      url: info?.url ?? after.url,
+      privacyLocked: Boolean(privacy.locked),
+      ...(privacy.locked && privacy.reason ? { privacyReason: privacy.reason } : {}),
+      crashed: Boolean(after.crashed),
+    };
+    if (o.dialog) status.dialogOpen = o.dialog;
+    if (before) status.urlChanged = (before.url ?? "") !== (after.url ?? info?.url ?? "");
+    if (privacy.locked) return status; // safe metadata only while locked
+    if (after.crashed) return status;
+    if (after.dialog) return status;
+    if (after.unavailable) { status.unavailable = after.unavailable; return status; }
+    status.title = stripCompanionPrefix(String(after.title ?? ""), this.stripLabels(this.tabLabel(targetId)));
+    if (before && !before.unavailable) status.titleChanged = (before.title ?? "") !== (after.title ?? "");
+    status.loading = after.readyState !== "complete";
+    status.blank = Boolean(after.blank);
+    status.messages = after.messages ?? [];
+    status.unsavedEdits = Boolean(after.unsavedEdits);
+    if (before && !before.unavailable && !before.dialog && !before.crashed) {
+      const contentChanged = before.textHash !== after.textHash || before.fieldHash !== after.fieldHash;
+      status.contentChanged = contentChanged;
+      status.changed = Boolean(status.urlChanged) || Boolean(status.titleChanged) || contentChanged;
+    }
+    void browserKey;
+    return status;
+  }
+
+  private async guardUnsaved(h: BrowserHandle, targetId: string, sessionId: string, action: string, force?: boolean): Promise<Record<string, unknown> | undefined> {
+    if (force) return undefined;
+    if (this.privacyLocks.get(targetId)?.locked) return undefined;
+    const snap = await this.pageSnapshot(h, targetId, sessionId).catch(() => undefined);
+    if (snap?.unsavedEdits) {
+      return {
+        targetId, blocked: true, unsavedEdits: true,
+        message: "This tab has form fields that differ from their initial values (possible unsaved edits). Re-run " + action + " with force: true to proceed.",
+      };
+    }
+    return undefined;
+  }
+
+  // ---------- AG-CR-020: wait_for ----------
+
+  async waitFor(
+    targetId: string | undefined,
+    p: {
+      selector?: string; state?: "visible" | "enabled" | "hidden" | "gone";
+      text?: string; textGone?: boolean;
+      urlContains?: string; urlChanged?: boolean;
+      settled?: boolean; quietMs?: number;
+      timeoutMs?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    const ctx0 = await this.requireOwned(targetId, "wait in");
+    const { h, targetId: id, browserKey } = ctx0;
+    let sessionId = ctx0.sessionId;
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const timeoutMs = Math.max(100, Math.min(p.timeoutMs ?? 15_000, 120_000));
+    const quietMs = Math.max(100, Math.min(p.quietMs ?? 500, 5000));
+    const conds: string[] = [];
+    if (p.selector) conds.push("selector");
+    if (p.text !== undefined) conds.push("text");
+    if (p.urlContains !== undefined) conds.push("urlContains");
+    if (p.urlChanged) conds.push("urlChanged");
+    if (p.settled) conds.push("settled");
+    if (conds.length === 0) throw new Error("wait_for needs at least one condition: selector, text, urlContains, urlChanged or settled.");
+    const startUrl = (await this.getTargetUrl(h, id)) ?? "";
+    const started = Date.now();
+    const results: Record<string, boolean> = {};
+    let lastMutation = Date.now();
+    let privacyLockedOnce = false;
+
+    const checkSelector = async (): Promise<boolean> => {
+      const loc = await this.locateRef(h, this.sessions.get(id) ?? sessionId, p.selector!, { scroll: false, point: false });
+      const state = p.state ?? "visible";
+      if (state === "gone") return !loc.found;
+      if (state === "hidden") return !loc.found || !loc.visible;
+      if (!loc.found) return false;
+      if (state === "enabled") return Boolean(loc.visible) && !loc.disabled;
+      return Boolean(loc.visible);
+    };
+
+    while (true) {
+      sessionId = this.sessions.get(id) ?? sessionId;
+      const o = this.obs(id);
+      const url = (await this.getTargetUrl(h, id)) ?? "";
+      const privacy = await this.reconcilePrivacy(h, id, sessionId).catch(() => ({ locked: Boolean(this.privacyLocks.get(id)?.locked) } as PrivacyState));
+      const locked = Boolean(privacy.locked);
+      if (locked) privacyLockedOnce = true;
+      // URL conditions use URL metadata only and are safe while locked.
+      if (p.urlContains !== undefined) results.urlContains = url.includes(p.urlContains);
+      if (p.urlChanged) results.urlChanged = url !== startUrl;
+      if (locked) {
+        // Content conditions are never evaluated while locked; report them as not checked.
+        for (const c of ["selector", "text", "settled"]) if (conds.includes(c)) results[c] = false;
+      } else if (o.dialog) {
+        return { targetId: id, met: false, dialogOpen: o.dialog, waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
+      } else {
+        try {
+          if (p.selector) results.selector = await checkSelector();
+          if (p.text !== undefined || p.settled) {
+            const r = await this.evaluate<{ hasText: boolean; sinceMutation: number; ready: string }>(h, sessionId, `(() => {
+              if (!window.__bcmMut) { window.__bcmMut = { t: Date.now() }; try { new MutationObserver(() => { window.__bcmMut.t = Date.now(); }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); } catch {} }
+              const want = ${jsString(p.text ?? "")};
+              const has = want ? ((document.body && document.body.innerText) || "").includes(want) : false;
+              return { hasText: has, sinceMutation: Date.now() - window.__bcmMut.t, ready: document.readyState };
+            })()`);
+            if (p.text !== undefined) results.text = p.textGone ? !r.hasText : r.hasText;
+            if (p.settled) results.settled = r.ready === "complete" && r.sinceMutation >= quietMs;
+            lastMutation = Date.now() - r.sinceMutation;
+          }
+        } catch {
+          // mid-navigation: treat as not yet met
+        }
+      }
+      const allMet = conds.every((c) => results[c]);
+      const elapsed = Date.now() - started;
+      if (allMet || elapsed >= timeoutMs) {
+        const met = conds.filter((c) => results[c]);
+        const unmet = conds.filter((c) => !results[c]);
+        void lastMutation;
+        return {
+          targetId: id,
+          met: allMet,
+          timedOut: !allMet,
+          conditionsMet: met,
+          conditionsUnmet: unmet,
+          waitedMs: elapsed,
+          ...(locked || privacyLockedOnce ? { privacyLocked: locked } : {}),
+          ...(locked && unmet.some((c) => ["selector", "text", "settled"].includes(c))
+            ? { note: "Privacy lock is on: page-content conditions (selector, text, settled) are not checked and reveal nothing while locked." }
+            : {}),
+          ...(p.urlChanged || p.urlContains !== undefined ? { url } : {}),
+        };
+      }
+      await sleep(150);
+    }
+  }
+
+  // ---------- AG-CR-021: handover signal ----------
+
+  async setHandover(
+    targetId: string | undefined,
+    p: { state: "working" | "your_turn" | "clear"; message?: string },
+  ): Promise<Record<string, unknown>> {
+    if (p.state === "clear") {
+      const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "clear the handover signal on");
+      this.handoverTabs.delete(id);
+      await this.evaluate(h, this.sessions.get(id) ?? sessionId, HANDOVER_CLEAR_JS).catch(() => undefined);
+      return { targetId: id, state: "clear" };
+    }
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "show the handover signal on");
+    const message = sanitizeText((p.message ?? (p.state === "working" ? "Please wait" : "Your turn")).trim(), 160);
+    const label = this.tabLabel(id);
+    await this.evaluate(h, sessionId, handoverShowScript(p.state, message, label));
+    this.handoverTabs.add(id);
+    this.ensureHandoverHeartbeat();
+    return { targetId: id, state: p.state, message, advisoryOnly: true };
+  }
+
+  /** Heartbeat keeps handover banners alive; if the agent disconnects, banners remove themselves. */
+  private handoverTabs = new Set<string>();
+  private handoverTimer?: NodeJS.Timeout;
+
+  private ensureHandoverHeartbeat(): void {
+    if (this.handoverTimer) return;
+    this.handoverTimer = setInterval(() => {
+      if (this.handoverTabs.size === 0) return;
+      for (const id of Array.from(this.handoverTabs)) {
+        const sid = this.sessions.get(id);
+        if (!sid || !this.ownership.isOwned(id)) { this.handoverTabs.delete(id); continue; }
+        const key = this.ownership.get(id)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom";
+        const mgr = this.getManagerForKey(key);
+        if (!mgr) continue;
+        mgr.connect().then((h) => h.client.send("Runtime.evaluate", { expression: "window.__bcmHandover && window.__bcmHandover.beat()", returnByValue: true }, sid, 3000)).catch(() => undefined);
+      }
+    }, 2000);
+    this.handoverTimer.unref?.();
+  }
+
+  private async clearHandoverOn(h: BrowserHandle, targetId: string): Promise<void> {
+    if (!this.handoverTabs.has(targetId)) return;
+    this.handoverTabs.delete(targetId);
+    const sid = this.sessions.get(targetId);
+    if (sid) await this.evaluate(h, sid, HANDOVER_CLEAR_JS).catch(() => undefined);
+  }
+
+  /** AG-CR-021: wait until the user acts on the page (navigation / URL change) — used for handovers. */
+  async waitForUser(targetId: string | undefined, p: { timeoutMs?: number; urlContains?: string }): Promise<Record<string, unknown>> {
+    const r = await this.waitFor(targetId, p.urlContains ? { urlContains: p.urlContains, timeoutMs: p.timeoutMs ?? 60_000 } : { urlChanged: true, timeoutMs: p.timeoutMs ?? 60_000 });
+    return { ...r, userFinished: Boolean(r.met) };
+  }
+
+  // ---------- AG-CR-022: fill_form ----------
+
+  async fillForm(
+    targetId: string | undefined,
+    fields: Array<{ selector?: string; label?: string; value?: string | boolean; checked?: boolean }>,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "fill a form in");
+    if (!Array.isArray(fields) || fields.length === 0) throw new Error("fill_form needs at least one field.");
+    if (fields.length > 50) throw new Error("fill_form accepts at most 50 fields per call.");
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const results: Record<string, unknown>[] = [];
+      for (const f of fields) {
+        results.push(await this.fillOneField(h, id, f));
+      }
+      const privacy = await this.reconcilePrivacy(h, id, this.sessions.get(id) ?? sessionId, { forceDomCheck: true });
+      return {
+        targetId: id,
+        submitted: false,
+        fields: results,
+        allSet: results.every((r) => r.status === "set"),
+        ...(privacy.locked ? { privacyLocked: true, privacyReason: privacy.reason } : {}),
+      };
+    });
+  }
+
+  private async fillOneField(
+    h: BrowserHandle,
+    id: string,
+    f: { selector?: string; label?: string; value?: string | boolean; checked?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const sid = () => this.sessions.get(id) ?? "";
+    const who = { ...(f.selector ? { selector: f.selector } : {}), ...(f.label ? { label: f.label } : {}) };
+    if (!f.selector && !f.label) return { ...who, status: "not found", reason: "Provide selector or label." };
+    if (this.privacyLocks.get(id)?.locked) return { ...who, status: "rejected", reason: "Privacy lock is on." };
+    const wanted = f.value;
+    const wantChecked = f.checked ?? (typeof wanted === "boolean" ? wanted : undefined);
+    // Step 1: inspect the field and perform script-safe sets (select, checkbox, radio, contenteditable) — never submits.
+    const inspectExpr = withHelpers(`
+  const wantSel = ${jsString(f.selector ?? "")};
+  const wantLabel = ${jsString((f.label ?? "").trim().toLowerCase())};
+  const norm = (s) => String(s || "").trim().replace(/\\s+/g, " ").toLowerCase();
+  let found = null;
+  if (wantSel) { try { found = bcmFind(wantSel); } catch (e) { return { status: "not found", reason: String(e.message || e) }; } }
+  else {
+    const cands = [];
+    const collect = (root, prefix, doc, win, ox, oy) => {
+      for (const el of root.querySelectorAll("input, textarea, select, [contenteditable=true], [role=combobox], [role=listbox], [aria-haspopup=listbox]")) cands.push({ el, prefix, doc, win, ox, oy });
+      for (const el of root.querySelectorAll("*")) if (el.shadowRoot) collect(el.shadowRoot, (prefix ? prefix + " >> " : "") + "shadow=" + bcmSelectorFor(el), doc, win, ox, oy);
+    };
+    collect(document, "", document, window, 0, 0);
+    const frames = (prefix, doc, ox, oy) => {
+      for (const fr of doc.querySelectorAll("iframe, frame")) {
+        let cd = null; try { cd = fr.contentDocument; } catch {}
+        if (!cd) continue;
+        const r = fr.getBoundingClientRect();
+        collect(cd, (prefix ? prefix + " >> " : "") + "frame=" + bcmSelectorFor(fr), cd, fr.contentWindow, ox + r.left, oy + r.top);
+        frames((prefix ? prefix + " >> " : "") + "frame=" + bcmSelectorFor(fr), cd, ox + r.left, oy + r.top);
+      }
+    };
+    frames("", document, 0, 0);
+    const score = (c) => {
+      const el = c.el;
+      const lab = norm(bcmLabelText(el));
+      if (lab === wantLabel) return 3;
+      if (norm(el.getAttribute("placeholder")) === wantLabel || norm(el.getAttribute("name")) === wantLabel || norm(el.id) === wantLabel) return 2;
+      if (lab && lab.includes(wantLabel)) return 1;
+      return 0;
+    };
+    let best = 0;
+    for (const c of cands) { const s = score(c); if (s > best) { best = s; found = { el: c.el, win: c.win, doc: c.doc, offsetX: c.ox, offsetY: c.oy, prefix: c.prefix }; } }
+  }
+  if (!found || !found.el) return { status: "not found" };
+  const el = found.el;
+  const win = found.win || window;
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute("type") || (tag === "input" ? "text" : "")).toLowerCase();
+  const sensitive = type === "password" || /^(cc-number|cc-csc)$/.test((el.getAttribute("autocomplete") || "").toLowerCase());
+  const out = { tag, type, sensitive, disabled: !!(el.disabled || el.readOnly), ref: found.prefix !== undefined ? ((found.prefix ? found.prefix + " >> " : "") + bcmSelectorFor(el)) : wantSel };
+  if (out.disabled) return { ...out, status: "rejected", reason: "Field is disabled or read-only." };
+  const fire = (e, name) => e.dispatchEvent(new Event(name, { bubbles: true, composed: true }));
+  const value = ${JSON.stringify(wanted ?? null)};
+  const wantChecked = ${JSON.stringify(wantChecked ?? null)};
+  if (tag === "select") {
+    const want = norm(value);
+    const op = Array.from(el.options).find((o) => norm(o.label || o.text) === want || norm(o.value) === want) || Array.from(el.options).find((o) => want && norm(o.label || o.text).includes(want));
+    if (!op) return { ...out, status: "rejected", reason: "No option matches the requested value.", options: Array.from(el.options).slice(0, 30).map((o) => o.label || o.text) };
+    if (op.disabled) return { ...out, status: "rejected", reason: "Option is disabled." };
+    el.value = op.value;
+    fire(el, "input"); fire(el, "change");
+    const sel = el.options[el.selectedIndex];
+    const ok = el.value === op.value;
+    return { ...out, status: ok ? "set" : "rejected", value: sel ? (sel.label || sel.text) : el.value };
+  }
+  if (type === "checkbox" || type === "radio") {
+    let want = wantChecked;
+    if (want === null && typeof value === "string") want = /^(true|yes|on|1|checked)$/i.test(value) ? true : /^(false|no|off|0|unchecked)$/i.test(value) ? false : null;
+    if (want === null) want = true;
+    if (type === "radio" && want === false) return { ...out, status: "rejected", reason: "Radio buttons cannot be unchecked directly; select another option.", checked: el.checked };
+    if (el.checked !== want) {
+      try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch {}
+      el.click();
+    }
+    return { ...out, status: el.checked === want ? "set" : "rejected", checked: el.checked };
+  }
+  if (type === "file") return { ...out, status: "rejected", reason: "Use upload_file for file inputs." };
+  if (type === "submit" || type === "button" || type === "reset" || type === "image") return { ...out, status: "rejected", reason: "Refusing to act on a button (fill_form never submits)." };
+  const role = (el.getAttribute("role") || "").toLowerCase();
+  const custom = !(tag === "input" || tag === "textarea" || el.isContentEditable) && (role === "combobox" || role === "listbox" || el.hasAttribute("aria-haspopup"));
+  if (custom || (role === "combobox" && tag !== "input")) {
+    try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch {}
+    const r = el.getBoundingClientRect();
+    return { ...out, status: "custom", x: found.offsetX + r.left + r.width / 2, y: found.offsetY + r.top + r.height / 2 };
+  }
+  // Text-like: focus + select, then the companion types with real key events.
+  try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch {}
+  try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+  if (typeof el.select === "function" && type !== "date" && type !== "time" && type !== "datetime-local" && type !== "month" && type !== "week" && type !== "color") { try { el.select(); } catch {} }
+  const r = el.getBoundingClientRect();
+  const active = (found.doc || document).activeElement;
+  const focused = active === el || (active && active.shadowRoot && active.shadowRoot.activeElement === el);
+  return { ...out, status: "type", focused: !!focused, x: found.offsetX + r.left + r.width / 2, y: found.offsetY + r.top + r.height / 2, editable: el.isContentEditable };
+`);
+    let info: any;
+    try {
+      const xm = f.selector ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(f.selector) : null;
+      if (xm) {
+        // Cross-site frame: run the same inspection inside that frame, and keep the xframe ref for read-back.
+        const localExpr = inspectExpr.replace("const wantSel = " + jsString(f.selector ?? ""), "const wantSel = " + jsString(xm[2] ?? ""));
+        info = await this.evalInFrame<any>(h, sid(), xm[1], localExpr);
+        if (info && typeof info === "object") info.ref = f.selector;
+      } else {
+        info = await this.evaluate<any>(h, sid(), inspectExpr);
+      }
+    } catch (e) {
+      return { ...who, status: "rejected", reason: (e as Error).message.slice(0, 200) };
+    }
+    const base: Record<string, unknown> = { ...who, ...(info?.ref ? { ref: info.ref } : {}) };
+    if (!info || info.status === "not found") return { ...base, status: "not found" };
+    if (info.status === "rejected") return { ...base, status: "rejected", reason: info.reason, ...(info.options ? { options: info.options } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
+    if (info.status === "set") return { ...base, status: "set", ...(info.value !== undefined ? { value: info.value } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
+
+    if (info.status === "custom") {
+      return this.fillCustomPicker(h, id, base, info, String(wanted ?? ""));
+    }
+
+    // Text-like fields: select-all + type with real key events, then read back.
+    const text = String(wanted ?? "");
+    if (!info.focused && typeof info.x === "number") {
+      await this.click(id, { x: info.x, y: info.y }).catch(() => undefined);
+    }
+    const mods = this.platform === "darwin" ? ["Meta"] : ["Control"];
+    if (!info.editable) {
+      await this.pressKeyOn(h, sid(), "a", mods).catch(() => undefined);
+    }
+    if (text === "") {
+      await this.pressKeyOn(h, sid(), "Delete");
+    } else {
+      // Typing replaces the selection; for date-like inputs type digits directly.
+      for (const ch of Array.from(text)) {
+        if (ch === "\n") continue; // never press Enter: fill_form must not submit
+        const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
+        await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, sid());
+        await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, sid());
+      }
+    }
+    await sleep(80);
+    const rb = await this.readBackField(h, id, info.ref ?? f.selector ?? "").catch(() => undefined);
+    if (!rb || !rb.found) return { ...base, status: "rejected", reason: "Field disappeared after typing." };
+    const ok = rb.value === text || (text === "" && rb.value === "");
+    return {
+      ...base,
+      status: ok ? "set" : "rejected",
+      ...(rb.sensitive ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }),
+      ...(!ok ? { reason: "The page did not accept the value (read-back differs)." } : {}),
+    };
+  }
+
+  private async readBackField(h: BrowserHandle, id: string, ref: string): Promise<{ found: boolean; value?: string; sensitive?: boolean; text?: string } | undefined> {
+    let frameId: string | undefined;
+    let local = ref;
+    const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(ref);
+    if (m) { frameId = m[1]; local = m[2]; }
+    const expr = withHelpers(`
+  let f; try { f = bcmFind(${jsString(local)}); } catch { f = null; }
+  if (!f) return { found: false };
+  const el = f.el;
+  const type = (el.getAttribute("type") || "").toLowerCase();
+  const sensitive = type === "password" || /^(cc-number|cc-csc)$/.test((el.getAttribute("autocomplete") || "").toLowerCase());
+  if (el.isContentEditable) return { found: true, value: el.innerText.replace(/\\n$/, ""), sensitive };
+  return { found: true, value: String(el.value ?? ""), sensitive };`);
+    return this.evalInFrame(h, this.sessions.get(id) ?? "", frameId, expr);
+  }
+
+  private async fillCustomPicker(h: BrowserHandle, id: string, base: Record<string, unknown>, info: any, wanted: string): Promise<Record<string, unknown>> {
+    const sid = () => this.sessions.get(id) ?? "";
+    if (typeof info.x !== "number") return { ...base, status: "rejected", reason: "Custom picker is not visible." };
+    await this.click(id, { x: info.x, y: info.y });
+    await sleep(250);
+    const optExpr = withHelpers(`
+  const want = ${jsString(wanted.trim().toLowerCase())};
+  const opts = bcmShadowDeep(document, '[role="option"], [role="menuitem"], [role="menuitemradio"], li[data-value], .select-option', []);
+  const norm = (s) => String(s || "").trim().replace(/\\s+/g, " ").toLowerCase();
+  const vis = opts.filter((o) => bcmVisible(o));
+  const hit = vis.find((o) => norm(o.innerText || o.textContent) === want) || vis.find((o) => want && norm(o.innerText || o.textContent).includes(want));
+  if (!hit) return { found: false, options: vis.slice(0, 30).map((o) => norm(o.innerText || o.textContent)) };
+  try { hit.scrollIntoView({ block: "center", behavior: "instant" }); } catch {}
+  const r = hit.getBoundingClientRect();
+  return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };`);
+    const opt = await this.evaluate<any>(h, sid(), optExpr).catch(() => ({ found: false }));
+    if (!opt?.found) {
+      await this.pressKeyOn(h, sid(), "Escape").catch(() => undefined);
+      return { ...base, status: "rejected", reason: "Custom picker option not found.", ...(opt?.options ? { options: opt.options } : {}) };
+    }
+    await this.click(id, { x: opt.x, y: opt.y });
+    await sleep(200);
+    const ref = String(info.ref ?? "");
+    const rb = await this.evalInFrame<any>(h, sid(), undefined, withHelpers(`
+  let f; try { f = bcmFind(${jsString(ref)}); } catch { f = null; }
+  if (!f) return { found: false };
+  const el = f.el;
+  const hidden = el.querySelector && el.querySelector("input[type=hidden]");
+  const shown = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") || String(el.value ?? "") || (hidden ? hidden.value : "");
+  return { found: true, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`)).catch(() => undefined);
+    const shown = String(rb?.shown ?? "");
+    const ok = Boolean(rb?.found) && (shown.toLowerCase().includes(wanted.trim().toLowerCase()) || String(rb?.value ?? "").toLowerCase() === wanted.trim().toLowerCase());
+    return { ...base, status: ok ? "set" : "rejected", value: shown, ...(ok ? {} : { reason: "The custom picker choice did not register (read-back differs)." }) };
+  }
+
+  // ---------- AG-CR-024: console & network logs ----------
+
+  async getConsoleLogs(
+    targetId: string | undefined,
+    p: { level?: string; contains?: string; limit?: number; clear?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read console logs of");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
+    const o = this.obs(id);
+    let entries = o.console;
+    if (p.level) entries = entries.filter((e) => e.level === p.level);
+    if (p.contains) entries = entries.filter((e) => e.text.includes(p.contains!));
+    const limit = Math.max(1, Math.min(p.limit ?? 100, MAX_LOG_RETURN));
+    const out = entries.slice(-limit);
+    const total = entries.length;
+    if (p.clear) o.console = [];
+    return { targetId: id, total, returned: out.length, entries: out };
+  }
+
+  async getNetworkLogs(
+    targetId: string | undefined,
+    p: { urlContains?: string; method?: string; statusMin?: number; statusMax?: number; failedOnly?: boolean; limit?: number; clear?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read network logs of");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Network logs are not captured or returned while the privacy lock is on." };
+    const o = this.obs(id);
+    let entries = o.network;
+    if (p.urlContains) entries = entries.filter((e) => e.url.includes(p.urlContains!));
+    if (p.method) entries = entries.filter((e) => e.method.toUpperCase() === p.method!.toUpperCase());
+    if (p.statusMin !== undefined) entries = entries.filter((e) => (e.status ?? 0) >= p.statusMin!);
+    if (p.statusMax !== undefined) entries = entries.filter((e) => (e.status ?? 0) <= p.statusMax!);
+    if (p.failedOnly) entries = entries.filter((e) => Boolean(e.failed) || (e.status ?? 0) >= 400);
+    const limit = Math.max(1, Math.min(p.limit ?? 100, MAX_LOG_RETURN));
+    const out = entries.slice(-limit).map(({ startedAt, ...e }) => { void startedAt; return e; });
+    const total = entries.length;
+    if (p.clear) o.network = [];
+    return { targetId: id, total, returned: out.length, entries: out, note: "Headers, cookies and bodies are never captured." };
+  }
+
+  // ---------- AG-CR-025: dialogs, uploads, downloads ----------
+
+  async handleDialog(
+    targetId: string | undefined,
+    p: { action?: "accept" | "dismiss"; promptText?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "handle a dialog in");
+    const o = this.obs(id);
+    if (!p.action) return { targetId: id, dialogOpen: o.dialog ?? null };
+    if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
+    const dialog = o.dialog;
+    await h.client.send("Page.handleJavaScriptDialog", { accept: p.action === "accept", ...(p.promptText !== undefined ? { promptText: p.promptText } : {}) }, sessionId);
+    o.dialog = undefined;
+    return { targetId: id, handled: true, action: p.action, dialog };
+  }
+
+  private uploadAllowedDirs(): string[] {
+    const extra = (this.env.BCM_UPLOAD_DIRS ?? "").split(path.delimiter).map((s) => s.trim()).filter(Boolean);
+    return [this.companionDir("uploads"), ...extra].map((d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } });
+  }
+
+  async uploadFile(
+    targetId: string | undefined,
+    p: { selector: string; files: string[] },
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
+    if (!p.selector) throw new Error("upload_file needs the selector of a file input.");
+    if (!Array.isArray(p.files) || p.files.length === 0) throw new Error("upload_file needs at least one file path.");
+    const allowed = this.uploadAllowedDirs();
+    const resolved: string[] = [];
+    for (const f of p.files) {
+      let real: string;
+      try { real = fs.realpathSync(path.resolve(f)); } catch { throw new Error("Upload file not found: " + f); }
+      const ok = allowed.some((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
+      if (!ok) throw new Error("Refusing upload: " + f + " is outside the allowed upload folders (" + allowed.join(", ") + "). Set BCM_UPLOAD_DIRS to allow more folders.");
+      if (!fs.statSync(real).isFile()) throw new Error("Upload path is not a file: " + f);
+      resolved.push(real);
+    }
+    let frameId: string | undefined;
+    let local = p.selector;
+    const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector);
+    if (m) { frameId = m[1]; local = m[2]; }
+    const findExpr = withHelpers(`
+  let f; try { f = bcmFind(${jsString(local)}); } catch { f = null; }
+  if (!f || (f.el.type || "").toLowerCase() !== "file") return null;
+  return f.el;`);
+    if (this.isBidi(h)) {
+      await h.client.send("BCM.setFileInputFiles", { frameId: frameId ?? sessionId, findExpression: findExpr, files: resolved }, sessionId);
+    } else {
+      let contextId: number | undefined;
+      if (frameId) contextId = (await h.client.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId, worldName: "bcm" }, sessionId)).executionContextId;
+      const r = await h.client.send<any>("Runtime.evaluate", { expression: findExpr, ...(contextId !== undefined ? { contextId } : {}) }, sessionId);
+      if (!r.result?.objectId) throw new Error("File input not found: " + p.selector);
+      await h.client.send("DOM.setFileInputFiles", { files: resolved, objectId: r.result.objectId }, sessionId);
+    }
+    await sleep(100);
+    const names = await this.evalInFrame<string[] | null>(h, sessionId, frameId, withHelpers(`
+  let f; try { f = bcmFind(${jsString(local)}); } catch { f = null; }
+  return f && f.el.files ? Array.from(f.el.files).map((x) => x.name) : null;`)).catch(() => null);
+    return { targetId: id, selector: p.selector, files: (names ?? resolved.map((f) => path.basename(f))), accepted: Array.isArray(names) && names.length === resolved.length };
+  }
+
+  async getDownloads(targetId: string | undefined): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "list downloads of");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const o = this.obs(id);
+    const dir = this.companionDir("downloads");
+    if (this.isBidi(h)) {
+      // Firefox saves to the companion download folder; report files present there (metadata only).
+      const files = fs.readdirSync(dir).filter((f) => !f.endsWith(".part")).map((f) => {
+        const st = fs.statSync(path.join(dir, f));
+        return { file: f, path: path.join(dir, f), bytes: st.size, modifiedAt: st.mtime.toISOString() };
+      });
+      return { targetId: id, downloadDir: dir, downloads: o.downloads, files, autoOpened: false };
+    }
+    return { targetId: id, downloadDir: dir, downloads: o.downloads, autoOpened: false };
+  }
+
+  // ---------- AG-CR-027: phone-size views & recordings ----------
+
+  async setViewport(
+    targetId: string | undefined,
+    p: { preset?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; touch?: boolean; orientation?: "portrait" | "landscape"; reset?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "change the viewport of");
+    const o = this.obs(id);
+    if (p.reset) {
+      await h.client.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
+      if (!this.isBidi(h)) {
+        await h.client.send("Emulation.setTouchEmulationEnabled", { enabled: false }, sessionId).catch(() => undefined);
+      }
+      o.viewport = undefined;
+      const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })").catch(() => undefined);
+      return { targetId: id, reset: true, viewport: vp };
+    }
+    const presets: Record<string, { width: number; height: number; dsf: number }> = {
+      "iphone-se": { width: 375, height: 667, dsf: 2 },
+      "iphone-14": { width: 390, height: 844, dsf: 3 },
+      "pixel-7": { width: 412, height: 915, dsf: 2.625 },
+      "ipad-mini": { width: 768, height: 1024, dsf: 2 },
+    };
+    const preset = p.preset ? presets[p.preset] : undefined;
+    if (p.preset && !preset) throw new Error("Unknown preset. Use one of: " + Object.keys(presets).join(", "));
+    let width = p.width ?? preset?.width;
+    let height = p.height ?? preset?.height;
+    if (!width || !height) throw new Error("set_viewport needs a preset or width and height.");
+    if (p.orientation === "landscape" && height > width) [width, height] = [height, width];
+    if (p.orientation === "portrait" && width > height) [width, height] = [height, width];
+    width = Math.max(200, Math.min(Math.round(width), 4000));
+    height = Math.max(200, Math.min(Math.round(height), 4000));
+    const dsf = p.deviceScaleFactor ?? preset?.dsf ?? 1;
+    const mobile = p.mobile ?? Boolean(preset);
+    await h.client.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dsf, mobile }, sessionId);
+    const touch = p.touch ?? mobile;
+    let touchApplied = false;
+    if (!this.isBidi(h)) {
+      const r = await h.client.send("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 }, sessionId).then(() => true).catch(() => false);
+      touchApplied = r && touch;
+    }
+    o.viewport = { width, height, deviceScaleFactor: dsf, mobile, touch: touchApplied, ...(p.orientation ? { orientation: p.orientation } : {}) };
+    const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio, touchPoints: navigator.maxTouchPoints })").catch(() => undefined);
+    return { targetId: id, requested: o.viewport, viewport: vp, ...(this.isBidi(h) && touch ? { note: "Touch emulation is not applied on Firefox." } : {}) };
+  }
+
+  async recording(
+    targetId: string | undefined,
+    p: { action: "start" | "stop" | "status"; maxSeconds?: number; intervalMs?: number },
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "record");
+    const o = this.obs(id);
+    if (p.action === "status") return this.recordingStatus(id);
+    if (p.action === "stop") {
+      if (!o.recording) return { targetId: id, recording: false, message: "No recording is active on this tab." };
+      const rec = o.recording;
+      if (rec.timer) clearInterval(rec.timer);
+      o.recording = undefined;
+      const sid = this.sessions.get(id) ?? sessionId;
+      if (!this.privacyLocks.get(id)?.locked) await this.evaluate(h, sid, REC_CLEAR_JS).catch(() => undefined);
+      return { targetId: id, recording: false, dir: rec.dir, frames: rec.frames, durationMs: Date.now() - rec.startedAt, format: "png frames (frame-00001.png ...)" };
+    }
+    if (o.recording) return { ...this.recordingStatus(id), message: "A recording is already active on this tab." };
+    await this.requireInteractiveOwned(id, "record");
+    const maxMs = Math.max(5, Math.min(p.maxSeconds ?? 60, 300)) * 1000;
+    const interval = Math.max(250, Math.min(p.intervalMs ?? 1000, 5000));
+    const dir = path.join(this.companionDir("recordings"), new Date().toISOString().replace(/[:.]/g, "-") + "-" + id.slice(0, 8));
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const rec: RecordingState = { dir, frames: 0, startedAt: Date.now(), maxMs, paused: false, format: "png" };
+    o.recording = rec;
+    const tick = async () => {
+      if (o.recording !== rec) return;
+      if (Date.now() - rec.startedAt >= rec.maxMs) {
+        if (rec.timer) clearInterval(rec.timer);
+        o.recording = undefined;
+        const sid = this.sessions.get(id);
+        if (sid && !this.privacyLocks.get(id)?.locked) await this.evaluate(h, sid, REC_CLEAR_JS).catch(() => undefined);
+        return;
+      }
+      const sid = this.sessions.get(id);
+      if (!sid) return;
+      const url = await this.getTargetUrl(h, id).catch(() => undefined);
+      const locked = Boolean(this.privacyLocks.get(id)?.locked) || Boolean(detectSensitiveUrl(url));
+      if (locked) { rec.paused = true; return; } // paused while privacy-locked: no frames captured
+      rec.paused = false;
+      try {
+        await this.evaluate(h, sid, REC_SHOW_JS).catch(() => undefined);
+        const { data } = await h.client.send<{ data: string }>("Page.captureScreenshot", { format: "png" }, sid, 5000);
+        rec.frames++;
+        fs.writeFileSync(path.join(dir, "frame-" + String(rec.frames).padStart(5, "0") + ".png"), Buffer.from(data, "base64"));
+      } catch { /* skip frame */ }
+    };
+    rec.timer = setInterval(() => { void tick(); }, interval);
+    rec.timer.unref?.();
+    void tick();
+    return { targetId: id, recording: true, dir, maxSeconds: maxMs / 1000, intervalMs: interval, visibleIndicator: true };
+  }
+
+  private recordingStatus(id: string): Record<string, unknown> {
+    const rec = this.obs(id).recording;
+    if (!rec) return { targetId: id, recording: false };
+    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
+  }
+
+  /** AG-CR-026: collect frames (same-origin via the page, cross-origin via the protocol frame tree) and open shadow roots. */
+  private async extractEmbedded(
+    h: BrowserHandle,
+    sessionId: string,
+    maxText: number,
+    maxEls: number,
+  ): Promise<{ frames: Record<string, unknown>[]; shadowHosts: Record<string, unknown>[] }> {
+    const frames: Record<string, unknown>[] = [];
+    const shadowHosts: Record<string, unknown>[] = [];
+    const top = await this.evaluate<any>(h, sessionId, embeddedScanScript("", maxText, maxEls)).catch(() => null);
+    if (top) shadowHosts.push(...(top.shadowHosts ?? []));
+    const tree = await this.frameTree(h, sessionId);
+    const rootId = tree[0]?.frameId;
+    // Map each child frame to a ref prefix. Same-origin frames get "frame=<sel>" from the page; others get "xframe=<id>".
+    const sameOrigin = new Map<string, any>();
+    for (const f of top?.frames ?? []) sameOrigin.set(String(f.src ?? ""), f);
+    for (const node of tree.filter((n) => n.parentId === rootId)) {
+      const so = (top?.frames ?? []).find((f: any) => f.matched !== true && f.same !== false && urlsMatch(f.src, node.url));
+      if (so) so.matched = true;
+      const prefix = so ? "frame=" + so.selector : "xframe=" + node.frameId;
+      const entry: Record<string, unknown> = {
+        frameId: node.frameId,
+        url: sanitizeUrl(node.url),
+        sameOrigin: Boolean(so),
+        ref: prefix,
+        ...(so ? { selector: so.selector } : {}),
+      };
+      try {
+        const data = await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000);
+        if (data) {
+          entry.title = data.title;
+          entry.text = data.text;
+          entry.formFields = data.formFields;
+          entry.interactive = data.interactive;
+          if (data.shadowHosts?.length) shadowHosts.push(...data.shadowHosts);
+          const nested = tree.filter((n) => n.parentId === node.frameId);
+          if (nested.length) entry.childFrames = nested.map((n) => ({ frameId: n.frameId, url: sanitizeUrl(n.url), ref: "xframe=" + n.frameId }));
+        }
+      } catch (e) {
+        entry.unavailable = (e as Error).message.slice(0, 120);
+      }
+      frames.push(entry);
+    }
+    if (top?.shadowHosts) {
+      for (const sh of top.shadowHosts) {
+        if (sh.formFields) { /* already included */ }
+      }
+    }
+    return { frames, shadowHosts };
+  }
+
 }
 
 function extractScript(maxText: number, maxEls: number): string {
@@ -2282,4 +3433,126 @@ function extractScript(maxText: number, maxEls: number): string {
     headings, links, formFields: fields, interactive,
   };
 })()`;
+}
+
+const MAX_LOG_RETURN = 500;
+
+interface FrameNode { frameId: string; parentId?: string; url: string; depth: number; oopif?: boolean }
+
+interface PageSnapshot {
+  url?: string;
+  title?: string;
+  readyState?: string;
+  textHash?: number;
+  textLength?: number;
+  fieldHash?: number;
+  messages?: Array<{ kind: string; text: string }>;
+  unsavedEdits?: boolean;
+  blank?: boolean;
+  crashed?: boolean;
+  dialog?: DialogInfo;
+  unavailable?: string;
+}
+
+function urlsMatch(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return new URL(a).href === new URL(b).href; } catch { return false; }
+}
+
+const HANDOVER_CLEAR_JS = "(() => { if (window.__bcmHandover) window.__bcmHandover.clear(); return true; })()";
+
+/**
+ * AG-CR-021 banner: fixed, top-centre, pointer-events none (advisory only), visually distinct from any site
+ * (dark pill with a dashed accent border and a "browser companion" caption). Removes itself on navigation
+ * (new document), when cleared, and when heartbeats stop (agent disconnected).
+ */
+function handoverShowScript(state: "working" | "your_turn", message: string, label: string): string {
+  return `(() => {
+  const STATE = ${JSON.stringify(state)}, MSG = ${JSON.stringify(message)}, LABEL = ${JSON.stringify(label)};
+  let h = window.__bcmHandover;
+  if (!h) {
+    h = window.__bcmHandover = { last: Date.now(), timer: null, host: null };
+    h.clear = () => { if (h.host) { try { h.host.remove(); } catch {} } h.host = null; if (h.timer) clearInterval(h.timer); h.timer = null; };
+    h.beat = () => { h.last = Date.now(); };
+  }
+  h.last = Date.now();
+  if (!h.host || !h.host.isConnected) {
+    h.host = document.createElement("div");
+    h.host.id = "__bcm_handover";
+    h.host.setAttribute("data-bcm-overlay", "handover");
+    (document.documentElement || document.body).appendChild(h.host);
+    h.shadow = h.host.attachShadow({ mode: "open" });
+  }
+  const working = STATE === "working";
+  h.shadow.innerHTML = '<style>:host{all:initial;position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;}' +
+    '.b{font:600 14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#fff;background:#1b1b2f;border:3px dashed ' + (working ? '#f5a623' : '#2ecc71') + ';border-radius:14px;padding:10px 16px;box-shadow:0 6px 24px rgba(0,0,0,.35);max-width:80vw;text-align:center}' +
+    '.c{display:block;font-size:11px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;opacity:.75;margin-bottom:3px}</style>' +
+    '<div class="b" role="status" aria-live="polite"><span class="c"></span><span class="m"></span></div>';
+  h.shadow.querySelector('.c').textContent = LABEL + ' browser companion · ' + (working ? 'agent working — please wait' : 'your turn');
+  h.shadow.querySelector('.m').textContent = MSG;
+  if (!h.timer) h.timer = setInterval(() => { if (Date.now() - h.last > 8000) h.clear(); }, 1000);
+  return true;
+})()`;
+}
+
+const REC_SHOW_JS = `(() => {
+  let el = document.getElementById("__bcm_rec");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "__bcm_rec";
+    el.setAttribute("data-bcm-overlay", "recording");
+    el.style.cssText = "all:initial;position:fixed;bottom:12px;left:12px;z-index:2147483647;pointer-events:none;font:700 12px system-ui,sans-serif;color:#fff;background:#c0392b;border-radius:10px;padding:4px 10px;";
+    el.textContent = "● REC (companion)";
+    (document.documentElement || document.body).appendChild(el);
+  }
+  return true;
+})()`;
+const REC_CLEAR_JS = `(() => { const el = document.getElementById("__bcm_rec"); if (el) el.remove(); return true; })()`;
+
+/** Scan a document for frames, open shadow roots, and their form fields / interactive elements. */
+function embeddedScanScript(prefix: string, maxText: number, maxEls: number): string {
+  return withHelpers(`
+  const PREFIX = ${jsString(prefix)};
+  const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
+  const ref = (p, el) => (p ? p + " >> " : "") + bcmSelectorFor(el);
+  const fieldOf = (e, p) => {
+    const lab = bcmLabelText(e);
+    const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, label: String(lab).slice(0, 120), disabled: !!e.disabled, ref: ref(p, e) };
+    const t = (e.type || "").toLowerCase();
+    if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
+    if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
+    if (t === "checkbox" || t === "radio") o.checked = !!e.checked;
+    return o;
+  };
+  const interSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=option], [role=combobox], [role=checkbox], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
+  const interOf = (e, p, win) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, text: (e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) });
+  const shadowHosts = [];
+  const scanShadow = (root, p) => {
+    for (const el of root.querySelectorAll("*")) {
+      if (!el.shadowRoot) continue;
+      const sp = (p ? p + " >> " : "") + "shadow=" + bcmSelectorFor(el);
+      const sr = el.shadowRoot;
+      shadowHosts.push({
+        host: el.tagName.toLowerCase(), ref: sp,
+        text: (sr.textContent || "").trim().replace(/\\s+/g, " ").slice(0, MAX_TEXT),
+        formFields: Array.from(sr.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, sp)),
+        interactive: Array.from(sr.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, sp)),
+      });
+      scanShadow(sr, sp);
+    }
+  };
+  scanShadow(document, PREFIX);
+  const frames = Array.from(document.querySelectorAll("iframe, frame")).map((f) => { let src = ""; try { src = f.src ? new URL(f.src, location.href).href : ""; } catch {} let same = false; try { same = !!f.contentDocument; } catch { same = false; }
+    return { selector: bcmSelectorFor(f), src, same }; });
+  const rawText = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
+  const P = PREFIX;
+  return {
+    title: document.title,
+    text: rawText.slice(0, MAX_TEXT),
+    frames: PREFIX ? undefined : frames,
+    shadowHosts,
+    formFields: Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, P)),
+    interactive: Array.from(document.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, P)),
+  };`);
 }

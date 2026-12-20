@@ -161,3 +161,15 @@ Resolution order (first non-empty wins):
 5. `Agent`.
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
+
+### Waiting, forms, status, logs, dialogs, files, frames, phone views and recordings
+
+- `wait_for`: wait for a selector state, text, URL change/contains, or the page settling instead of fixed pauses. On timeout it lists met and unmet conditions. While the privacy lock is on, page-content conditions are not checked.
+- `set_handover` (`working`, `your_turn`, `clear`) shows an advisory banner on the page; `wait_for_user` waits for the URL to change afterwards.
+- `fill_form` fills fields by selector/ref or label and reads back each value. It never submits the form.
+- `click`, `type_text`, `press_key` and `navigate_tab` include `pageStatus`. `navigate_tab` / `close_tab` warn about possible unsaved edits unless `force: true`.
+- `get_console_logs` and `get_network_logs` read logs of owned tabs only; nothing is returned while privacy-locked, and tokens are redacted.
+- If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
+- `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
+- Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
+- `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.

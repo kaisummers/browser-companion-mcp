@@ -1,0 +1,114 @@
+/**
+ * Shared in-page helpers (AG-CR-020..027).
+ *
+ * Element references ("bcm refs") let extract_page point at controls inside open shadow roots and
+ * same-origin frames, and let click / type_text / wait_for / fill_form use them again:
+ *   - plain CSS selector (top document; falls back to a deep search through open shadow roots)
+ *   - "shadow=<host> >> <inner>"   (inner is inside the host's open shadow root)
+ *   - "frame=<iframe> >> <inner>"  (inner is inside a same-origin iframe)
+ * Chains may nest. Cross-origin frames are addressed as "xframe=<frameId> >> <inner>" and are
+ * resolved by the companion through the browser protocol (see Companion.resolveRef).
+ */
+
+/** JS source defining: bcmFind, bcmVisible, bcmPoint, bcmSelectorFor, bcmLabelText, bcmShadowDeep. */
+export const PAGE_HELPERS_JS = String.raw`
+  const bcmShadowDeep = (root, sel, out) => {
+    try { for (const el of root.querySelectorAll(sel)) out.push(el); } catch { throw new Error("Invalid selector: " + sel); }
+    for (const el of root.querySelectorAll("*")) if (el.shadowRoot) bcmShadowDeep(el.shadowRoot, sel, out);
+    return out;
+  };
+  const bcmSplit = (ref) => {
+    const segs = [];
+    let rest = String(ref);
+    for (;;) {
+      const m = /^(shadow|frame)=/.exec(rest);
+      if (!m) { segs.push({ kind: "css", sel: rest.trim() }); return segs; }
+      const idx = rest.indexOf(" >> ");
+      if (idx < 0) throw new Error("Bad element ref (missing ' >> '): " + ref);
+      segs.push({ kind: m[1], sel: rest.slice(m[1].length + 1, idx).trim() });
+      rest = rest.slice(idx + 4);
+    }
+  };
+  /** Returns { el, win, doc, offsetX, offsetY } or null. Throws "cross-origin-frame" for cross-origin iframes. */
+  const bcmFind = (ref, doc, win, ox, oy) => {
+    doc = doc || document; win = win || window; ox = ox || 0; oy = oy || 0;
+    const segs = bcmSplit(ref);
+    let root = doc, curWin = win, curDoc = doc;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (s.kind === "css") {
+        let el = null;
+        try { el = root.querySelector(s.sel); } catch { throw new Error("Invalid selector: " + s.sel); }
+        if (!el && segs.length === 1 && root === doc) el = bcmShadowDeep(doc, s.sel, [])[0] || null;
+        return el ? { el, win: curWin, doc: curDoc, offsetX: ox, offsetY: oy } : null;
+      }
+      let host = null;
+      try { host = root.querySelector(s.sel); } catch { throw new Error("Invalid selector: " + s.sel); }
+      if (!host && root === doc) host = bcmShadowDeep(doc, s.sel, [])[0] || null;
+      if (!host) return null;
+      if (s.kind === "shadow") {
+        if (!host.shadowRoot) return null;
+        root = host.shadowRoot;
+      } else {
+        let cd = null;
+        try { cd = host.contentDocument; } catch { cd = null; }
+        if (!cd) { const err = new Error("cross-origin-frame"); err.frameEl = host; err.rest = segs.slice(i + 1); throw err; }
+        const r = host.getBoundingClientRect();
+        ox += r.left + (host.clientLeft || 0); oy += r.top + (host.clientTop || 0);
+        curDoc = cd; curWin = host.contentWindow || curWin; root = cd;
+      }
+    }
+    return null;
+  };
+  const bcmVisible = (el, win) => {
+    win = win || (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const s = win.getComputedStyle(el);
+    if (s.display === "none" || s.visibility === "hidden" || s.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const bcmPoint = (found, scroll) => {
+    const el = found.el;
+    if (scroll !== false) { try { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch {} }
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return null;
+    return { x: found.offsetX + r.left + r.width / 2, y: found.offsetY + r.top + r.height / 2 };
+  };
+  const bcmCssEsc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c);
+  const bcmSelectorFor = (el) => {
+    const root = el.getRootNode();
+    const scope = root.querySelectorAll ? root : document;
+    if (el.id && scope.querySelectorAll("#" + bcmCssEsc(el.id)).length === 1) return "#" + bcmCssEsc(el.id);
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1) {
+      let part = node.tagName.toLowerCase();
+      if (node.id && scope.querySelectorAll("#" + bcmCssEsc(node.id)).length === 1) { parts.unshift("#" + bcmCssEsc(node.id)); break; }
+      const parent = node.parentElement;
+      if (parent) {
+        const same = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
+        if (same.length > 1) part += ":nth-of-type(" + (same.indexOf(node) + 1) + ")";
+      }
+      parts.unshift(part);
+      node = parent;
+    }
+    return parts.join(" > ");
+  };
+  const bcmLabelText = (el) => {
+    if (el.labels && el.labels[0]) return (el.labels[0].innerText || el.labels[0].textContent || "").trim();
+    const lb = el.getAttribute("aria-labelledby");
+    const root = el.getRootNode();
+    if (lb && root.getElementById) { const t = lb.split(/\s+/).map((i) => root.getElementById(i)).filter(Boolean).map((n) => n.textContent.trim()).join(" "); if (t) return t; }
+    if (el.id && root.querySelector) { try { const l = root.querySelector('label[for="' + bcmCssEsc(el.id) + '"]'); if (l) return l.textContent.trim(); } catch {} }
+    return (el.getAttribute("aria-label") || "").trim();
+  };
+`;
+
+export function jsString(s: string): string {
+  return JSON.stringify(s);
+}
+
+/** Wrap helper definitions plus a body into an evaluated IIFE. */
+export function withHelpers(body: string): string {
+  return "(() => {" + PAGE_HELPERS_JS + body + "\n})()";
+}
