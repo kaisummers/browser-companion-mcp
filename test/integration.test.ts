@@ -96,8 +96,10 @@ test("MCP server exposes the expected tools", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
-    "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "focus_tab", "hide_cursor", "launch_browser",
-    "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key", "screenshot_tab", "scroll", "set_tab_working", "stop_browser", "type_text", "wait_for_privacy_release",
+    "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
+    "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key",
+    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
+    "wait_for_user",
   ]);
 });
 
@@ -235,18 +237,18 @@ test("owned tabs get labeled titles, extract_page returns clean title, and worki
   const list = await call("list_owned_tabs");
   const t = list.json.tabs.find((x: any) => x.targetId === ctx.tab);
   assert.equal(t.title, "Companion Test Page", "clean title reported");
-  assert.equal(t.labeledTitle, "[Agent \u00b7 test-run-001] Companion Test Page", "document.title is prefixed with label and tag");
+  assert.equal(t.labeledTitle, "[bcm-test \u00b7 test-run-001] Companion Test Page", "document.title is prefixed with label and tag");
   // Failing an operation (bad selector) must still restore the idle prefix in finally.
   const failClick = await call("click", { targetId: ctx.tab, selector: "#does-not-exist" });
   assert.equal(failClick.isError, true);
   const listAfter = await call("list_owned_tabs");
   const tAfter = listAfter.json.tabs.find((x: any) => x.targetId === ctx.tab);
-  assert.equal(tAfter.labeledTitle, "[Agent \u00b7 test-run-001] Companion Test Page", "working indicator cleared even after error");
+  assert.equal(tAfter.labeledTitle, "[bcm-test \u00b7 test-run-001] Companion Test Page", "working indicator cleared even after error");
   // Graceful fallback: open_tab always succeeds even when headless/extension is unavailable.
   const extra = await call("open_tab", { url: `${baseUrl}/other`, tag: "fallback-check" });
   assert.equal(extra.isError, false, extra.text);
   assert.equal(extra.json.title, "Other");
-  assert.equal(extra.json.labeledTitle, "[Agent \u00b7 fallback-check] Other");
+  assert.equal(extra.json.labeledTitle, "[bcm-test \u00b7 fallback-check] Other");
   assert.equal(typeof extra.json.tabGroup.grouped, "boolean");
   await call("close_tab", { targetId: extra.json.targetId });
 });
