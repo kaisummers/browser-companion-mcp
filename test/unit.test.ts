@@ -1724,3 +1724,27 @@ test("keepNewWindowsBehindOs: asks the GNOME helper on Wayland only, and reports
   assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "darwin", env: {}, exec: exec("(true,)") as any }), false);
   assert.equal(calls.length, before, "never calls the helper without a pid or off GNOME Wayland");
 });
+
+test("installGnomeHelper reports whether the bundled helper version is the one running", async () => {
+  const { installGnomeHelper } = await import("../src/gnome-helper.js");
+  const version = JSON.parse(fs.readFileSync(path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm", "metadata.json"), "utf8")).version as number;
+  const install = async (ping: string | undefined) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-helper-"));
+    try {
+      const exec = async (file: string) => {
+        if (file === "gdbus") { if (ping === undefined) throw new Error("not running"); return { stdout: `('${ping}',)`, stderr: "" }; }
+        return { stdout: "[]", stderr: "" };
+      };
+      return await installGnomeHelper({ env: { HOME: dir, XDG_DATA_HOME: dir }, exec: exec as any });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  };
+  const current = await install(String(version));
+  assert.equal(current.activeInCurrentSession, true);
+  assert.match(current.message, /live now/);
+  const upgraded = await install(String(version - 1));
+  assert.equal(upgraded.activeInCurrentSession, false);
+  assert.match(upgraded.message, /previous version keeps working/);
+  const fresh = await install(undefined);
+  assert.equal(fresh.activeInCurrentSession, false);
+  assert.match(fresh.message, /log out/i);
+});
