@@ -41,6 +41,11 @@ export interface CompanionConfig {
   processRecoveryEnabled: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
+  /**
+   * Opt-in (AG-REQ-004): allow open_tab to add a tab to a window that is already open (default false).
+   * Off by default: every open_tab that does not name an owned window opens a new browser window.
+   */
+  tack?: boolean;
   /** True when --label / BROWSER_COMPANION_LABEL was explicitly provided (then tab titles keep that label instead of the agent brand). */
   labelExplicit?: boolean;
 }
@@ -58,6 +63,7 @@ export interface CliOverrides {
   allowedBrowsers?: AllowedBrowsersSpec;
   processRecoveryEnabled?: boolean;
   agentName?: string;
+  tack?: boolean;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -187,6 +193,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
+      case "--tack": out.tack = true; break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
       case "--process-recovery": out.processRecoveryEnabled = true; break;
@@ -253,6 +260,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     restoreSession,
     extraArgs: extra,
     allowedBrowsers,
+    tack: overrides.tack ?? truthy(env.BCM_TACK ?? env.BROWSER_COMPANION_TACK),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)

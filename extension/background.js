@@ -23,6 +23,12 @@ globalThis.__browserCompanion = {
     return { windowId: win?.id, tabId: tab?.id, focused: wantFocus };
   },
 
+  // Add a tab to an existing window without focusing that window (used to put extra tabs in a bot-owned window).
+  async createTabInWindow({ windowId, url, active }) {
+    const tab = await chrome.tabs.create({ windowId, url: url || 'about:blank', active: Boolean(active) });
+    return { tabId: tab?.id, windowId: tab?.windowId };
+  },
+
   async focusTab({ url, title, reparentWindow }) {
     const tabs = await chrome.tabs.query({});
     const normUrl = normalizeUrl(url);

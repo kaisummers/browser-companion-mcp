@@ -1345,6 +1345,106 @@ export class Companion {
     return closed;
   }
 
+  /** Calling agent label for window ownership (same resolution as the cursor badge, without a per-tab override). */
+  private callingAgentLabel(paramName?: string): string {
+    const call = agentCallStore.getStore();
+    return pickAgentLabel({
+      paramName: paramName ?? call?.paramName ?? call?.sessionParamName,
+      headerName: call?.headerName,
+      clientInfoName: call?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL,
+    });
+  }
+
+  /**
+   * windowTargetId: the named tab must be owned, and its window must be a window the calling agent opened
+   * (a windowRoot tab recorded for that owner), and must hold no tab that the companion does not own.
+   */
+  private async assertOwnedWindowOfCaller(h: BrowserHandle, windowTargetId: string, owner: string): Promise<void> {
+    this.ownership.assertOwned(windowTargetId, "open a tab in its window");
+    const winId = await this.windowIdOf(h, windowTargetId).catch(() => undefined);
+    if (winId === undefined) throw new Error(`Cannot resolve the window of owned tab ${windowTargetId}.`);
+    const live = (await this.liveTargets(h)).filter((t) => t.type === "page");
+    const inWindow: string[] = [];
+    for (const t of live) {
+      const w = await this.windowIdOf(h, t.targetId).catch(() => undefined);
+      if (w !== undefined && String(w) === String(winId)) inWindow.push(t.targetId);
+    }
+    const unowned = inWindow.filter((id) => !this.ownership.isOwned(id));
+    if (unowned.length) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: it holds tab(s) the companion does not own.`);
+    }
+    const roots = inWindow.map((id) => this.ownership.get(id)).filter((t) => t?.windowRoot);
+    const root = roots.find((t) => t?.targetId === windowTargetId) ?? roots[0];
+    if (!root) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: it is not a window opened by open_tab as a new window.`);
+    }
+    if ((root.owner ?? owner) !== owner) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: that window is owned by another agent (${root.owner}).`);
+    }
+  }
+
+  /** Create a tab inside the owned window holding joinTargetId, via the bundled extension (Chromium only). */
+  private async createTabInOwnedWindow(h: BrowserHandle, joinTargetId: string, url: string, wantForeground: boolean): Promise<string> {
+    const browserKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const winId = await this.windowIdOf(h, joinTargetId);
+    const sw = await this.extensionWorkerSession(h, browserKey).catch(() => undefined);
+    if (!sw || typeof winId !== "number") {
+      throw new Error("Adding a tab to an owned window needs the bundled Chromium helper extension, which is not available here. Open a new window instead.");
+    }
+    // The extension addresses windows by its own ids; map through the tab URL/window match.
+    const before = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+    const joinInfo = (await this.liveTargets(h)).find((t) => t.targetId === joinTargetId);
+    const extWin = await this.evaluate<number | undefined>(
+      h, sw,
+      "chrome.tabs.query({}).then(ts => { const m = ts.find(t => (t.url || t.pendingUrl || '') === " + JSON.stringify(joinInfo?.url ?? "") + "); return m ? m.windowId : undefined; })",
+    ).catch(() => undefined);
+    if (typeof extWin !== "number") throw new Error(`Could not find the window of owned tab ${joinTargetId} in the helper extension.`);
+    await this.evaluate(
+      h, sw,
+      "globalThis.__browserCompanion.createTabInWindow(" + JSON.stringify({ windowId: extWin, url, active: wantForeground }) + ")",
+    );
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !before.has(t.targetId));
+      for (const p of pages) {
+        const w = await this.windowIdOf(h, p.targetId).catch(() => undefined);
+        if (w !== undefined && String(w) === String(winId)) return p.targetId;
+      }
+      await sleep(50);
+    }
+    throw new Error(`The new tab did not appear in the owned window of ${joinTargetId}.`);
+  }
+
+  /**
+   * Confirm that the tab (and, for a new window, its window) really exists before reporting success.
+   * A result is only `opened: true` when the target is live and its window id could be read.
+   */
+  private async confirmOpened(
+    h: BrowserHandle,
+    targetId: string,
+    newWindow: boolean,
+    beforeIds: Set<string>,
+  ): Promise<{ opened: boolean; status: "opened" | "not_confirmed"; windowConfirmed: boolean; windowCreated: boolean; confirmedWindowId?: number | string; notConfirmedReason?: string }> {
+    const live = (await this.liveTargets(h).catch(() => [])).find((t) => t.type === "page" && t.targetId === targetId);
+    const winId = live ? await this.windowIdOf(h, targetId).catch(() => undefined) : undefined;
+    if (!live) return { opened: false, status: "not_confirmed", windowConfirmed: false, windowCreated: false, notConfirmedReason: "target not found after open" };
+    if (winId === undefined) return { opened: false, status: "not_confirmed", windowConfirmed: false, windowCreated: false, notConfirmedReason: "window id could not be read" };
+    let windowCreated = false;
+    if (newWindow) {
+      windowCreated = true;
+      for (const t of (await this.liveTargets(h)).filter((t) => t.type === "page" && beforeIds.has(t.targetId))) {
+        const w = await this.windowIdOf(h, t.targetId).catch(() => undefined);
+        if (w !== undefined && String(w) === String(winId)) { windowCreated = false; break; }
+      }
+      if (!windowCreated) {
+        return { opened: false, status: "not_confirmed", windowConfirmed: true, windowCreated: false, confirmedWindowId: winId, notConfirmedReason: "new window landed in an already open window" };
+      }
+    }
+    return { opened: true, status: "opened", windowConfirmed: true, windowCreated, confirmedWindowId: winId };
+  }
+
   /**
    * Resolve the browser instance to open a tab in.
    * When requestedBrowser is omitted, connects to the already-running primary browser.
@@ -1405,9 +1505,35 @@ export class Companion {
     newWindow?: boolean;
     focusMode?: "foreground" | "background";
     browser?: string;
+    /** Open as a tab inside the window that holds this owned tab (must be owned by the calling agent). */
+    windowTargetId?: string;
+    /** Per-call --tack opt-in: allow a plain tab in an already open window. */
+    tack?: boolean;
+    /** Calling agent label, used for window ownership. */
+    agentName?: string;
   }): Promise<Record<string, unknown>> {
     const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
     const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser);
+    const tack = Boolean(this.config.tack) || opts.tack === true;
+    const owner = this.callingAgentLabel(opts.agentName);
+    let joinTargetId: string | undefined;
+    let newWindow: boolean;
+    if (opts.windowTargetId) {
+      // Join an existing window only when that window belongs to the calling agent.
+      await this.assertOwnedWindowOfCaller(h, opts.windowTargetId, owner);
+      joinTargetId = opts.windowTargetId;
+      newWindow = false;
+    } else if (opts.newWindow === true) {
+      newWindow = true;
+    } else if (tack) {
+      // --tack opt-in keeps the legacy behaviour: a tab in the existing window unless newWindow was asked for.
+      newWindow = false;
+    } else {
+      // Default isolation: never add a tab to a window that is already open; open a new window instead.
+      // newWindow: false without --tack or windowTargetId is treated the same way.
+      newWindow = true;
+    }
+    opts = { ...opts, newWindow };
     const focusMode: "foreground" | "background" = opts.focusMode ?? (opts.focus ? "foreground" : "background");
     const wantForeground = focusMode === "foreground";
     let targetId: string | undefined;
@@ -1448,12 +1574,14 @@ export class Companion {
         // Extension-created background window: apply the same Wayland-safe minimize.
         cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
       }
+    } else if (joinTargetId) {
+      targetId = await this.createTabInOwnedWindow(h, joinTargetId, url, wantForeground);
     } else {
       const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
       targetId = r.targetId;
     }
 
-    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey };
+    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey, owner, ...(newWindow ? { windowRoot: true } : {}) };
     this.ownership.add(tab);
     this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
 
@@ -1481,8 +1609,13 @@ export class Companion {
     if (info) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
     return {
       targetId,
+      ...confirmation,
+      owner,
+      isolation: tack ? "tack" : "isolated",
+      tack,
       browser: browserKey,
       tag: opts.tag,
       url: finalUrl,

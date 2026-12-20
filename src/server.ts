@@ -110,7 +110,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   // ---------- tabs ----------
   server.registerTool("open_tab", {
     title: "Open owned tab",
-    description: "Open a new tab in the companion browser and record it as owned by this server. Only http:// and https:// URLs are allowed by default. Optional tag groups tabs for close_tabs_by_tag.",
+    description: "Open a page in the companion browser and record it as owned by this server. By default it opens in a new browser window owned by the calling agent; the result reports opened/status so the caller can tell whether the window was confirmed. Only http:// and https:// URLs are allowed by default. Optional tag groups tabs for close_tabs_by_tag.",
     inputSchema: {
       url: z.string().optional().describe("http(s) URL to open. Defaults to about:blank."),
       tag: z.string().max(200).optional().describe('Optional group tag, e.g. "test-run-123".'),
@@ -119,8 +119,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
       agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this tab (e.g. Grok, Claude)."),
+      windowTargetId: z.string().min(1).optional().describe("Open as a tab inside the bot-owned window that holds this owned tab (from an earlier open_tab that created a new window). Refused if that window belongs to another agent or holds tabs the companion does not own."),
+      tack: z.boolean().optional().describe("Opt-in (--tack): allow a plain tab in an already open window. Off by default: open_tab opens a new window unless windowTargetId names a window owned by the calling agent."),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser })), { browser }));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack })), { browser }));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",

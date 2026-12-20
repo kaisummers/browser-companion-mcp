@@ -146,6 +146,31 @@ class RelayMcpTransport implements Transport {
  * Connect outbound to any compatible WebSocket MCP relay (--relay <url> mode).
  * 100% vendor-neutral; supports plaintext-over-TLS and optional e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM).
  */
+/**
+ * AG-INC-009: after being displaced (4003 "Replaced by newer companion session"), ask the relay over plain
+ * HTTP(S) whether a companion is connected for this key, without opening a companion socket.
+ * "online" = another companion holds the slot; "offline" = nobody does; "unknown" = could not tell.
+ */
+async function probeRelayCompanionState(relayUrl: URL, token: string | undefined): Promise<"online" | "offline" | "unknown"> {
+  const statusUrl = new URL(relayUrl.toString());
+  statusUrl.protocol = relayUrl.protocol === "ws:" ? "http:" : "https:";
+  statusUrl.pathname = statusUrl.pathname.replace(/\/+$/, "") + "/status";
+  try {
+    const res = await fetch(statusUrl, {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text().catch(() => "");
+    if (res.status === 503 && /COMPANION_OFFLINE/.test(text)) return "offline";
+    if (res.ok) return "online";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 export async function startRelayClient(
   config: CompanionConfig,
   options: RelayClientOptions,
@@ -374,7 +399,11 @@ export async function startRelayClient(
 
       if (closed) return;
 
-      if (PERMANENT_CLOSE_CODES.has(code)) {
+      // AG-INC-009: the relay closes the previous companion with 4003 "Replaced by newer companion session"
+      // when another companion-role connection takes the slot. That is a displacement, not a rejection,
+      // so reconnect with backoff instead of stopping for good.
+      const displaced = code === 4003 && /replaced/i.test(reason);
+      if (PERMANENT_CLOSE_CODES.has(code) && !displaced) {
         permanentCloseCode = code;
         closed = true;
         log(`Relay closed permanently (code ${code}${reason ? `: ${reason}` : ""}); not reconnecting.`);
@@ -387,6 +416,29 @@ export async function startRelayClient(
 
       const delay = backoffMs;
       backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+      if (displaced) {
+        // Do not take the slot back from a companion that is still connected: that would make two
+        // companions replace each other in a loop. Reconnect only once the relay reports no companion.
+        log(`Relay slot was taken by a newer companion connection (code ${code}); waiting until the relay has no companion before reconnecting.`);
+        const waitThenCheck = (waitMs: number): void => {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = undefined;
+            if (closed) return;
+            void probeRelayCompanionState(relayUrl, options.token).then((state) => {
+              if (closed) return;
+              if (state === "offline") {
+                log("Relay has no companion connected; reconnecting.");
+                connect();
+              } else {
+                waitThenCheck(Math.min(Math.max(waitMs * 2, 5000), Math.max(maxBackoffMs, 60000)));
+              }
+            });
+          }, waitMs);
+          reconnectTimer.unref?.();
+        };
+        waitThenCheck(Math.max(delay, 5000));
+        return;
+      }
       log(`Relay disconnected (code ${code}); reconnecting in ${delay}ms...`);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;

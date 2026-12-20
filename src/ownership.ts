@@ -9,6 +9,10 @@ export interface OwnedTab {
   openedAt: string;
   /** Canonical browser key owning this tab (e.g. "brave", "chrome", "chromium", "edge", "custom"). */
   browser?: BrowserKey;
+  /** Calling agent (brand label) that opened this tab, when known. Other agents' windows are not reused by default. */
+  owner?: string;
+  /** True when this tab was opened as a new browser window (the window is then owned by the opening agent). */
+  windowRoot?: boolean;
 }
 
 interface StateFile {
