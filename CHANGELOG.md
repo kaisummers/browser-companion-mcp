@@ -2,7 +2,16 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
-## [Unreleased]
+## [0.4.0] - unreleased
+
+### Added
+- Each bot owns its own companion instance (AG-CR-057):
+  - `--relay`: before connecting, the companion asks the relay over HTTP whether another companion already holds this key's slot. If one does, it waits with backoff and checks again instead of connecting and displacing it. `--relay-takeover` (env `BCM_RELAY_TAKEOVER=1`) connects anyway and logs every takeover. Best effort until the relay itself refuses a second connection.
+  - A companion that is replaced on the relay reports that it was replaced and retries with backoff, reconnecting only once the relay has no companion. A close meaning "slot in use" is handled the same way.
+  - `--instance <name>` (env `BCM_INSTANCE`) gives a companion its own profile folder (`<data>/browser-companion-mcp/instances/<name>/profile`) and an automatic free port.
+  - One running companion server per profile folder: a second server that would use the same profile is refused while the first is alive, with a hint to use `--instance`. A lock left by a stopped server is replaced.
+- Window sizing and maximise (AG-REQ-005): new `set_window_bounds` tool maximises, minimises, restores, sets the width and height (optionally left/top), or fullscreens (edge-to-edge) the window of an owned tab, on Chromium-family browsers (CDP) and Firefox (WebDriver BiDi). `open_tab` accepts optional `width`, `height` and `windowState`. A window that also holds a tab the companion does not own is refused. Default bot-owned window isolation and `--tack` are unchanged.
+- Calling-agent brand labels: the visible bot cursor badge, and (unless `--label` / `BROWSER_COMPANION_LABEL` is set explicitly) the owned tab title prefix and Tab Group name, show the calling AI harness brand (e.g. `Grok`, `Cursor`, `Claude`, `Windsurf`, `Copilot`, `ChatGPT`, `Codex`, `Gemini`). Resolved per call in this order: optional `agentName` on `launch_browser` (session) / `open_tab` (tab), `X-Agent-Name` request header (HTTP, or relay-forwarded frame metadata), MCP `initialize` `clientInfo.name`, `--agent-name` / `BCM_AGENT_NAME`, then `Agent`. Unknown names are sanitised to plain text (max 16 chars); labels are rendered with `textContent` only.
 
 ### Fixed
 - Relay `e2ee_v1`: `--e2ee` on `--relay` now requires the client's public key to be pinned with `--e2ee-peer-pubkey` (or `BCM_E2EE_PEER_PUBKEY`); without it the companion stops at startup with a message saying so. Existing setups that used `--e2ee` alone need the client key added.
@@ -26,10 +35,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 - Firefox: `click` and `fill_form` on controls inside a cross-site frame (`xframe=` refs) now work; synthetic pointer and key events were not delivered into those frames, so the companion activates or sets the control inside the frame and still reads the value back.
 - Chrome: `set_viewport` phone presets now lay out at the requested phone width even on pages without a mobile viewport meta tag (previously 980px). Touch emulation is unchanged.
 - A crashed owned tab is reported immediately on the next action instead of hanging until timeout.
-
-### Planned for v0.3.1
-- Window sizing & maximise: new `set_window_bounds` tool, plus optional `width` / `height` / `windowState` on `open_tab`, across Chromium-family CDP and Firefox WebDriver BiDi.
-- Calling-agent brand labels: the visible bot cursor badge, and (unless `--label` / `BROWSER_COMPANION_LABEL` is set explicitly) the owned tab title prefix and Tab Group name, show the calling AI harness brand (e.g. `Grok`, `Cursor`, `Claude`, `Windsurf`, `Copilot`, `ChatGPT`, `Codex`, `Gemini`). Resolved per call in this order: optional `agentName` on `launch_browser` (session) / `open_tab` (tab), `X-Agent-Name` request header (HTTP, or relay-forwarded frame metadata), MCP `initialize` `clientInfo.name`, `--agent-name` / `BCM_AGENT_NAME`, then `Agent`. Unknown names are sanitised to plain text (max 16 chars); labels are rendered with `textContent` only.
+- Leftover windows: after `close_tab`, `close_tabs_by_tag` or `close_all_owned_tabs` leaves a browser that the companion launched and still verifiably owns with no pages (or only its starter blank pages), the companion stops that browser and reports it in `stoppedEmptyBrowsers`. A browser the companion did not launch is never stopped this way. `browser_status` lists `browsersRunningWithNoTabs`.
 
 ## [0.3.0] - 2026-12-18
 
