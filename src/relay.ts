@@ -424,7 +424,6 @@ export async function startRelayClient(
         }
       });
     }, delay);
-    reconnectTimer.unref?.();
   };
 
   // AG-CR-057 condition 1 (companion side, best effort until the relay refuses a second connection itself):
@@ -538,7 +537,6 @@ export async function startRelayClient(
               }
             });
           }, waitMs);
-          reconnectTimer.unref?.();
         };
         waitThenCheck(Math.max(delay, 5000));
         return;
@@ -549,7 +547,6 @@ export async function startRelayClient(
         // AG-CR-057: after a drop, another companion may have taken the slot; check before reconnecting.
         void connectWhenSlotFree(false);
       }, delay);
-      reconnectTimer.unref?.();
     });
   };
 
