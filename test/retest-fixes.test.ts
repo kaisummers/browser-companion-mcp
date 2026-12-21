@@ -58,6 +58,15 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<{
   return { isError: !!r.isError, text, json };
 }
 
+// Items share one companion browser. When item 1 passes, its last step closes the only tab and the
+// leftover-window fix stops the companion-launched browser, so later items must start it again.
+async function ensureBrowserRunning(): Promise<void> {
+  const st = await call("browser_status");
+  if (st.json?.running) return;
+  const l = await call("launch_browser", { headless: true });
+  assert.equal(l.isError, false, l.text);
+}
+
 async function evaluate(targetId: string, expression: string): Promise<any> {
   return (await call("evaluate_page", { targetId, expression })).json?.value;
 }
@@ -152,6 +161,7 @@ test("item 1 (AG-CR-027): recording checks for private fields before each frame 
 });
 
 test("item 2 (AG-CR-024): console/network entries from while a private field was showing are not kept, and bare keys / path tokens are redacted", async () => {
+  await ensureBrowserRunning();
   const tab = (await call("open_tab", { url: `${base}/priv?at=1500` })).json.targetId;
   await sleep(5500); // field appears, logs happen, field is removed again — no tool call in between
   await call("navigate_tab", { targetId: tab, url: `${base}/safe` });
@@ -175,6 +185,7 @@ test("item 2 (AG-CR-024): console/network entries from while a private field was
 });
 
 test("item 3 (AG-CR-026): Chromium click/type in a cross-site frame works in later tabs, and a missing element is an error", async () => {
+  await ensureBrowserRunning();
   const tabs: string[] = [];
   for (let i = 0; i < 3; i++) tabs.push((await call("open_tab", { url: `${base}/frames` })).json.targetId);
   await sleep(800);
@@ -198,6 +209,7 @@ test("item 3 (AG-CR-026): Chromium click/type in a cross-site frame works in lat
 });
 
 test("item 4 (AG-CR-027): set_viewport reset restores the real size on hidden later tabs and background newWindow tabs", async () => {
+  await ensureBrowserRunning();
   const size = async (t: string) => String(await evaluate(t, "innerWidth + 'x' + innerHeight"));
   const fg = (await call("open_tab", { url: `${base}/plain` })).json.targetId;
   const bg = (await call("open_tab", { url: `${base}/plain`, background: true })).json.targetId;
@@ -222,6 +234,7 @@ test("item 4 (AG-CR-027): set_viewport reset restores the real size on hidden la
 });
 
 test("item 5: stop_browser stops a reconnected companion-owned browser even when it has a tab the companion does not own", async () => {
+  await ensureBrowserRunning();
   const st = await call("browser_status");
   const pid: number = st.json.pid;
   const port: number = st.json.port;
