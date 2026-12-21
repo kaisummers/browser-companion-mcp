@@ -2644,7 +2644,9 @@ export class Companion {
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
-    const modMask = modifiers.reduce((m, k) => m | ({ Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 }[k] ?? 0), 0);
+    // Modifier names are matched case-insensitively: the tool description advertises lowercase names (AG-INC-016).
+    const modBits: Record<string, number> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+    const modMask = modifiers.reduce((m, k) => m | (modBits[String(k).trim().toLowerCase()] ?? 0), 0);
     const special: Record<string, { code: string; vk: number; text?: string }> = {
       Enter: { code: "Enter", vk: 13, text: "\r" }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
       Backspace: { code: "Backspace", vk: 8 }, Delete: { code: "Delete", vk: 46 }, Space: { code: "Space", vk: 32, text: " " },
@@ -2656,8 +2658,10 @@ export class Companion {
     const k = key === "Space" ? " " : key;
     const vk = s?.vk ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
     const text = s ? s.text : (key.length === 1 && modMask === 0 ? key : undefined);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+    // Chromium leaves event.code empty unless code is given; letters and digits get their physical code (AG-INC-016).
+    const code = s?.code ?? (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^[0-9]$/.test(key) ? `Digit${key}` : undefined);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
   }
 
   // ---------- DOM-first extraction & vision fallback ----------
