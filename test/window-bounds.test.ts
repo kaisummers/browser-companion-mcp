@@ -20,7 +20,7 @@ before(async () => {
 after(() => { server.close(); });
 
 async function startMcp(args: string[], env: Record<string, string>) {
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-bounds-"));
+  const profileDir = fs.mkdtempSync(path.join("/workspace/bcsb-v040", "bcm-bounds-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp"), ...args],
