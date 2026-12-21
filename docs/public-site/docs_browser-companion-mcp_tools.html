@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <title>browser-companion-mcp Tools &amp; Features — a.genticly.com</title>
+  <meta name="description" content="The 23 MCP tools in browser-companion-mcp v0.2.0, privacy stand-off, tab ownership, Tab Groups, multi-browser, API keys and quotas, plus unreleased tools.">
+<link rel="canonical" href="https://a.genticly.com/docs/browser-companion-mcp/tools">
+
+  <meta property="og:site_name" content="a.genticly.com">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="browser-companion-mcp Tools &amp; Features — a.genticly.com">
+  <meta property="og:description" content="The 23 MCP tools in browser-companion-mcp v0.2.0, privacy stand-off, tab ownership, Tab Groups, multi-browser, API keys and quotas, plus unreleased tools.">
+  <meta property="og:url" content="https://a.genticly.com/docs/browser-companion-mcp/tools">
+  <meta property="og:image" content="https://a.genticly.com/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="a.genticly.com — Secure API Gateway &amp; Relay for AI Agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="browser-companion-mcp Tools &amp; Features — a.genticly.com">
+  <meta name="twitter:description" content="The 23 MCP tools in browser-companion-mcp v0.2.0, privacy stand-off, tab ownership, Tab Groups, multi-browser, API keys and quotas, plus unreleased tools.">
+  <meta name="twitter:image" content="https://a.genticly.com/og-image.png">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","@id":"https://a.genticly.com/docs/browser-companion-mcp/tools#article","headline":"browser-companion-mcp Tools & Features — a.genticly.com","description":"The 23 MCP tools in browser-companion-mcp v0.2.0, privacy stand-off, tab ownership, Tab Groups, multi-browser, API keys and quotas, plus unreleased tools.","url":"https://a.genticly.com/docs/browser-companion-mcp/tools","isPartOf":{"@id":"https://a.genticly.com/#website"},"publisher":{"@id":"https://a.genticly.com/#organization"}},{"@type":"BreadcrumbList","@id":"https://a.genticly.com/docs/browser-companion-mcp/tools#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://a.genticly.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://a.genticly.com/docs"},{"@type":"ListItem","position":3,"name":"browser-companion-mcp","item":"https://a.genticly.com/docs/browser-companion-mcp"},{"@type":"ListItem","position":4,"name":"Tools & Features","item":"https://a.genticly.com/docs/browser-companion-mcp/tools"}]}]}</script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/styles.css?v=dd9d8c6e">
+  <script src="/assets/brand.js?v=cb342709" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <span class="brand-wordmark">a<span class="brand-dot-slot is-active" data-dot-index="0">.</span>g<span class="brand-dot-slot" data-dot-index="1">.</span>e<span class="brand-dot-slot" data-dot-index="2">.</span>n<span class="brand-dot-slot" data-dot-index="3">.</span>t<span class="brand-dot-slot" data-dot-index="4">.</span>i<span class="brand-dot-slot" data-dot-index="5">.</span>c<span class="brand-dot-slot" data-dot-index="6">.</span>l<span class="brand-dot-slot" data-dot-index="7">.</span>y</span>
+      <span class="brand-sub">done by an agent</span>
+    </a>
+    <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="site-nav"></button>
+    <nav class="nav" id="site-nav" aria-label="Primary navigation">
+      <a href="/services">Integrations</a>
+          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/security">Security</a>
+          <a href="/pricing">Pricing</a>
+          <a href="/apply">Host an App</a>
+          <a href="/contact">Contact</a>
+          <a href="/register" class="nav-cta">Get API Key</a>
+    </nav>
+  </div>
+</header>
+<main id="main-content">
+  <div class="container">
+<nav class="docs-nav" aria-label="Documentation"><a class="badge badge-slate" href="/docs">Docs Home</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp">Quickstart &amp; Clients</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tldr">TLDR</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/transports">Transports</a>
+<a class="badge badge-green" href="/docs/browser-companion-mcp/tools" aria-current="page">Tools &amp; Features</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/troubleshooting">Troubleshooting</a></nav>
+<section class="hero">
+      <div class="eyebrow">browser-companion-mcp &middot; Reference</div>
+      <h1>Tools &amp; feature reference</h1>
+      <p class="page-lead">A "tool" is one action an AI assistant can ask <code>browser-companion-mcp</code> to perform, such as opening a tab, clicking a button or reading a page. This page lists all 23 MCP tools exposed by <code>browser-companion-mcp</code> <strong>v0.2.0</strong> (the released npm <code>latest</code>), grouped by what they do, then explains the privacy stand-off, tab ownership, API keys and relay quotas. Tools added after v0.2.0 are listed separately as unreleased. You never call these tools by hand; your assistant does, but knowing what each one does helps you understand and trust what it is doing.</p>
+    </section>
+    <nav class="docs-toc" aria-label="On this page"><strong>On this page:</strong> <a href="#tools">All 23 MCP tools</a> &middot; <a href="#privacy">Local padlock privacy stand-off</a> &middot; <a href="#ownership">Tab ownership &amp; Tab Groups</a> &middot; <a href="#multibrowser">Multi-browser (v0.2.0, opt-in)</a> &middot; <a href="#keys">API keys, auth &amp; secret hygiene</a> &middot; <a href="#limits">Rate limits &amp; quotas (Free Beta defaults)</a> &middot; <a href="#gateway-http-responses">Gateway HTTP responses</a> &middot; <a href="#unreleased">Not released yet</a></nav>
+
+    <section class="section" id="tools">
+    <h2>All 23 MCP tools</h2>
+    <p>Every tab tool accepts <code>targetId</code>; it may be omitted when exactly one owned tab is open.</p>
+    <h3>Lifecycle</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Key parameters</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>browser_status</code></td><td data-label="Key parameters">–</td><td data-label="Description">Running state, loopback CDP port, binary, isolated profile directory, owned/total tab counts (read-only).</td></tr>
+    <tr><td data-label="Tool"><code>list_browsers</code></td><td data-label="Key parameters">–</td><td data-label="Description">Installed Chromium-family browsers (Brave, Chrome, Chromium, Edge, plus a custom <code>--browser</code>), which are allowed by <code>--allowed-browsers</code>, which are running, their loopback CDP port, and owned tab counts. Added in v0.2.0.</td></tr>
+    <tr><td data-label="Tool"><code>launch_browser</code></td><td data-label="Key parameters"><code>headless</code>, <code>browser</code>, <code>restoreSession</code></td><td data-label="Description">Launch or reuse the dedicated companion browser with an isolated profile and CDP bound to 127.0.0.1.</td></tr>
+    <tr><td data-label="Tool"><code>stop_browser</code></td><td data-label="Key parameters">–</td><td data-label="Description">Gracefully close the companion browser, only if verified to use the companion profile; no orphan processes.</td></tr>
+    </tbody></table></div>
+    <h3>Tabs</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Key parameters</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>open_tab</code></td><td data-label="Key parameters"><code>url</code>, <code>tag</code>, <code>focus</code>, <code>newWindow</code>, <code>focusMode</code> (<code>foreground</code>/<code>background</code>), <code>browser</code></td><td data-label="Description">Open a new tab (default <code>about:blank</code>) and record it as owned. Only http(s) URLs by default; <code>tag</code> groups tabs for <code>close_tabs_by_tag</code>. <code>browser</code> picks an allowed secondary browser, which starts on demand.</td></tr>
+    <tr><td data-label="Tool"><code>list_owned_tabs</code></td><td data-label="Key parameters"><code>browser</code> (filter)</td><td data-label="Description">List owned tabs with <code>targetId</code>, browser, tag, URL and title. User-opened tabs are never listed.</td></tr>
+    <tr><td data-label="Tool"><code>focus_tab</code></td><td data-label="Key parameters"><code>targetId</code></td><td data-label="Description">Bring an owned tab to the foreground; refuses unowned tabs.</td></tr>
+    <tr><td data-label="Tool"><code>navigate_tab</code></td><td data-label="Key parameters"><code>targetId</code>, <code>url</code></td><td data-label="Description">Navigate an owned tab to an http(s) URL.</td></tr>
+    <tr><td data-label="Tool"><code>close_tab</code></td><td data-label="Key parameters"><code>targetId</code> (required)</td><td data-label="Description">Close an owned tab; errors for any tab not opened via <code>open_tab</code>.</td></tr>
+    <tr><td data-label="Tool"><code>close_tabs_by_tag</code></td><td data-label="Key parameters"><code>tag</code></td><td data-label="Description">Close every owned tab opened with the given tag.</td></tr>
+    <tr><td data-label="Tool"><code>close_all_owned_tabs</code></td><td data-label="Key parameters">–</td><td data-label="Description">Close every owned tab; never touches tabs the user opened.</td></tr>
+    </tbody></table></div>
+    <h3>Privacy</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Key parameters</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>wait_for_privacy_release</code></td><td data-label="Key parameters"><code>targetId</code>, <code>timeoutMs</code> (1000–600000, default 240000), <code>pollMs</code> (100–5000, default 500)</td><td data-label="Description">Wait until the user finishes sign-in / Turnstile / MFA and navigates away from a privacy-locked tab. Polls only URL metadata and boolean sensitive-screen checks.</td></tr>
+    </tbody></table></div>
+    <h3>Input (tab-scoped CDP events; never moves the OS pointer)</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Key parameters</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>click</code></td><td data-label="Key parameters"><code>targetId</code>, <code>selector</code> or <code>x</code>,<code>y</code>, <code>button</code> (left/right/middle), <code>clickCount</code> (1–3)</td><td data-label="Description">Click by CSS selector or viewport coordinates inside the owned tab.</td></tr>
+    <tr><td data-label="Tool"><code>drag</code></td><td data-label="Key parameters"><code>targetId</code>, <code>fromX</code>, <code>fromY</code>, <code>toX</code>, <code>toY</code>, <code>steps</code> (2–60, default 16), <code>durationMs</code> (0–5000, default 400), <code>mode</code> (<code>mouse</code>/<code>touch</code>)</td><td data-label="Description">Smooth press → move → release drag or swipe with the visible colored bot cursor.</td></tr>
+    <tr><td data-label="Tool"><code>hide_cursor</code></td><td data-label="Key parameters"><code>targetId</code></td><td data-label="Description">Immediately hide the in-page bot cursor overlay.</td></tr>
+    <tr><td data-label="Tool"><code>set_tab_working</code></td><td data-label="Key parameters"><code>targetId</code>, <code>active</code></td><td data-label="Description">Start or stop the animated flipping hourglass favicon and title indicator (avoids flicker across action loops).</td></tr>
+    <tr><td data-label="Tool"><code>move_mouse</code></td><td data-label="Key parameters"><code>targetId</code>, <code>selector</code> or <code>x</code>,<code>y</code></td><td data-label="Description">Hover inside the owned tab.</td></tr>
+    <tr><td data-label="Tool"><code>scroll</code></td><td data-label="Key parameters"><code>targetId</code>, <code>selector</code> or <code>x</code>,<code>y</code>, <code>deltaX</code>, <code>deltaY</code></td><td data-label="Description">Mouse-wheel scroll; positive <code>deltaY</code> scrolls down (default 600 px down at viewport centre).</td></tr>
+    <tr><td data-label="Tool"><code>type_text</code></td><td data-label="Key parameters"><code>targetId</code>, <code>text</code> (max 10,000 chars), <code>selector</code>, <code>clear</code>, <code>submit</code></td><td data-label="Description">Type into the focused element, optionally clicking a selector first, clearing it, and pressing Enter.</td></tr>
+    <tr><td data-label="Tool"><code>press_key</code></td><td data-label="Key parameters"><code>targetId</code>, <code>key</code>, <code>modifiers</code> (<code>ctrl</code>, <code>alt</code>, <code>shift</code>, <code>meta</code>)</td><td data-label="Description">Press a key such as Enter, Tab, Escape, ArrowDown or a single character.</td></tr>
+    </tbody></table></div>
+    <h3>Extraction</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Key parameters</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>evaluate_page</code></td><td data-label="Key parameters"><code>targetId</code>, <code>expression</code> (max 50,000 chars)</td><td data-label="Description">Evaluate a JavaScript expression (may return a Promise) in an owned tab and return its JSON result.</td></tr>
+    <tr><td data-label="Tool"><code>extract_page</code></td><td data-label="Key parameters"><code>targetId</code>, <code>maxTextChars</code> (default 6000), <code>maxElements</code> (default 100)</td><td data-label="Description">DOM-first structured extraction: URL, title, visible text, headings, links, form fields and interactive elements with selectors and bounding boxes.</td></tr>
+    <tr><td data-label="Tool"><code>screenshot_tab</code></td><td data-label="Key parameters"><code>targetId</code>, <code>format</code> (png/webp), <code>fullPage</code>, <code>savePath</code>, <code>quality</code> (WebP)</td><td data-label="Description">Vision fallback: PNG/WebP screenshot returned as MCP image content, optionally saved to a file.</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="privacy">
+    <h2>Local padlock privacy stand-off</h2>
+    <p><strong>In plain English:</strong> imagine the assistant is helping you with a task and the website asks you to sign in. Privacy stand-off is the companion politely stepping out of the room: it notices the login, verification or bot-check page, puts a padlock on that tab, and refuses to read or type anything there until you have finished and moved on. It all happens locally on your machine, and it only looks at clues such as the page address and whether a password box exists, never at what you type.</p>
+    <p>Implemented in <code>src/privacy.ts</code> and enforced by the local companion in all three transport modes, before any response leaves your machine. An owned tab is locked (<code class="code-phrase"><span class="code-word">privacyLocked:</span> <span class="code-word">true</span></code>) when any of these match:</p>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Reason</th><th scope="col">Trigger</th></tr></thead><tbody>
+    <tr><td data-label="Reason"><code>password-field</code></td><td data-label="Trigger">The page contains an enabled <code>input[type="password"]</code>.</td></tr>
+    <tr><td data-label="Reason"><code>mfa-otp</code></td><td data-label="Trigger">An input with <code>autocomplete="one-time-code"</code>, or whose name, id or autocomplete matches otp, totp, mfa, 2fa, passcode, verification code, security code or auth code.</td></tr>
+    <tr><td data-label="Reason"><code>turnstile</code></td><td data-label="Trigger">Cloudflare Turnstile: host <code>challenges.cloudflare.com</code>, path <code>/cdn-cgi/challenge-platform</code>, or Turnstile widgets/iframes in the DOM.</td></tr>
+    <tr><td data-label="Reason"><code>captcha</code></td><td data-label="Trigger">hCaptcha or reCAPTCHA hosts (<code>hcaptcha.com</code>, <code>recaptcha.net</code>, <code>google.com/recaptcha</code>) or their widgets/iframes in the DOM.</td></tr>
+    <tr><td data-label="Reason"><code>cloudflare-access</code></td><td data-label="Trigger">Host <code>cloudflareaccess.com</code> / <code>*.cloudflareaccess.com</code>, or path <code>/cdn-cgi/access</code>.</td></tr>
+    <tr><td data-label="Reason"><code>auth-url</code></td><td data-label="Trigger">Known identity providers (<code>accounts.google.com</code>, <code>login.microsoftonline.com</code>, <code>login.live.com</code>, <code>appleid.apple.com</code>, <code>id.atlassian.com</code>, <code>*.auth0.com</code>, <code>*.okta.com</code>, <code>*.onelogin.com</code>), or a path segment such as login, signin, sso, oauth, authorize, auth, mfa, 2fa, otp, passcode, verify, verification, password, reset-password, forgot-password or challenge.</td></tr>
+    </tbody></table></div>
+    <p>Detection uses URL metadata and strictly boolean DOM presence checks; it never reads input values, page text, HTML or screenshots. There is no separate banking-site rule: a banking page is locked when it matches one of the triggers above (for example a password or OTP field, or a login path).</p>
+    <h3>While locked</h3>
+    <ul class="check-list">
+    <li>Content-reading and input tools are hard-refused at the server layer: <code>extract_page</code>, <code>screenshot_tab</code>, <code>evaluate_page</code>, <code>click</code>, <code>drag</code>, <code>move_mouse</code>, <code>scroll</code>, <code>type_text</code>, <code>press_key</code>, and <code>set_tab_working</code> with <code class="code-phrase"><span class="code-word">active:</span> <span class="code-word">true</span></code>. The error starts <code class="code-phrase"><span class="code-word">Privacy</span> <span class="code-word">stand-off</span> <span class="code-word">active</span> <span class="code-word">on</span> <span class="code-word">tab</span> <span class="code-word">&lt;targetId&gt;</span> <span class="code-word">(reason:</span> <span class="code-word">&lt;reason&gt;)</span></code>.</li>
+    <li>The active viewport border fades out, the bot cursor hides, and the hourglass is replaced by a padlock (🔒 title prefix and SVG padlock favicon).</li>
+    <li>The assistant should not retry blocked tools; it calls <code>wait_for_privacy_release</code>, which resolves once the user navigates away from the sensitive page.</li>
+    </ul>
+    </section>
+    <section class="section" id="ownership">
+    <h2>Tab ownership &amp; Tab Groups</h2>
+    <p><strong>In plain English:</strong> the assistant gets its own browser and its own set of tabs, a bit like a guest room. It can rearrange its own room freely, but it cannot wander into yours: tabs you opened yourself are off limits.</p>
+    <ul class="check-list">
+    <li><strong>Isolated profile.</strong> The browser always runs with its own <code>--user-data-dir</code>; personal browser profile paths, the home directory and filesystem roots are refused.</li>
+    <li><strong>Strict ownership.</strong> Only tabs created by <code>open_tab</code> are controllable. Every read, navigation, input, screenshot, focus and close checks ownership first. Ownership is stored in <code>browser-companion-owned-tabs.json</code> in the profile dir and survives server restarts; a corrupt state file fails closed.</li>
+    <li><strong>Reconnect only to our own instance.</strong> A marker file (<code>browser-companion-instance.json</code>) records pid, port and profile; the server verifies it before reconnecting, so a personal browser with debugging enabled is never used.</li>
+    <li><strong>Title prefixes (always on).</strong> Owned tabs show <code>[&lt;label&gt;]</code> or <code class="code-phrase"><span class="code-word">[&lt;label&gt;</span> <span class="code-word">·</span> <span class="code-word">&lt;tag&gt;]</span></code>, and <code class="code-phrase"><span class="code-word">[&lt;label&gt;</span> <span class="code-word">·</span> <span class="code-word">working]</span></code> while an action runs.</li>
+    <li><strong>Native Tab Groups.</strong> The bundled MV3 helper places newly opened owned tabs into a colored Tab Group named <code>&lt;label&gt;</code> (or <code class="code-phrase"><span class="code-word">&lt;label&gt;</span> <span class="code-word">·</span> <span class="code-word">&lt;tag&gt;</span></code>), reusing an existing group of the same name. If disabled or unavailable (for example headless), it falls back silently to title prefixes.</li>
+    <li><strong>URL policy.</strong> Only <code class="code-truncate" title="http://">http://</code> and <code class="code-truncate" title="https://">https://</code> unless <code>--allow-unsafe-urls</code>; URLs with embedded credentials are always rejected.</li>
+    <li><strong>Where new tabs go in v0.2.0.</strong> <code>open_tab</code> adds a tab to the companion browser's existing window unless <code class="code-phrase"><span class="code-word">newWindow:</span> <span class="code-word">true</span></code> is passed. The unreleased bot-owned window default and <code>--tack</code> are described under <a href="#unreleased">Not released yet</a>.</li>
+    </ul>
+    </section>
+    <section class="section" id="multibrowser">
+    <h2>Multi-browser (v0.2.0, opt-in)</h2>
+    <p>By default only the primary startup browser is allowed. Start the server with <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">brave,chrome,edge</span></code> or <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">all</span></code> (or <code>BCM_ALLOWED_BROWSERS</code>) to let the assistant use more Chromium-family browsers from the same server, for example for cross-browser checks.</p>
+    <ol>
+    <li>Call <code>list_browsers</code> to see which browsers are installed, allowed and running.</li>
+    <li>Pass <code>browser</code> (for example <code>"chrome"</code>, <code>"brave"</code>, <code>"edge"</code>, <code>"chromium"</code> or <code>"custom"</code>) to <code>open_tab</code>.</li>
+    <li>Each secondary browser starts on demand with its own isolated profile (<code>&lt;profileDir&gt;/browsers/&lt;name&gt;</code>) and its own loopback port.</li>
+    <li>Tab-scoped tools route to the browser that owns the <code>targetId</code>. <code>stop_browser</code> closes every companion browser it started.</li>
+    </ol>
+    </section>
+    <section class="section" id="keys">
+    <h2>API keys, auth &amp; secret hygiene</h2>
+    <ul class="check-list">
+    <li><strong>Issue once.</strong> <code>/register</code> verifies Cloudflare Turnstile, stores the developer record, and shows the new key (<code>gen_live_...</code> on production) exactly once with a copy button. Only its SHA-256 hash is stored, scoped to <code>ksdm/browser-companion-mcp</code>.</li>
+    <li><strong>Revoke instantly.</strong> Paste the key into the revoke form at <code>/register#revoke</code> (POST <code>/revoke</code>, Turnstile-protected). Revoked keys are rejected by the gateway, and live companion WebSockets are closed with code <code>4001</code>.</li>
+    <li><strong>Prefer environment variables.</strong> Pass relay keys via <code>BCM_RELAY_TOKEN</code> and HTTP tokens via <code>BCM_AUTH_TOKEN</code>. <code>--relay-token</code> / <code>--auth-token</code> put secrets in the process argument list, where other local users and tools can read them (for example via <code>ps</code>).</li>
+    </ul>
+    <h3>Load the key from your OS keyring at start</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">OS</th><th scope="col">Store</th><th scope="col">Load into <code>BCM_RELAY_TOKEN</code></th></tr></thead><tbody>
+    <tr><td data-label="OS">Linux (GNOME Keyring)</td><td data-label="Store"><code class="code-phrase"><span class="code-word">secret-tool</span> <span class="code-word">store</span> <span class="code-word">--label="a.genticly</span> <span class="code-word">relay"</span> <span class="code-word">service</span> <span class="code-word">a.genticly</span> <span class="code-word">account</span> <span class="code-word">relay</span></code></td><td data-label="Load into `BCM_RELAY_TOKEN`"><code class="code-phrase"><span class="code-word">export</span> <span class="code-word">BCM_RELAY_TOKEN="$(secret-tool</span> <span class="code-word">lookup</span> <span class="code-word">service</span> <span class="code-word">a.genticly</span> <span class="code-word">account</span> <span class="code-word">relay)"</span></code></td></tr>
+    <tr><td data-label="OS">macOS Keychain</td><td data-label="Store"><code class="code-phrase"><span class="code-word">security</span> <span class="code-word">add-generic-password</span> <span class="code-word">-s</span> <span class="code-word">a.genticly-relay</span> <span class="code-word">-a</span> <span class="code-word">relay</span> <span class="code-word">-w</span></code></td><td data-label="Load into `BCM_RELAY_TOKEN`"><code class="code-phrase"><span class="code-word">export</span> <span class="code-word">BCM_RELAY_TOKEN="$(security</span> <span class="code-word">find-generic-password</span> <span class="code-word">-s</span> <span class="code-word">a.genticly-relay</span> <span class="code-word">-a</span> <span class="code-word">relay</span> <span class="code-word">-w)"</span></code></td></tr>
+    <tr><td data-label="OS">Windows</td><td data-label="Store">Store the key in Windows Credential Manager (Credential Manager → Generic credential)</td><td data-label="Load into `BCM_RELAY_TOKEN`">Read it into <code>$env:BCM_RELAY_TOKEN</code> with a credential helper before starting the companion</td></tr>
+    </tbody></table></div>
+    <pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service a.genticly account relay)"
+    npx -y browser-companion-mcp --relay wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp --e2ee --e2ee-peer-pubkey &lt;agent-x25519-pubkey-base64url&gt;</code></pre>
+    </section>
+    <section class="section" id="limits">
+    <h2>Rate limits &amp; quotas (Free Beta defaults)</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Limit</th><th scope="col">Default</th><th scope="col">When exceeded</th></tr></thead><tbody>
+    <tr><td data-label="Limit">MCP requests per day (UTC)</td><td data-label="Default">1,000 per key</td><td data-label="When exceeded">HTTP <code class="code-phrase"><span class="code-word">429</span> <span class="code-word">RATE_LIMIT_DAILY</span></code></td></tr>
+    <tr><td data-label="Limit">MCP requests per minute (sliding 60 s)</td><td data-label="Default">30 per key</td><td data-label="When exceeded">HTTP <code class="code-phrase"><span class="code-word">429</span> <span class="code-word">RATE_LIMIT_RPM</span></code> with <code>Retry-After</code></td></tr>
+    <tr><td data-label="Limit">Concurrent companion sessions</td><td data-label="Default">1 per key</td><td data-label="When exceeded">A newer companion connection replaces the old one, which is closed with <code>4003</code></td></tr>
+    <tr><td data-label="Limit">Max frame size</td><td data-label="Default">2 MB</td><td data-label="When exceeded">HTTP <code class="code-phrase"><span class="code-word">413</span> <span class="code-word">FRAME_TOO_LARGE</span></code>; WebSocket close <code>1009</code></td></tr>
+    <tr><td data-label="Limit">Idle timeout</td><td data-label="Default">15 minutes</td><td data-label="When exceeded">Companion WebSocket closed with <code>1000</code> (Idle timeout)</td></tr>
+    <tr><td data-label="Limit">Request timeout</td><td data-label="Default">60 seconds</td><td data-label="When exceeded">HTTP <code class="code-phrase"><span class="code-word">504</span> <span class="code-word">COMPANION_TIMEOUT</span></code></td></tr>
+    <tr><td data-label="Limit">Key exchange timeout</td><td data-label="Default">10 seconds</td><td data-label="When exceeded">HTTP <code class="code-phrase"><span class="code-word">504</span> <span class="code-word">KEY_EXCHANGE_TIMEOUT</span></code></td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="gateway-http-responses">
+    <h2>Gateway HTTP responses</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Status</th><th scope="col">Code</th><th scope="col">Meaning</th></tr></thead><tbody>
+    <tr><td data-label="Status">400</td><td data-label="Code"><code>INVALID_PATH</code>, <code>INVALID_SLUG</code>, <code>RESERVED_SLUG</code>, <code>INVALID_JSON</code>, <code>UNSUPPORTED_FRAME</code>, <code>UNSUPPORTED_SUBPROTOCOL</code></td><td data-label="Meaning">Malformed path, body, frame, or wrong WebSocket subprotocol</td></tr>
+    <tr><td data-label="Status">401</td><td data-label="Code"><code>MISSING_API_KEY</code>, <code>INVALID_API_KEY</code></td><td data-label="Meaning">No Bearer key, or unknown key</td></tr>
+    <tr><td data-label="Status">403</td><td data-label="Code"><code>KEY_REVOKED</code>, <code>APP_SCOPE_MISMATCH</code>, <code>APP_UNAVAILABLE</code>, <code>IP_BLOCKED</code></td><td data-label="Meaning">Revoked key, key scoped to another owner/application, unavailable app, or blocked IP</td></tr>
+    <tr><td data-label="Status">404</td><td data-label="Code"><code>NOT_FOUND</code>, <code>UNSUPPORTED_API_VERSION</code></td><td data-label="Meaning">Unknown route or API version</td></tr>
+    <tr><td data-label="Status">405</td><td data-label="Code"><code>METHOD_NOT_ALLOWED</code></td><td data-label="Meaning">Use WebSocket upgrade (companion) or POST (agent client)</td></tr>
+    <tr><td data-label="Status">409</td><td data-label="Code"><code>DUPLICATE_CORRELATION_ID</code></td><td data-label="Meaning">A request with this id is already in flight</td></tr>
+    <tr><td data-label="Status">413</td><td data-label="Code"><code>FRAME_TOO_LARGE</code></td><td data-label="Meaning">Body over 2 MB</td></tr>
+    <tr><td data-label="Status">429</td><td data-label="Code"><code>RATE_LIMIT_RPM</code>, <code>RATE_LIMIT_DAILY</code></td><td data-label="Meaning">Rate limit or daily quota exceeded</td></tr>
+    <tr><td data-label="Status">502</td><td data-label="Code"><code>INVALID_COMPANION_RESPONSE</code></td><td data-label="Meaning">Companion response did not match request mode (E2EE vs plaintext)</td></tr>
+    <tr><td data-label="Status">503</td><td data-label="Code"><code>COMPANION_OFFLINE</code>, <code>GATEWAY_PAUSED</code></td><td data-label="Meaning">No companion connected for this key, or gateway paused</td></tr>
+    <tr><td data-label="Status">504</td><td data-label="Code"><code>COMPANION_TIMEOUT</code>, <code>KEY_EXCHANGE_TIMEOUT</code></td><td data-label="Meaning">Companion did not respond in time</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="unreleased">
+    <h2>Not released yet</h2>
+    <h3>On <code>staging</code> (v0.3.0, unreleased)</h3>
+    <p><strong>Firefox over WebDriver BiDi.</strong> Firefox is driven over native WebDriver BiDi, with no <code>geckodriver</code>. Allow it with <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">firefox</span></code> (or <code>all</code>) and pass <code class="code-phrase"><span class="code-word">browser:</span> <span class="code-word">"firefox"</span></code>, or select it as the primary browser with <code>--browser</code> pointing at Firefox. A Firefox OS default is not picked automatically. Firefox has no Chromium Tab Groups, so its owned tabs are marked by the title prefix. When the Firefox profile would sit under a hidden directory (such as <code>~/.local/share</code>) or under <code>/tmp</code>, Firefox uses <code>~/browser-companion-mcp/firefox-profile</code> instead, because Snap Firefox cannot open hidden directories and has a private <code>/tmp</code>.</p>
+    <p><strong>GNOME Wayland focus helper (Linux).</strong> On GNOME Wayland (GNOME Shell 45–51), a background window cannot raise itself. <code class="code-phrase"><span class="code-word">browser-companion-mcp</span> <span class="code-word">install-gnome-helper</span></code> installs the bundled GNOME Shell extension, which exports only <code>Ping()</code> and <code class="code-phrase"><span class="code-word">ActivateWindow(pid,</span> <span class="code-word">titleHint)</span></code> on the session bus (no <code>Shell.Eval</code>). Log out and back in once after installing. <code>uninstall-gnome-helper</code> removes it. Without the helper, <code>focus_tab</code> sends an urgent desktop notification instead. Privacy-locked tabs never put their titles in notifications.</p>
+    <p><strong>Calling-agent brand labels.</strong> The bot cursor badge shows the brand of the AI app driving the companion. When <code>--label</code> / <code>BROWSER_COMPANION_LABEL</code> is not set explicitly, owned tab title prefixes (for example <code>[Claude]</code>) and Chromium Tab Group names use the same brand; an explicit <code>--label</code> keeps tab titles and groups unchanged. Resolution order, first non-empty wins:</p>
+    <ol>
+    <li><code>agentName</code> on <code>open_tab</code> (kept for that tab) or <code>launch_browser</code> (session default).</li>
+    <li><code>X-Agent-Name</code> request header in <code>--http</code> mode (or <code>agentName</code> / <code>headers["x-agent-name"]</code> metadata on a relay <code>mcp_request</code> frame, if the relay forwards it).</li>
+    <li>MCP <code>initialize</code> <code>clientInfo.name</code> (for example <code>claude-code</code> → <code>Claude</code>, <code>cursor-vscode</code> → <code>Cursor</code>, <code>grok-bot</code> → <code>Grok</code>).</li>
+    <li><code class="code-phrase"><span class="code-word">--agent-name</span> <span class="code-word">&lt;name&gt;</span></code> or <code>BCM_AGENT_NAME</code>.</li>
+    <li><code>Agent</code>.</li>
+    </ol>
+    <p>Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.</p>
+    <p><strong>Stale-browser recovery.</strong> <code>stop_browser</code> accepts <code>browser</code> (stop one browser) and <code class="code-phrase"><span class="code-word">force:</span> <span class="code-word">true</span></code> (also terminate a verified stale companion-owned process left by an earlier server). Disable forced recovery with <code>--no-process-recovery</code> or <code>BCM_PROCESS_RECOVERY=0</code>.</p>
+    <p><strong>11 more tools (34 in total):</strong></p>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Description</th></tr></thead><tbody>
+    <tr><td data-label="Tool"><code>wait_for</code></td><td data-label="Description">Wait for a selector state, text, URL change or the page settling; reports met and unmet conditions on timeout. Page-content conditions are not checked while privacy-locked.</td></tr>
+    <tr><td data-label="Tool"><code>set_handover</code></td><td data-label="Description">Advisory on-page banner ("working" or "your turn"); never blocks clicks, clears on navigation, <code>stop_browser</code>, or if the agent disconnects.</td></tr>
+    <tr><td data-label="Tool"><code>wait_for_user</code></td><td data-label="Description">After a handover, wait until the URL changes, using URL metadata only.</td></tr>
+    <tr><td data-label="Tool"><code>fill_form</code></td><td data-label="Description">Fill fields by selector/ref or label without submitting; reads values back; never returns password or card values.</td></tr>
+    <tr><td data-label="Tool"><code>get_console_logs</code></td><td data-label="Description">Read-only console messages for an owned tab; nothing while privacy-locked; token-like text redacted.</td></tr>
+    <tr><td data-label="Tool"><code>get_network_logs</code></td><td data-label="Description">Read-only requests (method, URL, status, duration, failure); headers, cookies and bodies never captured; tokens in URLs redacted.</td></tr>
+    <tr><td data-label="Tool"><code>handle_dialog</code></td><td data-label="Description">Report or accept/dismiss a JavaScript dialog.</td></tr>
+    <tr><td data-label="Tool"><code>upload_file</code></td><td data-label="Description">Set files on a file input, only from <code>&lt;profile&gt;/companion-uploads</code> or folders in <code>BCM_UPLOAD_DIRS</code>.</td></tr>
+    <tr><td data-label="Tool"><code>get_downloads</code></td><td data-label="Description">List downloads of an owned tab, saved in <code>&lt;profile&gt;/companion-downloads</code>; never opened or run.</td></tr>
+    <tr><td data-label="Tool"><code>set_viewport</code></td><td data-label="Description">Emulate a viewport by preset (<code>iphone-se</code>, <code>iphone-14</code>, <code>pixel-7</code>, <code>ipad-mini</code>) or width/height; <code>reset</code> restores it.</td></tr>
+    <tr><td data-label="Tool"><code>recording</code></td><td data-label="Description">Optional PNG-frame recording to <code>&lt;profile&gt;/companion-recordings</code>; off by default, REC indicator, length limit, paused while privacy-locked.</td></tr>
+    </tbody></table></div>
+    <p>Frames and shadow DOM: <code>extract_page</code> also returns frame and shadow-host refs, and the privacy lock covers the whole tab when a frame or shadow root shows a sensitive field. Payment card fields are treated as sensitive (<code>payment-card</code>).</p>
+    <h3>On <code>feat/window-isolation-default</code> (unreleased)</h3>
+    <p><code>open_tab</code> gains <code>windowTargetId</code> and <code>tack</code>, opens a new bot-owned window by default, and reports <code>opened</code>, <code>status</code>, <code>windowConfirmed</code>, <code>windowCreated</code>, <code>confirmedWindowId</code>, <code>owner</code>, <code>isolation</code> and <code>tack</code>. <code>agentName</code> is also accepted. See <a href="/docs/browser-companion-mcp/transports#unreleased">Transports: Not released yet</a>.</p>
+    <p>Window sizing and maximise (planned <code>set_window_bounds</code>), per-bot companion instances and the leftover-window fix are part of v0.4.0, which is still being built, and are not documented here.</p>
+    </section><nav class="docs-pager section" aria-label="Previous and next documentation page"><a class="btn btn-secondary" href="/docs/browser-companion-mcp/transports">&larr; Transports</a><a class="btn btn-secondary" href="/docs/browser-companion-mcp/troubleshooting">Troubleshooting &rarr;</a></nav>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div>
+      <strong>agenticly</strong> (<span class="mono">a.genticly.com</span>) &middot; Done by an agent. Secure API gateway &amp; relay for AI agents, a <a href="https://kaisummers.com" rel="noopener noreferrer">kaisummers.com</a> managed SaaS product.
+    </div>
+    <div class="footer-links">
+      <a href="/security">Security</a>
+      <a href="/services">Integrations</a>
+      <a href="/docs">Docs</a>
+      <a href="/signal">Inside the Signal</a>
+      <a href="/apply">Host an App</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/contact">Contact</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

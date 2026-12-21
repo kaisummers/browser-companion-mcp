@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <title>browser-companion-mcp TLDR — a.genticly.com</title>
+  <meta name="description" content="A one-page summary of the browser-companion-mcp docs: what it is, stdio, --http and --relay, safety, and what is not released yet.">
+<link rel="canonical" href="https://a.genticly.com/docs/browser-companion-mcp/tldr">
+
+  <meta property="og:site_name" content="a.genticly.com">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="browser-companion-mcp TLDR — a.genticly.com">
+  <meta property="og:description" content="A one-page summary of the browser-companion-mcp docs: what it is, stdio, --http and --relay, safety, and what is not released yet.">
+  <meta property="og:url" content="https://a.genticly.com/docs/browser-companion-mcp/tldr">
+  <meta property="og:image" content="https://a.genticly.com/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="a.genticly.com — Secure API Gateway &amp; Relay for AI Agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="browser-companion-mcp TLDR — a.genticly.com">
+  <meta name="twitter:description" content="A one-page summary of the browser-companion-mcp docs: what it is, stdio, --http and --relay, safety, and what is not released yet.">
+  <meta name="twitter:image" content="https://a.genticly.com/og-image.png">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","@id":"https://a.genticly.com/docs/browser-companion-mcp/tldr#article","headline":"browser-companion-mcp TLDR — a.genticly.com","description":"A one-page summary of the browser-companion-mcp docs: what it is, stdio, --http and --relay, safety, and what is not released yet.","url":"https://a.genticly.com/docs/browser-companion-mcp/tldr","isPartOf":{"@id":"https://a.genticly.com/#website"},"publisher":{"@id":"https://a.genticly.com/#organization"}},{"@type":"BreadcrumbList","@id":"https://a.genticly.com/docs/browser-companion-mcp/tldr#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://a.genticly.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://a.genticly.com/docs"},{"@type":"ListItem","position":3,"name":"browser-companion-mcp","item":"https://a.genticly.com/docs/browser-companion-mcp"},{"@type":"ListItem","position":4,"name":"TLDR","item":"https://a.genticly.com/docs/browser-companion-mcp/tldr"}]}]}</script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/styles.css?v=dd9d8c6e">
+  <script src="/assets/brand.js?v=cb342709" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <span class="brand-wordmark">a<span class="brand-dot-slot is-active" data-dot-index="0">.</span>g<span class="brand-dot-slot" data-dot-index="1">.</span>e<span class="brand-dot-slot" data-dot-index="2">.</span>n<span class="brand-dot-slot" data-dot-index="3">.</span>t<span class="brand-dot-slot" data-dot-index="4">.</span>i<span class="brand-dot-slot" data-dot-index="5">.</span>c<span class="brand-dot-slot" data-dot-index="6">.</span>l<span class="brand-dot-slot" data-dot-index="7">.</span>y</span>
+      <span class="brand-sub">done by an agent</span>
+    </a>
+    <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="site-nav"></button>
+    <nav class="nav" id="site-nav" aria-label="Primary navigation">
+      <a href="/services">Integrations</a>
+          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/security">Security</a>
+          <a href="/pricing">Pricing</a>
+          <a href="/apply">Host an App</a>
+          <a href="/contact">Contact</a>
+          <a href="/register" class="nav-cta">Get API Key</a>
+    </nav>
+  </div>
+</header>
+<main id="main-content">
+  <div class="container">
+<nav class="docs-nav" aria-label="Documentation"><a class="badge badge-slate" href="/docs">Docs Home</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp">Quickstart &amp; Clients</a>
+<a class="badge badge-green" href="/docs/browser-companion-mcp/tldr" aria-current="page">TLDR</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/transports">Transports</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tools">Tools &amp; Features</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/troubleshooting">Troubleshooting</a></nav>
+<section class="hero">
+      <div class="eyebrow">browser-companion-mcp &middot; TLDR</div>
+      <h1>browser-companion-mcp in short (TLDR)</h1>
+      <p class="page-lead">Checked against the code on 21 Dec 2026. <strong>Released</strong> means npm <code>browser-companion-mcp@0.2.0</code>. Anything marked <strong>Unreleased</strong> is on <code>staging</code> or a feature branch and is not on npm yet.</p>
+    </section>
+    <nav class="docs-toc" aria-label="On this page"><strong>On this page:</strong> <a href="#what-it-is">What it is</a> &middot; <a href="#three-ways-to-connect">Three ways to connect</a> &middot; <a href="#quick-start-local-stdio">Quick start (local stdio)</a> &middot; <a href="#safety-in-one-glance">Safety in one glance</a> &middot; <a href="#not-released-yet-do-not-rely-on-these-in-v0-2-0">Not released yet (do not rely on these in v0.2.0)</a> &middot; <a href="#where-to-read-more">Where to read more</a></nav>
+
+    <section class="section" id="what-it-is">
+    <h2>What it is</h2>
+    <ul class="check-list">
+    <li>A local MCP server that lets an AI assistant drive a <strong>dedicated browser</strong> with its <strong>own profile</strong>. Your everyday browser, bookmarks and logins are left alone.</li>
+    <li>Released v0.2.0 drives Brave, Chrome, Chromium and Edge over loopback CDP. Firefox over WebDriver BiDi is <strong>unreleased</strong> (on <code>staging</code>).</li>
+    <li>It controls <strong>only tabs it opened itself</strong> with <code>open_tab</code>. Tabs you opened are never listed, read, clicked or closed.</li>
+    <li>On login, MFA, CAPTCHA or sign-in screens the <strong>privacy stand-off</strong> locks the tab: the assistant cannot read or type there until you finish.</li>
+    </ul>
+    </section>
+    <section class="section" id="three-ways-to-connect">
+    <h2>Three ways to connect</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Mode</th><th scope="col">Use it when</th><th scope="col">Relay involved?</th></tr></thead><tbody>
+    <tr><td data-label="Mode"><code>stdio</code> (default)</td><td data-label="Use it when">The AI app runs on the same computer and starts the server itself</td><td data-label="Relay involved?">No</td></tr>
+    <tr><td data-label="Mode"><code>--http</code></td><td data-label="Use it when">You want a local or self-hosted HTTP endpoint (<code>/mcp</code>, default <code>127.0.0.1:3847</code>), optionally behind your own tunnel</td><td data-label="Relay involved?">No</td></tr>
+    <tr><td data-label="Mode"><code class="code-phrase"><span class="code-word">--relay</span> <span class="code-word">&lt;wss-url&gt;</span></code></td><td data-label="Use it when">A remote AI agent needs to reach the browser on your computer through a.genticly.com</td><td data-label="Relay involved?">Yes, outbound <code class="code-truncate" title="wss://">wss://</code> only</td></tr>
+    </tbody></table></div>
+    <ul class="check-list">
+    <li><code>--http</code> and <code>--relay</code> cannot be combined.</li>
+    <li>Local modes need no account and no key. The relay needs an API key in <code>BCM_RELAY_TOKEN</code>.</li>
+    </ul>
+    </section>
+    <section class="section" id="quick-start-local-stdio">
+    <h2>Quick start (local stdio)</h2>
+    <pre><code>npx -y browser-companion-mcp</code></pre>
+    <p>Point your MCP client at that command. It looks idle because it is waiting for the client.</p>
+    </section>
+    <section class="section" id="safety-in-one-glance">
+    <h2>Safety in one glance</h2>
+    <ul class="check-list">
+    <li>Loopback only: the browser debug port and the default <code>--http</code> bind are on <code>127.0.0.1</code>.</li>
+    <li>Own profile directory; personal profile paths are refused.</li>
+    <li>Only <code class="code-truncate" title="http://">http://</code> and <code class="code-truncate" title="https://">https://</code> URLs unless <code>--allow-unsafe-urls</code>; URLs with embedded credentials are always refused.</li>
+    <li>Keep keys and tokens in environment variables, never on the command line.</li>
+    </ul>
+    </section>
+    <section class="section" id="not-released-yet-do-not-rely-on-these-in-v0-2-0">
+    <h2>Not released yet (do not rely on these in v0.2.0)</h2>
+    <ul class="check-list">
+    <li><strong><code>staging</code>:</strong> Firefox, the GNOME Wayland focus helper, calling-agent brand labels, and 11 more tools (34 in total).</li>
+    <li><strong><code>feat/window-isolation-default</code>:</strong> <code>open_tab</code> opens a new bot-owned window by default; <code>--tack</code> / <code>BCM_TACK</code> / <code class="code-phrase"><span class="code-word">tack:</span> <span class="code-word">true</span></code> opts back into a plain tab in an open window; open results report whether the window was confirmed; a companion replaced on the relay (close <code>4003</code> "replaced") waits and reconnects instead of stopping.</li>
+    <li><strong><code>feat/relay-session-hardening</code>:</strong> <code>--e2ee</code> on <code>--relay</code> requires a pinned client key (<code>--e2ee-peer-pubkey</code> / <code>BCM_E2EE_PEER_PUBKEY</code>), and the used-message record survives a repeated key exchange.</li>
+    </ul>
+    </section>
+    <section class="section" id="where-to-read-more">
+    <h2>Where to read more</h2>
+    <ul class="check-list">
+    <li><a href="/docs/browser-companion-mcp">Quickstart &amp; client setup</a></li>
+    <li><a href="/docs/browser-companion-mcp/transports">Transports, flags, architecture and security</a></li>
+    <li><a href="/docs/browser-companion-mcp/tools">Tools &amp; features</a></li>
+    <li><a href="/docs/browser-companion-mcp/troubleshooting">Troubleshooting</a></li>
+    </ul>
+    </section><nav class="docs-pager section" aria-label="Previous and next documentation page"><a class="btn btn-secondary" href="/docs/browser-companion-mcp">&larr; Quickstart &amp; Clients</a><a class="btn btn-secondary" href="/docs/browser-companion-mcp/transports">Transports &rarr;</a></nav>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div>
+      <strong>agenticly</strong> (<span class="mono">a.genticly.com</span>) &middot; Done by an agent. Secure API gateway &amp; relay for AI agents, a <a href="https://kaisummers.com" rel="noopener noreferrer">kaisummers.com</a> managed SaaS product.
+    </div>
+    <div class="footer-links">
+      <a href="/security">Security</a>
+      <a href="/services">Integrations</a>
+      <a href="/docs">Docs</a>
+      <a href="/signal">Inside the Signal</a>
+      <a href="/apply">Host an App</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/contact">Contact</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

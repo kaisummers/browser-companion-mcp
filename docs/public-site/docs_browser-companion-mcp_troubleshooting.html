@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <title>browser-companion-mcp Troubleshooting — a.genticly.com</title>
+  <meta name="description" content="Fixes for browser-companion-mcp issues: CDP port, privacy stand-off, --http 401/403, relay close codes, rate limits and E2EE key pinning.">
+<link rel="canonical" href="https://a.genticly.com/docs/browser-companion-mcp/troubleshooting">
+
+  <meta property="og:site_name" content="a.genticly.com">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="browser-companion-mcp Troubleshooting — a.genticly.com">
+  <meta property="og:description" content="Fixes for browser-companion-mcp issues: CDP port, privacy stand-off, --http 401/403, relay close codes, rate limits and E2EE key pinning.">
+  <meta property="og:url" content="https://a.genticly.com/docs/browser-companion-mcp/troubleshooting">
+  <meta property="og:image" content="https://a.genticly.com/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="a.genticly.com — Secure API Gateway &amp; Relay for AI Agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="browser-companion-mcp Troubleshooting — a.genticly.com">
+  <meta name="twitter:description" content="Fixes for browser-companion-mcp issues: CDP port, privacy stand-off, --http 401/403, relay close codes, rate limits and E2EE key pinning.">
+  <meta name="twitter:image" content="https://a.genticly.com/og-image.png">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","@id":"https://a.genticly.com/docs/browser-companion-mcp/troubleshooting#article","headline":"browser-companion-mcp Troubleshooting — a.genticly.com","description":"Fixes for browser-companion-mcp issues: CDP port, privacy stand-off, --http 401/403, relay close codes, rate limits and E2EE key pinning.","url":"https://a.genticly.com/docs/browser-companion-mcp/troubleshooting","isPartOf":{"@id":"https://a.genticly.com/#website"},"publisher":{"@id":"https://a.genticly.com/#organization"}},{"@type":"BreadcrumbList","@id":"https://a.genticly.com/docs/browser-companion-mcp/troubleshooting#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://a.genticly.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://a.genticly.com/docs"},{"@type":"ListItem","position":3,"name":"browser-companion-mcp","item":"https://a.genticly.com/docs/browser-companion-mcp"},{"@type":"ListItem","position":4,"name":"Troubleshooting","item":"https://a.genticly.com/docs/browser-companion-mcp/troubleshooting"}]}]}</script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/styles.css?v=dd9d8c6e">
+  <script src="/assets/brand.js?v=cb342709" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <span class="brand-wordmark">a<span class="brand-dot-slot is-active" data-dot-index="0">.</span>g<span class="brand-dot-slot" data-dot-index="1">.</span>e<span class="brand-dot-slot" data-dot-index="2">.</span>n<span class="brand-dot-slot" data-dot-index="3">.</span>t<span class="brand-dot-slot" data-dot-index="4">.</span>i<span class="brand-dot-slot" data-dot-index="5">.</span>c<span class="brand-dot-slot" data-dot-index="6">.</span>l<span class="brand-dot-slot" data-dot-index="7">.</span>y</span>
+      <span class="brand-sub">done by an agent</span>
+    </a>
+    <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="site-nav"></button>
+    <nav class="nav" id="site-nav" aria-label="Primary navigation">
+      <a href="/services">Integrations</a>
+          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/security">Security</a>
+          <a href="/pricing">Pricing</a>
+          <a href="/apply">Host an App</a>
+          <a href="/contact">Contact</a>
+          <a href="/register" class="nav-cta">Get API Key</a>
+    </nav>
+  </div>
+</header>
+<main id="main-content">
+  <div class="container">
+<nav class="docs-nav" aria-label="Documentation"><a class="badge badge-slate" href="/docs">Docs Home</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp">Quickstart &amp; Clients</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tldr">TLDR</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/transports">Transports</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tools">Tools &amp; Features</a>
+<a class="badge badge-green" href="/docs/browser-companion-mcp/troubleshooting" aria-current="page">Troubleshooting</a></nav>
+<section class="hero">
+      <div class="eyebrow">browser-companion-mcp &middot; Help</div>
+      <h1>Troubleshooting &amp; help</h1>
+      <p class="page-lead">Something not working? Most hiccups come down to a handful of causes. Find the symptom that matches what you see, grouped by transport, and apply the fix next to it. If you are still stuck, <a href="/contact">contact us</a>. The fixes below are for released v0.2.0 unless a row says otherwise.</p>
+    </section>
+    <nav class="docs-toc" aria-label="On this page"><strong>On this page:</strong> <a href="#browser">Browser &amp; CDP</a> &middot; <a href="#privacy">Privacy stand-off: padlock on a login page</a> &middot; <a href="#http">--http errors</a> &middot; <a href="#relay">Relay errors</a> &middot; <a href="#e2ee">E2EE</a> &middot; <a href="#portal">Registration &amp; Turnstile</a> &middot; <a href="#unreleased">Not released yet</a></nav>
+
+    <section class="section" id="browser">
+    <h2>Browser &amp; CDP</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Cause &amp; fix</th></tr></thead><tbody>
+    <tr><td data-label="Symptom">Port <code>9222</code> already in use</td><td data-label="Cause &amp; fix">If something else holds <code>9222</code>, the companion picks a free loopback port automatically. It never uses a personal browser with remote debugging enabled, because it verifies the profile marker and process command line. To free <code>9222</code>, disable remote debugging in the personal browser (Brave: <code>brave://inspect/#remote-debugging</code>; Chrome/Chromium: check for <code>--remote-debugging-port=9222</code>).</td></tr>
+    <tr><td data-label="Symptom">Assistant cannot see or control a tab</td><td data-label="Cause &amp; fix">Only tabs opened with <code>open_tab</code> are owned. Open the page through <code>open_tab</code>, then use the returned <code>targetId</code>.</td></tr>
+    <tr><td data-label="Symptom">Tabs are not grouped</td><td data-label="Cause &amp; fix">The Tab Groups helper is disabled (<code>--no-tab-groups</code> / <code>BROWSER_COMPANION_TAB_GROUPS=0</code>) or unavailable (headless or a browser that blocks <code>--load-extension</code>). Title prefixes still mark owned tabs.</td></tr>
+    <tr><td data-label="Symptom">Wrong browser launches</td><td data-label="Cause &amp; fix">Set <code class="code-phrase"><span class="code-word">--browser</span> <span class="code-word">&lt;path&gt;</span></code> or <code>BROWSER_COMPANION_BIN</code>. Otherwise the OS default Chromium-family browser is used, then Brave → Chrome → Chromium → Edge.</td></tr>
+    <tr><td data-label="Symptom"><code class="code-phrase"><span class="code-word">Browser</span> <span class="code-word">"&lt;name&gt;"</span> <span class="code-word">is</span> <span class="code-word">not</span> <span class="code-word">allowed</span></code></td><td data-label="Cause &amp; fix">Secondary browsers need an opt-in: start with <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">&lt;name&gt;</span></code> or <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">all</span></code> (or <code>BCM_ALLOWED_BROWSERS</code>). <code>list_browsers</code> shows what is allowed.</td></tr>
+    <tr><td data-label="Symptom">Old windows reappear</td><td data-label="Cause &amp; fix">Fresh launches clear stale session-restore files by default. Restore is opt-in via <code>--restore-session</code> or <code>BROWSER_COMPANION_RESTORE_SESSION=1</code>.</td></tr>
+    <tr><td data-label="Symptom">Start completely fresh</td><td data-label="Cause &amp; fix"><code class="code-phrase"><span class="code-word">browser-companion-launch</span> <span class="code-word">--stop</span></code>, then remove <code class="code-truncate" title="~/.local/share/browser-companion-mcp/profile">~/.local/share/browser-companion-mcp/profile</code> (clears companion cookies, logins and tab state only).</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="privacy">
+    <h2>Privacy stand-off: padlock on a login page</h2>
+    <p>This is expected: the tab shows the padlock and read/input tools return <code class="code-phrase"><span class="code-word">Privacy</span> <span class="code-word">stand-off</span> <span class="code-word">active</span> <span class="code-word">on</span> <span class="code-word">tab</span> <span class="code-word">...</span> <span class="code-word">(reason:</span> <span class="code-word">...)</span></code>. Do not retry the blocked tool. Ask the user to sign in or complete verification, and call <code>wait_for_privacy_release</code>. It resolves with <code class="code-phrase"><span class="code-word">released:</span> <span class="code-word">true</span></code> once the tab leaves the sensitive page, or returns <code class="code-phrase"><span class="code-word">timedOut:</span> <span class="code-word">true</span></code> with <code class="code-phrase"><span class="code-word">privacyLocked:</span> <span class="code-word">true</span></code> if the timeout (default 240000 ms) passes.</p>
+    </section>
+    <section class="section" id="http">
+    <h2><code>--http</code> errors</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Response</th><th scope="col">Cause &amp; fix</th></tr></thead><tbody>
+    <tr><td data-label="Response"><code class="code-phrase"><span class="code-word">401</span> <span class="code-word">Unauthorized</span></code></td><td data-label="Cause &amp; fix">The server has a token configured (via <code>BCM_AUTH_TOKEN</code>, <code>--auth-token</code>, <code>--require-auth</code>, or a non-loopback bind) and the request lacks a matching <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">&lt;token&gt;</span></code> header. If the token was auto-generated, copy it from the server's stderr output.</td></tr>
+    <tr><td data-label="Response"><code class="code-phrase"><span class="code-word">403</span> <span class="code-word">Forbidden:</span> <span class="code-word">cross-origin</span> <span class="code-word">request</span> <span class="code-word">rejected</span></code></td><td data-label="Cause &amp; fix">The request carried an <code>Origin</code> that is neither loopback nor listed in <code>--allowed-origins</code> / <code>BCM_ALLOWED_ORIGINS</code>. Add the exact origin (scheme + host + port).</td></tr>
+    <tr><td data-label="Response"><code>404</code> with <code class="code-phrase"><span class="code-word">Session</span> <span class="code-word">not</span> <span class="code-word">found</span></code></td><td data-label="Cause &amp; fix">The <code>mcp-session-id</code> is unknown, for example after a server restart. Start a new session with an <code>initialize</code> POST.</td></tr>
+    <tr><td data-label="Response"><code>400</code> missing <code>mcp-session-id</code></td><td data-label="Cause &amp; fix">GET/DELETE without a session header. Send the session id returned by <code>initialize</code>.</td></tr>
+    <tr><td data-label="Response"><code>413</code></td><td data-label="Cause &amp; fix">Request body over 4 MiB.</td></tr>
+    <tr><td data-label="Response">Cannot use --http and --relay together</td><td data-label="Cause &amp; fix">Choose one transport mode per process.</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="relay">
+    <h2>Relay errors</h2>
+    <div class="alert alert-info"><strong>Environment URLs.</strong> You are viewing the Production portal. Beta relay: <code class="code-truncate" title="wss://testing-a.genticly.com/api/v1/ksdm/browser-companion-mcp">wss://testing-a.genticly.com/api/v1/ksdm/browser-companion-mcp</code> (keys start <code>gen_test_</code>). Production relay: <code class="code-truncate" title="wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp">wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp</code> (keys start <code>gen_live_</code>). A key only works on the environment that issued it.</div>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Cause &amp; fix</th></tr></thead><tbody>
+    <tr><td data-label="Symptom">WebSocket close <code>4001</code>; companion logs "closed permanently" and exits</td><td data-label="Cause &amp; fix">The API key is revoked or unauthorized. Issue a new key at <a href="/register">/register</a> and update <code>BCM_RELAY_TOKEN</code>. A revoked key is not retried.</td></tr>
+    <tr><td data-label="Symptom">Close <code>4003</code></td><td data-label="Cause &amp; fix">Forbidden, or this companion was replaced by a newer companion session for the same key (limit: 1 concurrent session). In v0.2.0 the companion stops; stop the other companion and start this one again. See <a href="#unreleased">Not released yet</a> for the branch that changes this.</td></tr>
+    <tr><td data-label="Symptom">Close <code>4004</code></td><td data-label="Cause &amp; fix">Invalid endpoint. Check the URL is exactly the relay URL for this environment.</td></tr>
+    <tr><td data-label="Symptom">Close <code>1008</code></td><td data-label="Cause &amp; fix">Policy violation. Check the client speaks subprotocol <code>mcp-relay-v1</code>.</td></tr>
+    <tr><td data-label="Symptom">Close <code>1000</code> Idle timeout</td><td data-label="Cause &amp; fix">No activity for 15 minutes; the companion reconnects automatically.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>401</code> <code>MISSING_API_KEY</code> / <code>INVALID_API_KEY</code></td><td data-label="Cause &amp; fix">Send <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">&lt;API</span> <span class="code-word">key&gt;</span></code>. Beta keys (<code>gen_test_</code>) work only on <code>testing-a.genticly.com</code>; production keys (<code>gen_live_</code>) only on <code>a.genticly.com</code>.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>403</code> <code>KEY_REVOKED</code> / <code>APP_SCOPE_MISMATCH</code></td><td data-label="Cause &amp; fix">The key was revoked, or it is scoped to a different <code>&lt;owner&gt;/&lt;application&gt;</code>.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>503</code> <code>COMPANION_OFFLINE</code></td><td data-label="Cause &amp; fix">No companion is connected for this key. Start the companion with <code>--relay</code> using the same key, and check <code class="code-phrase"><span class="code-word">GET</span> <span class="code-word">.../status</span></code>. If a companion was running and then went offline, check its log for a <code>4003</code> close: another connection with the same key may have replaced it.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>429</code> <code>RATE_LIMIT_RPM</code> / <code>RATE_LIMIT_DAILY</code></td><td data-label="Cause &amp; fix">Over 30 requests/minute or 1,000/day. Honour <code>Retry-After</code> for the per-minute limit; the daily quota resets at 00:00 UTC.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>413</code> <code>FRAME_TOO_LARGE</code></td><td data-label="Cause &amp; fix">Request over 2 MB. Use smaller payloads, for example viewport rather than full-page screenshots.</td></tr>
+    <tr><td data-label="Symptom">Refusing insecure relay URL</td><td data-label="Cause &amp; fix">Use <code class="code-truncate" title="wss://">wss://</code>; <code class="code-truncate" title="ws://">ws://</code> is allowed only on loopback.</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="e2ee">
+    <h2>E2EE</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Cause &amp; fix</th></tr></thead><tbody>
+    <tr><td data-label="Symptom"><code class="code-phrase"><span class="code-word">Peer</span> <span class="code-word">X25519</span> <span class="code-word">public</span> <span class="code-word">key</span> <span class="code-word">does</span> <span class="code-word">not</span> <span class="code-word">match</span> <span class="code-word">pinned</span> <span class="code-word">--e2ee-peer-pubkey</span></code></td><td data-label="Cause &amp; fix">The agent presented a different X25519 key than the pinned one. Confirm the agent's current public key out of band; update <code>--e2ee-peer-pubkey</code> / <code>BCM_E2EE_PEER_PUBKEY</code> only if the change is expected. The pin must be the 32-byte key in base64url.</td></tr>
+    <tr><td data-label="Symptom"><code class="code-phrase"><span class="code-word">plaintext</span> <span class="code-word">mcp_request</span> <span class="code-word">rejected</span></code></td><td data-label="Cause &amp; fix">The companion runs with <code>--e2ee</code> but the agent sent plaintext. The agent must perform <code>key_exchange</code> and send <code>e2ee_v1</code> envelopes.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>504</code> <code>KEY_EXCHANGE_TIMEOUT</code></td><td data-label="Cause &amp; fix">The companion did not answer <code>key_exchange</code> within 10 s; check that it was started with <code>--e2ee</code>.</td></tr>
+    <tr><td data-label="Symptom">HTTP <code>502</code> <code>INVALID_COMPANION_RESPONSE</code></td><td data-label="Cause &amp; fix">Companion response mode (E2EE vs plaintext) did not match the request.</td></tr>
+    <tr><td data-label="Symptom"><code class="code-phrase"><span class="code-word">Replayed</span> <span class="code-word">e2ee_v1</span> <span class="code-word">nonce</span> <span class="code-word">rejected</span></code></td><td data-label="Cause &amp; fix">An envelope nonce was reused. Send each envelope once.</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="portal">
+    <h2>Registration &amp; Turnstile</h2>
+    <ul class="check-list">
+    <li>If registration reports that the Turnstile check failed, complete the Turnstile widget again and resubmit; tokens are single-use and expire.</li>
+    <li>The key is shown only once. If you lose it, revoke it at <a href="/register#revoke">/register#revoke</a> and register a new one.</li>
+    <li>Need more help? <a href="/contact">Contact us</a>.</li>
+    </ul>
+    </section>
+    <section class="section" id="unreleased">
+    <h2>Not released yet</h2>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Where</th><th scope="col">Cause &amp; fix</th></tr></thead><tbody>
+    <tr><td data-label="Symptom"><code>open_tab</code> opened a new window instead of a tab</td><td data-label="Where"><code>feat/window-isolation-default</code></td><td data-label="Cause &amp; fix">Expected: by default <code>open_tab</code> opens a new window owned by the calling agent. To add a tab to a window the agent already opened, pass <code>windowTargetId</code>. To get the v0.2.0 behaviour, start with <code>--tack</code> / <code>BCM_TACK=1</code> or pass <code class="code-phrase"><span class="code-word">tack:</span> <span class="code-word">true</span></code>.</td></tr>
+    <tr><td data-label="Symptom"><code>open_tab</code> result has <code class="code-phrase"><span class="code-word">opened:</span> <span class="code-word">false</span></code> or <code class="code-phrase"><span class="code-word">status:</span> <span class="code-word">"not_confirmed"</span></code></td><td data-label="Where"><code>feat/window-isolation-default</code></td><td data-label="Cause &amp; fix">The tab or new window could not be confirmed; read <code>notConfirmedReason</code>. Do not assume the window is visible.</td></tr>
+    <tr><td data-label="Symptom">Refused to add a tab to the window of <code>windowTargetId</code></td><td data-label="Where"><code>feat/window-isolation-default</code></td><td data-label="Cause &amp; fix">That window belongs to another agent, holds tabs the companion does not own, or was not opened as a new window by <code>open_tab</code>. Open a new window instead.</td></tr>
+    <tr><td data-label="Symptom">Companion log: "Relay slot was taken by a newer companion connection (code 4003)"</td><td data-label="Where"><code>feat/window-isolation-default</code></td><td data-label="Cause &amp; fix">Another companion connected with the same key. This companion waits and reconnects once the relay reports no companion. Stop the other companion if this one should hold the slot.</td></tr>
+    <tr><td data-label="Symptom"><code class="code-phrase"><span class="code-word">--e2ee</span> <span class="code-word">on</span> <span class="code-word">--relay</span> <span class="code-word">requires</span> <span class="code-word">the</span> <span class="code-word">client's</span> <span class="code-word">pinned</span> <span class="code-word">public</span> <span class="code-word">key</span></code></td><td data-label="Where"><code>feat/relay-session-hardening</code></td><td data-label="Cause &amp; fix">Start with <code class="code-phrase"><span class="code-word">--e2ee-peer-pubkey</span> <span class="code-word">&lt;base64url&gt;</span></code> or set <code>BCM_E2EE_PEER_PUBKEY</code> to the client's 32-byte X25519 public key.</td></tr>
+    <tr><td data-label="Symptom">Firefox does not start as a secondary browser</td><td data-label="Where"><code>staging</code></td><td data-label="Cause &amp; fix">Allow it with <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">firefox</span></code>, and check <code>list_browsers</code>.</td></tr>
+    <tr><td data-label="Symptom"><code>focus_tab</code> does not raise the window on GNOME Wayland</td><td data-label="Where"><code>staging</code></td><td data-label="Cause &amp; fix">Install the focus helper with <code class="code-phrase"><span class="code-word">browser-companion-mcp</span> <span class="code-word">install-gnome-helper</span></code>, then log out and back in. Until then an urgent desktop notification is sent instead.</td></tr>
+    </tbody></table></div>
+    </section><nav class="docs-pager section" aria-label="Previous and next documentation page"><a class="btn btn-secondary" href="/docs/browser-companion-mcp/tools">&larr; Tools &amp; Features</a><span></span></nav>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div>
+      <strong>agenticly</strong> (<span class="mono">a.genticly.com</span>) &middot; Done by an agent. Secure API gateway &amp; relay for AI agents, a <a href="https://kaisummers.com" rel="noopener noreferrer">kaisummers.com</a> managed SaaS product.
+    </div>
+    <div class="footer-links">
+      <a href="/security">Security</a>
+      <a href="/services">Integrations</a>
+      <a href="/docs">Docs</a>
+      <a href="/signal">Inside the Signal</a>
+      <a href="/apply">Host an App</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/contact">Contact</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

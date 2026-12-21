@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <title>browser-companion-mcp Transports — a.genticly.com</title>
+  <meta name="description" content="stdio, self-hosted --http and --relay with e2ee_v1, process, architecture, security, and every CLI flag including --allowed-browsers and the unreleased --tack.">
+<link rel="canonical" href="https://a.genticly.com/docs/browser-companion-mcp/transports">
+
+  <meta property="og:site_name" content="a.genticly.com">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="browser-companion-mcp Transports — a.genticly.com">
+  <meta property="og:description" content="stdio, self-hosted --http and --relay with e2ee_v1, process, architecture, security, and every CLI flag including --allowed-browsers and the unreleased --tack.">
+  <meta property="og:url" content="https://a.genticly.com/docs/browser-companion-mcp/transports">
+  <meta property="og:image" content="https://a.genticly.com/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="a.genticly.com — Secure API Gateway &amp; Relay for AI Agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="browser-companion-mcp Transports — a.genticly.com">
+  <meta name="twitter:description" content="stdio, self-hosted --http and --relay with e2ee_v1, process, architecture, security, and every CLI flag including --allowed-browsers and the unreleased --tack.">
+  <meta name="twitter:image" content="https://a.genticly.com/og-image.png">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","@id":"https://a.genticly.com/docs/browser-companion-mcp/transports#article","headline":"browser-companion-mcp Transports — a.genticly.com","description":"stdio, self-hosted --http and --relay with e2ee_v1, process, architecture, security, and every CLI flag including --allowed-browsers and the unreleased --tack.","url":"https://a.genticly.com/docs/browser-companion-mcp/transports","isPartOf":{"@id":"https://a.genticly.com/#website"},"publisher":{"@id":"https://a.genticly.com/#organization"}},{"@type":"BreadcrumbList","@id":"https://a.genticly.com/docs/browser-companion-mcp/transports#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://a.genticly.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://a.genticly.com/docs"},{"@type":"ListItem","position":3,"name":"browser-companion-mcp","item":"https://a.genticly.com/docs/browser-companion-mcp"},{"@type":"ListItem","position":4,"name":"Transports","item":"https://a.genticly.com/docs/browser-companion-mcp/transports"}]}]}</script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/styles.css?v=dd9d8c6e">
+  <script src="/assets/brand.js?v=cb342709" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <span class="brand-wordmark">a<span class="brand-dot-slot is-active" data-dot-index="0">.</span>g<span class="brand-dot-slot" data-dot-index="1">.</span>e<span class="brand-dot-slot" data-dot-index="2">.</span>n<span class="brand-dot-slot" data-dot-index="3">.</span>t<span class="brand-dot-slot" data-dot-index="4">.</span>i<span class="brand-dot-slot" data-dot-index="5">.</span>c<span class="brand-dot-slot" data-dot-index="6">.</span>l<span class="brand-dot-slot" data-dot-index="7">.</span>y</span>
+      <span class="brand-sub">done by an agent</span>
+    </a>
+    <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="site-nav"></button>
+    <nav class="nav" id="site-nav" aria-label="Primary navigation">
+      <a href="/services">Integrations</a>
+          <a href="/docs" aria-current="page">Docs</a>
+          <a href="/security">Security</a>
+          <a href="/pricing">Pricing</a>
+          <a href="/apply">Host an App</a>
+          <a href="/contact">Contact</a>
+          <a href="/register" class="nav-cta">Get API Key</a>
+    </nav>
+  </div>
+</header>
+<main id="main-content">
+  <div class="container">
+<nav class="docs-nav" aria-label="Documentation"><a class="badge badge-slate" href="/docs">Docs Home</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp">Quickstart &amp; Clients</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tldr">TLDR</a>
+<a class="badge badge-green" href="/docs/browser-companion-mcp/transports" aria-current="page">Transports</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/tools">Tools &amp; Features</a>
+<a class="badge badge-slate" href="/docs/browser-companion-mcp/troubleshooting">Troubleshooting</a></nav>
+<section class="hero">
+      <div class="eyebrow">browser-companion-mcp &middot; Transports</div>
+      <h1>Three transport modes</h1>
+      <p class="page-lead">A "transport" is simply <em>how</em> your AI assistant and <code>browser-companion-mcp</code> talk to each other. There are three ways, and this page helps you pick one before getting into the flags. In every mode the local padlock privacy stand-off runs inside your local companion process before any response leaves your machine. <code>--http</code> and <code>--relay</code> cannot be combined.</p>
+    </section>
+    <nav class="docs-toc" aria-label="On this page"><strong>On this page:</strong> <a href="#choose">Which mode should I choose?</a> &middot; <a href="#stdio">Mode 1 &amp;middot; Local stdio (default)</a> &middot; <a href="#http">Mode 2 &amp;middot; Direct self-hosted --http (zero relay)</a> &middot; <a href="#relay">Mode 3 &amp;middot; Plug-and-play --relay</a> &middot; <a href="#e2ee">e2ee_v1 end-to-end encryption</a> &middot; <a href="#wire">mcp-relay-v1 wire contract</a> &middot; <a href="#architecture">Process &amp; architecture</a> &middot; <a href="#security">Security</a> &middot; <a href="#flags">CLI flags &amp; environment variables</a> &middot; <a href="#unreleased">Not released yet</a></nav>
+
+    <section class="section" id="choose">
+    <h2>Which mode should I choose?</h2>
+    <p>Start with the simplest question: <strong>is your AI assistant running on the same computer as the browser?</strong></p>
+    <ul class="check-list">
+    <li><strong>Yes, same computer, and the assistant is a desktop app</strong> (Claude Desktop, Cursor or Grok Bot on your laptop): choose <strong>Mode 1: local <code>stdio</code></strong>. It is the default, needs no account, no key and no network connection for MCP. Easiest and most private.</li>
+    <li><strong>The assistant runs elsewhere but you want to host the connection yourself</strong> (for example another machine on your own network, or your own tunnel): choose <strong>Mode 2: self-hosted <code>--http</code></strong>. The companion runs locally as a service and serves MCP over HTTP; you control the token, the bind address and any tunnel. The a.genticly.com relay is not involved at all.</li>
+    <li><strong>The assistant runs in the cloud</strong> (a remote AI agent) and you do not want to run tunnels or open ports: choose <strong>Mode 3: <code>--relay</code> through a.genticly.com</strong>. Your computer connects outwards to the gateway, and the remote agent sends its requests to the gateway with your API key. Add <code>--e2ee</code> so even the relay cannot read the contents.</li>
+    </ul>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Mode</th><th scope="col">Best when</th><th scope="col">Needs</th><th scope="col">Network exposure</th></tr></thead><tbody>
+    <tr><td data-label="Mode"><code>stdio</code> (default)</td><td data-label="Best when">The AI client runs on the same computer and can start programs</td><td data-label="Needs">Node.js 22+ only</td><td data-label="Network exposure">None: no listening socket for MCP</td></tr>
+    <tr><td data-label="Mode"><code>--http</code></td><td data-label="Best when">You want a local or self-hosted HTTP endpoint, optionally behind your own tunnel</td><td data-label="Needs">A Bearer token (<code>BCM_AUTH_TOKEN</code>) recommended; required off loopback</td><td data-label="Network exposure">Loopback only by default (<code>127.0.0.1:3847</code>)</td></tr>
+    <tr><td data-label="Mode"><code>--relay</code></td><td data-label="Best when">A remote AI agent needs to reach the browser on your computer</td><td data-label="Needs">A free a.genticly.com API key (<code>BCM_RELAY_TOKEN</code>)</td><td data-label="Network exposure">Outbound <code class="code-truncate" title="wss://">wss://</code> connection only; no inbound ports</td></tr>
+    </tbody></table></div>
+    <p>Whichever you pick, the privacy stand-off and tab ownership rules are exactly the same. You are choosing a route for the messages, not a different set of safety rules.</p>
+    </section>
+    <section class="section" id="stdio">
+    <h2>Mode 1 &middot; Local <code>stdio</code> (default)</h2>
+    <p><strong>In plain English:</strong> your AI app starts <code>browser-companion-mcp</code> itself, like opening a helper program, and the two chat privately through that program's input and output. Nothing listens on the network.</p>
+    <p>The MCP client spawns <code>browser-companion-mcp</code> as a child process and speaks MCP over stdin/stdout. No listening socket is opened for MCP, so there is zero network exposure. The server stops when the client closes it.</p>
+    <pre><code>npx -y browser-companion-mcp</code></pre>
+    </section>
+    <section class="section" id="http">
+    <h2>Mode 2 &middot; Direct self-hosted <code>--http</code> (zero relay)</h2>
+    <p>The companion runs locally as a service. It serves MCP Streamable HTTP at <code>/mcp</code> plus <code class="code-phrase"><span class="code-word">GET</span> <span class="code-word">/healthz</span></code>, and binds to <code>127.0.0.1:3847</code> by default. No relay, account or API key is involved.</p>
+    <pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)"
+    npx -y browser-companion-mcp --http --http-port 3847 --require-auth</code></pre>
+    <ul class="check-list">
+    <li><strong>Loopback by default.</strong> <code>--http-host</code> / <code>--host</code> (env <code>BCM_HTTP_HOST</code>) changes the bind address. A non-loopback bind always enforces Bearer auth and generates a random token if none is set.</li>
+    <li><strong><code>--require-auth</code></strong> (env <code>BCM_REQUIRE_AUTH=1</code>) enforces <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">&lt;token&gt;</span></code> even on loopback; missing or wrong tokens get HTTP <code>401</code>. Tokens are compared in constant time. Setting <code>BCM_AUTH_TOKEN</code> (or <code>--auth-token</code> / <code>--token</code>) also enables the check.</li>
+    <li><strong>Origin guard.</strong> Requests carrying an <code>Origin</code> header are accepted only from loopback origins or origins listed in <code class="code-phrase"><span class="code-word">--allowed-origins</span> <span class="code-word">&lt;csv&gt;</span></code> (env <code>BCM_ALLOWED_ORIGINS</code>); others get HTTP <code>403</code>. This blocks CSRF / DNS-rebinding from web pages. Non-browser clients omit <code>Origin</code>.</li>
+    <li>Other responses: <code>404</code> unknown path or unknown <code>mcp-session-id</code>, <code>405</code> unsupported method, <code>413</code> body over 4 MiB, <code>400</code> invalid JSON or missing <code>mcp-session-id</code>.</li>
+    </ul>
+    <h3>Remote access through your own tunnel</h3>
+    <p>Keep the server on loopback with auth required, and expose it only through a tunnel you control:</p>
+    <pre><code>cloudflared tunnel --url http://127.0.0.1:3847
+    # or
+    tailscale funnel 3847</code></pre>
+    <p>Point the remote client at <code class="code-truncate" title="https://&lt;your-tunnel-host&gt;/mcp">https://&lt;your-tunnel-host&gt;/mcp</code> with <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">$BCM_AUTH_TOKEN</span></code>. If a browser-based client sends a non-loopback <code>Origin</code>, add it to <code>--allowed-origins</code>.</p>
+    </section>
+    <section class="section" id="relay">
+    <h2>Mode 3 &middot; Plug-and-play <code>--relay</code></h2>
+    <div class="alert alert-info"><strong>Environment URLs.</strong> You are viewing the Production portal. Beta relay: <code class="code-truncate" title="wss://testing-a.genticly.com/api/v1/ksdm/browser-companion-mcp">wss://testing-a.genticly.com/api/v1/ksdm/browser-companion-mcp</code> (keys start <code>gen_test_</code>). Production relay: <code class="code-truncate" title="wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp">wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp</code> (keys start <code>gen_live_</code>). A key only works on the environment that issued it.</div>
+    <p>The companion opens an outbound WebSocket (subprotocol <code>mcp-relay-v1</code>) to the relay route, authenticated with your API key as a Bearer token:</p>
+    <pre><code>export BCM_RELAY_TOKEN="&lt;your gen_live_ API key&gt;"
+    npx -y browser-companion-mcp --relay wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp --e2ee</code></pre>
+    <ul class="check-list">
+    <li>Companion URL (WebSocket): <code class="code-truncate" title="wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp">wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp</code>. Use <code class="code-truncate" title="wss://">wss://</code>; plain <code class="code-truncate" title="ws://">ws://</code> is refused except on loopback.</li>
+    <li>Agent URL (HTTPS POST of JSON-RPC 2.0, an <code>mcp_request</code> frame, an <code>e2ee_v1</code> envelope, or a <code>key_exchange</code> frame): <code class="code-truncate" title="https://a.genticly.com/api/v1/ksdm/browser-companion-mcp">https://a.genticly.com/api/v1/ksdm/browser-companion-mcp</code> with <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">&lt;API</span> <span class="code-word">key&gt;</span></code>. <code class="code-phrase"><span class="code-word">GET</span> <span class="code-word">.../status</span></code> reports whether the companion is connected and its E2EE public key.</li>
+    <li>The relay route is request/response over HTTPS POST; it is not an MCP Streamable HTTP session endpoint. Agents integrate by POSTing JSON-RPC requests.</li>
+    <li>On disconnect the companion reconnects with exponential backoff, and stops on permanent close codes <code>4001</code>, <code>4003</code>, <code>4004</code> and <code>1008</code>. (On the unreleased branch <code>feat/window-isolation-default</code>, a <code>4003</code> close whose reason says the companion was <em>replaced</em> is treated differently; see <a href="#unreleased">Not released yet</a>.)</li>
+    <li>The relay allows <strong>one companion connection per key</strong>. A newer companion connection replaces the old one, which is closed with <code>4003</code>.</li>
+    <li>Without <code>--e2ee</code>, payloads travel as plaintext inside TLS 1.3 and the relay forwards them without storing them.</li>
+    </ul>
+    </section>
+    <section class="section" id="e2ee">
+    <h2>e2ee_v1 end-to-end encryption</h2>
+    <p><strong>In plain English:</strong> relay traffic is always protected in transit by TLS 1.3, but without end-to-end encryption the relay itself handles the messages in readable form while forwarding them (in memory only, never stored). <strong>End-to-end encryption</strong> adds a second lock that only your companion and the AI agent hold the keys to: they agree on a shared secret directly, and everything in between, including the a.genticly.com relay, sees only scrambled data. <code>e2ee_v1</code> is the name of that encryption format. Turn it on with <code>--e2ee</code>; "pin" the agent's public key with <code>--e2ee-peer-pubkey</code> so your companion refuses to talk to an impostor holding a different key.</p>
+    <p>Released v0.2.0:</p>
+    <ul class="check-list">
+    <li><code>--e2ee</code> (env <code>BCM_E2EE=1</code>) enables <code>e2ee_v1</code>: X25519 ECDH key agreement, HKDF-SHA256 (info <code>mcp-relay-e2ee-v1</code>, optional salt from <code>key_exchange</code>), and AES-256-GCM.</li>
+    <li>Nonces are 96-bit (4-byte random prefix + 64-bit monotonic counter); received nonces are tracked and replays rejected. The AES-GCM AAD is bound to the correlation id.</li>
+    <li>With E2EE on, the companion rejects plaintext <code>mcp_request</code> frames.</li>
+    <li><code class="code-phrase"><span class="code-word">--e2ee-peer-pubkey</span> <span class="code-word">&lt;base64url&gt;</span></code> (env <code>BCM_E2EE_PEER_PUBKEY</code>) pins the agent's 32-byte X25519 public key and implies <code>--e2ee</code>. A different peer key fails with <code class="code-phrase"><span class="code-word">Peer</span> <span class="code-word">X25519</span> <span class="code-word">public</span> <span class="code-word">key</span> <span class="code-word">does</span> <span class="code-word">not</span> <span class="code-word">match</span> <span class="code-word">pinned</span> <span class="code-word">--e2ee-peer-pubkey</span></code>.</li>
+    <li>The companion logs its own X25519 public key on connect so the agent can pin it in turn.</li>
+    <li><strong>Pin the key.</strong> Without a pin, the key exchange passes through the relay, so a relay that substituted its own key could read the traffic. Always start with <code>--e2ee-peer-pubkey</code>.</li>
+    </ul>
+    <pre><code>npx -y browser-companion-mcp --relay wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp --e2ee-peer-pubkey &lt;agent-x25519-pubkey-base64url&gt;</code></pre>
+    <p><strong>Unreleased (<code>feat/relay-session-hardening</code>):</strong> the pin becomes mandatory. <code>--e2ee</code> on <code>--relay</code> without <code>--e2ee-peer-pubkey</code> (or <code>BCM_E2EE_PEER_PUBKEY</code>) stops at startup with <code class="code-phrase"><span class="code-word">--e2ee</span> <span class="code-word">on</span> <span class="code-word">--relay</span> <span class="code-word">requires</span> <span class="code-word">the</span> <span class="code-word">client's</span> <span class="code-word">pinned</span> <span class="code-word">public</span> <span class="code-word">key</span></code>. The list of used messages is tied to the derived session key and is never cleared, so repeating or changing the key exchange cannot make an earlier message acceptable again.</p>
+    </section>
+    <section class="section" id="wire">
+    <h2>mcp-relay-v1 wire contract</h2>
+    <p>This section is for developers building a relay client or agent integration. If you just want to use <code>browser-companion-mcp</code>, you can safely skip it; the companion handles all of this for you.</p>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">Item</th><th scope="col">Detail</th></tr></thead><tbody>
+    <tr><td data-label="Item">Upgrade headers</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">Sec-WebSocket-Protocol:</span> <span class="code-word">mcp-relay-v1</span></code>, <code class="code-phrase"><span class="code-word">Authorization:</span> <span class="code-word">Bearer</span> <span class="code-word">&lt;token&gt;</span></code></td></tr>
+    <tr><td data-label="Item">Ready</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"ready",</span> <span class="code-word">"sessionId":</span> <span class="code-word">"...",</span> <span class="code-word">"e2eeSupported":</span> <span class="code-word">true</span> <span class="code-word">}</span></code> (relay → companion)</td></tr>
+    <tr><td data-label="Item">Heartbeat</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"ping",</span> <span class="code-word">"ts":</span> <span class="code-word">...</span> <span class="code-word">}</span></code> ↔ <code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"pong",</span> <span class="code-word">"ts":</span> <span class="code-word">...</span> <span class="code-word">}</span></code>; companion pings every 60 s</td></tr>
+    <tr><td data-label="Item">Key exchange</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"key_exchange",</span> <span class="code-word">"pubKey":</span> <span class="code-word">"&lt;base64url</span> <span class="code-word">X25519&gt;",</span> <span class="code-word">"salt":</span> <span class="code-word">"&lt;optional&gt;"</span> <span class="code-word">}</span></code></td></tr>
+    <tr><td data-label="Item">Plaintext MCP</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"mcp_request",</span> <span class="code-word">"id":</span> <span class="code-word">...,</span> <span class="code-word">"payload":</span> <span class="code-word">&lt;JSON-RPC&gt;</span> <span class="code-word">}</span></code> → <code>mcp_response</code> (or <code>mcp_ack</code> for notifications)</td></tr>
+    <tr><td data-label="Item">Encrypted MCP</td><td data-label="Detail"><code class="code-phrase"><span class="code-word">{</span> <span class="code-word">"type":</span> <span class="code-word">"mcp_request",</span> <span class="code-word">"id":</span> <span class="code-word">...,</span> <span class="code-word">"e2ee":</span> <span class="code-word">{</span> <span class="code-word">"v":</span> <span class="code-word">"e2ee_v1",</span> <span class="code-word">"nonce":</span> <span class="code-word">...,</span> <span class="code-word">"ciphertext":</span> <span class="code-word">...,</span> <span class="code-word">"tag":</span> <span class="code-word">...</span> <span class="code-word">}</span> <span class="code-word">}</span></code></td></tr>
+    <tr><td data-label="Item">Permanent close codes</td><td data-label="Detail"><code>4001</code> key revoked/unauthorized · <code>4003</code> forbidden / replaced by newer session · <code>4004</code> invalid endpoint · <code>1008</code> policy violation</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="architecture">
+    <h2>Process &amp; architecture</h2>
+    <pre><code>Without the relay (local):
+      AI client ──stdio──▶ browser-companion-mcp ──loopback CDP──▶ dedicated browser (own profile)
+      AI client ──HTTP /mcp (+ Bearer)──▶ browser-companion-mcp --http ──loopback CDP──▶ dedicated browser
+
+    With the relay:
+      remote AI agent ──HTTPS POST──▶ a.genticly.com relay ◀──outbound wss://── browser-companion-mcp --relay ──loopback CDP──▶ dedicated browser</code></pre>
+    <ul class="check-list">
+    <li><strong>One server process per transport.</strong> The same binary serves <code>stdio</code>, <code>--http</code> or <code>--relay</code>. Pick one per process.</li>
+    <li><strong>Dedicated browser.</strong> The companion launches the browser with its own <code>--user-data-dir</code> and a debug port bound to <code>127.0.0.1</code> (default <code>9222</code>, or a free port if that one is taken). It talks to the browser only over that loopback connection.</li>
+    <li><strong>Finding a running companion browser.</strong> <code>browser-companion-launch</code> or an earlier server run writes a marker file (<code>browser-companion-instance.json</code>) with the pid, port and profile. The server checks the marker and the process command line before reconnecting, so a personal browser with debugging enabled is never used.</li>
+    <li><strong>Which browser.</strong> <code>--browser</code> / <code>BROWSER_COMPANION_BIN</code>, else the OS default browser if it is Chromium-family, else Brave → Chrome → Chromium → Edge.</li>
+    <li><strong>Multi-browser (v0.2.0, opt-in).</strong> <code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">brave,chrome,edge</span></code> or <code>all</code> lets <code>open_tab</code> take a <code>browser</code> key. Each secondary browser starts on demand with its own profile (<code>&lt;profileDir&gt;/browsers/&lt;name&gt;</code>) and its own loopback port. <code>list_browsers</code> shows what is installed, allowed and running.</li>
+    <li><strong>Ownership state.</strong> Tabs opened by <code>open_tab</code> are recorded in <code>browser-companion-owned-tabs.json</code> in the profile directory, so ownership survives a server restart. A corrupt state file fails closed.</li>
+    <li><strong>Helper extension.</strong> The bundled Tab Groups extension is loaded into the dedicated browser at launch.</li>
+    <li><strong>Stopping.</strong> <code>stop_browser</code> or <code class="code-phrase"><span class="code-word">browser-companion-launch</span> <span class="code-word">--stop</span></code> closes the companion browser gracefully and waits for it to exit.</li>
+    </ul>
+    </section>
+    <section class="section" id="security">
+    <h2>Security</h2>
+    <ul class="check-list">
+    <li><strong>Loopback only.</strong> The browser debug port is bound to loopback, <code>BROWSER_COMPANION_HOST</code> must be loopback, and <code>--http</code> binds to <code>127.0.0.1</code> unless you change it.</li>
+    <li><strong>Separate profile.</strong> Personal browser profile paths, the home directory and filesystem roots are refused as the profile directory.</li>
+    <li><strong>Tab ownership.</strong> Every read, navigation, input, screenshot, focus and close checks that the tab was opened by <code>open_tab</code>.</li>
+    <li><strong>Privacy stand-off.</strong> Login, MFA/OTP, Cloudflare Access, Turnstile/CAPTCHA and sign-in pages lock the tab locally. See <a href="/docs/browser-companion-mcp/tools#privacy">Tools &amp; features</a>.</li>
+    <li><strong>URL policy.</strong> Only <code class="code-truncate" title="http://">http://</code> and <code class="code-truncate" title="https://">https://</code> unless <code>--allow-unsafe-urls</code>; URLs with embedded credentials are always rejected.</li>
+    <li><strong><code>--http</code> protection.</strong> Bearer auth (required off loopback, recommended on loopback) and the Origin guard.</li>
+    <li><strong>Relay protection.</strong> <code class="code-truncate" title="wss://">wss://</code> only (plain <code class="code-truncate" title="ws://">ws://</code> on loopback only), API key as a Bearer token, and optional <code>e2ee_v1</code>. Use <code>--e2ee</code> together with <code>--e2ee-peer-pubkey</code>.</li>
+    <li><strong>Secrets.</strong> Pass keys with <code>BCM_RELAY_TOKEN</code> and <code>BCM_AUTH_TOKEN</code>, loaded from your OS keyring. Flags such as <code>--relay-token</code> put secrets in the process argument list, where other local users can see them. If <code>--http</code> generates a token itself, it is printed once to stderr; treat that output as sensitive.</li>
+    </ul>
+    </section>
+    <section class="section" id="flags">
+    <h2>CLI flags &amp; environment variables</h2>
+    <p>Released v0.2.0:</p>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">CLI flag</th><th scope="col">Environment variable</th><th scope="col">Default / purpose</th></tr></thead><tbody>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--browser</span> <span class="code-word">&lt;path&gt;</span></code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_BIN</code></td><td data-label="Default / purpose">Auto-detect: OS default Chromium-family browser, else Brave → Chrome → Chromium → Edge</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--allowed-browsers</span> <span class="code-word">&lt;csv|all&gt;</span></code></td><td data-label="Environment variable"><code>BCM_ALLOWED_BROWSERS</code> (alias <code>BROWSER_COMPANION_ALLOWED_BROWSERS</code>)</td><td data-label="Default / purpose">Primary startup browser only. Opt-in list: <code>brave</code>, <code>chrome</code>, <code>chromium</code>, <code>edge</code>, <code>custom</code>, or <code>all</code></td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--profile-dir</span> <span class="code-word">&lt;path&gt;</span></code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_PROFILE_DIR</code></td><td data-label="Default / purpose"><code class="code-truncate" title="$XDG_DATA_HOME/browser-companion-mcp/profile">$XDG_DATA_HOME/browser-companion-mcp/profile</code> (default <code class="code-truncate" title="~/.local/share/browser-companion-mcp/profile">~/.local/share/browser-companion-mcp/profile</code>)</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--port</span> <span class="code-word">&lt;n&gt;</span></code> (0 = auto)</td><td data-label="Environment variable"><code>BROWSER_COMPANION_PORT</code></td><td data-label="Default / purpose"><code>9222</code> loopback CDP port; falls back to a free port if taken</td></tr>
+    <tr><td data-label="CLI flag"><code>--headless</code> / <code>--headed</code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_HEADLESS=1</code></td><td data-label="Default / purpose">Headed</td></tr>
+    <tr><td data-label="CLI flag"><code>--allow-unsafe-urls</code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1</code></td><td data-label="Default / purpose">Off; only <code class="code-truncate" title="http://">http://</code>/<code class="code-truncate" title="https://">https://</code> allowed</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--label</span> <span class="code-word">&lt;name&gt;</span></code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_LABEL</code></td><td data-label="Default / purpose"><code>Agent</code> (max 60 chars)</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--group-color</span> <span class="code-word">&lt;color&gt;</span></code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_GROUP_COLOR</code></td><td data-label="Default / purpose"><code>blue</code> (grey, blue, red, yellow, green, pink, purple, cyan, orange)</td></tr>
+    <tr><td data-label="CLI flag"><code>--no-tab-groups</code> / <code>--tab-groups</code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_TAB_GROUPS=0</code></td><td data-label="Default / purpose">Tab Groups helper enabled</td></tr>
+    <tr><td data-label="CLI flag"><code>--restore-session</code> / <code>--no-restore-session</code></td><td data-label="Environment variable"><code>BROWSER_COMPANION_RESTORE_SESSION=1</code></td><td data-label="Default / purpose">Fresh start</td></tr>
+    <tr><td data-label="CLI flag">–</td><td data-label="Environment variable"><code>BROWSER_COMPANION_HOST</code></td><td data-label="Default / purpose">Must be loopback; anything else is refused</td></tr>
+    <tr><td data-label="CLI flag">–</td><td data-label="Environment variable"><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td data-label="Default / purpose">Extra Chromium flags (cannot override debugging/profile flags)</td></tr>
+    <tr><td data-label="CLI flag"><code>--http</code></td><td data-label="Environment variable"><code>BCM_HTTP=1</code></td><td data-label="Default / purpose">Off (stdio default)</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--http-port</span> <span class="code-word">&lt;n&gt;</span></code></td><td data-label="Environment variable"><code>BCM_HTTP_PORT</code></td><td data-label="Default / purpose"><code>3847</code></td></tr>
+    <tr><td data-label="CLI flag"><code>--http-host</code> / <code class="code-phrase"><span class="code-word">--host</span> <span class="code-word">&lt;host&gt;</span></code></td><td data-label="Environment variable"><code>BCM_HTTP_HOST</code></td><td data-label="Default / purpose"><code>127.0.0.1</code></td></tr>
+    <tr><td data-label="CLI flag"><code>--auth-token</code> / <code class="code-phrase"><span class="code-word">--token</span> <span class="code-word">&lt;tok&gt;</span></code></td><td data-label="Environment variable"><code>BCM_AUTH_TOKEN</code></td><td data-label="Default / purpose">None; auto-generated with <code>--require-auth</code> or non-loopback bind</td></tr>
+    <tr><td data-label="CLI flag"><code>--require-auth</code></td><td data-label="Environment variable"><code>BCM_REQUIRE_AUTH=1</code></td><td data-label="Default / purpose">Off on loopback; always on for non-loopback</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--allowed-origins</span> <span class="code-word">&lt;csv&gt;</span></code></td><td data-label="Environment variable"><code>BCM_ALLOWED_ORIGINS</code></td><td data-label="Default / purpose">Loopback origins only</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--relay</span> <span class="code-word">&lt;wss-url&gt;</span></code></td><td data-label="Environment variable"><code>BCM_RELAY_URL</code></td><td data-label="Default / purpose">None</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--relay-token</span> <span class="code-word">&lt;tok&gt;</span></code></td><td data-label="Environment variable"><code>BCM_RELAY_TOKEN</code></td><td data-label="Default / purpose">None; falls back to <code>--token</code>. Prefer the env var</td></tr>
+    <tr><td data-label="CLI flag"><code>--e2ee</code></td><td data-label="Environment variable"><code>BCM_E2EE=1</code></td><td data-label="Default / purpose">Off</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--e2ee-peer-pubkey</span> <span class="code-word">&lt;b64url&gt;</span></code></td><td data-label="Environment variable"><code>BCM_E2EE_PEER_PUBKEY</code></td><td data-label="Default / purpose">None; implies <code>--e2ee</code>. Recommended whenever <code>--e2ee</code> is used</td></tr>
+    <tr><td data-label="CLI flag"><code>-h</code> / <code>--help</code></td><td data-label="Environment variable">–</td><td data-label="Default / purpose">Show help</td></tr>
+    </tbody></table></div>
+    <p><code>BROWSER_COMPANION_HTTP</code>, <code>BROWSER_COMPANION_HTTP_PORT</code>, <code>BROWSER_COMPANION_HTTP_HOST</code>, <code>BROWSER_COMPANION_AUTH_TOKEN</code>, <code>BROWSER_COMPANION_RELAY_URL</code> and <code>BROWSER_COMPANION_RELAY_TOKEN</code> are accepted as aliases. Launcher-only flags: <code>--json</code>, <code>--status</code>, <code>--stop</code>.</p>
+    <h3>Flags added after v0.2.0 (not released)</h3>
+    <div class="table-wrap docs-table"><table><thead><tr><th scope="col">CLI flag</th><th scope="col">Environment variable</th><th scope="col">Where</th><th scope="col">Default / purpose</th></tr></thead><tbody>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--agent-name</span> <span class="code-word">&lt;name&gt;</span></code></td><td data-label="Environment variable"><code>BCM_AGENT_NAME</code></td><td data-label="Where"><code>staging</code> (unreleased)</td><td data-label="Default / purpose">Cursor brand label override; auto-detected from the MCP client name when omitted, falls back to <code>Agent</code></td></tr>
+    <tr><td data-label="CLI flag"><code>--no-process-recovery</code></td><td data-label="Environment variable"><code>BCM_PROCESS_RECOVERY=0</code></td><td data-label="Where"><code>staging</code> (unreleased)</td><td data-label="Default / purpose">Process recovery on. Refuses to terminate stale companion-owned browser processes</td></tr>
+    <tr><td data-label="CLI flag"><code>--allowed-browsers</code> value <code>firefox</code></td><td data-label="Environment variable"><code>BCM_ALLOWED_BROWSERS</code></td><td data-label="Where"><code>staging</code> (unreleased)</td><td data-label="Default / purpose">Firefox can be allowed as a secondary browser</td></tr>
+    <tr><td data-label="CLI flag"><code>install-gnome-helper</code> / <code>uninstall-gnome-helper</code> (subcommands)</td><td data-label="Environment variable">–</td><td data-label="Where"><code>staging</code> (unreleased)</td><td data-label="Default / purpose">Install or remove the bundled GNOME Shell focus helper</td></tr>
+    <tr><td data-label="CLI flag">–</td><td data-label="Environment variable"><code>BCM_UPLOAD_DIRS</code></td><td data-label="Where"><code>staging</code> (unreleased)</td><td data-label="Default / purpose">Extra folders <code>upload_file</code> may read from, besides <code>&lt;profile&gt;/companion-uploads</code></td></tr>
+    <tr><td data-label="CLI flag"><code>--tack</code></td><td data-label="Environment variable"><code>BCM_TACK=1</code> (alias <code>BROWSER_COMPANION_TACK</code>)</td><td data-label="Where"><code>feat/window-isolation-default</code> and branches built on it (unreleased)</td><td data-label="Default / purpose">Off. Lets <code>open_tab</code> add a plain tab to an already open window, as v0.2.0 does. Without it, <code>open_tab</code> opens a new window owned by the calling agent</td></tr>
+    <tr><td data-label="CLI flag"><code>--e2ee</code> (changed)</td><td data-label="Environment variable"><code>BCM_E2EE=1</code></td><td data-label="Where"><code>feat/relay-session-hardening</code> (unreleased)</td><td data-label="Default / purpose">On <code>--relay</code>, requires <code>--e2ee-peer-pubkey</code>; otherwise the companion stops at startup</td></tr>
+    <tr><td data-label="CLI flag"><code class="code-phrase"><span class="code-word">--e2ee-peer-pubkey</span> <span class="code-word">&lt;b64url&gt;</span></code> (changed)</td><td data-label="Environment variable"><code>BCM_E2EE_PEER_PUBKEY</code></td><td data-label="Where"><code>feat/relay-session-hardening</code> (unreleased)</td><td data-label="Default / purpose">Required with <code>--e2ee</code> on <code>--relay</code>; pins the client's 32-byte X25519 public key</td></tr>
+    </tbody></table></div>
+    </section>
+    <section class="section" id="unreleased">
+    <h2>Not released yet</h2>
+    <p>These changes are on feature branches only. They are not in npm <code>latest</code> (v0.2.0) and not on <code>staging</code>.</p>
+    <h3>Bot-owned windows and <code>--tack</code> (<code>feat/window-isolation-default</code>)</h3>
+    <ul class="check-list">
+    <li><strong>Default: isolated.</strong> <code>open_tab</code> opens a <strong>new browser window</strong> owned by the calling agent, instead of adding a tab to a window that is already open. <code class="code-phrase"><span class="code-word">newWindow:</span> <span class="code-word">false</span></code> without <code>--tack</code> or <code>windowTargetId</code> is treated the same way. Background windows open unfocused, behind the user's work where the platform allows it.</li>
+    <li><strong>Joining a bot-owned window.</strong> <code>windowTargetId</code> (the <code>targetId</code> of a tab from an earlier <code>open_tab</code> that created a new window) opens the new tab inside that window. It is refused if the window belongs to another agent, holds tabs the companion does not own, or was not opened as a new window by <code>open_tab</code>.</li>
+    <li><strong><code>--tack</code> opt-in.</strong> Start the companion with <code>--tack</code> (or <code>BCM_TACK=1</code>), or pass <code class="code-phrase"><span class="code-word">tack:</span> <span class="code-word">true</span></code> to one <code>open_tab</code> call, to keep the v0.2.0 behaviour: a plain tab in the existing window unless <code>newWindow</code> is asked for.</li>
+    <li><strong>Confirmed results.</strong> <code>open_tab</code> reports <code>opened</code>, <code>status</code> (<code>opened</code> or <code>not_confirmed</code>), <code>windowConfirmed</code>, <code>windowCreated</code>, <code>confirmedWindowId</code>, and <code>notConfirmedReason</code> when it could not confirm. It also reports <code>owner</code>, <code>isolation</code> (<code>isolated</code> or <code>tack</code>) and <code>tack</code>. A caller should check <code>opened</code> before assuming a window appeared.</li>
+    <li><strong>Helper over CDP.</strong> The bundled helper is loaded over CDP so new tabs can join a bot-owned window.</li>
+    </ul>
+    <h3>Relay reconnect after being replaced (<code>feat/window-isolation-default</code>)</h3>
+    <p>When another companion connection takes the relay slot for the same key, the relay closes the earlier companion with <code>4003</code> and the reason "Replaced by newer companion session". In v0.2.0 and on <code>staging</code>, every <code>4003</code> is permanent and the companion stops. On this branch, a <code>4003</code> whose reason says <em>replaced</em> is not permanent: the displaced companion waits with backoff and checks <code class="code-phrase"><span class="code-word">GET</span> <span class="code-word">.../status</span></code> over HTTPS, and reconnects only once the relay reports no companion. It does not take the slot back from a companion that is still connected. Other <code>4003</code> closes, and <code>4001</code>, <code>4004</code> and <code>1008</code>, stay permanent.</p>
+    <h3>Pinned E2EE (<code>feat/relay-session-hardening</code>)</h3>
+    <p>See <a href="#e2ee">e2ee_v1</a>. Also on this branch (from <code>fix/claude-retest-followups</code>): an <code class="code-truncate" title="https://">https://</code> relay address is accepted and used as <code class="code-truncate" title="wss://">wss://</code>, and a missing or rejected relay key is reported clearly.</p>
+    </section><nav class="docs-pager section" aria-label="Previous and next documentation page"><a class="btn btn-secondary" href="/docs/browser-companion-mcp/tldr">&larr; TLDR</a><a class="btn btn-secondary" href="/docs/browser-companion-mcp/tools">Tools &amp; Features &rarr;</a></nav>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div>
+      <strong>agenticly</strong> (<span class="mono">a.genticly.com</span>) &middot; Done by an agent. Secure API gateway &amp; relay for AI agents, a <a href="https://kaisummers.com" rel="noopener noreferrer">kaisummers.com</a> managed SaaS product.
+    </div>
+    <div class="footer-links">
+      <a href="/security">Security</a>
+      <a href="/services">Integrations</a>
+      <a href="/docs">Docs</a>
+      <a href="/signal">Inside the Signal</a>
+      <a href="/apply">Host an App</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/contact">Contact</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
