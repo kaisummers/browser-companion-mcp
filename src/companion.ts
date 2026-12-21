@@ -65,8 +65,11 @@ import {
   newObservation,
   pushConsole,
   pushNetwork,
+  cleanDownloadName,
   sanitizeText,
   sanitizeUrl,
+  stripUrlQuery,
+  urlOriginOnly,
   type DialogInfo,
   type NetworkEntry,
   type RecordingState,
@@ -2937,7 +2940,7 @@ export class Companion {
       if (this.privacyLocks.get(frameId)?.locked) return;
       const o = this.obs(frameId);
       o.downloads.push({
-        id: guid, url: sanitizeUrl(params?.url), suggestedFilename: path.basename(String(params?.suggestedFilename ?? guid)),
+        id: guid, url: sanitizeUrl(params?.url), suggestedFilename: cleanDownloadName(String(params?.suggestedFilename ?? guid)),
         state: "inProgress", receivedBytes: 0, totalBytes: 0,
       });
       return;
@@ -3158,15 +3161,28 @@ export class Companion {
     const o = this.obs(targetId);
     if (o.dialog) {
       const inf = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
-      return { url: inf?.url, dialogOpen: o.dialog, privacyLocked: Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
+      const dialogLocked = Boolean(this.privacyLocks.get(targetId)?.locked);
+      if (dialogLocked) return { privacyLocked: true, crashed: Boolean(o.crashed), dialogOpen: { type: o.dialog.type, message: "[hidden while privacy lock is on]" } };
+      return { url: stripUrlQuery(inf?.url), dialogOpen: o.dialog, privacyLocked: false, crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
     }
     const privacy = o.crashed ? { locked: false } as PrivacyState : await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId, { forceDomCheck: true }).catch(() => ({ locked: Boolean(this.privacyLocks.get(targetId)?.locked) } as PrivacyState));
     const sid = this.sessions.get(targetId) ?? sessionId;
     const after = await this.pageSnapshot(h, targetId, sid);
     const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
+    const fullUrl = info?.url ?? after.url;
+    if (privacy.locked) {
+      // AG-CR-023: while locked, only locked/loading/crashed state (plus the origin), never path, query, title or messages.
+      return {
+        origin: urlOriginOnly(fullUrl),
+        privacyLocked: true,
+        ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+        crashed: Boolean(after.crashed),
+        ...(typeof after.readyState === "string" ? { loading: after.readyState !== "complete" } : {}),
+      };
+    }
     const status: Record<string, unknown> = {
-      url: info?.url ?? after.url,
-      privacyLocked: Boolean(privacy.locked),
+      url: stripUrlQuery(fullUrl),
+      privacyLocked: false,
       ...(privacy.locked && privacy.reason ? { privacyReason: privacy.reason } : {}),
       crashed: Boolean(after.crashed),
     };
@@ -3180,7 +3196,7 @@ export class Companion {
     if (before && !before.unavailable) status.titleChanged = (before.title ?? "") !== (after.title ?? "");
     status.loading = after.readyState !== "complete";
     status.blank = Boolean(after.blank);
-    status.messages = after.messages ?? [];
+    status.messages = (after.messages ?? []).map((m: { kind: string; text: string }) => ({ kind: m.kind, text: sanitizeText(String(m.text ?? ""), 200) }));
     status.unsavedEdits = Boolean(after.unsavedEdits);
     if (before && !before.unavailable && !before.dialog && !before.crashed) {
       const contentChanged = before.textHash !== after.textHash || before.fieldHash !== after.fieldHash;
@@ -3295,7 +3311,7 @@ export class Companion {
           ...(locked && unmet.some((c) => ["selector", "text", "settled"].includes(c))
             ? { note: "Privacy lock is on: page-content conditions (selector, text, settled) are not checked and reveal nothing while locked." }
             : {}),
-          ...(p.urlChanged || p.urlContains !== undefined ? { url } : {}),
+          ...(p.urlChanged || p.urlContains !== undefined ? { url: stripUrlQuery(url) } : {}),
         };
       }
       await sleep(150);
@@ -3425,16 +3441,39 @@ export class Companion {
       return 0;
     };
     let best = 0;
-    for (const c of cands) { const s = score(c); if (s > best) { best = s; found = { el: c.el, win: c.win, doc: c.doc, offsetX: c.ox, offsetY: c.oy, prefix: c.prefix }; } }
+    let ties = [];
+    for (const c of cands) {
+      const s = score(c);
+      if (s <= 0) continue;
+      if (s > best) { best = s; ties = [c]; found = { el: c.el, win: c.win, doc: c.doc, offsetX: c.ox, offsetY: c.oy, prefix: c.prefix }; }
+      else if (s === best) ties.push(c);
+    }
+    // AG-CR-022: an ambiguous label is refused and the matches are listed, rather than guessing.
+    if (ties.length > 1) return { status: "rejected", reason: "More than one field matches this label; use a selector instead.", matches: ties.slice(0, 10).map((c) => (c.prefix ? c.prefix + " >> " : "") + bcmSelectorFor(c.el)) };
   }
   if (!found || !found.el) return { status: "not found" };
   const el = found.el;
+  // AG-CR-022: never fill a field that is hidden or has no size (a page could hide a look-alike field).
+  {
+    const rct = el.getBoundingClientRect();
+    const cs = (found.win || window).getComputedStyle(el);
+    const typeNow = (el.getAttribute("type") || "").toLowerCase();
+    if (typeNow === "hidden" || rct.width === 0 || rct.height === 0 || cs.visibility === "hidden" || cs.display === "none" || Number(cs.opacity) === 0 || el.closest("[hidden],[aria-hidden=true]")) {
+      return { status: "rejected", reason: "Field is hidden or has no size; refusing to fill it." };
+    }
+  }
   const win = found.win || window;
   const tag = el.tagName.toLowerCase();
   const type = (el.getAttribute("type") || (tag === "input" ? "text" : "")).toLowerCase();
-  const sensitive = type === "password" || /^(cc-number|cc-csc)$/.test((el.getAttribute("autocomplete") || "").toLowerCase());
+  const acTokens = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+  const idText = [el.getAttribute("name") || "", el.id || "", el.getAttribute("autocomplete") || ""].join(" ");
+  const otpField = acTokens.includes("one-time-code") || /(^|[-_.\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\s])/i.test(idText);
+  const cardField = acTokens.some((t) => /^cc-(name|given-name|family-name|number|exp|exp-month|exp-year|csc|type)$/.test(t)) || /(^|[-_.\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\s])(cvv|cvc|csc)($|[-_.\s])/i.test(idText);
+  const sensitive = type === "password" || otpField || cardField;
   const out = { tag, type, sensitive, disabled: !!(el.disabled || el.readOnly), ref: found.prefix !== undefined ? ((found.prefix ? found.prefix + " >> " : "") + bcmSelectorFor(el)) : wantSel };
   if (out.disabled) return { ...out, status: "rejected", reason: "Field is disabled or read-only." };
+  // AG-CR-022: the agent does not type passwords, one-time codes or card details.
+  if (sensitive) return { ...out, status: "rejected", reason: "Refusing to fill a password, one-time-code or card field; the person enters these." };
   const fire = (e, name) => e.dispatchEvent(new Event(name, { bubbles: true, composed: true }));
   const value = ${JSON.stringify(wanted ?? null)};
   const wantChecked = ${JSON.stringify(wantChecked ?? null)};
@@ -3494,7 +3533,7 @@ export class Companion {
     }
     const base: Record<string, unknown> = { ...who, ...(info?.ref ? { ref: info.ref } : {}) };
     if (!info || info.status === "not found") return { ...base, status: "not found" };
-    if (info.status === "rejected") return { ...base, status: "rejected", reason: info.reason, ...(info.options ? { options: info.options } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
+    if (info.status === "rejected") return { ...base, status: "rejected", reason: info.reason, ...(info.matches ? { matches: info.matches } : {}), ...(info.options ? { options: info.options } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
     if (info.status === "set") return { ...base, status: "set", ...(info.value !== undefined ? { value: info.value } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
 
     if (info.status === "custom") {
@@ -3566,7 +3605,10 @@ export class Companion {
   if (!f) return { found: false };
   const el = f.el;
   const type = (el.getAttribute("type") || "").toLowerCase();
-  const sensitive = type === "password" || /^(cc-number|cc-csc)$/.test((el.getAttribute("autocomplete") || "").toLowerCase());
+  const acT = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+  const idT = [el.getAttribute("name") || "", el.id || "", el.getAttribute("autocomplete") || ""].join(" ");
+  const sensitive = type === "password" || acT.includes("one-time-code") || /(^|[-_.\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\s])/i.test(idT)
+    || acT.some((t) => /^cc-/.test(t)) || /(^|[-_.\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\s])(cvv|cvc|csc)($|[-_.\s])/i.test(idT);
   if (el.isContentEditable) return { found: true, value: el.innerText.replace(/\\n$/, ""), sensitive };
   return { found: true, value: String(el.value ?? ""), sensitive };`);
     return this.evalInFrame(h, this.sessions.get(id) ?? "", frameId, expr);
@@ -3663,6 +3705,16 @@ export class Companion {
     if (!p.action) return { targetId: id, dialogOpen: o.dialog ?? null };
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
+    // AG-CR-025: text typed into a prompt counts as typing. Refuse it while the privacy lock is on,
+    // and refuse it when the prompt asks for a password, code or card details.
+    if (p.action === "accept" && p.promptText !== undefined && dialog.type === "prompt") {
+      const locked = Boolean(this.privacyLocks.get(id)?.locked) || Boolean(detectSensitiveUrl(await this.getTargetUrl(h, id).catch(() => undefined)));
+      const asksSecret = /passw|passcode|\bpin\b|\botp\b|one[- ]time|verification code|security code|\bcode\b|\bcvv\b|\bcvc\b|card number/i.test(String(dialog.message ?? "") + " " + String(dialog.defaultPrompt ?? ""));
+      if (locked || asksSecret) {
+        return { targetId: id, handled: false, action: p.action, dialogOpen: dialog, refused: true,
+          reason: locked ? "Privacy lock is on: refusing to type into a prompt dialog." : "This prompt appears to ask for a password, code or card details: refusing to fill it." };
+      }
+    }
     await h.client.send("Page.handleJavaScriptDialog", { accept: p.action === "accept", ...(p.promptText !== undefined ? { promptText: p.promptText } : {}) }, sessionId);
     o.dialog = undefined;
     return { targetId: id, handled: true, action: p.action, dialog };

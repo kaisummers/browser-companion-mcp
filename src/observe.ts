@@ -108,6 +108,40 @@ export function sanitizeUrl(raw: string | undefined): string {
   }
 }
 
+/** AG-CR-020/023: a URL for status output with its query string and fragment removed (and credentials dropped). */
+export function stripUrlQuery(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === null) return raw;
+  try {
+    const u = new URL(raw);
+    u.search = "";
+    u.hash = "";
+    u.username = "";
+    u.password = "";
+    return u.toString();
+  } catch {
+    return String(raw).replace(/[?#].*$/, "");
+  }
+}
+
+/** AG-CR-023: only the origin of a URL (used while the privacy lock is on). */
+export function urlOriginOnly(raw: string | undefined): string | undefined {
+  if (!raw) return raw;
+  try {
+    const u = new URL(raw);
+    return u.origin === "null" ? u.protocol : u.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** AG-CR-025: a download file name with no path parts, leading dots, control or bidi characters. */
+export function cleanDownloadName(name: string): string {
+  let n = String(name ?? "").split(/[\\/]/).pop() ?? "";
+  n = n.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+  n = n.replace(/^[.\s]+/, "").trim();
+  return n || "download";
+}
+
 const PATH_KEYWORD = /^(?:invites?|invitations?|reset|reset[-_]?password|password[-_]?reset|recover|recovery|verify|verification|confirm|confirmation|activate|activation|magic(?:[-_]?link)?|tokens?|unsubscribe|set[-_]?password|accept|join|share|auth|login|signin|callback)$/i;
 
 /** A path segment that looks like an opaque token/id rather than a readable word. */
