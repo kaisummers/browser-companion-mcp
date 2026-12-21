@@ -1164,7 +1164,7 @@ test("simulated daemon restart: detects verified stale companion PID, emits STAL
   fs.mkdirSync(ffProfile, { recursive: true });
 
   // Spawn a real dummy child process whose /proc/<pid>/cmdline genuinely contains ffProfile
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], {
     stdio: "ignore",
     detached: true,
   });
@@ -1332,7 +1332,7 @@ test("Firefox profile lock symlink fallback discovers verified companion PID whe
   const ffProfile = path.join(dir, "browsers", "firefox");
   fs.mkdirSync(ffProfile, { recursive: true });
 
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], {
     stdio: "ignore",
     detached: true,
   });
