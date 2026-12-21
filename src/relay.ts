@@ -19,6 +19,12 @@ export interface RelayClientOptions {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   log?: (line: string) => void;
+  /**
+   * AG-CR-057: explicit takeover of a relay companion slot that another companion holds. Off by default:
+   * the companion then waits (checking the relay status) instead of connecting and displacing it.
+   * Every takeover is logged.
+   */
+  takeover?: boolean;
   onPermanentClose?: (code: number, reason: string) => void;
 }
 
@@ -28,6 +34,10 @@ export interface RelayClientHandle {
   readonly connected: boolean;
   readonly sessionId?: string;
   readonly permanentCloseCode?: number;
+  /** True while this companion is waiting because another companion holds the relay slot. */
+  readonly waitingForSlot: boolean;
+  /** True if this companion was replaced by another companion connection (and is retrying). */
+  readonly replaced: boolean;
   waitForOpen: (timeoutMs?: number) => Promise<void>;
   close: () => Promise<void>;
 }
@@ -254,6 +264,10 @@ export async function startRelayClient(
   let pingTimer: NodeJS.Timeout | undefined;
   let reconnectTimer: NodeJS.Timeout | undefined;
   let backoffMs = initialBackoffMs;
+  let waitingForSlot = false;
+  let replaced = false;
+  let takeoverPending = Boolean(options.takeover);
+  const takeover = Boolean(options.takeover);
   let openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   const sendFrame = (obj: unknown): void => {
@@ -393,6 +407,51 @@ export async function startRelayClient(
     }
   };
 
+  const scheduleSlotCheck = (waitMs: number, why: string): void => {
+    waitingForSlot = true;
+    const delay = Math.min(Math.max(waitMs, 1000), Math.max(maxBackoffMs, 60000));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (closed) return;
+      void probeRelayCompanionState(relayUrl, options.token).then((state) => {
+        if (closed) return;
+        if (state === "offline") {
+          waitingForSlot = false;
+          log(`Relay has no companion connected; ${why} reconnecting.`);
+          connect();
+        } else {
+          scheduleSlotCheck(Math.min(delay * 2, Math.max(maxBackoffMs, 60000)), why);
+        }
+      });
+    }, delay);
+    reconnectTimer.unref?.();
+  };
+
+  // AG-CR-057 condition 1 (companion side, best effort until the relay refuses a second connection itself):
+  // before opening a companion socket, ask the relay over HTTP whether a companion already holds this key's
+  // slot. If one does, wait instead of connecting, because connecting would displace it. Only an explicit
+  // --relay-takeover connects anyway, and that takeover is logged.
+  const connectWhenSlotFree = async (first: boolean): Promise<void> => {
+    if (closed) return;
+    if (takeoverPending) {
+      takeoverPending = false;
+      const state = await probeRelayCompanionState(relayUrl, options.token);
+      if (closed) return;
+      log(`Relay takeover requested (--relay-takeover): connecting as companion${state === "online" ? " and replacing the companion currently connected for this key" : ""}.`);
+      connect();
+      return;
+    }
+    const state = await probeRelayCompanionState(relayUrl, options.token);
+    if (closed) return;
+    if (state === "online") {
+      log(`Relay companion slot is in use by another companion${first ? "" : " (this companion was replaced)"}; not connecting, so it is not displaced. Waiting with backoff until the slot is free. Use --relay-takeover to take the slot deliberately.`);
+      scheduleSlotCheck(Math.max(backoffMs, 5000), "slot free;");
+      backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+      return;
+    }
+    connect();
+  };
+
   const connect = () => {
     if (closed) return;
     const headers: Record<string, string> = {};
@@ -446,7 +505,7 @@ export async function startRelayClient(
       // AG-INC-009: the relay closes the previous companion with 4003 "Replaced by newer companion session"
       // when another companion-role connection takes the slot. That is a displacement, not a rejection,
       // so reconnect with backoff instead of stopping for good.
-      const displaced = code === 4003 && /replaced/i.test(reason);
+      const displaced = (code === 4003 && /replaced/i.test(reason)) || /slot[ _-]?in[ _-]?use/i.test(reason);
       if (PERMANENT_CLOSE_CODES.has(code) && !displaced) {
         permanentCloseCode = code;
         closed = true;
@@ -463,7 +522,8 @@ export async function startRelayClient(
       if (displaced) {
         // Do not take the slot back from a companion that is still connected: that would make two
         // companions replace each other in a loop. Reconnect only once the relay reports no companion.
-        log(`Relay slot was taken by a newer companion connection (code ${code}); waiting until the relay has no companion before reconnecting.`);
+        replaced = true;
+        log(`This companion was replaced on the relay (code ${code}${reason ? `: ${reason}` : ""}); it will retry with backoff and reconnect once the relay has no companion, without displacing the one now connected.`);
         const waitThenCheck = (waitMs: number): void => {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = undefined;
@@ -486,13 +546,14 @@ export async function startRelayClient(
       log(`Relay disconnected (code ${code}); reconnecting in ${delay}ms...`);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
-        connect();
+        // AG-CR-057: after a drop, another companion may have taken the slot; check before reconnecting.
+        void connectWhenSlotFree(false);
       }, delay);
       reconnectTimer.unref?.();
     });
   };
 
-  connect();
+  void connectWhenSlotFree(true);
 
   const waitForOpen = (timeoutMs = 10_000): Promise<void> => {
     if (connected) return Promise.resolve();
@@ -528,6 +589,8 @@ export async function startRelayClient(
     get connected() { return connected; },
     get sessionId() { return sessionId; },
     get permanentCloseCode() { return permanentCloseCode; },
+    get waitingForSlot() { return waitingForSlot; },
+    get replaced() { return replaced; },
     waitForOpen,
     close,
   };

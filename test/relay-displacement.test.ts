@@ -90,7 +90,7 @@ test("4003 replaced: displaced companion waits while another companion is connec
     await a.waitForOpen();
     assert.equal(relay.conns.length, 1);
     // A second companion-role connection takes the slot and displaces A.
-    const b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
+    const b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", takeover: true, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
     try {
       await b.waitForOpen();
       await sleep(500);
@@ -145,7 +145,7 @@ test("two companions with the fix do not keep displacing each other", async () =
   let b: Awaited<ReturnType<typeof startRelayClient>> | undefined;
   try {
     await a.waitForOpen();
-    b = await startRelayClient(cfg, opts);
+    b = await startRelayClient(cfg, { ...opts, takeover: true });
     await b.waitForOpen();
     await sleep(15000);
     assert.ok(relay.conns.length <= 3, "no displacement loop; connections=" + relay.conns.length);

@@ -46,6 +46,8 @@ export interface CompanionConfig {
    * Off by default: every open_tab that does not name an owned window opens a new browser window.
    */
   tack?: boolean;
+  /** Named companion instance (AG-CR-057): gives this companion its own profile folder and an automatic port. */
+  instance?: string;
   /** True when --label / BROWSER_COMPANION_LABEL was explicitly provided (then tab titles keep that label instead of the agent brand). */
   labelExplicit?: boolean;
 }
@@ -64,6 +66,7 @@ export interface CliOverrides {
   processRecoveryEnabled?: boolean;
   agentName?: string;
   tack?: boolean;
+  instance?: string;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -149,6 +152,7 @@ export interface TransportOverrides {
   relayToken?: string;
   e2ee?: boolean;
   e2eePeerPubKey?: string;
+  relayTakeover?: boolean;
 }
 
 export interface TransportConfig {
@@ -162,6 +166,22 @@ export interface TransportConfig {
   relayToken?: string;
   e2ee: boolean;
   e2eePeerPubKey?: string;
+  /** Explicit, logged takeover of a relay companion slot that another companion holds (AG-CR-057). */
+  relayTakeover?: boolean;
+}
+
+/** Validate an instance name: 1-32 letters, digits, dot, dash or underscore, starting with a letter or digit. */
+export function validateInstanceName(raw: string): string {
+  const v = raw.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(v)) {
+    throw new Error('Invalid instance name "' + raw + '". Use 1-32 letters, digits, dot, dash or underscore, starting with a letter or digit.');
+  }
+  return v;
+}
+
+/** Dedicated profile folder for a named instance: <data>/browser-companion-mcp/instances/<name>/profile. */
+export function instanceProfileDir(instance: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(path.dirname(defaultProfileDir(env)), "instances", instance, "profile");
 }
 
 export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } {
@@ -194,6 +214,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
       case "--tack": out.tack = true; break;
+      case "--instance": out.instance = validateInstanceName(val()); break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
       case "--process-recovery": out.processRecoveryEnabled = true; break;
@@ -216,6 +237,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--relay": out.relay = val(); break;
       case "--relay-token": out.relayToken = val(); break;
       case "--e2ee": out.e2ee = true; break;
+      case "--relay-takeover": out.relayTakeover = true; break;
       case "--e2ee-peer-pubkey":
         out.e2ee = true;
         out.e2eePeerPubKey = val();
@@ -231,7 +253,10 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
 }
 
 export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv = process.env): CompanionConfig {
-  const portRaw = overrides.port ?? (env.BROWSER_COMPANION_PORT !== undefined ? Number(env.BROWSER_COMPANION_PORT) : DEFAULT_PORT);
+  const instanceRaw = overrides.instance ?? env.BCM_INSTANCE ?? env.BROWSER_COMPANION_INSTANCE;
+  const instance = instanceRaw !== undefined && instanceRaw.trim() !== "" ? validateInstanceName(instanceRaw) : undefined;
+  // A named instance gets an automatic free port unless a port is given, so two instances never share a port.
+  const portRaw = overrides.port ?? (env.BROWSER_COMPANION_PORT !== undefined ? Number(env.BROWSER_COMPANION_PORT) : instance ? 0 : DEFAULT_PORT);
   if (!Number.isInteger(portRaw) || portRaw < 0 || portRaw > 65535) throw new Error("CDP port must be an integer 0-65535 (0 = auto)");
   const extra = (env.BROWSER_COMPANION_EXTRA_ARGS ?? "").split(/\s+/).filter(Boolean);
   for (const a of extra) {
@@ -248,7 +273,8 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
   return {
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
-    profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? defaultProfileDir(env)),
+    profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? (instance ? instanceProfileDir(instance, env) : defaultProfileDir(env))),
+    instance,
     port: portRaw,
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
@@ -397,6 +423,7 @@ export function loadTransportConfig(
     undefined;
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
   const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
+  const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
 
   return {
     mode,
@@ -409,5 +436,6 @@ export function loadTransportConfig(
     relayToken,
     e2ee,
     e2eePeerPubKey,
+    relayTakeover,
   };
 }
