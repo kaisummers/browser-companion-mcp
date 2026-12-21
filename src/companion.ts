@@ -306,6 +306,7 @@ export class Companion {
       privacyLockedTabs: lockedCount,
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
+      browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
     };
   }
 
@@ -2172,6 +2173,11 @@ export class Companion {
     };
   }
 
+  private browserKeysOf(ids: string[]): BrowserKey[] {
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    return ids.map((id) => this.ownership.get(id)?.browser ?? primaryKey);
+  }
+
   private async closeIds(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
@@ -2287,6 +2293,66 @@ export class Companion {
     return result;
   }
 
+  /**
+   * Leftover-window fix: after owned tabs are closed, stop a browser that the companion launched and still
+   * verifiably owns when it has no page left (or only its own starter blank pages). A browser the companion
+   * did not launch (an attached browser, such as the user's own) is never stopped here, and neither is a
+   * browser that still holds any other page.
+   */
+  private async stopEmptyLaunchedBrowsers(keys: Iterable<BrowserKey>): Promise<Array<Record<string, unknown>>> {
+    const out: Array<Record<string, unknown>> = [];
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    for (const key of new Set(keys)) {
+      const mgr = this.getManagerForKey(key);
+      if (!mgr) continue;
+      const running = await mgr.findRunning().catch(() => undefined);
+      if (!running) continue;
+      const verified = this.lookupVerifiedOwnedRecord(key);
+      if (!verified || verified.pid !== running.pid) continue;
+      let h: BrowserHandle;
+      try { h = await mgr.connect(); } catch { continue; }
+      let pages: Array<{ targetId: string; type: string; url: string }>;
+      try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      // Give the browser a moment to finish closing targets.
+      if (pages.length > 0) {
+        await sleep(300);
+        try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      }
+      const starters = new Set(mgr.getStarterTargetIds());
+      const leftoverOnly = pages.every((t) => !this.ownership.isOwned(t.targetId) && (starters.has(t.targetId) || STARTER_URLS.has((t.url ?? "").trim())));
+      if (!leftoverOnly) continue;
+      const r = await mgr.stop();
+      if (r.stopped) {
+        for (const t of this.ownership.list()) {
+          if ((t.browser ?? primaryKey) === key) this.ownership.remove([t.targetId]);
+        }
+        this.ownedBrowsers.remove(key);
+        this.clearTabRuntimeState(key, primaryKey);
+      }
+      out.push({ browser: key, pid: running.pid, stopped: r.stopped, reason: "no pages left after close", message: r.message });
+    }
+    return out;
+  }
+
+  /** Browsers that are running but have no page tab at all (reported by browser_status). */
+  private async browsersRunningWithNoTabs(): Promise<Array<Record<string, unknown>>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const inst of await this.getRunningInstances()) {
+      try {
+        const pages = (await this.liveTargets(inst.handle)).filter((t) => t.type === "page");
+        if (pages.length === 0) {
+          const verified = this.lookupVerifiedOwnedRecord(inst.browserKey);
+          out.push({
+            browser: inst.browserKey,
+            pid: inst.handle.pid ?? null,
+            companionLaunched: Boolean(verified && verified.pid === inst.handle.pid),
+          });
+        }
+      } catch { /* ignore */ }
+    }
+    return out;
+  }
+
   async closeTab(targetId: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
     if (!targetId) throw new Error("targetId is required");
     this.ownership.assertOwned(targetId, "close");
@@ -2297,20 +2363,26 @@ export class Companion {
         if (warn) return warn;
       }
     }
+    const keys = this.browserKeysOf( [targetId]);
     const closed = await this.closeIds([targetId]);
-    return { closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async closeTabsByTag(tag: string): Promise<Record<string, unknown>> {
     const ids = this.ownership.byTag(tag).map((t) => t.targetId);
+    const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    return { tag, closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { tag, closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async closeAllOwnedTabs(): Promise<Record<string, unknown>> {
     const ids = this.ownership.list().map((t) => t.targetId);
+    const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    return { closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async allPageTargetIds(): Promise<string[]> {
