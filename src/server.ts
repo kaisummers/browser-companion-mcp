@@ -120,9 +120,12 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
       agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this tab (e.g. Grok, Claude)."),
       windowTargetId: z.string().min(1).optional().describe("Open as a tab inside the bot-owned window that holds this owned tab (from an earlier open_tab that created a new window). Refused if that window belongs to another agent or holds tabs the companion does not own."),
+      width: z.number().int().min(100).max(16384).optional().describe("Optional window width in pixels (with height)."),
+      height: z.number().int().min(100).max(16384).optional().describe("Optional window height in pixels (with width)."),
+      windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe("Optional window state: maximized, fullscreen (edge-to-edge), minimized or normal."),
       tack: z.boolean().optional().describe("Opt-in (--tack): allow a plain tab in an already open window. Off by default: open_tab opens a new window unless windowTargetId names a window owned by the calling agent."),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack })), { browser }));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState })), { browser }));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",
@@ -132,6 +135,19 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
     annotations: { readOnlyHint: true },
   }, async ({ browser }) => run(companion, async () => json(await companion.listOwnedTabs({ browser })), { browser }));
+
+  server.registerTool("set_window_bounds", {
+    title: "Resize, maximise or fullscreen an owned window",
+    description: "Change the window that holds an owned tab: maximise it, minimise it, restore it (normal), set its width and height (optionally left/top), or make it fullscreen edge-to-edge. Works on Chromium-family browsers (CDP) and Firefox (WebDriver BiDi). Refuses a window that also holds a tab the companion does not own. Returns the resulting window bounds and state.",
+    inputSchema: {
+      targetId,
+      width: z.number().int().min(100).max(16384).optional().describe("Window width in pixels (with height)."),
+      height: z.number().int().min(100).max(16384).optional().describe("Window height in pixels (with width)."),
+      left: z.number().int().optional().describe("Optional window left position in pixels."),
+      top: z.number().int().optional().describe("Optional window top position in pixels."),
+      windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe('"maximized", "fullscreen" (edge-to-edge), "minimized", or "normal".'),
+    },
+  }, async ({ targetId: tid, width, height, left, top, windowState }) => run(companion, async () => json(await companion.setWindowBounds(tid, { width, height, left, top, windowState }))));
 
   server.registerTool("focus_tab", {
     title: "Focus owned tab",

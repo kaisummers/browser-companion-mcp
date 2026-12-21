@@ -503,14 +503,22 @@ export class BidiProtocolAdapter implements ProtocolClient {
 
       case "Browser.setWindowBounds": {
         const clientWindow = String(params.windowId ?? "");
-        const bounds = (params.bounds ?? {}) as { windowState?: string };
+        const bounds = (params.bounds ?? {}) as { windowState?: string; left?: number; top?: number; width?: number; height?: number };
         const state = bounds.windowState;
-        if (clientWindow && state && ["minimized", "normal", "maximized", "fullscreen"].includes(state)) {
-          await this.raw.send(
-            "browser.setClientWindowState",
-            { clientWindow, state },
-            timeoutMs,
-          );
+        if (!clientWindow) return {} as T;
+        if (state && ["minimized", "maximized", "fullscreen"].includes(state)) {
+          await this.raw.send("browser.setClientWindowState", { clientWindow, state }, timeoutMs);
+          return {} as T;
+        }
+        // AG-REQ-005: size and position apply only to a normal window; browser.setClientWindowState takes
+        // state "normal" together with x, y, width and height.
+        const sized: Record<string, unknown> = { clientWindow, state: "normal" };
+        for (const [from, to] of [["left", "x"], ["top", "y"], ["width", "width"], ["height", "height"]] as const) {
+          const v = bounds[from];
+          if (typeof v === "number" && Number.isFinite(v)) sized[to] = Math.round(v);
+        }
+        if (state === "normal" || Object.keys(sized).length > 2) {
+          await this.raw.send("browser.setClientWindowState", sized, timeoutMs);
         }
         return {} as T;
       }

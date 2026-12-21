@@ -1551,6 +1551,10 @@ export class Companion {
     tack?: boolean;
     /** Calling agent label, used for window ownership. */
     agentName?: string;
+    /** AG-REQ-005: optional window size/state applied to the opened tab's window. */
+    width?: number;
+    height?: number;
+    windowState?: string;
   }): Promise<Record<string, unknown>> {
     const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
     const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser);
@@ -1654,9 +1658,18 @@ export class Companion {
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
+    let windowBounds: Record<string, unknown> | undefined;
+    if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
+      try {
+        windowBounds = await this.setWindowBounds(targetId, { width: opts.width, height: opts.height, windowState: opts.windowState });
+      } catch (err) {
+        windowBounds = { applied: false, error: (err as Error).message };
+      }
+    }
     return {
       targetId,
       ...confirmation,
+      ...(windowBounds ? { windowBounds } : {}),
       owner,
       isolation: tack ? "tack" : "isolated",
       tack,
@@ -2192,6 +2205,86 @@ export class Companion {
     }
     this.ownership.remove(ids);
     return closed;
+  }
+
+  /**
+   * AG-REQ-005: maximise, minimise, restore, resize (width/height, optional position) or fullscreen an owned tab's window.
+   * Only a window whose every page tab is owned by this companion is changed, so a window shared with the
+   * user's own tabs (for example with --tack) is never resized. Works over CDP (Browser.setWindowBounds) and
+   * Firefox WebDriver BiDi (browser.setClientWindowState through the BiDi adapter).
+   */
+  async setWindowBounds(
+    targetId: string | undefined,
+    opts: { width?: number; height?: number; left?: number; top?: number; windowState?: string },
+  ): Promise<Record<string, unknown>> {
+    const states = ["normal", "maximized", "minimized", "fullscreen"];
+    if (opts.windowState !== undefined && !states.includes(opts.windowState)) {
+      throw new Error(`windowState must be one of ${states.join(", ")}.`);
+    }
+    const sizeGiven = opts.width !== undefined || opts.height !== undefined || opts.left !== undefined || opts.top !== undefined;
+    if (!sizeGiven && opts.windowState === undefined) throw new Error("Provide width and/or height, or windowState.");
+    if ((opts.width !== undefined) !== (opts.height !== undefined)) throw new Error("Provide both width and height.");
+    for (const [k, v] of Object.entries({ width: opts.width, height: opts.height })) {
+      if (v !== undefined && (!Number.isInteger(v) || v < 100 || v > 16384)) throw new Error(`${k} must be an integer between 100 and 16384.`);
+    }
+    for (const [k, v] of Object.entries({ left: opts.left, top: opts.top })) {
+      if (v !== undefined && (!Number.isInteger(v) || v < -16384 || v > 16384)) throw new Error(`${k} must be an integer.`);
+    }
+    if (sizeGiven && opts.windowState !== undefined && opts.windowState !== "normal") {
+      throw new Error("width/height can only be set together with windowState \"normal\" (or no windowState).");
+    }
+    const { h, targetId: id } = await this.requireOwned(targetId, "resize the window of");
+    const windowId = await this.windowIdOf(h, id);
+    if (windowId === undefined) throw new Error("Could not find the window of this tab.");
+    for (const t of await this.liveTargets(h)) {
+      if (t.type !== "page" || t.targetId === id) continue;
+      let other: number | string | undefined;
+      try { other = await this.windowIdOf(h, t.targetId); } catch { other = undefined; }
+      if (other === undefined || String(other) !== String(windowId)) continue;
+      if (!this.ownership.isOwned(t.targetId)) {
+        throw new Error("This window also holds a tab the companion does not own; refusing to change its size or state.");
+      }
+    }
+    type Bounds = { windowState?: string; left?: number; top?: number; width?: number; height?: number };
+    const readBounds = async (): Promise<Bounds> => {
+      try {
+        const r = await h.client.send<{ bounds?: Bounds }>("Browser.getWindowBounds", { windowId });
+        if (r?.bounds) return r.bounds;
+      } catch { /* BiDi adapter has no Browser.getWindowBounds */ }
+      const r = await h.client.send<{ bounds?: Bounds }>("Browser.getWindowForTarget", { targetId: id });
+      return r?.bounds ?? {};
+    };
+    const before = await readBounds();
+    if (sizeGiven) {
+      // CDP refuses size changes unless the window is normal; restore it first.
+      if (before.windowState && before.windowState !== "normal") {
+        await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+        await sleep(150);
+      }
+      const bounds: Bounds = {};
+      if (opts.width !== undefined) { bounds.width = opts.width; bounds.height = opts.height; }
+      if (opts.left !== undefined) bounds.left = opts.left;
+      if (opts.top !== undefined) bounds.top = opts.top;
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds });
+    } else if (opts.windowState !== undefined) {
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: opts.windowState } });
+    }
+    await sleep(250);
+    const after = await readBounds();
+    const result: Record<string, unknown> = {
+      targetId: id,
+      windowId,
+      protocol: h.protocol ?? h.client.protocol ?? "cdp",
+      requested: { ...(opts.windowState !== undefined ? { windowState: opts.windowState } : {}), ...(sizeGiven ? { width: opts.width, height: opts.height, left: opts.left, top: opts.top } : {}) },
+      bounds: after,
+    };
+    if (opts.windowState !== undefined && !sizeGiven && after.windowState && after.windowState !== opts.windowState) {
+      result.applied = false;
+      result.note = `The browser reports windowState "${after.windowState}" instead of "${opts.windowState}"; the window manager or browser may not allow it.`;
+    } else {
+      result.applied = true;
+    }
+    return result;
   }
 
   async closeTab(targetId: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
