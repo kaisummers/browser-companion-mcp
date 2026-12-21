@@ -3839,7 +3839,13 @@ export class Companion {
   ): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "record");
     const o = this.obs(id);
-    if (p.action === "status") return this.recordingStatus(id);
+    if (p.action === "status") {
+      if (!o.recording && o.lastRecording) {
+        const lr = o.lastRecording;
+        return { targetId: id, recording: false, dir: lr.dir, frames: lr.frames, bytes: lr.bytes ?? 0, stoppedReason: lr.stoppedReason };
+      }
+      return this.recordingStatus(id);
+    }
     if (p.action === "stop") {
       if (!o.recording) return { targetId: id, recording: false, message: "No recording is active on this tab." };
       const rec = o.recording;
@@ -3847,15 +3853,18 @@ export class Companion {
       o.recording = undefined;
       const sid = this.sessions.get(id) ?? sessionId;
       if (!this.privacyLocks.get(id)?.locked) await this.evaluate(h, sid, REC_CLEAR_JS).catch(() => undefined);
-      return { targetId: id, recording: false, dir: rec.dir, frames: rec.frames, durationMs: Date.now() - rec.startedAt, format: "png frames (frame-00001.png ...)" };
+      return { targetId: id, recording: false, dir: rec.dir, frames: rec.frames, bytes: rec.bytes ?? 0, durationMs: Date.now() - rec.startedAt, format: "png frames (frame-00001.png ...)" };
     }
     if (o.recording) return { ...this.recordingStatus(id), message: "A recording is already active on this tab." };
     await this.requireInteractiveOwned(id, "record");
     const maxMs = Math.max(5, Math.min(p.maxSeconds ?? 60, 300)) * 1000;
     const interval = Math.max(250, Math.min(p.intervalMs ?? 1000, 5000));
-    const dir = path.join(this.companionDir("recordings"), new Date().toISOString().replace(/[:.]/g, "-") + "-" + id.slice(0, 8));
+    const root = this.companionDir("recordings");
+    const retentionDays = this.recordingRetentionDays();
+    if (retentionDays > 0) this.pruneOldRecordings(root, retentionDays);
+    const dir = path.join(root, new Date().toISOString().replace(/[:.]/g, "-") + "-" + id.slice(0, 8));
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const rec: RecordingState = { dir, frames: 0, startedAt: Date.now(), maxMs, paused: false, format: "png" };
+    const rec: RecordingState = { dir, frames: 0, startedAt: Date.now(), maxMs, paused: false, format: "png", bytes: 0, maxBytes: this.recordingMaxBytes() };
     let recBusy = false;
     o.recording = rec;
     const tick = async () => {
@@ -3892,8 +3901,20 @@ export class Companion {
           return;
         }
         if (!data) return;
+        const buf = Buffer.from(data, "base64");
+        // AG-CR-027: hard cap on the recording's total size; stop instead of filling the disk.
+        if ((rec.bytes ?? 0) + buf.length > (rec.maxBytes ?? Infinity)) {
+          if (rec.timer) clearInterval(rec.timer);
+          rec.stoppedReason = "size limit reached";
+          o.recording = undefined;
+          o.lastRecording = rec;
+          const s2 = this.sessions.get(id);
+          if (s2 && !this.privacyLocks.get(id)?.locked) await this.evaluate(h, s2, REC_CLEAR_JS).catch(() => undefined);
+          return;
+        }
         rec.frames++;
-        fs.writeFileSync(path.join(dir, "frame-" + String(rec.frames).padStart(5, "0") + ".png"), Buffer.from(data, "base64"));
+        rec.bytes = (rec.bytes ?? 0) + buf.length;
+        fs.writeFileSync(path.join(dir, "frame-" + String(rec.frames).padStart(5, "0") + ".png"), buf);
       } finally {
         recBusy = false;
       }
@@ -3904,10 +3925,35 @@ export class Companion {
     return { targetId: id, recording: true, dir, maxSeconds: maxMs / 1000, intervalMs: interval, visibleIndicator: true };
   }
 
+  /** AG-CR-027: size cap per recording (default 50 MiB, env BCM_RECORDING_MAX_BYTES, floor 1 MiB). */
+  private recordingMaxBytes(): number {
+    const v = Number(this.env.BCM_RECORDING_MAX_BYTES);
+    return Number.isFinite(v) && v > 0 ? Math.max(1024 * 1024, Math.floor(v)) : 50 * 1024 * 1024;
+  }
+
+  /** AG-CR-027: automatic clean-up of old recordings, off unless BCM_RECORDING_RETENTION_DAYS is set. */
+  private recordingRetentionDays(): number {
+    const v = Number(this.env.BCM_RECORDING_RETENTION_DAYS);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  private pruneOldRecordings(root: string, days: number): void {
+    const cutoff = Date.now() - days * 86_400_000;
+    let entries: string[] = [];
+    try { entries = fs.readdirSync(root); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(root, e);
+      try {
+        const st = fs.lstatSync(p);
+        if (st.isDirectory() && st.mtimeMs < cutoff) fs.rmSync(p, { recursive: true, force: true });
+      } catch { /* ignore */ }
+    }
+  }
+
   private recordingStatus(id: string): Record<string, unknown> {
     const rec = this.obs(id).recording;
     if (!rec) return { targetId: id, recording: false };
-    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, discardedFrames: rec.discarded ?? 0, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
+    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, bytes: rec.bytes ?? 0, maxBytes: rec.maxBytes, discardedFrames: rec.discarded ?? 0, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
   }
 
   /** AG-CR-026: collect frames (same-origin via the page, cross-origin via the protocol frame tree) and open shadow roots. */

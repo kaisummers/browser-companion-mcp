@@ -3,6 +3,7 @@ import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
+import { cleanupOwned } from "./cleanup-owned.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
 
@@ -53,6 +54,14 @@ try {
   if (subcmd === "install-gnome-helper") {
     const res = await installGnomeHelper();
     process.stdout.write(res.message);
+    process.exit(0);
+  }
+  if (subcmd === "cleanup-owned") {
+    const rest = process.argv.slice(3);
+    const bi = rest.indexOf("--browser");
+    const cfg = loadConfig(parseArgs(rest.filter((x, i) => x !== "--stop" && x !== "--force" && i !== bi && i !== bi + 1)));
+    const res = await cleanupOwned({ profileDir: cfg.profileDir, stop: rest.includes("--stop"), force: rest.includes("--force"), browser: bi >= 0 ? rest[bi + 1] : undefined });
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     process.exit(0);
   }
   if (subcmd === "uninstall-gnome-helper") {

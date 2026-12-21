@@ -48,6 +48,9 @@ export interface RecordingState {
   maxMs: number;
   paused: boolean;
   discarded?: number;
+  bytes?: number;
+  maxBytes?: number;
+  stoppedReason?: string;
   timer?: NodeJS.Timeout;
   format: "jpeg" | "png";
 }
@@ -59,6 +62,7 @@ export interface TabObservation {
   crashed: boolean;
   downloads: DownloadInfo[];
   recording?: RecordingState;
+  lastRecording?: RecordingState;
   viewport?: Record<string, unknown>;
   enabled: boolean;
   /** AG-CR-024: entries held until a privacy check confirms no private field was showing. */
