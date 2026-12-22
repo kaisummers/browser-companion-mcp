@@ -29,12 +29,16 @@ const INNER = `<title>inner</title><button id=b onclick="document.getElementById
 function privPage(at: number): string {
   return `<title>priv</title><h1>page</h1><div id=slot></div><script>
 console.log('before-marker');
-setTimeout(() => { const i = document.createElement('input'); i.type = 'password'; i.id = 'pw';
+  // The private period starts at ms after load, but not before the test says recording has started
+  // (window.__bcmRecGo), so a slow start cannot miss it.
+  const arm = () => { if (location.search.includes("gate=1") && !window.__bcmRecGo) return setTimeout(arm, 50);
+  setTimeout(() => { const i = document.createElement('input'); i.type = 'password'; i.id = 'pw';
   document.getElementById('slot').appendChild(i); document.body.style.background = 'rgb(255,0,0)';
   console.log('private-period-marker');
   fetch('/invite/Tok3nSecret99').catch(() => {});
   setTimeout(() => { i.remove(); document.body.style.background = ''; console.log('after-removed-marker'); fetch('/api/after-removed').catch(() => {}); }, 1500);
-}, ${at});
+}, ${at}); };
+  arm();
 </script>`;
 }
 
@@ -144,9 +148,15 @@ after(async () => {
 });
 
 test("item 1 (AG-CR-027): recording checks for private fields before each frame and saves none while one is showing", async () => {
-  const tab = (await call("open_tab", { url: `${base}/priv?at=2500` })).json.targetId;
+  const tab = (await call("open_tab", { url: `${base}/priv?at=2500&gate=1` })).json.targetId;
   const start = await call("recording", { targetId: tab, action: "start", intervalMs: 400, maxSeconds: 20 });
   assert.equal(start.isError, false, start.text);
+  // Start the private period only once frames are actually being saved: on a loaded machine the
+  // first screenshots can take seconds, and a private period that ends before the first frame
+  // leaves no "before" frames, so the pause cannot show up as a gap.
+  const t0 = Date.now();
+  while (((await call("recording", { targetId: tab, action: "status" })).json?.frames ?? 0) < 3 && Date.now() - t0 < 10000) await sleep(100);
+  await evaluate(tab, "window.__bcmRecGo = true");
   await sleep(6500);
   const stop = await call("recording", { targetId: tab, action: "stop" });
   const dir: string = start.json.dir;
