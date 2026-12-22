@@ -2165,11 +2165,12 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
     const rawTitle = info ? await this.fillMissingTitle(h, browserKey, info, privacy.locked) : "";
+    // AG-CR-023: while locked, report only the origin and no title, matching pageStatus.
     return {
       targetId: id,
-      url: info?.url ?? safe,
-      title: stripCompanionPrefix(rawTitle, this.stripLabels(this.tabLabel(id))),
-      labeledTitle: rawTitle,
+      ...(privacy.locked
+        ? { origin: urlOriginOnly(info?.url ?? safe) }
+        : { url: info?.url ?? safe, title: stripCompanionPrefix(rawTitle, this.stripLabels(this.tabLabel(id))), labeledTitle: rawTitle }),
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
