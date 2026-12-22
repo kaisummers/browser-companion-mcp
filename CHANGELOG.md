@@ -2,6 +2,13 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - after 0.4.0
+
+### Added
+- Find elements by description (AG-CR-075): new `find_element` tool matches a plain description against `extract_page` data (labels, text, placeholders, roles) locally, returns ranked selectors usable by `click`, `type_text`, `fill_form` and `wait_for`, and says when nothing matches. No model or network call. Field values are never returned. Refused while the privacy lock is on.
+- Region zoom screenshots (AG-CR-075): `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4). Chromium renders the clip at that scale; Firefox clips with WebDriver BiDi and the image is scaled locally with ffmpeg. Same privacy lock rules as full screenshots.
+- GIF export of recordings (AG-CR-075): `recording` action `export` turns the last finished recording of an owned tab into an animated GIF, or WebP with `format: "webp"`, using ffmpeg. Options: `fps` (default 5), `maxBytes` (default 5000000; the image is scaled down to fit) and optional step `labels`. Only saved frames are used, and frames are never saved while a private field shows or the privacy lock is on. Export is refused while the tab is locked or a recording is active. The file is saved in the recording folder and never uploaded. Needs ffmpeg on the machine.
+
 ## [0.4.0] - unreleased
 
 ### Added

@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { collectCandidates, rankCandidates } from "./find-element.js";
 import {
   BROWSER_KEYS,
   type BrowserKey,
@@ -2678,6 +2680,85 @@ export class Companion {
     });
   }
 
+  /**
+   * AG-CR-075 (3): export a finished recording of an owned tab as an animated GIF (or WebP).
+   * Only frames saved by the recording are used; frames are never saved while a private field shows or the
+   * privacy lock is on. Export is refused while the tab is locked. The file stays in the recording folder.
+   */
+  private async exportRecording(
+    id: string,
+    o: TabObservation,
+    p: { format?: "gif" | "webp"; fps?: number; maxBytes?: number; labels?: string[] },
+  ): Promise<Record<string, unknown>> {
+    if (o.recording) throw new Error("Stop the recording before exporting it.");
+    const rec = o.lastRecording;
+    if (!rec) throw new Error("No finished recording on this tab to export.");
+    await this.requireInteractiveOwned(id, "export a recording of");
+    const root = path.resolve(this.companionDir("recordings"));
+    const dir = path.resolve(rec.dir);
+    if (!dir.startsWith(root + path.sep) || fs.lstatSync(dir).isSymbolicLink()) throw new Error("Recording folder is outside the recordings folder.");
+    const frames = fs.readdirSync(dir).filter((f) => /^frame-\d{5}\.png$/.test(f)).sort();
+    if (!frames.length) throw new Error("The recording has no saved frames.");
+    const format = p.format === "webp" ? "webp" : "gif";
+    const fps = Math.max(1, Math.min(Math.round(p.fps ?? 5), 30));
+    const maxBytes = Math.max(50_000, Math.min(Math.round(p.maxBytes ?? 5_000_000), 50_000_000));
+    const labels = Array.isArray(p.labels) ? p.labels.map((l) => String(l).slice(0, 80)) : [];
+    const work = fs.mkdtempSync(path.join(dir, ".export-"));
+    try {
+      // Copy frames to a dense sequence; optional step labels are drawn on each frame.
+      const font = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"].find((f) => fs.existsSync(f));
+      let labelled = false;
+      for (let i = 0; i < frames.length; i++) {
+        const dst = path.join(work, "f-" + String(i + 1).padStart(5, "0") + ".png");
+        const label = labels.length ? labels[Math.min(labels.length - 1, Math.floor((i * labels.length) / frames.length))] : "";
+        if (label && font) {
+          const tf = path.join(work, "label.txt");
+          fs.writeFileSync(tf, label);
+          await runFfmpeg(["-i", path.join(dir, frames[i]), "-vf", "drawtext=fontfile=" + font + ":textfile=" + tf + ":x=12:y=h-th-12:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=6", dst]);
+          labelled = true;
+        } else {
+          fs.copyFileSync(path.join(dir, frames[i]), dst);
+        }
+      }
+      const out = path.join(dir, "recording." + format);
+      let width = 0;
+      let bytes = 0;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const vf = width ? "scale=" + width + ":-1:flags=lanczos" : "";
+        const input = ["-framerate", String(fps), "-i", path.join(work, "f-%05d.png")];
+        if (format === "gif") {
+          const chain = (vf ? vf + "," : "") + "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer";
+          await runFfmpeg([...input, "-filter_complex", chain, "-loop", "0", out]);
+        } else {
+          await runFfmpeg([...input, ...(vf ? ["-vf", vf] : []), "-c:v", "libwebp_anim", "-loop", "0", "-q:v", String(Math.max(30, 80 - attempt * 10)), out]);
+        }
+        bytes = fs.statSync(out).size;
+        if (bytes <= maxBytes) break;
+        const cur = width || (await pngWidth(path.join(work, "f-00001.png")));
+        width = Math.max(160, Math.floor(cur * Math.min(0.85, Math.sqrt(maxBytes / bytes) * 0.95)));
+        if (cur <= 160) break;
+      }
+      fs.chmodSync(out, 0o600);
+      return {
+        targetId: id, exported: bytes <= maxBytes, file: out, format, fps, frames: frames.length, bytes, maxBytes,
+        ...(labels.length ? { labelsApplied: labelled, ...(labelled ? {} : { labelsNote: "No usable font was found, so labels were not drawn." }) } : {}),
+        ...(bytes > maxBytes ? { message: "The export is still above maxBytes at the smallest size." } : {}),
+      };
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  }
+
+  /** AG-CR-075 (1): find elements by plain description from extract_page data. Local matching only; never returns field values. */
+  async findElement(targetId: string | undefined, p: { description: string; maxResults?: number }): Promise<Record<string, unknown>> {
+    const description = String(p.description ?? "").trim().slice(0, 300);
+    if (!description) throw new Error("find_element needs a description.");
+    const data = await this.extractPage(targetId, { maxElements: 300 });
+    const matches = rankCandidates(description, collectCandidates(data), p.maxResults ?? 5);
+    if (!matches.length) return { targetId: data.targetId, description, matched: false, matches: [], message: "Nothing on this page matches that description." };
+    return { targetId: data.targetId, description, matched: true, matches };
+  }
+
   async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "extract content from");
     return this.withWorkingTitle(h, id, sessionId, async () => {
@@ -2690,12 +2771,27 @@ export class Companion {
     });
   }
 
-  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; region?: { x: number; y: number; width: number; height: number }; scale?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
+      // AG-CR-075 (2): region zoom. The clip is rendered by the browser at the requested scale, not cropped afterwards.
+      const region = opts.region;
+      const scale = opts.scale ?? (region ? 2 : 1);
+      if (region) {
+        for (const k of ["x", "y", "width", "height"] as const) if (!Number.isFinite(region[k])) throw new Error("region needs numeric x, y, width and height in CSS pixels.");
+        if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 || region.width > 10000 || region.height > 10000) throw new Error("region must have x, y >= 0 and width, height between 1 and 10000 CSS pixels.");
+      }
+      if (!Number.isFinite(scale) || scale < 0.1 || scale > 4) throw new Error("scale must be between 0.1 and 4.");
+      if (region && region.width * region.height * scale * scale > 40_000_000) throw new Error("region times scale is too large (over 40 megapixels).");
+      if (region) {
+        params.clip = { x: region.x, y: region.y, width: region.width, height: region.height, scale };
+        if (opts.fullPage) params.captureBeyondViewport = true;
+      } else if (opts.scale !== undefined && scale !== 1) {
+        throw new Error("scale needs a region.");
+      }
       let data: string;
       let minimizedWinId: number | undefined;
       if ((h.protocol ?? h.client.protocol) !== "bidi") {
@@ -2727,8 +2823,9 @@ export class Companion {
         fs.mkdirSync(path.dirname(savedTo), { recursive: true });
         fs.writeFileSync(savedTo, Buffer.from(data, "base64"));
       }
+      if (region && this.isBidi(h) && scale !== 1) data = await scaleImage(data, scale, format);
       return {
-        meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
+        meta: { targetId: id, format, fullPage: !!opts.fullPage, ...(region ? { region, scale } : {}), bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
         base64: data,
         mimeType: format === "webp" ? "image/webp" : "image/png",
       };
@@ -3836,10 +3933,11 @@ export class Companion {
 
   async recording(
     targetId: string | undefined,
-    p: { action: "start" | "stop" | "status"; maxSeconds?: number; intervalMs?: number },
+    p: { action: "start" | "stop" | "status" | "export"; maxSeconds?: number; intervalMs?: number; format?: "gif" | "webp"; fps?: number; maxBytes?: number; labels?: string[] },
   ): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "record");
     const o = this.obs(id);
+    if (p.action === "export") return this.exportRecording(id, o, p);
     if (p.action === "status") {
       if (!o.recording && o.lastRecording) {
         const lr = o.lastRecording;
@@ -3852,6 +3950,7 @@ export class Companion {
       const rec = o.recording;
       if (rec.timer) clearInterval(rec.timer);
       o.recording = undefined;
+      o.lastRecording = rec;
       const sid = this.sessions.get(id) ?? sessionId;
       if (!this.privacyLocks.get(id)?.locked) await this.evaluate(h, sid, REC_CLEAR_JS).catch(() => undefined);
       return { targetId: id, recording: false, dir: rec.dir, frames: rec.frames, bytes: rec.bytes ?? 0, durationMs: Date.now() - rec.startedAt, format: "png frames (frame-00001.png ...)" };
@@ -4195,4 +4294,35 @@ export class TabCrashedError extends Error {
     super(`Owned tab ${targetId} has crashed: cannot ${action} it. Navigate it again or close it.`);
     this.name = "TabCrashedError";
   }
+}
+
+/** AG-CR-075: run ffmpeg on local files only. Arguments are passed as a list, never through a shell. */
+function runFfmpeg(args: string[], timeoutMs = 120_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile("ffmpeg", ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", ...args], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err) => {
+      if (!err) return resolve();
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return reject(new Error("ffmpeg is not installed, so this export or scaling is not available."));
+      reject(new Error("ffmpeg failed: " + String((err as Error).message).split("\n")[0].slice(0, 200)));
+    });
+  });
+}
+
+/** Firefox BiDi has no clip scale, so the clipped image is scaled locally with ffmpeg. */
+async function scaleImage(base64: string, scale: number, format: "png" | "webp"): Promise<string> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-zoom-"));
+  try {
+    const ext = format === "webp" ? "webp" : "png";
+    const src = path.join(dir, "in." + ext), dst = path.join(dir, "out." + ext);
+    fs.writeFileSync(src, Buffer.from(base64, "base64"));
+    await runFfmpeg(["-i", src, "-vf", "scale=iw*" + scale + ":ih*" + scale + ":flags=lanczos", dst]);
+    return fs.readFileSync(dst).toString("base64");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Width of a PNG from its IHDR chunk. */
+async function pngWidth(file: string): Promise<number> {
+  const b = fs.readFileSync(file);
+  return b.length >= 24 ? b.readUInt32BE(16) : 1280;
 }

@@ -1,0 +1,131 @@
+/**
+ * AG-CR-075 (1): find elements by plain description, locally, from extract_page data.
+ * Ranks candidates by how well their accessible text, label, placeholder, role and type match the
+ * description, and reports no match rather than guessing. Field values are never copied into results.
+ */
+
+export interface FindCandidate {
+  selector: string;
+  kind: "interactive" | "field" | "link";
+  tag?: string;
+  role?: string;
+  type?: string;
+  text?: string;
+  label?: string;
+  placeholder?: string;
+  name?: string;
+  box?: unknown;
+  where: string;
+}
+
+export interface FindMatch {
+  selector: string;
+  score: number;
+  kind: string;
+  tag?: string;
+  role?: string;
+  type?: string;
+  label: string;
+  box?: unknown;
+  where: string;
+}
+
+const STOP = new Set(["the", "a", "an", "in", "on", "of", "for", "to", "with", "at", "by", "and", "or", "that", "this", "my", "please", "click", "press", "find"]);
+const ROLE_WORDS: Record<string, string[]> = {
+  button: ["button", "submit", "btn"],
+  link: ["link"],
+  field: ["field", "box", "input", "textbox", "textarea", "search", "searchbox"],
+  checkbox: ["checkbox", "tick"],
+  select: ["dropdown", "select", "combobox"],
+  tab: ["tab"],
+};
+
+const norm = (s: unknown) => String(s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const words = (s: unknown) => norm(s).split(" ").filter(Boolean);
+
+function roleOf(c: FindCandidate): string {
+  if (c.role) return c.role;
+  if (c.tag === "button" || c.type === "submit" || c.type === "button") return "button";
+  if (c.tag === "a") return "link";
+  if (c.tag === "select") return "select";
+  if (c.type === "checkbox" || c.type === "radio") return "checkbox";
+  if (c.tag === "input" || c.tag === "textarea") return "field";
+  return c.tag ?? "";
+}
+
+function candidatesFrom(list: unknown, kind: FindCandidate["kind"], where: string, out: FindCandidate[]): void {
+  if (!Array.isArray(list)) return;
+  for (const e of list as Array<Record<string, unknown>>) {
+    if (!e || typeof e.selector !== "string") continue;
+    out.push({
+      selector: e.selector, kind, where,
+      tag: typeof e.tag === "string" ? e.tag : undefined,
+      role: typeof e.role === "string" ? e.role : undefined,
+      type: typeof e.type === "string" ? e.type : undefined,
+      text: typeof e.text === "string" ? e.text : undefined,
+      label: typeof e.label === "string" ? e.label : undefined,
+      placeholder: typeof e.placeholder === "string" ? e.placeholder : undefined,
+      name: typeof e.name === "string" ? e.name : undefined,
+      box: e.box,
+    });
+  }
+}
+
+/** Collect candidates from an extract_page result: main document, frames and open shadow roots. */
+export function collectCandidates(data: Record<string, unknown>): FindCandidate[] {
+  const out: FindCandidate[] = [];
+  const add = (d: Record<string, unknown>, where: string) => {
+    candidatesFrom(d.interactive, "interactive", where, out);
+    candidatesFrom(d.formFields, "field", where, out);
+    if (where === "page") candidatesFrom(d.links, "link", where, out);
+  };
+  add(data, "page");
+  for (const f of (Array.isArray(data.frames) ? data.frames : []) as Array<Record<string, unknown>>) add(f, String(f.ref ?? "frame"));
+  for (const s of (Array.isArray(data.shadowHosts) ? data.shadowHosts : []) as Array<Record<string, unknown>>) add(s, String(s.ref ?? "shadow"));
+  // The same element can appear as a link, an interactive element and a field: keep one per selector and place.
+  const seen = new Set<string>();
+  return out.filter((c) => { const k = c.where + " " + c.selector; if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+export function rankCandidates(description: string, cands: FindCandidate[], limit = 5): FindMatch[] {
+  const q = norm(description);
+  const qw = words(description);
+  const content = qw.filter((w) => !STOP.has(w));
+  const wantedRoles = Object.entries(ROLE_WORDS).filter(([, ws]) => ws.some((w) => qw.includes(w))).map(([r]) => r);
+  const contentNoRole = content.filter((w) => !Object.values(ROLE_WORDS).some((ws) => ws.includes(w)));
+  const scored: FindMatch[] = [];
+  for (const c of cands) {
+    const labelText = [c.label, c.text, c.placeholder].filter(Boolean).join(" ");
+    const hay = norm([c.label, c.text, c.placeholder, c.name].filter(Boolean).join(" "));
+    const hayWords = new Set(hay.split(" ").filter(Boolean));
+    const role = roleOf(c);
+    let score = 0;
+    const target = contentNoRole.length ? contentNoRole : content;
+    if (target.length) {
+      let hit = 0;
+      for (const w of target) {
+        if (hayWords.has(w)) hit += 1;
+        else if (w.length >= 4 && hay.includes(w)) hit += 0.6;
+      }
+      score = hit / target.length;
+      const phrase = target.join(" ");
+      if (phrase && hay === phrase) score += 0.5;
+      else if (phrase && hay.includes(phrase)) score += 0.25;
+    } else if (wantedRoles.length) {
+      score = 0.3; // description is only a role word, e.g. "the button"
+    }
+    if (wantedRoles.length) {
+      const roleHit = wantedRoles.some((r) => r === role || (r === "field" && (role === "textbox" || role === "searchbox" || role === "combobox")));
+      score += roleHit ? 0.3 : -0.2;
+    }
+    if (!q || score < 0.5) continue;
+    scored.push({
+      selector: c.selector, score: Math.round(Math.min(score, 1.5) * 100) / 100, kind: c.kind,
+      ...(c.tag ? { tag: c.tag } : {}), ...(c.role ? { role: c.role } : {}), ...(c.type ? { type: c.type } : {}),
+      label: labelText.replace(/\s+/g, " ").trim().slice(0, 160),
+      ...(c.box !== undefined ? { box: c.box } : {}), where: c.where,
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, Math.max(1, Math.min(limit, 20)));
+}

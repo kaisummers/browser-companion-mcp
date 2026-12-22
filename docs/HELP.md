@@ -174,4 +174,4 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
-- `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
+- `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked; `recording` `export` makes a GIF or WebP. `find_element` finds elements by plain description.

@@ -287,19 +287,28 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     annotations: { readOnlyHint: true },
   }, async ({ targetId, maxTextChars, maxElements }) => run(companion, async () => json(await companion.extractPage(targetId, { maxTextChars, maxElements }))));
 
+  server.registerTool("find_element", {
+    title: "Find elements by description",
+    description: "Find elements in an owned tab by a plain description (e.g. 'the Submit button in the sign-up form'). Matches locally against extract_page data (labels, text, placeholders, roles), returns ranked selectors usable by click, type_text, fill_form and wait_for, and says when nothing matches. Never returns field values. Refused while the privacy lock is on.",
+    inputSchema: { targetId, description: z.string().min(1).max(300), maxResults: z.number().int().min(1).max(20).optional() },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, description, maxResults }) => run(companion, async () => json(await companion.findElement(targetId, { description, maxResults }))));
+
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
-    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file.",
+    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file. Optional region {x, y, width, height} with scale returns a sharp close-up of that area.",
     inputSchema: {
       targetId,
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
       savePath: z.string().optional().describe("Optional file path to also save the image."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
+      region: z.object({ x: z.number().min(0), y: z.number().min(0), width: z.number().positive(), height: z.number().positive() }).optional().describe("Optional region in CSS pixels (viewport coordinates) to capture as a close-up."),
+      scale: z.number().min(0.1).max(4).optional().describe("Zoom for region captures (default 2 with a region)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, format, fullPage, savePath, quality }) => run(companion, async () => {
-    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
+  }, async ({ targetId, format, fullPage, savePath, quality, region, scale }) => run(companion, async () => {
+    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality, region, scale });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
 
@@ -399,9 +408,13 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("recording", {
     title: "Record an owned tab to local frames",
-    description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
-    inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
-  }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
+    description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on. action export turns the last finished recording into an animated GIF or WebP in the same folder, optionally with step labels.",
+    inputSchema: { targetId, action: z.enum(["start", "stop", "status", "export"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional(),
+      format: z.enum(["gif", "webp"]).optional().describe("export: output format (default gif)."),
+      fps: z.number().int().min(1).max(30).optional().describe("export: frames per second (default 5)."),
+      maxBytes: z.number().int().optional().describe("export: maximum file size in bytes (default 5000000); the image is scaled down to fit."),
+      labels: z.array(z.string().max(80)).max(100).optional().describe("export: optional step labels, spread evenly across the frames.") },
+  }, async ({ targetId, action, maxSeconds, intervalMs, format, fps, maxBytes, labels }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs, format, fps, maxBytes, labels }))));
 
   return { server, companion };
 }

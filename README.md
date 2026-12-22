@@ -214,7 +214,7 @@ The server exposes 34 MCP tools:
 | `press_key` | Press a key with optional `modifiers` |
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
 | `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements (selectors + boxes) |
-| `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath` |
+| `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath`; optional `region` and `scale` for a close-up |
 
 | `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
 | `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
@@ -226,7 +226,8 @@ The server exposes 34 MCP tools:
 | `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
-| `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
+| `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`); `export` makes an animated GIF or WebP with optional step labels (needs ffmpeg) |
+| `find_element` | Find elements in an owned tab by a plain description; ranked selectors, says when nothing matches, never returns field values |
 
 Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.
 

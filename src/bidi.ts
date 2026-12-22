@@ -681,9 +681,12 @@ export class BidiProtocolAdapter implements ProtocolClient {
         if (format === "webp" && typeof params.quality === "number") {
           formatObj.quality = Math.max(0, Math.min(1, params.quality / 100));
         }
+        // AG-CR-075 (2): region clip (CSS pixels). BiDi has no clip scale; the caller scales locally.
+        const clip = params.clip as { x?: number; y?: number; width?: number; height?: number } | undefined;
+        const clipObj = clip ? { clip: { type: "box", x: Number(clip.x ?? 0), y: Number(clip.y ?? 0), width: Number(clip.width), height: Number(clip.height) } } : {};
         const res = await this.raw.send<{ data: string }>(
           "browsingContext.captureScreenshot",
-          { context, origin, format: formatObj },
+          { context, origin, format: formatObj, ...clipObj },
           timeoutMs,
         );
         return { data: res.data } as T;
