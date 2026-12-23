@@ -4,6 +4,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -26,7 +27,7 @@ type Ev = { type: string; key: string; code: string; ctrl: boolean; shift: boole
 
 async function startMcp(args: string[]) {
   // Own HOME so a Firefox profile is never redirected into the shared ~/browser-companion-mcp folder.
-  const home = fs.mkdtempSync(path.join("/workspace/bcm-modifiers-work/home", "bcm-keys-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-keys-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--allowed-browsers", "all", ...args],
@@ -101,10 +102,19 @@ test("AG-INC-016 Chromium: press_key modifiers reach the page; plain keys unchan
   }
 });
 
-const FF = "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
-const ffInstalled = fs.existsSync(FF) || fs.existsSync("/usr/bin/firefox");
+// Firefox for the BiDi check: BCM_TEST_FIREFOX if set, else a system firefox on PATH or in a usual location.
+// No absolute install path, so the test also runs (or skips cleanly) on another machine or checkout.
+function findFirefox(): string | undefined {
+  if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
+  const onPath = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, "firefox"));
+  // Last resort: a Firefox unpacked beside the checkouts' parent folder (kept so this machine still runs the BiDi checks).
+  const beside = path.resolve(ROOT, "..", "bcsb-firefox-verify", "ff", "firefox", "firefox");
+  return [...onPath, "/usr/bin/firefox", "/usr/local/bin/firefox", "/snap/bin/firefox", beside].find((f) => fs.existsSync(f));
+}
+const FF = findFirefox();
+const ffInstalled = !!FF;
 test("AG-INC-016 Firefox BiDi: press_key modifiers reach the page; plain keys unchanged", { skip: !ffInstalled && "Firefox not installed" }, async () => {
-  const m = await startMcp(["--browser", fs.existsSync(FF) ? FF : "/usr/bin/firefox"]);
+  const m = await startMcp(["--browser", FF!]);
   try { await exercise(m, "firefox"); } finally {
     try { await m.call("stop_browser", { browser: "firefox" }); } catch { /* ignore */ }
     await m.client.close();

@@ -20,7 +20,7 @@ before(async () => {
 after(() => { server.close(); });
 
 async function startMcp(args: string[], env: Record<string, string>) {
-  const profileDir = fs.mkdtempSync(path.join("/workspace/bcsb-v040", "bcm-bounds-"));
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-bounds-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp"), ...args],
@@ -81,9 +81,18 @@ test("AG-REQ-005 CDP: set_window_bounds sizes, maximises and fullscreens an owne
   }
 });
 
-const FF = "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
-test("AG-REQ-005 Firefox BiDi: set_window_bounds sizes, maximises and fullscreens an owned window", { skip: !fs.existsSync(FF) && "Firefox not installed" }, async () => {
-  const m = await startMcp(["--browser", FF], { BROWSER_COMPANION_HEADLESS: "0" });
+// Firefox for the BiDi check: BCM_TEST_FIREFOX if set, else a system firefox on PATH or in a usual location.
+// No absolute install path, so the test also runs (or skips cleanly) on another machine or checkout.
+function findFirefox(): string | undefined {
+  if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
+  const onPath = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, "firefox"));
+  // Last resort: a Firefox unpacked beside the checkouts' parent folder (kept so this machine still runs the BiDi checks).
+  const beside = path.resolve(ROOT, "..", "bcsb-firefox-verify", "ff", "firefox", "firefox");
+  return [...onPath, "/usr/bin/firefox", "/usr/local/bin/firefox", "/snap/bin/firefox", beside].find((f) => fs.existsSync(f));
+}
+const FF = findFirefox();
+test("AG-REQ-005 Firefox BiDi: set_window_bounds sizes, maximises and fullscreens an owned window", { skip: !FF && "Firefox not installed" }, async () => {
+  const m = await startMcp(["--browser", FF!], { BROWSER_COMPANION_HEADLESS: "0" });
   try { await exercise(m, "firefox"); } finally {
     try { await m.call("stop_browser"); } catch { /* ignore */ }
     await m.client.close();
