@@ -395,6 +395,16 @@ test("active-action fading viewport border fades in during actions, fades out wh
   const duringType = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog" });
   assert.ok(Array.isArray(duringType.json.value) && duringType.json.value.includes("true/1"), `border active during type_text: ${JSON.stringify(duringType.json.value)}`);
   await sleep(600);
+  // Tab A is a hidden tab here, and Chrome throttles timers in hidden tabs, so its 450ms fade timer can
+  // fire well after the 600ms wait. Wait (bounded) until Tab A's own pulse has faded before Tab B is
+  // marked working, so the isolation check below only fails if Tab B's working state lights Tab A.
+  const fadeDeadline = Date.now() + 10000;
+  let aIdle = (await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" })).json.value;
+  while (aIdle !== false && Date.now() < fadeDeadline) {
+    await sleep(100);
+    aIdle = (await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" })).json.value;
+  }
+  assert.equal(aIdle, false, "Tab A border fades out after its own type_text pulse");
 
   // set_tab_working(true) on Tab B holds Tab B's border visible while Tab A stays idle (independent tabs)
   await call("set_tab_working", { targetId: tabB, active: true });
