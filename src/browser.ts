@@ -1,5 +1,6 @@
 import { keepNewWindowsBehindOs } from "./window-focus.js";
 import { spawn, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -35,6 +36,20 @@ export interface BrowserHandle {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The companion Firefox profile is held by a live process this companion cannot attach to. */
+class FirefoxProfileHeld extends Error {}
+
+/**
+ * 0.4.2: a fresh companion Firefox session profile under $HOME, used when the usual profile is held by a
+ * Firefox this companion cannot control. It sits beside the snap-safe folder, so Snap Firefox can open it,
+ * and never inside a personal Firefox profile.
+ */
+export function new_firefox_session_profile_dir(held_profile_dir: string): string {
+  const home = process.env.HOME || path.dirname(held_profile_dir);
+  const base = path.join(home, "browser-companion-mcp", "firefox-sessions");
+  return assertDedicatedProfileDir(path.join(base, `${process.pid}-${crypto.randomBytes(6).toString("hex")}`));
+}
 
 class ReuseRunningFirefox extends Error {
   constructor() { super("reuse-running-firefox"); }
@@ -302,6 +317,14 @@ export function snapSafeFirefoxProfileDir(profileDir: string, binPath: string, h
   const hidden = pathHasHiddenSegment(resolved, home);
   const inTmp = resolved === "/tmp" || resolved.startsWith("/tmp/") || resolved.startsWith("/var/tmp/");
   if (!hidden && !inTmp) return resolved;
+  // 0.4.2: a profile under /tmp (or /var/tmp) belongs to one companion or test run, so give each one its
+  // own folder under $HOME. Before, every /tmp profile was mapped to the one shared firefox-profile, so
+  // parallel runs fought over that profile and Firefox exited during startup or its BiDi connection closed.
+  // Hidden profiles keep the shared folder, so an existing default Firefox profile is not moved.
+  if (inTmp) {
+    const profile_key = crypto.createHash("sha256").update(resolved).digest("hex").slice(0, 16);
+    return path.join(home, "browser-companion-mcp", "firefox-profiles", profile_key);
+  }
   return path.join(home, "browser-companion-mcp", "firefox-profile");
 }
 
@@ -515,8 +538,16 @@ export class BrowserManager {
             const h = await this.attach(again);
             return { ...h, reused: true };
           }
+          throw err;
         }
-        throw err;
+        if (err instanceof FirefoxProfileHeld) {
+          // 0.4.2: the profile is held by a Firefox this companion cannot control or attach to.
+          // Start in a new session profile folder instead of failing. The holder is left untouched.
+          this.profileDir = new_firefox_session_profile_dir(this.profileDir);
+          fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -659,7 +690,7 @@ export class BrowserManager {
         }
       }
       const pid = lock.pid ?? holders[0] ?? m?.pid;
-      throw new Error(
+      throw new FirefoxProfileHeld(
         `Companion Firefox profile ${this.profileDir} is still held by a live process` +
         (pid ? ` (pid ${pid})` : "") +
         ", but its WebDriver BiDi endpoint is not responding. Not starting a second Firefox against the same profile.",
@@ -668,7 +699,7 @@ export class BrowserManager {
     if (lock.locked && !lock.alive) {
       const cleared = clearStaleFirefoxProfileLock(this.profileDir);
       if (!cleared) {
-        throw new Error(`Companion Firefox profile ${this.profileDir} lock is held by a live process. Not starting a second Firefox.`);
+        throw new FirefoxProfileHeld(`Companion Firefox profile ${this.profileDir} lock is held by a live process. Not starting a second Firefox.`);
       }
     }
   }

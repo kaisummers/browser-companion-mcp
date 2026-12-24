@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type net from "node:net";
@@ -759,7 +760,11 @@ test("Firefox dedicated profile avoids hidden home dirs and isolated env never p
   assert.equal(safe.includes(`${path.sep}.mozilla`), false);
   const visible = path.join(home, "browser-companion-mcp", "firefox-profile");
   assert.equal(snapSafeFirefoxProfileDir(visible, "/usr/bin/firefox", home), visible);
-  assert.equal(snapSafeFirefoxProfileDir("/tmp/bcm-ff", "/usr/bin/firefox", home), visible);
+  // 0.4.2: a /tmp profile gets its own snap-safe folder, not the shared one.
+  const tmpSafe = snapSafeFirefoxProfileDir("/tmp/bcm-ff", "/usr/bin/firefox", home);
+  assert.notEqual(tmpSafe, visible);
+  assert.equal(path.dirname(tmpSafe), path.join(home, "browser-companion-mcp", "firefox-profiles"));
+  assert.equal(tmpSafe.includes(path.sep + "."), false);
 
   const dir = tmp();
   const env = firefoxIsolatedEnv(dir, { HOME: home, SNAP_NAME: "firefox", PATH: "/usr/bin" });
@@ -803,4 +808,46 @@ test("concurrent Firefox launches are serialized and never overlap on one profil
   await mgr.stop().catch(() => undefined);
   fs.rmSync(dir, { recursive: true, force: true });
   fs.rmSync(binDir, { recursive: true, force: true });
+});
+
+test("0.4.2: different /tmp Firefox profiles map to different snap-safe folders, and the same one is stable", () => {
+  const home = os.homedir();
+  const shared = path.join(home, "browser-companion-mcp", "firefox-profile");
+  const a1 = snapSafeFirefoxProfileDir("/tmp/bcm-bounds-aaaaaa", "/usr/bin/firefox", home);
+  const a2 = snapSafeFirefoxProfileDir("/tmp/bcm-bounds-aaaaaa", "/usr/bin/firefox", home);
+  const b = snapSafeFirefoxProfileDir("/tmp/bcm-bounds-bbbbbb", "/usr/bin/firefox", home);
+  const v = snapSafeFirefoxProfileDir("/var/tmp/bcm-bounds-cccccc", "/usr/bin/firefox", home);
+  assert.equal(a1, a2, "same profile maps to the same folder");
+  assert.notEqual(a1, b, "different /tmp profiles must not share one folder");
+  assert.notEqual(a1, v);
+  for (const d of [a1, b, v]) {
+    assert.notEqual(d, shared);
+    assert.equal(path.dirname(d), path.join(home, "browser-companion-mcp", "firefox-profiles"));
+  }
+  // Hidden default profile still uses the shared folder.
+  assert.equal(snapSafeFirefoxProfileDir(path.join(home, ".local", "share", "browser-companion-mcp", "profile"), "/usr/bin/firefox", home), shared);
+});
+
+test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a new session profile is started and the holder is left alone", { skip: !process.env.BCM_TEST_FIREFOX && !fs.existsSync("/workspace/bcsb-firefox-verify/ff/firefox/firefox") && "Firefox not installed" }, async () => {
+  const ff = process.env.BCM_TEST_FIREFOX ?? "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
+  const shared = path.join(os.homedir(), "browser-companion-mcp", "firefox-profile");
+  fs.mkdirSync(shared, { recursive: true });
+  const holder = spawn(ff, ["--no-remote", "-profile", shared, "-headless", "about:blank"], { stdio: "ignore", detached: true });
+  const holder_alive = () => { try { process.kill(holder.pid!, 0); return true; } catch { return false; } };
+  await new Promise((r) => setTimeout(r, 6000));
+  const { BrowserManager } = await import("../src/browser.js");
+  const mgr = new BrowserManager(loadConfig({ browser: ff, headless: true }, {}));
+  try {
+    assert.equal(holder_alive(), true, "holder Firefox is running");
+    const h = await mgr.launch({ browserBin: ff, headless: true });
+    assert.equal(h.reused, false);
+    assert.notEqual(path.resolve(mgr.profileDir), path.resolve(shared), "companion must not use the held profile");
+    assert.equal(path.dirname(mgr.profileDir), path.join(os.homedir(), "browser-companion-mcp", "firefox-sessions"));
+    assert.equal(holder_alive(), true, "holder Firefox is left running");
+    await mgr.stop();
+  } finally {
+    try { await mgr.stop(); } catch { /* ignore */ }
+    try { process.kill(-holder.pid!, "SIGTERM"); } catch { try { holder.kill("SIGTERM"); } catch { /* gone */ } }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
 });
