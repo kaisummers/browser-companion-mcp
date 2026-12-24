@@ -2,7 +2,25 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
-## [0.4.3] - unreleased
+## [0.5.0] - unreleased
+
+### Security & Ownership Architecture (AG-PRB-008, AG-INC-019..025)
+- **Unique Companion ID & OS Process Identity (`AG-PRB-008`):** Every companion instance persists a unique UUID v4 (`browser-companion-id.json`, mode `0600`) in its own profile directory and records both `companionId` and OS process start time (`/proc/<pid>/stat` field 22 on Linux, `ps lstart` on macOS, `CreationDate.Ticks` on Windows) on browser markers, owned-browser records, and profile slot claims. Missing or mismatched `companionId`, or a recycled PID whose start time differs, is treated as **not mine**.
+- **Strict Firefox & Browser Shutdown Ownership (`AG-INC-019`):** Dropped the shared `~/browser-companion-mcp/firefox-profile` fallback during `stop_browser` and recovery. One companion can never stop or recover another companion's Firefox.
+- **Chromium `--remote-debugging-pipe` by Default (`AG-INC-024`):** Chromium-family browsers (Brave, Chrome, Chromium, Edge) now launch with `--remote-debugging-pipe` (NUL-delimited JSON-RPC over inherited stdio fds 3 and 4) — opening **zero TCP debugging ports** on `127.0.0.1`. `--remote-debugging-port` is kept only for Firefox (WebDriver BiDi, which does not support Chromium's fd 3/4 pipe) and explicit opt-in via `--cdp-port <n>` / `BCM_CDP_PORT`. `browser_status` and `launch_browser` now report `transport: "pipe" | "websocket"` and `companionId`.
+- **Always-Authenticated HTTP Mode + Session Cap & Idle Expiry (`AG-INC-023`):** `--http` now **always requires** a Bearer auth token (`BCM_AUTH_TOKEN` / `--auth-token`), even on `127.0.0.1` / loopback, and refuses to start without one (`--require-auth` is kept as a deprecated no-op). Active HTTP sessions (including recovered sessions) are capped at `32` by default (`--http-max-sessions` / `BCM_HTTP_MAX_SESSIONS`, returning HTTP `429` when full) and idle sessions expire after 30 minutes (`--http-session-ttl-ms` / `BCM_HTTP_SESSION_TTL_MS`).
+- **Confined `screenshot_tab` `savePath` (`AG-INC-025`):** `savePath` is strictly confined inside the companion's screenshots directory (`<chosenProfileDir>/screenshots`, overridable via `BCM_SCREENSHOT_DIR`). Path traversal (`..`), out-of-root absolute paths, and destination or ancestor symlinks pointing outside that folder are refused before writing.
+
+### GNOME Shell Focus Helper v4 (AG-INC-020, AG-INC-021)
+- **PID-only Window Matching (`AG-INC-020`):** Removed the title-only fallback in `_find_matching_window` for both `SetWindowStack` and `ActivateWindow`. If no window matches the requested browser `pid` (or process group), the helper refuses rather than touching another application's window by title.
+- **User Focus Unpins Background Windows (`AG-INC-021`):** Clicking or focusing a pinned background window (after the initial 700 ms open-guard) immediately unpins it so it stays in focus where you put it. `restacked` enforcement is deferred on `GLib.idle_add` and skips the focused window so raise and focus never race. `KeepBehind` now disarms after catching the single companion-requested window so windows you open yourself afterwards are not pinned.
+
+### Profile Slots (AG-INC-022)
+- **Browser-only Process Check:** `live_processes_using_profile` now counts only real browser executables whose explicit profile argument (`--user-data-dir` or `-profile`/`--profile`) resolves to that exact folder — non-browser processes (`node`, test runners, shells) mentioning the path no longer mark a slot held.
+- **State Files in Chosen Slot:** Tab-ownership (`browser-companion-owned-tabs.json`) and `owned-browsers.json` automatically follow the selected numbered profile slot (e.g. `<profile>-001`) instead of staying in slot 0.
+
+### Carried Forward from 0.4.3 RC
+## [0.4.3] - merged into 0.5.0
 
 ### Added
 - `set_window_stack` MCP tool: place any exclusively companion-owned window at a specific desktop stack depth (`"top"` or `0` = front, `"bottom"` = last in stack and pinned to bottom, or a 0-based integer from the top). Enforces the same window ownership checks as `set_window_bounds` and suppresses privacy-locked tab titles on D-Bus.

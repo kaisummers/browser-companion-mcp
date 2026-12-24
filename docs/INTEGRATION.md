@@ -90,7 +90,8 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--tab-groups` | – | enabled | Explicitly enable the bundled MV3 Tab Groups helper extension (overrides `BROWSER_COMPANION_TAB_GROUPS=0`) |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic browser detection (Chromium-family, or Firefox) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | Primary only | Opt-in multi-browser allowlist (`brave,chrome,chromium,edge,firefox,custom` or `all`) |
-| `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback debug port for CDP or Firefox WebDriver BiDi (`127.0.0.1` only; `0` = ephemeral free port) |
+| `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback debug port for Firefox WebDriver BiDi (`127.0.0.1` only; `0` = ephemeral free port) |
+| `--cdp-port <n>` | `BCM_CDP_PORT` | unset (pipe) | Opt-in TCP CDP port for Chromium-family (`0` = auto). Default is `--remote-debugging-pipe` (no TCP port) |
 | `--process-recovery` / `--no-process-recovery` | `BCM_PROCESS_RECOVERY` (`BROWSER_COMPANION_PROCESS_RECOVERY`) | on (`true`) | Allow or refuse terminating verified stale companion-owned browser PIDs (see [section 5](#5-stale-browser-connection-failure--safe-recovery-contract)) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed | Launch the companion browser headless (`--headless=new`) |
 | `--headed` | – | headed | Explicitly launch a visible window (overrides `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
@@ -120,7 +121,7 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required with `--e2ee`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off | Take over a relay companion slot another companion holds (logged) |
 
-## Profile slots: automatic fallback when a profile is in use (0.4.3)
+## Profile slots: automatic fallback when a profile is in use (0.5.0)
 
 If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
 
@@ -136,7 +137,7 @@ If the dedicated companion profile a browser would open is **already held by a r
 
 ```bash
 # Default: up to 5 numbered fallback slots
-browser-companion-mcp --http --http-port 38471 --require-auth
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 38471
 
 # Allow up to 10 fallback slots
 browser-companion-mcp --max-profile-slots 10
@@ -275,7 +276,9 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- `--http` binds to `127.0.0.1` by default. `--require-auth` requires `Authorization: Bearer <token>`; a non-loopback bind always enforces bearer auth. Browser requests from other `Origin` values get `403`.
+- Chromium-family browsers launch with `--remote-debugging-pipe` by default (no TCP port on `127.0.0.1`; Firefox uses loopback BiDi).
+- `--http` always requires `Authorization: Bearer <token>` (even on loopback), caps sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
+- Every companion persists a unique `companionId` + OS process start time for strict ownership, and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**
@@ -338,5 +341,5 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundl
 
 - Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
 - Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
-- Background windows & stack depth (helper v3): `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
+- Background windows & stack depth (helper v4): PID-only matching, click/focus unpins background windows, and `KeepBehind` disarms after 1 window. `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.

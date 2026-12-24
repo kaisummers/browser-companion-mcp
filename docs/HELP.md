@@ -94,7 +94,7 @@ above always runs locally inside the companion process, whichever way you connec
 `browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
 privately with your own Cloudflare Tunnel or Tailscale Funnel.
 
-- `--require-auth` makes every `/mcp` request send `Authorization: Bearer <token>`. Set the token with `BCM_AUTH_TOKEN`;
+- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`).
   if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
   requires auth.
 - Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
@@ -149,10 +149,11 @@ npx browser-companion-mcp install-gnome-helper
 
 - **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
 - **No reboot or computer restart is required.**
-- **Fallback when helper v3 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
+- **GNOME Shell helper v4:** Matches windows by browser PID / process group only (never title alone), unpins a background window immediately when you click or focus it, and disarms `KeepBehind` after catching the single companion-requested window.
+- **Fallback when helper v3+/v4 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
 - To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
 
-## Profile slots: automatic fallback when a profile is in use (0.4.3)
+## Profile slots: automatic fallback when a profile is in use (0.5.0)
 
 If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
 
@@ -168,7 +169,7 @@ If the dedicated companion profile a browser would open is **already held by a r
 
 ```bash
 # Default: up to 5 numbered fallback slots
-browser-companion-mcp --http --http-port 38471 --require-auth
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 38471
 
 # Allow up to 10 fallback slots
 browser-companion-mcp --max-profile-slots 10
@@ -193,7 +194,9 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- `--http` binds to `127.0.0.1` by default. `--require-auth` requires `Authorization: Bearer <token>`; a non-loopback bind always enforces bearer auth. Browser requests from other `Origin` values get `403`.
+- Chromium-family browsers default to `--remote-debugging-pipe` (zero TCP debugging port; Firefox uses loopback WebDriver BiDi).
+- `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>`, with session caps and idle TTL.
+- Each companion stamps a unique `companionId` + OS process start time on its browsers and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**

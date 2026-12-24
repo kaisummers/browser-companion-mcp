@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Browser Companion MCP — Documentation (v0.4.3)</title>
+  <title>Browser Companion MCP — Documentation (v0.5.0)</title>
   <style>
     :root {
       --bg: #ffffff;
@@ -220,7 +220,7 @@
     <div class="header-inner">
       <a class="brand" href="#tldr">
         <span>Browser Companion MCP</span>
-        <span class="badge">v0.4.3</span>
+        <span class="badge">v0.5.0</span>
       </a>
       <nav aria-label="Documentation sections">
         <ul>
@@ -228,7 +228,7 @@
           <li><a href="#getting-started">Getting Started</a></li>
           <li><a href="#background-stack">Background Stacking</a></li>
           <li><a href="#set-window-stack">set_window_stack</a></li>
-          <li><a href="#gnome-helper">GNOME Helper v3</a></li>
+          <li><a href="#gnome-helper">GNOME Helper v4</a></li>
           <li><a href="#profile-slots">Profile Slots</a></li>
           <li><a href="#privacy-security">Privacy &amp; Security</a></li>
           <li><a href="#ai-docs">AI Docs</a></li>
@@ -254,7 +254,7 @@
         <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp" aria-label="Copy quick start command">Copy</button>
       </div>
       <p style="margin-bottom:0">
-        On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v3 once to enable bottom-of-stack
+        On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v4 once to enable bottom-of-stack
         background windows, arbitrary window stack depth, and priority window raising:
       </p>
       <div class="code-wrap" style="margin-bottom:0">
@@ -266,13 +266,13 @@
     <section id="background-stack">
       <h2>Background Windows: Bottom of the Window Stack</h2>
       <p>
-        Starting in <strong>v0.4.3</strong>, opening a tab with <code>focusMode: "background"</code> (the default)
+        Starting in <strong>v0.5.0</strong>, opening a tab with <code>focusMode: "background"</code> (the default)
         places the new companion window at the <strong>bottom of the desktop window stack</strong> — the last window
         in stacking order — and keeps it at the bottom as other windows open, focus, or restack. Each new background
         window also goes to the bottom, and background windows are <strong>not minimised</strong> on this path.
       </p>
       <div class="callout">
-        <strong>Fallback behaviour:</strong> If GNOME Shell Focus Helper v3+ is missing, older than v3, or you are
+        <strong>Fallback behaviour:</strong> If GNOME Shell Focus Helper v4+ is missing, older than v3, or you are
         running outside GNOME Wayland (X11, macOS, Windows), <code>open_tab</code> automatically falls back to
         minimising the background window so it never interrupts your work.
       </div>
@@ -343,7 +343,7 @@
         <button class="copy-btn" type="button" data-copy='{"targetId":"OWNED-TAB-1","depth":"bottom"}' aria-label="Copy set_window_stack example">Copy</button>
       </div>
       <p>
-        When GNOME Shell Focus Helper v3+ is active, the result includes <code>applied: true</code>,
+        When GNOME Shell Focus Helper v4+ is active, the result includes <code>applied: true</code>,
         <code>stack_position</code> (0-based from top), <code>stack_total</code>, <code>pinned_bottom</code>,
         and <code>window_placement</code>. Calling <code>focus_tab</code> or setting a non-bottom depth automatically
         unpins a window from the bottom. When the helper is unavailable, <code>depth: "bottom"</code> falls back to
@@ -353,9 +353,9 @@
     </section>
 
     <section id="gnome-helper">
-      <h2>GNOME Shell Focus Helper v3 (Linux Wayland)</h2>
+      <h2>GNOME Shell Focus Helper v4 (Linux Wayland)</h2>
       <p>
-        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version 3) exports a small,
+        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version 4) exports a small,
         scoped session D-Bus interface at <code>/org/gnome/Shell/Extensions/BrowserCompanionFocus</code> with no
         <code>Shell.Eval</code>:
       </p>
@@ -393,18 +393,18 @@
     </section>
 
     <section id="getting-started">
-      <h2>Getting Started &amp; How to Install (v0.4.3)</h2>
+      <h2>Getting Started &amp; How to Install (v0.5.0)</h2>
       <p>Each box is one copy-paste command chain.</p>
       <h3>Install from source</h3>
       <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
       <h3>Local mode over stdio</h3>
       <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
       <h3>Local mode over HTTP (loopback, bearer token)</h3>
-      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847 --require-auth</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847</code></pre></div>
       <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
       <h3>Relay mode with end-to-end encryption</h3>
       <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
-      <h3>GNOME Shell helper v3 on GNOME Wayland</h3>
+      <h3>GNOME Shell helper v4 on GNOME Wayland</h3>
       <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
       <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
       <h3>See every option</h3>
@@ -418,7 +418,8 @@
           <tr><td><code>--profile-dir &lt;path&gt;</code></td><td><code>BROWSER_COMPANION_PROFILE_DIR</code></td><td><code>~/.local/share/browser-companion-mcp/profile</code></td></tr>
           <tr><td><code>--max-profile-slots &lt;n&gt;</code></td><td><code>BCM_MAX_PROFILE_SLOTS</code></td><td><code>5</code> (<code>0</code> disables, range <code>0</code>-<code>99</code>)</td></tr>
           <tr><td><code>--instance &lt;name&gt;</code></td><td><code>BCM_INSTANCE</code></td><td>none</td></tr>
-          <tr><td><code>--port &lt;n&gt;</code></td><td><code>BROWSER_COMPANION_PORT</code></td><td><code>9222</code> (<code>0</code> = auto)</td></tr>
+          <tr><td><code>--port &lt;n&gt;</code></td><td><code>BROWSER_COMPANION_PORT</code></td><td><code>9222</code> (Firefox BiDi; <code>0</code> = auto)</td></tr>
+          <tr><td><code>--cdp-port &lt;n&gt;</code></td><td><code>BCM_CDP_PORT</code></td><td>unset (Chromium uses <code>--remote-debugging-pipe</code>)</td></tr>
           <tr><td><code>--headless</code> / <code>--headed</code></td><td><code>BROWSER_COMPANION_HEADLESS=1</code></td><td>headed</td></tr>
           <tr><td><code>--tack</code></td><td><code>BCM_TACK=1</code></td><td>off</td></tr>
           <tr><td><code>--allow-unsafe-urls</code></td><td><code>BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1</code></td><td>off</td></tr>
@@ -432,8 +433,10 @@
           <tr><td><code>--http</code></td><td><code>BCM_HTTP=1</code></td><td>off (stdio)</td></tr>
           <tr><td><code>--http-port &lt;n&gt;</code></td><td><code>BCM_HTTP_PORT</code></td><td><code>3847</code></td></tr>
           <tr><td><code>--http-host</code> / <code>--host &lt;host&gt;</code></td><td><code>BCM_HTTP_HOST</code></td><td><code>127.0.0.1</code></td></tr>
-          <tr><td><code>--auth-token</code> / <code>--token &lt;tok&gt;</code></td><td><code>BCM_AUTH_TOKEN</code></td><td>none</td></tr>
-          <tr><td><code>--require-auth</code></td><td><code>BCM_REQUIRE_AUTH=1</code></td><td>off on loopback</td></tr>
+          <tr><td><code>--auth-token</code> / <code>--token &lt;tok&gt;</code></td><td><code>BCM_AUTH_TOKEN</code></td><td><strong>required</strong> for <code>--http</code> (including loopback)</td></tr>
+          <tr><td><code>--require-auth</code></td><td><code>BCM_REQUIRE_AUTH=1</code></td><td>deprecated no-op (always on)</td></tr>
+          <tr><td><code>--http-max-sessions &lt;n&gt;</code></td><td><code>BCM_HTTP_MAX_SESSIONS</code></td><td><code>32</code> (HTTP 429 at cap)</td></tr>
+          <tr><td><code>--http-session-ttl-ms &lt;ms&gt;</code></td><td><code>BCM_HTTP_SESSION_TTL_MS</code></td><td><code>1800000</code> (30 min idle expiry)</td></tr>
           <tr><td><code>--allowed-origins &lt;csv&gt;</code></td><td><code>BCM_ALLOWED_ORIGINS</code></td><td>loopback origins only</td></tr>
           <tr><td><code>--relay &lt;wss-url&gt;</code></td><td><code>BCM_RELAY_URL</code></td><td>none</td></tr>
           <tr><td><code>--relay-token &lt;tok&gt;</code></td><td><code>BCM_RELAY_TOKEN</code></td><td>none</td></tr>
@@ -452,7 +455,7 @@
     <section id="profile-slots">
       <h2>Profile Slots: Automatic Fallback When a Profile Is in Use</h2>
       <p>
-        Starting in <strong>v0.4.3</strong>, if the dedicated companion profile a browser would open is already held by a
+        Starting in <strong>v0.5.0</strong>, if the dedicated companion profile a browser would open is already held by a
         running browser or another live companion, the companion starts in the next free numbered profile slot beside it
         instead of failing: <code>&lt;profile&gt;-001</code>, <code>&lt;profile&gt;-002</code>, and so on, up to
         <code>--max-profile-slots</code> (default <strong>5</strong>). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
@@ -504,13 +507,13 @@
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
         <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
-        <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.4.3</li>
+        <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
       </ul>
     </section>
   </main>
 
   <footer>
-    Browser Companion MCP v0.4.3 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
+    Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
   </footer>
 
   <script>

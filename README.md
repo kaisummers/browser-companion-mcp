@@ -9,8 +9,7 @@ protocols are bound to **loopback only**.
 
 - **Isolated profile** – always launches with its own dedicated profile (`--user-data-dir` for Chromium-family
   browsers, `-profile` for Firefox); never the user's personal profile.
-- **Loopback-only control channel** – CDP is bound with `--remote-debugging-address=127.0.0.1` and Firefox BiDi
-  listens on `127.0.0.1` via `--remote-debugging-port`; non-loopback hosts are rejected.
+- **Zero-port Chromium pipe control (`--remote-debugging-pipe`)** – Chromium-family browsers (Brave, Chrome, Chromium, Edge) talk CDP over private inherited stdio pipes (fds 3/4) by default, opening **no TCP port** on `127.0.0.1`. Firefox WebDriver BiDi (which lacks fd 3/4 pipes) and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Strict tab ownership** – the assistant can only read, drive, or close tabs it opened itself via `open_tab`.
   Ownership is persisted in the dedicated profile dir, so it survives MCP server restarts. Tabs can be tagged
   (e.g. `test-run-123`) and closed as a group.
@@ -38,7 +37,7 @@ npm run build
 
 Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
 
-## Getting started (0.4.3)
+## Getting started (0.5.0)
 
 Each block below is one copy-paste command chain.
 
@@ -61,7 +60,7 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
 
 **Local mode over HTTP (loopback, bearer token required)**
 ```bash
-export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847 --require-auth
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847
 ```
 The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`.
 
@@ -70,7 +69,7 @@ The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AU
 export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
-**GNOME Shell helper v3 on GNOME Wayland (bottom-of-stack background windows, `set_window_stack`, priority raising)**
+**GNOME Shell helper v4 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
 npx -y browser-companion-mcp install-gnome-helper
 ```
@@ -111,7 +110,7 @@ Standard MCP over stdin/stdout for local desktop clients (Cursor, Claude Desktop
 Expose an MCP Streamable HTTP endpoint (`/mcp` + `/healthz`) directly from your machine — ideal for local HTTP clients or privacy-maximalist remote access via your own **Cloudflare Tunnel** or **Tailscale Funnel** with zero third-party relay:
 
 ```bash
-browser-companion-mcp --http --http-port 3847 --require-auth
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 3847
 # Or with an explicit token:
 BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 3847
 ```
@@ -145,7 +144,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | auto-detect (see [Browser resolution](#browser-resolution)) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
-| `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (falls back to a free loopback port if 9222 is taken by something else) |
+| `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (Firefox WebDriver BiDi port; falls back to a free loopback port if 9222 is taken) |
+| `--cdp-port <n>` (`0` = auto) | `BCM_CDP_PORT` | unset — Chromium-family uses `--remote-debugging-pipe` (zero TCP port) by default; set to opt into TCP CDP |
 | `--max-profile-slots <n>` | `BCM_MAX_PROFILE_SLOTS` | `5` (numbered fallback slots `<profile>-001`..`<profile>-<n>` when the profile is held; `0` disables fallback; range `0`-`99`) |
 | `--instance <name>` | `BCM_INSTANCE` (`BROWSER_COMPANION_INSTANCE`) | none (named instance with its own profile folder and automatic port) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
@@ -164,8 +164,10 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--http` | `BCM_HTTP=1` | off (default `stdio`) |
 | `--http-port <n>` (`0` = auto) | `BCM_HTTP_PORT` | `3847` |
 | `--http-host <host>` / `--host <host>` | `BCM_HTTP_HOST` | `127.0.0.1` |
-| `--auth-token <tok>` / `--token <tok>` | `BCM_AUTH_TOKEN` | none (auto-generated when `--require-auth` or non-loopback) |
-| `--require-auth` | `BCM_REQUIRE_AUTH=1` | off on loopback, always on for non-loopback |
+| `--auth-token <tok>` / `--token <tok>` | `BCM_AUTH_TOKEN` | **required** for `--http` (including on `127.0.0.1`; server refuses to start without one) |
+| `--require-auth` | `BCM_REQUIRE_AUTH=1` | deprecated no-op (Bearer auth is always required in `--http` mode) |
+| `--http-max-sessions <n>` | `BCM_HTTP_MAX_SESSIONS` | `32` (returns HTTP `429` when active + recovered sessions hit the cap) |
+| `--http-session-ttl-ms <ms>` | `BCM_HTTP_SESSION_TTL_MS` | `1800000` (30 minutes; idle HTTP sessions are automatically expired and closed) |
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only |
 | `--relay <wss-url>` | `BCM_RELAY_URL` | none (outbound `wss://` relay; `ws://` loopback-only) |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
@@ -265,7 +267,7 @@ The server exposes 34 MCP tools:
 | `press_key` | Press a key with optional `modifiers` |
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
 | `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements (selectors + boxes) |
-| `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath` |
+| `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`) |
 
 | `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
 | `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
@@ -358,7 +360,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
-## Profile slots: automatic fallback when a profile is in use (0.4.3)
+## Profile slots: automatic fallback when a profile is in use (0.5.0)
 
 If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
 
@@ -374,7 +376,7 @@ If the dedicated companion profile a browser would open is **already held by a r
 
 ```bash
 # Default: up to 5 numbered fallback slots
-browser-companion-mcp --http --http-port 38471 --require-auth
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 38471
 
 # Allow up to 10 fallback slots
 browser-companion-mcp --max-profile-slots 10
@@ -389,7 +391,7 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   or live inside well-known personal browser profiles (Linux `~/.config/google-chrome`, `~/.config/chromium`,
   `~/.config/BraveSoftware`, `~/.config/microsoft-edge`; macOS and Windows equivalents), the home directory
   and filesystem roots are refused.
-- **Loopback only.** CDP is bound with `--remote-debugging-address=127.0.0.1`, and Firefox WebDriver BiDi listens on loopback only. The server refuses to start if
+- **Private pipe / loopback only.** Chromium-family browsers default to `--remote-debugging-pipe` (inherited stdio fds 3/4 — no TCP port at all). Firefox WebDriver BiDi and opt-in `--cdp-port` listen on `127.0.0.1` only. The server refuses to start if
   `BROWSER_COMPANION_HOST` names a non-loopback host and refuses CDP WebSocket URLs that are not loopback.
 - **Attach only to our own instance.** Whoever launches the companion writes a marker
   (`browser-companion-instance.json`: pid, port, profile) in the profile dir. Before attaching, the server
@@ -440,7 +442,9 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- `--http` binds to `127.0.0.1` by default. `--require-auth` requires `Authorization: Bearer <token>`; a non-loopback bind always enforces bearer auth. Browser requests from other `Origin` values get `403`.
+- `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>` (`BCM_AUTH_TOKEN`), caps concurrent sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
+- Every companion persists a unique `companionId` (UUID v4) and verifies OS process start time on markers and owned-browser records, so one companion never stops or hijacks another companion's browser.
+- `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**
