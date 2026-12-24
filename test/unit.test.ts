@@ -1345,14 +1345,38 @@ test("Firefox profile lock symlink fallback discovers verified companion PID whe
     const comp = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), {
       primaryBrowserKey: "brave",
     });
-    // owned-browsers.json does NOT exist yet — lock symlink fallback must find & verify child.pid!
+    // owned-browsers.json does NOT exist yet. 0.4.2: the lock fallback only counts a Firefox the companion
+    // launched, shown by the companion marker in that profile naming the same pid.
     if (process.platform === "linux") {
+      fs.writeFileSync(path.join(ffProfile, "browser-companion-instance.json"), JSON.stringify({ pid: child.pid, port: 34971, profileDir: ffProfile, browserBin: "firefox", headless: true, startedAt: new Date().toISOString() }));
       const payload = comp.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
       assert.ok(payload);
       assert.equal(payload.code, "STALE_BIDI_SESSION");
       assert.equal(payload.ownedPid, child.pid);
       assert.equal(payload.canStopOwnedBrowser, true);
     }
+  } finally {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+    try { process.kill(child.pid!, "SIGKILL"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("0.4.2: Firefox lock symlink without a companion marker is not treated as owned unless --control-unopened-windows is set", async () => {
+  if (process.platform !== "linux") return;
+  const { spawn } = await import("node:child_process");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "browsers", "firefox");
+  fs.mkdirSync(ffProfile, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], { stdio: "ignore", detached: true });
+  fs.symlinkSync(`10.0.3.1:+${child.pid}`, path.join(ffProfile, "lock"));
+  try {
+    const by_default = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), { primaryBrowserKey: "brave" });
+    const default_payload = by_default.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
+    assert.equal(default_payload?.ownedPid ?? null, null, "a Firefox the companion did not launch is not reported as owned");
+    const opted_in = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true, control_unopened_windows: true }), { primaryBrowserKey: "brave" });
+    const opt_in_payload = opted_in.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
+    assert.equal(opt_in_payload?.ownedPid, child.pid, "opt-in restores the lock fallback");
   } finally {
     try { process.kill(-child.pid!, "SIGKILL"); } catch {}
     try { process.kill(child.pid!, "SIGKILL"); } catch {}
