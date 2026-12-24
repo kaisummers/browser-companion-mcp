@@ -95,6 +95,10 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed | Launch the companion browser headless (`--headless=new`) |
 | `--headed` | – | headed | Explicitly launch a visible window (overrides `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `~/.local/share/browser-companion-mcp/profile` | Dedicated isolated browser profile directory |
+| `--max-profile-slots <n>` | `BCM_MAX_PROFILE_SLOTS` | `5` | Numbered fallback profile slots `<profile>-001`.. when the profile is held by a running browser or companion (`0` disables, range `0`-`99`) |
+| `--instance <name>` | `BCM_INSTANCE` | none | Named instance with its own profile folder and automatic port |
+| `--tack` | `BCM_TACK=1` | off | Allow `open_tab` to add a tab to a window that is already open |
+| `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off | Allow stop to act on a Firefox on a companion profile this companion did not launch |
 | `--restore-session` | `BROWSER_COMPANION_RESTORE_SESSION=1` | `false` | Opt-in: restore the previous companion browser session instead of starting fresh |
 | `--no-restore-session` | – | `false` | Explicitly start fresh (overrides `--restore-session` / `BROWSER_COMPANION_RESTORE_SESSION=1`) |
 
@@ -114,6 +118,32 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` (alias `BROWSER_COMPANION_RELAY_TOKEN`) | none | Sent as `Authorization: Bearer <token>` on the relay upgrade. Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
 | `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay`; requires `--e2ee-peer-pubkey`, otherwise the companion stops at startup |
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required with `--e2ee`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
+| `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off | Take over a relay companion slot another companion holds (logged) |
+
+## Profile slots: automatic fallback when a profile is in use (0.4.3)
+
+If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
+
+- **Idle folders are reused.** A profile folder left behind by a closed session is not "in use", so the companion keeps using it and your saved companion profile is not abandoned just because the folder exists.
+- **What counts as held:** another live companion server lock, another live companion's slot claim, a Chromium `SingletonLock` or Firefox `lock` whose PID is alive, a live process whose command line names exactly that profile, or a live companion browser marker. Locks left by processes that have exited are stale and ignored.
+- **No racing:** the companion writes its own small claim file (`browser-companion-slot-claim.json`) in the slot before the browser creates its own lock, so two companions starting at the same moment do not pick the same slot.
+- **Firefox (including Snap Firefox):** the shared `~/browser-companion-mcp/firefox-profile` falls back to `~/browser-companion-mcp/firefox-profile-001`, `-002`, and so on. A relay companion and a local companion can therefore each run Firefox side by side. This replaces the 0.4.2 random `firefox-sessions` folder.
+- **Second companion server on the same profile:** it moves to the next free numbered slot instead of being refused. Use `--max-profile-slots 0` to keep the strict single-profile refusal.
+- **Launch still fails on a lock:** if the browser itself reports the profile is locked, the next slot is tried.
+- **All slots held:** the launch fails with a clear error listing the slots in use and how to raise `--max-profile-slots`.
+- **Reporting:** `browser_status` returns `profileDir` (the profile actually used), `profileSlot` (0 = base), `profileSlotBase` and `maxProfileSlots`. A fallback is also logged to stderr.
+- Every slot is still checked against the personal-profile guards, so a fallback slot is never a personal browser profile.
+
+```bash
+# Default: up to 5 numbered fallback slots
+browser-companion-mcp --http --http-port 38471 --require-auth
+
+# Allow up to 10 fallback slots
+browser-companion-mcp --max-profile-slots 10
+
+# Strict: never fall back, fail if the profile is held
+BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
+```
 
 ## 3. Graceful Task Focus & User Handoff
 
@@ -228,6 +258,30 @@ user, or launch through a small wrapper that reads the keyring and exports the v
 itself (`--require-auth` or a non-loopback bind without a configured token), the generated token is printed once to
 stderr, so treat that log output as sensitive. Rotate a token (revoke it at the relay/gateway and store a new one) if it
 may have been exposed.
+
+## Privacy and security in local mode and relay mode
+
+The same local protections apply in every transport, because they run inside the companion process on your machine before any data is returned.
+
+**Always (every mode)**
+- **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
+- **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
+- **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
+- **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
+- **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
+- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
+- **No secrets in logs.** Tokens are read from environment variables, never logged.
+
+**Local mode (`stdio` and `--http`)**
+- `stdio` is only reachable by the local MCP client that started the companion.
+- `--http` binds to `127.0.0.1` by default. `--require-auth` requires `Authorization: Bearer <token>`; a non-loopback bind always enforces bearer auth. Browser requests from other `Origin` values get `403`.
+- `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
+
+**Relay mode (`--relay`)**
+- The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
+- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Cross-Browser QA Workflow (Multi-Browser Mode)
 

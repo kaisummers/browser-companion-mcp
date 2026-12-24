@@ -225,9 +225,12 @@
       <nav aria-label="Documentation sections">
         <ul>
           <li><a href="#tldr">Easy Mode</a></li>
+          <li><a href="#getting-started">Getting Started</a></li>
           <li><a href="#background-stack">Background Stacking</a></li>
           <li><a href="#set-window-stack">set_window_stack</a></li>
           <li><a href="#gnome-helper">GNOME Helper v3</a></li>
+          <li><a href="#profile-slots">Profile Slots</a></li>
+          <li><a href="#privacy-security">Privacy &amp; Security</a></li>
           <li><a href="#ai-docs">AI Docs</a></li>
         </ul>
       </nav>
@@ -387,6 +390,111 @@
         followed by a one-time desktop log out and log back in (no reboot needed), because GNOME Shell on Wayland
         loads extension updates when the Wayland session starts.
       </p>
+    </section>
+
+    <section id="getting-started">
+      <h2>Getting Started &amp; How to Install (v0.4.3)</h2>
+      <p>Each box is one copy-paste command chain.</p>
+      <h3>Install from source</h3>
+      <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
+      <h3>Local mode over stdio</h3>
+      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
+      <h3>Local mode over HTTP (loopback, bearer token)</h3>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847 --require-auth</code></pre></div>
+      <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+      <h3>Relay mode with end-to-end encryption</h3>
+      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
+      <h3>GNOME Shell helper v3 on GNOME Wayland</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
+      <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
+      <h3>See every option</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp --help</code></pre></div>
+      <div>
+      <table>
+        <thead><tr><th>Option</th><th>Environment variable</th><th>Default</th></tr></thead>
+        <tbody>
+          <tr><td><code>--browser &lt;path&gt;</code></td><td><code>BROWSER_COMPANION_BIN</code></td><td>auto-detect</td></tr>
+          <tr><td><code>--allowed-browsers &lt;csv|all&gt;</code></td><td><code>BCM_ALLOWED_BROWSERS</code></td><td>primary browser only</td></tr>
+          <tr><td><code>--profile-dir &lt;path&gt;</code></td><td><code>BROWSER_COMPANION_PROFILE_DIR</code></td><td><code>~/.local/share/browser-companion-mcp/profile</code></td></tr>
+          <tr><td><code>--max-profile-slots &lt;n&gt;</code></td><td><code>BCM_MAX_PROFILE_SLOTS</code></td><td><code>5</code> (<code>0</code> disables, range <code>0</code>-<code>99</code>)</td></tr>
+          <tr><td><code>--instance &lt;name&gt;</code></td><td><code>BCM_INSTANCE</code></td><td>none</td></tr>
+          <tr><td><code>--port &lt;n&gt;</code></td><td><code>BROWSER_COMPANION_PORT</code></td><td><code>9222</code> (<code>0</code> = auto)</td></tr>
+          <tr><td><code>--headless</code> / <code>--headed</code></td><td><code>BROWSER_COMPANION_HEADLESS=1</code></td><td>headed</td></tr>
+          <tr><td><code>--tack</code></td><td><code>BCM_TACK=1</code></td><td>off</td></tr>
+          <tr><td><code>--allow-unsafe-urls</code></td><td><code>BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1</code></td><td>off</td></tr>
+          <tr><td><code>--label &lt;name&gt;</code></td><td><code>BROWSER_COMPANION_LABEL</code></td><td><code>Agent</code></td></tr>
+          <tr><td><code>--agent-name &lt;name&gt;</code></td><td><code>BCM_AGENT_NAME</code></td><td>auto-detected brand</td></tr>
+          <tr><td><code>--group-color &lt;color&gt;</code></td><td><code>BROWSER_COMPANION_GROUP_COLOR</code></td><td><code>blue</code></td></tr>
+          <tr><td><code>--no-tab-groups</code> / <code>--tab-groups</code></td><td><code>BROWSER_COMPANION_TAB_GROUPS=0</code></td><td>enabled</td></tr>
+          <tr><td><code>--restore-session</code> / <code>--no-restore-session</code></td><td><code>BROWSER_COMPANION_RESTORE_SESSION=1</code></td><td>off</td></tr>
+          <tr><td><code>--process-recovery</code> / <code>--no-process-recovery</code></td><td><code>BCM_PROCESS_RECOVERY</code></td><td>on</td></tr>
+          <tr><td><code>--control-unopened-windows</code></td><td><code>BCM_CONTROL_UNOPENED_WINDOWS=1</code></td><td>off</td></tr>
+          <tr><td><code>--http</code></td><td><code>BCM_HTTP=1</code></td><td>off (stdio)</td></tr>
+          <tr><td><code>--http-port &lt;n&gt;</code></td><td><code>BCM_HTTP_PORT</code></td><td><code>3847</code></td></tr>
+          <tr><td><code>--http-host</code> / <code>--host &lt;host&gt;</code></td><td><code>BCM_HTTP_HOST</code></td><td><code>127.0.0.1</code></td></tr>
+          <tr><td><code>--auth-token</code> / <code>--token &lt;tok&gt;</code></td><td><code>BCM_AUTH_TOKEN</code></td><td>none</td></tr>
+          <tr><td><code>--require-auth</code></td><td><code>BCM_REQUIRE_AUTH=1</code></td><td>off on loopback</td></tr>
+          <tr><td><code>--allowed-origins &lt;csv&gt;</code></td><td><code>BCM_ALLOWED_ORIGINS</code></td><td>loopback origins only</td></tr>
+          <tr><td><code>--relay &lt;wss-url&gt;</code></td><td><code>BCM_RELAY_URL</code></td><td>none</td></tr>
+          <tr><td><code>--relay-token &lt;tok&gt;</code></td><td><code>BCM_RELAY_TOKEN</code></td><td>none</td></tr>
+          <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
+          <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
+          <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
+          <tr><td>(none)</td><td><code>BCM_UPLOAD_DIRS</code></td><td>only <code>&lt;profile&gt;/companion-uploads</code></td></tr>
+          <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>
+          <tr><td>(none)</td><td><code>BROWSER_COMPANION_HOST</code></td><td>loopback only</td></tr>
+          <tr><td><code>-h</code>, <code>--help</code></td><td>–</td><td>show every option</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+
+    <section id="profile-slots">
+      <h2>Profile Slots: Automatic Fallback When a Profile Is in Use</h2>
+      <p>
+        Starting in <strong>v0.4.3</strong>, if the dedicated companion profile a browser would open is already held by a
+        running browser or another live companion, the companion starts in the next free numbered profile slot beside it
+        instead of failing: <code>&lt;profile&gt;-001</code>, <code>&lt;profile&gt;-002</code>, and so on, up to
+        <code>--max-profile-slots</code> (default <strong>5</strong>). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
+      </p>
+      <ul>
+        <li><strong>Idle folders are reused.</strong> A profile folder left by a closed session is not "in use", so your saved companion profile is kept.</li>
+        <li><strong>What counts as held:</strong> another live companion server lock or slot claim, a Chromium <code>SingletonLock</code> or Firefox <code>lock</code> with a live PID, a live process whose command line names exactly that profile, or a live companion browser marker. Locks from exited processes are ignored.</li>
+        <li><strong>No racing:</strong> the companion writes its own claim file in the slot before the browser creates its lock.</li>
+        <li><strong>Firefox, including Snap Firefox:</strong> <code>~/browser-companion-mcp/firefox-profile</code> falls back to <code>firefox-profile-001</code>, <code>-002</code>, and so on, so a relay companion and a local companion can each run Firefox side by side.</li>
+        <li><strong>Second companion server on the same profile:</strong> moves to the next free slot instead of being refused. <code>--max-profile-slots 0</code> keeps the strict refusal.</li>
+        <li><strong>All slots held:</strong> a clear error lists the slots in use and how to raise <code>--max-profile-slots</code>.</li>
+        <li><strong>Reporting:</strong> <code>browser_status</code> returns <code>profileDir</code>, <code>profileSlot</code>, <code>profileSlotBase</code> and <code>maxProfileSlots</code>.</li>
+        <li>Every slot is checked against the personal-profile guards, so a fallback slot is never a personal browser profile.</li>
+      </ul>
+    </section>
+
+    <section id="privacy-security">
+      <h2>Privacy and Security in Local Mode and Relay Mode</h2>
+      <p>The same local protections apply in every transport, because they run inside the companion on your machine before any data is returned.</p>
+      <h3>Every mode</h3>
+      <ul>
+        <li><strong>Dedicated companion profiles only.</strong> The companion never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile. Personal profile paths are refused, and numbered fallback slots are dedicated companion profiles too.</li>
+        <li><strong>Attach only to its own browser.</strong> A marker in the companion profile, the live PID and the process command line are checked first.</li>
+        <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
+        <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
+        <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
+        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads from <code>&lt;profile&gt;/companion-uploads</code> or folders listed in <code>BCM_UPLOAD_DIRS</code>.</li>
+        <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
+        <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
+      </ul>
+      <h3>Local mode (<code>stdio</code> and <code>--http</code>)</h3>
+      <ul>
+        <li><code>stdio</code> is reachable only by the local MCP client that started the companion.</li>
+        <li><code>--http</code> binds to <code>127.0.0.1</code> by default. <code>--require-auth</code> requires a bearer token, and a non-loopback bind always enforces bearer auth. Other browser origins get <code>403</code>.</li>
+        <li><code>--instance &lt;name&gt;</code> gives each bot its own profile folder and port, and profile slots keep companions apart when a profile is held.</li>
+      </ul>
+      <h3>Relay mode (<code>--relay</code>)</h3>
+      <ul>
+        <li>The companion connects outbound over <code>wss://</code>; cleartext <code>ws://</code> is refused off loopback.</li>
+        <li><code>--e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code> encrypts MCP payloads end to end (<code>e2ee_v1</code>), so the relay only forwards ciphertext. The pinned client key stops a relay from answering the key exchange itself, and <code>--e2ee</code> without a pin is refused.</li>
+        <li>The relay token comes from <code>BCM_RELAY_TOKEN</code>, not the command line.</li>
+      </ul>
     </section>
 
     <section id="ai-docs">

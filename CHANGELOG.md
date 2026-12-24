@@ -9,9 +9,15 @@ All notable changes to `browser-companion-mcp` are documented here.
 - GNOME Shell Focus Helper v3 (`browser-companion-focus@ksdm`): adds persistent bottom-of-stack pinning via Mutter's `Meta.Display::restacked` signal and `sort_windows_by_stacking`, plus the `SetWindowStack(pid, titleHint, depth)` D-Bus method.
 - `open_tab` placement reporting: returns `window_placement` (`"bottom_of_stack"`, `"minimized_fallback"`, `"foreground"`, or `"existing_window"`), `background_fallback`, and `background_fallback_reason` so callers and tests can verify how a background window was placed.
 - Human-readable HTML documentation at `docs/index.html` alongside updated Markdown docs.
+- `--max-profile-slots <n>` (env `BCM_MAX_PROFILE_SLOTS`, default `5`, `0` disables, range `0`-`99`): numbered profile-slot fallback. When the dedicated companion profile is held by a running browser or another live companion, the companion uses `<profile>-001`, `<profile>-002`, ... instead of failing. Applies to Brave, Chrome, Chromium, Edge and Firefox, including Snap Firefox (`~/browser-companion-mcp/firefox-profile-001`). Idle folders from closed sessions are reused. `browser_status` reports `profileDir`, `profileSlot`, `profileSlotBase` and `maxProfileSlots`.
+- `--help` now lists every option and environment variable, including `--headed`, `--tack`, `--tab-groups`, `--restore-session`, `--no-restore-session`, `--process-recovery`, `--max-profile-slots` and `BCM_UPLOAD_DIRS`.
+- Getting started steps for local mode, relay mode and the GNOME Shell helper v3, plus a privacy and security section covering local and relay mode, in the README, the Markdown guides and `docs/index.html`.
 
 ### Changed
 - Background windows (`focusMode: "background"`, the default) now go to the bottom of the window stack and stay at the bottom as the last window in stacking order instead of being minimised, when GNOME Shell Focus Helper v3+ is active. Each new background window is placed at the bottom of the stack. When the OS stacking helper is missing, old, or not on GNOME Wayland, `open_tab` and `set_window_stack({ depth: "bottom" })` fall back to minimising and report the fallback.
+- A second companion server that starts on a profile another live companion server holds now moves to the next free numbered profile slot instead of being refused. `--max-profile-slots 0` keeps the refusal.
+- Firefox profile held by another Firefox: the companion now uses the next numbered slot (`firefox-profile-001`, ...) instead of a random folder under `~/browser-companion-mcp/firefox-sessions/`.
+- Matching processes to a profile no longer treats the sibling slot `<profile>-001` as the same profile.
 
 ## [0.4.2] - unreleased
 

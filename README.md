@@ -38,6 +38,49 @@ npm run build
 
 Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
 
+## Getting started (0.4.3)
+
+Each block below is one copy-paste command chain.
+
+**Install from source**
+```bash
+git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && npm install && npm run build && npm test
+```
+
+**Local mode over stdio (Cursor, Claude Desktop and other desktop clients)** — add this to the client's MCP config:
+```json
+{
+  "mcpServers": {
+    "browser-companion": {
+      "command": "npx",
+      "args": ["-y", "browser-companion-mcp"]
+    }
+  }
+}
+```
+
+**Local mode over HTTP (loopback, bearer token required)**
+```bash
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847 --require-auth
+```
+The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`.
+
+**Relay mode with end-to-end encryption (remote clients)** — store the relay token in your keyring once, then:
+```bash
+export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
+```
+
+**GNOME Shell helper v3 on GNOME Wayland (bottom-of-stack background windows, `set_window_stack`, priority raising)**
+```bash
+npx -y browser-companion-mcp install-gnome-helper
+```
+Then log out of the desktop and log back in once (no reboot). GNOME Shell on Wayland loads new extensions when the session starts.
+
+**See every option**
+```bash
+npx -y browser-companion-mcp --help
+```
+
 ## MCP client configuration
 
 ```json
@@ -103,6 +146,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (falls back to a free loopback port if 9222 is taken by something else) |
+| `--max-profile-slots <n>` | `BCM_MAX_PROFILE_SLOTS` | `5` (numbered fallback slots `<profile>-001`..`<profile>-<n>` when the profile is held; `0` disables fallback; range `0`-`99`) |
+| `--instance <name>` | `BCM_INSTANCE` (`BROWSER_COMPANION_INSTANCE`) | none (named instance with its own profile folder and automatic port) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
 | `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
@@ -126,6 +171,11 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
 | `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
+| `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
+| `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
+| `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |
+| – | `BCM_UPLOAD_DIRS` | none (extra folders `upload_file` may read from, besides `<profile>/companion-uploads`) |
+| `-h`, `--help` | – | show every option |
 
 ## Secret hygiene (relay & HTTP tokens)
 
@@ -308,6 +358,31 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
+## Profile slots: automatic fallback when a profile is in use (0.4.3)
+
+If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
+
+- **Idle folders are reused.** A profile folder left behind by a closed session is not "in use", so the companion keeps using it and your saved companion profile is not abandoned just because the folder exists.
+- **What counts as held:** another live companion server lock, another live companion's slot claim, a Chromium `SingletonLock` or Firefox `lock` whose PID is alive, a live process whose command line names exactly that profile, or a live companion browser marker. Locks left by processes that have exited are stale and ignored.
+- **No racing:** the companion writes its own small claim file (`browser-companion-slot-claim.json`) in the slot before the browser creates its own lock, so two companions starting at the same moment do not pick the same slot.
+- **Firefox (including Snap Firefox):** the shared `~/browser-companion-mcp/firefox-profile` falls back to `~/browser-companion-mcp/firefox-profile-001`, `-002`, and so on. A relay companion and a local companion can therefore each run Firefox side by side. This replaces the 0.4.2 random `firefox-sessions` folder.
+- **Second companion server on the same profile:** it moves to the next free numbered slot instead of being refused. Use `--max-profile-slots 0` to keep the strict single-profile refusal.
+- **Launch still fails on a lock:** if the browser itself reports the profile is locked, the next slot is tried.
+- **All slots held:** the launch fails with a clear error listing the slots in use and how to raise `--max-profile-slots`.
+- **Reporting:** `browser_status` returns `profileDir` (the profile actually used), `profileSlot` (0 = base), `profileSlotBase` and `maxProfileSlots`. A fallback is also logged to stderr.
+- Every slot is still checked against the personal-profile guards, so a fallback slot is never a personal browser profile.
+
+```bash
+# Default: up to 5 numbered fallback slots
+browser-companion-mcp --http --http-port 38471 --require-auth
+
+# Allow up to 10 fallback slots
+browser-companion-mcp --max-profile-slots 10
+
+# Strict: never fall back, fail if the profile is held
+BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
+```
+
 ## Security model
 
 - **Profile isolation.** The browser always runs with a dedicated profile (`--user-data-dir`, or `-profile` for Firefox). Paths that are, contain,
@@ -348,6 +423,30 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 - **Not a sandbox for untrusted sites.** Pages run with the browser's normal privileges inside the isolated
   profile. Treat the companion profile as a separate browsing identity; sign in only to accounts you intend
   the assistant to use.
+
+## Privacy and security in local mode and relay mode
+
+The same local protections apply in every transport, because they run inside the companion process on your machine before any data is returned.
+
+**Always (every mode)**
+- **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
+- **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
+- **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
+- **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
+- **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
+- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
+- **No secrets in logs.** Tokens are read from environment variables, never logged.
+
+**Local mode (`stdio` and `--http`)**
+- `stdio` is only reachable by the local MCP client that started the companion.
+- `--http` binds to `127.0.0.1` by default. `--require-auth` requires `Authorization: Bearer <token>`; a non-loopback bind always enforces bearer auth. Browser requests from other `Origin` values get `403`.
+- `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
+
+**Relay mode (`--relay`)**
+- The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
+- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Documentation
 
