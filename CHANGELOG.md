@@ -2,6 +2,13 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.4.2] - unreleased
+
+### Fixed
+- Local HTTP sessions survive idle pauses: the local HTTP server (`--http`) now keeps an idle keep-alive connection open for 30 minutes instead of Node's default 5 seconds. Before, a caller that paused for more than 5 seconds, for example while it was busy with another task, could reuse the closed connection and its next call failed with a connection error, although the session was still valid.
+- Lost sessions recover: when a request carries an `mcp-session-id` the server no longer knows (after a server restart, or after the session was closed), the server opens a new session and serves the call, returning the new session id in the `mcp-session-id` response header. An `initialize` sent with an old id starts a new session. A caller that keeps sending its old id stays on the same recovered session. The MCP specification allows a 404 "Session not found" here and expects the client to start a new session, but clients such as the TypeScript SDK client throw an error instead, which left the caller stuck. Bearer token and Origin checks run before recovery, unchanged: a missing or wrong token is still refused with 401, and a cross-origin request with 403. A DELETE for an unknown session still returns 404.
+- Relay: confirmed that after a relay drop the companion reconnects with the same key and keeps its MCP server, so calls continue without a new `initialize` even though the relay gives a new relay session id. No relay change was needed.
+
 ## [0.4.1] - unreleased
 
 ### Fixed

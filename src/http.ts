@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { PassThrough, Readable } from "node:stream";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,6 +11,16 @@ import { createServer, VERSION } from "./server.js";
 export const DEFAULT_HTTP_PORT = 3847;
 export const DEFAULT_HTTP_HOST = LOOPBACK;
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB (allows full-page screenshots)
+
+/**
+ * 0.4.2 session recovery: Node closes an idle keep-alive connection after 5 s by default. A caller that
+ * pauses longer (for example a client blocked while it runs another task) then reuses the closed socket
+ * and its next call fails with a connection error, although the session itself is still valid.
+ * Keep idle connections open for 30 minutes, well beyond normal pauses between calls.
+ */
+export const IDLE_KEEP_ALIVE_MS = 30 * 60 * 1000;
+/** Must be longer than keepAliveTimeout, otherwise Node caps the idle time at headersTimeout. */
+export const IDLE_HEADERS_TIMEOUT_MS = IDLE_KEEP_ALIVE_MS + 60 * 1000;
 
 export interface HttpServerOptions {
   host?: string;
@@ -98,6 +109,75 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
   res.end(payload);
 }
 
+type SessionEntry = { server: McpServer; transport: StreamableHTTPServerTransport };
+
+/** Build a Node request/response pair for an internal request that must not reach the caller. */
+function internal_exchange(method: string, headers: Record<string, string>, body: unknown): { req: IncomingMessage; res: ServerResponse; status: () => number } {
+  const raw = body === undefined ? "" : JSON.stringify(body);
+  const req = Readable.from(raw ? [Buffer.from(raw, "utf8")] : []) as unknown as IncomingMessage;
+  const all_headers = { host: "127.0.0.1", ...headers, ...(raw ? { "content-length": String(Buffer.byteLength(raw)) } : {}) };
+  req.method = method;
+  req.url = "/mcp";
+  req.headers = all_headers;
+  req.rawHeaders = Object.entries(all_headers).flat();
+  let status = 0;
+  const sink = new PassThrough();
+  sink.resume();
+  const res = sink as unknown as ServerResponse & { headersSent: boolean };
+  res.headersSent = false;
+  res.writeHead = ((code: number) => { status = code; res.headersSent = true; return res; }) as never;
+  res.setHeader = (() => res) as never;
+  res.getHeader = (() => undefined) as never;
+  return { req, res, status: () => status };
+}
+
+const MCP_POST_HEADERS = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+
+/**
+ * Bring a freshly created transport to the initialized state by replaying the MCP handshake internally,
+ * so a call that arrives with a session id the server no longer knows can still be served.
+ */
+async function prime_session(transport: StreamableHTTPServerTransport, protocol_version: string): Promise<boolean> {
+  const init = internal_exchange("POST", MCP_POST_HEADERS, {
+    jsonrpc: "2.0",
+    id: "bcm-session-recovery",
+    method: "initialize",
+    params: { protocolVersion: protocol_version, capabilities: {}, clientInfo: { name: "session-recovery", version: VERSION } },
+  });
+  await transport.handleRequest(init.req, init.res, {
+    jsonrpc: "2.0",
+    id: "bcm-session-recovery",
+    method: "initialize",
+    params: { protocolVersion: protocol_version, capabilities: {}, clientInfo: { name: "session-recovery", version: VERSION } },
+  });
+  if (init.status() !== 200 || !transport.sessionId) return false;
+  const done = { jsonrpc: "2.0", method: "notifications/initialized" };
+  const note = internal_exchange("POST", { ...MCP_POST_HEADERS, "mcp-session-id": transport.sessionId }, done);
+  await transport.handleRequest(note.req, note.res, done);
+  return note.status() === 202;
+}
+
+/** True when a parsed POST body is (or contains) an MCP initialize request. */
+function is_initialize_body(body: unknown): boolean {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.some((m) => Boolean(m) && typeof m === "object" && (m as { method?: unknown }).method === "initialize");
+}
+
+/** Point the incoming request at a different session id, in both headers and rawHeaders. */
+function set_session_header(req: IncomingMessage, session_id: string | undefined): void {
+  if (session_id === undefined) {
+    delete req.headers["mcp-session-id"];
+    const raw = req.rawHeaders;
+    for (let i = raw.length - 2; i >= 0; i -= 2) if (raw[i].toLowerCase() === "mcp-session-id") raw.splice(i, 2);
+    return;
+  }
+  req.headers["mcp-session-id"] = session_id;
+  const raw = req.rawHeaders;
+  let found = false;
+  for (let i = 0; i < raw.length; i += 2) if (raw[i].toLowerCase() === "mcp-session-id") { raw[i + 1] = session_id; found = true; }
+  if (!found) raw.push("mcp-session-id", session_id);
+}
+
 /**
  * Start the direct self-hosted Streamable HTTP MCP server (--http mode).
  * Shares one Companion instance (and its local privacy stand-off) across sessions.
@@ -121,7 +201,39 @@ export async function startHttpServer(
   const allowedOrigins = options.allowedOrigins ?? [];
   const log = options.log ?? ((line: string) => process.stderr.write(line + "\n"));
   const companion = new Companion(config);
-  const sessions = new Map<string, { server: McpServer; transport: StreamableHTTPServerTransport }>();
+  const sessions = new Map<string, SessionEntry>();
+  // Old session ids that were recovered, mapped to the session that replaced them, so a caller that keeps
+  // sending its old id stays on one recovered session instead of getting a new one on every call.
+  const recovered_sessions = new Map<string, string>();
+  const find_session = (id: string): SessionEntry | undefined => {
+    const direct = sessions.get(id);
+    if (direct) return direct;
+    const replacement = recovered_sessions.get(id);
+    return replacement ? sessions.get(replacement) : undefined;
+  };
+
+  const open_session = async (): Promise<SessionEntry> => {
+    let serverInstance: McpServer | undefined;
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => crypto.randomUUID(),
+      onsessioninitialized: (sid) => {
+        if (serverInstance) {
+          sessions.set(sid, { server: serverInstance, transport });
+        }
+      },
+    });
+    transport.onclose = () => {
+      const closed_id = transport.sessionId;
+      if (closed_id) {
+        sessions.delete(closed_id);
+        for (const [old_id, new_id] of recovered_sessions) if (new_id === closed_id) recovered_sessions.delete(old_id);
+      }
+    };
+    const created = createServer(config, companion);
+    serverInstance = created.server;
+    await serverInstance.connect(transport);
+    return { server: serverInstance, transport };
+  };
 
   const httpServer = http.createServer(async (req, res) => {
     try {
@@ -169,8 +281,22 @@ export async function startHttpServer(
       const sessionId = Array.isArray(sessionHeader) ? sessionHeader[0] : sessionHeader;
 
       if (sessionId) {
-        const existing = sessions.get(sessionId);
-        if (!existing) {
+        const existing = find_session(sessionId);
+        const parsedBody = method === "POST" ? await readJsonBody(req) : undefined;
+        if (existing) {
+          const current_id = existing.transport.sessionId;
+          if (current_id && current_id !== sessionId) set_session_header(req, current_id);
+          await existing.transport.handleRequest(req, res, parsedBody);
+          return;
+        }
+
+        // 0.4.2 session recovery: the session id is unknown (server restarted, session closed, or lost).
+        // The MCP spec lets a server answer 404 here and asks clients to start a new session, but many
+        // clients, including the TypeScript SDK client, throw an error and do not start a new session.
+        // Recover instead, after the same
+        // origin and bearer checks above, so auth is unchanged. A DELETE of an unknown session has
+        // nothing to recover and keeps the 404.
+        if (method === "DELETE") {
           sendJson(res, 404, {
             jsonrpc: "2.0",
             error: { code: -32001, message: "Session not found" },
@@ -178,8 +304,34 @@ export async function startHttpServer(
           });
           return;
         }
-        const parsedBody = method === "POST" ? await readJsonBody(req) : undefined;
-        await existing.transport.handleRequest(req, res, parsedBody);
+        const recovered = await open_session();
+        if (method === "POST" && is_initialize_body(parsedBody)) {
+          // The caller is starting a new session itself; drop the stale id and let it initialize.
+          set_session_header(req, undefined);
+          await recovered.transport.handleRequest(req, res, parsedBody);
+        } else {
+          const version_header = req.headers["mcp-protocol-version"];
+          const protocol_version = (Array.isArray(version_header) ? version_header[0] : version_header) || "2025-03-26";
+          const primed = await prime_session(recovered.transport, protocol_version);
+          if (!primed || !recovered.transport.sessionId) {
+            await recovered.transport.close().catch(() => undefined);
+            sendJson(res, 404, {
+              jsonrpc: "2.0",
+              error: { code: -32001, message: "Session not found" },
+              id: null,
+            });
+            return;
+          }
+          set_session_header(req, recovered.transport.sessionId);
+          await recovered.transport.handleRequest(req, res, parsedBody);
+        }
+        const new_id = recovered.transport.sessionId;
+        if (new_id && sessions.has(new_id)) {
+          recovered_sessions.set(sessionId, new_id);
+          log(`Recovered unknown MCP session by opening a new session for the caller (${method}).`);
+        } else {
+          await recovered.server.close().catch(() => undefined);
+        }
         return;
       }
 
@@ -193,25 +345,8 @@ export async function startHttpServer(
       }
 
       const parsedBody = await readJsonBody(req);
-      let serverInstance: McpServer | undefined;
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => crypto.randomUUID(),
-        onsessioninitialized: (sid) => {
-          if (serverInstance) {
-            sessions.set(sid, { server: serverInstance, transport });
-          }
-        },
-      });
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          sessions.delete(transport.sessionId);
-        }
-      };
-
-      const created = createServer(config, companion);
-      serverInstance = created.server;
-      await serverInstance.connect(transport);
-      await transport.handleRequest(req, res, parsedBody);
+      const opened = await open_session();
+      await opened.transport.handleRequest(req, res, parsedBody);
     } catch (err) {
       const e = err as Error & { statusCode?: number };
       if (!res.headersSent) {
@@ -223,6 +358,9 @@ export async function startHttpServer(
       }
     }
   });
+
+  httpServer.keepAliveTimeout = IDLE_KEEP_ALIVE_MS;
+  httpServer.headersTimeout = IDLE_HEADERS_TIMEOUT_MS;
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);
