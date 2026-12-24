@@ -869,3 +869,61 @@ test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a 
     await new Promise((r) => setTimeout(r, 1500));
   }
 });
+
+// 0.4.2: another companion's stop_browser must not end a Firefox on the shared companion profile that it did not launch,
+// unless it was started with --control-unopened-windows.
+async function stop_from_other_companion(extra_args: string[]): Promise<void> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-other-stop-"));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(root, "bin", "browser-companion-mcp"), "--browser", "/usr/bin/google-chrome", ...extra_args],
+    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profile_dir, BROWSER_COMPANION_PORT: "0" } as Record<string, string>,
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "bcm-other-stop-test", version: "0.0.0" });
+  await client.connect(transport);
+  try {
+    await client.callTool({ name: "stop_browser", arguments: {} });
+  } finally {
+    await client.close().catch(() => undefined);
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+}
+
+for (const opt_in of [false, true]) {
+  test(`0.4.2: stop_browser from another companion ${opt_in ? "with --control-unopened-windows ends" : "leaves alone"} a shared profile Firefox it did not launch`, { skip: !process.env.BCM_TEST_FIREFOX && !fs.existsSync("/workspace/bcsb-firefox-verify/ff/firefox/firefox") && "Firefox not installed" }, async () => {
+    const ff = process.env.BCM_TEST_FIREFOX ?? "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
+    const shared = path.join(os.homedir(), "browser-companion-mcp", "firefox-profile");
+    fs.mkdirSync(shared, { recursive: true });
+    const prefs_path = path.join(shared, "prefs.js");
+    if (fs.existsSync(prefs_path)) {
+      fs.writeFileSync(prefs_path, fs.readFileSync(prefs_path, "utf8").replace(/^user_pref\("toolkit\.startup\.recent_crashes".*\n?/m, ""));
+    }
+    fs.rmSync(path.join(shared, "browser-companion-instance.json"), { force: true });
+    const holder = spawn(ff, ["--no-remote", "-profile", shared, "-headless", "about:blank"], { stdio: "ignore", detached: true });
+    const lock_pid = (): number | undefined => {
+      try {
+        const m = /\+(\d+)$/.exec(fs.readlinkSync(path.join(shared, "lock")));
+        return m ? Number(m[1]) : undefined;
+      } catch { return undefined; }
+    };
+    const pid_alive = (pid: number | undefined) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };
+    try {
+      await new Promise((r) => setTimeout(r, 6000));
+      assert.equal(pid_alive(lock_pid()) || pid_alive(holder.pid), true, "holder Firefox is running");
+      await stop_from_other_companion(opt_in ? ["--control-unopened-windows"] : []);
+      await new Promise((r) => setTimeout(r, 2000));
+      const still_alive = pid_alive(lock_pid()) && pid_alive(holder.pid);
+      if (opt_in) assert.equal(pid_alive(holder.pid), false, "opt-in lets stop_browser end the Firefox it did not launch");
+      else assert.equal(still_alive, true, "holder Firefox is left running by another companion's stop_browser");
+    } finally {
+      const held_by = lock_pid();
+      if (held_by) { try { process.kill(held_by, "SIGTERM"); } catch { /* gone */ } }
+      try { process.kill(-holder.pid!, "SIGTERM"); } catch { try { holder.kill("SIGTERM"); } catch { /* gone */ } }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  });
+}

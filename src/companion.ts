@@ -478,7 +478,20 @@ export class Companion {
         if (seen.has(resolved)) continue;
         seen.add(resolved);
         const lockPid = readFirefoxLockPid(resolved);
-        if (lockPid && verifyPidMatchesCompanionProfile(lockPid, resolved)) {
+        // 0.4.2: the lock alone does not prove this companion launched that Firefox. A Firefox someone
+        // else started on a companion profile (for example the holder in the held-profile case) has the
+        // same command line. Only treat the lock pid as ours when the companion marker in that profile
+        // names the same pid. --control-unopened-windows opts back in to acting on a Firefox this
+        // companion did not launch.
+        const launched_by_companion = (() => {
+          try {
+            const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { pid?: number };
+            return m.pid === lockPid;
+          } catch {
+            return false;
+          }
+        })();
+        if (lockPid && (launched_by_companion || this.config.control_unopened_windows) && verifyPidMatchesCompanionProfile(lockPid, resolved)) {
           let port = marker?.port ?? 0;
           try {
             const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { port?: number };

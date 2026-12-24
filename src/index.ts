@@ -28,6 +28,7 @@ Browser & CDP Options:
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
   --no-process-recovery        Refuse terminating stale companion-owned browser PIDs (env BCM_PROCESS_RECOVERY=0)
+  --control-unopened-windows   Allow stop to act on a Firefox on a companion profile that this companion did not launch (env BCM_CONTROL_UNOPENED_WINDOWS=1, default off)
 
 Transport Modes (default: stdio):
   --http                       Enable direct self-hosted Streamable HTTP MCP mode (/mcp and /healthz)

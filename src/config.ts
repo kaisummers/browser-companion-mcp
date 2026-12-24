@@ -39,6 +39,8 @@ export interface CompanionConfig {
   allowedBrowsers: AllowedBrowsersSpec;
   /** Allow terminating stale verified companion-owned browser processes on force stop / recovery (default true). */
   processRecoveryEnabled: boolean;
+  /** Opt-in (0.4.2): allow stop and stale recovery to act on a Firefox on a companion profile that this companion did not launch (default false). */
+  control_unopened_windows: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
   /**
@@ -64,6 +66,7 @@ export interface CliOverrides {
   restoreSession?: boolean;
   allowedBrowsers?: AllowedBrowsersSpec;
   processRecoveryEnabled?: boolean;
+  control_unopened_windows?: boolean;
   agentName?: string;
   tack?: boolean;
   instance?: string;
@@ -219,6 +222,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--no-restore-session": out.restoreSession = false; break;
       case "--process-recovery": out.processRecoveryEnabled = true; break;
       case "--no-process-recovery": out.processRecoveryEnabled = false; break;
+      case "--control-unopened-windows": out.control_unopened_windows = true; break;
       case "--http": out.http = true; break;
       case "--http-port": {
         const p = Number(val());
@@ -287,6 +291,8 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     extraArgs: extra,
     allowedBrowsers,
     tack: overrides.tack ?? truthy(env.BCM_TACK ?? env.BROWSER_COMPANION_TACK),
+    control_unopened_windows:
+      overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)
