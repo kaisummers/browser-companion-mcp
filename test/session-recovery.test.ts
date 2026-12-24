@@ -135,7 +135,7 @@ test("stale session id: initialize with an old id starts a new session", { timeo
     const sid = await open_session(handle.port, {});
     const reinit = await post_on(agent, handle.port, init_body(6), { "mcp-session-id": sid + "-gone" });
     assert.equal(reinit.status, 200, JSON.stringify(reinit.json));
-    assert.equal(reinit.json?.result?.serverInfo?.version, "0.4.2");
+    assert.equal(reinit.json?.result?.serverInfo?.version, "0.4.3");
     assert.ok(reinit.session_id && reinit.session_id !== sid);
   } finally {
     agent.destroy();
