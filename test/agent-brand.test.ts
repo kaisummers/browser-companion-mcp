@@ -200,12 +200,12 @@ async function parseMcp(res: Response): Promise<{ result: { content?: { type: st
 
 test("HTTP: X-Agent-Name header overrides MCP clientInfo.name for the cursor label and tab title", { timeout: 240_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-brand-http-"));
-  const handle = await startHttpServer(loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: dir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BROWSER_COMPANION_BIN: "/usr/bin/google-chrome" }), { port: 0, log: () => {} });
+  const handle = await startHttpServer(loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: dir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BROWSER_COMPANION_BIN: "/usr/bin/google-chrome" }), { port: 0, authToken: "test-brand-http-token-1234567890", log: () => {} });
   let id = 0;
   const post = async (body: unknown, extra: Record<string, string> = {}, sid?: string) => {
     const res = await fetch(handle.url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(sid ? { "mcp-session-id": sid } : {}), ...extra },
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${handle.authToken}`, ...(sid ? { "mcp-session-id": sid } : {}), ...extra },
       body: JSON.stringify(body),
     });
     return { res, json: await parseMcp(res) };

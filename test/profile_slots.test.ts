@@ -129,18 +129,19 @@ test("BCM-CR-013: a running process whose command line names the profile holds i
   assert.equal(cmdline_uses_profile("/usr/bin/brave --user-data-dir=/h/profile", "/h/profile"), true);
   assert.equal(cmdline_uses_profile("/usr/bin/brave --user-data-dir=/h/profile-001", "/h/profile"), false);
 
-  const base = new_base("proc-profile");
-  const holder = spawn("/bin/bash", ["-c", `exec -a "fake-browser -profile ${base}-001" sleep 60`], { stdio: "ignore" });
-  sleepers.push(holder);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(inspect_profile_slot(base).held, false, "process on -001 does not hold the base");
-  holder.kill("SIGKILL");
-  await new Promise((r) => setTimeout(r, 300));
-  const holder2 = spawn("/bin/bash", ["-c", `exec -a "fake-browser -profile ${base}" sleep 60`], { stdio: "ignore" });
-  sleepers.push(holder2);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(inspect_profile_slot(base).held, true, "process on the base holds it");
-  assert.equal(await pick(base), base + "-001");
+  const { argv_uses_profile_as_browser } = await import("../src/profile-slots.js");
+  assert.equal(argv_uses_profile_as_browser(["/usr/bin/firefox", "--no-remote", "-profile", "/h/firefox-profile"], "/h/firefox-profile"), true);
+  assert.equal(argv_uses_profile_as_browser(["/usr/bin/brave-browser", "--user-data-dir=/h/profile"], "/h/profile"), true);
+  assert.equal(argv_uses_profile_as_browser(["/usr/bin/node", "test.js", "--profile", "/h/profile"], "/h/profile"), false, "non-browser node process does not match");
+  assert.equal(argv_uses_profile_as_browser(["/usr/bin/firefox", "-profile", "/h/firefox-profile-001"], "/h/firefox-profile"), false, "sibling -001 does not match base");
+
+  // AG-INC-022: a live non-browser process mentioning the profile folder must NOT mark the slot held.
+  const base = new_base("proc-nonbrowser");
+  const nonBrowser = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", "--user-data-dir=" + base], { stdio: "ignore" });
+  sleepers.push(nonBrowser);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(inspect_profile_slot(base).held, false, "node process mentioning profile dir must NOT hold slot");
+  assert.equal(await pick(base), base);
 });
 
 test("BCM-CR-013: exceeding --max-profile-slots (default 5, custom 2, and 0) -> clear error naming --max-profile-slots", async () => {

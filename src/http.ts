@@ -10,13 +10,12 @@ import { createServer, VERSION } from "./server.js";
 
 export const DEFAULT_HTTP_PORT = 3847;
 export const DEFAULT_HTTP_HOST = LOOPBACK;
+export const DEFAULT_HTTP_MAX_SESSIONS = 32;
+export const DEFAULT_HTTP_SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB (allows full-page screenshots)
 
 /**
- * 0.4.2 session recovery: Node closes an idle keep-alive connection after 5 s by default. A caller that
- * pauses longer (for example a client blocked while it runs another task) then reuses the closed socket
- * and its next call fails with a connection error, although the session itself is still valid.
- * Keep idle connections open for 30 minutes, well beyond normal pauses between calls.
+ * 0.4.2 session recovery: keep idle HTTP keep-alive connections open for 30 minutes.
  */
 export const IDLE_KEEP_ALIVE_MS = 30 * 60 * 1000;
 /** Must be longer than keepAliveTimeout, otherwise Node caps the idle time at headersTimeout. */
@@ -26,8 +25,13 @@ export interface HttpServerOptions {
   host?: string;
   port?: number;
   authToken?: string;
+  /** Deprecated: HTTP mode always requires Bearer auth (including loopback) as of 0.5.0 (AG-INC-023). */
   requireAuth?: boolean;
   allowedOrigins?: string[];
+  /** AG-INC-023: maximum concurrent active HTTP sessions (default 32). */
+  maxSessions?: number;
+  /** AG-INC-023: idle session expiry in milliseconds (default 30 minutes). */
+  sessionTtlMs?: number;
   log?: (line: string) => void;
 }
 
@@ -36,7 +40,7 @@ export interface HttpServerHandle {
   host: string;
   port: number;
   url: string;
-  authToken?: string;
+  authToken: string;
   generatedAuthToken: boolean;
   companion: Companion;
   close: () => Promise<void>;
@@ -109,7 +113,11 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
   res.end(payload);
 }
 
-type SessionEntry = { server: McpServer; transport: StreamableHTTPServerTransport };
+type SessionEntry = {
+  server: McpServer;
+  transport: StreamableHTTPServerTransport;
+  last_active_at: number;
+};
 
 /** Build a Node request/response pair for an internal request that must not reach the caller. */
 function internal_exchange(method: string, headers: Record<string, string>, body: unknown): { req: IncomingMessage; res: ServerResponse; status: () => number } {
@@ -180,7 +188,8 @@ function set_session_header(req: IncomingMessage, session_id: string | undefined
 
 /**
  * Start the direct self-hosted Streamable HTTP MCP server (--http mode).
- * Shares one Companion instance (and its local privacy stand-off) across sessions.
+ * AG-INC-023 (0.5.0): always requires a Bearer auth token (even on loopback), caps total active sessions,
+ * and expires idle sessions after sessionTtlMs.
  */
 export async function startHttpServer(
   config: CompanionConfig,
@@ -188,23 +197,60 @@ export async function startHttpServer(
 ): Promise<HttpServerHandle> {
   const host = options.host?.trim() || DEFAULT_HTTP_HOST;
   const port = options.port ?? DEFAULT_HTTP_PORT;
-  const nonLoopback = !isLoopbackHost(host);
-  const mustAuth = Boolean(options.requireAuth || nonLoopback);
-  let authToken = options.authToken?.trim() || undefined;
-  let generatedAuthToken = false;
-
-  if (mustAuth && !authToken) {
-    authToken = crypto.randomBytes(32).toString("base64url");
-    generatedAuthToken = true;
+  const authToken = options.authToken?.trim() || undefined;
+  if (!authToken) {
+    throw new Error(
+      "HTTP mode requires an auth token even on loopback (pass --auth-token <token> or set BCM_AUTH_TOKEN).",
+    );
+  }
+  const max_sessions = options.maxSessions ?? DEFAULT_HTTP_MAX_SESSIONS;
+  if (!Number.isInteger(max_sessions) || max_sessions < 1) {
+    throw new Error("HTTP maxSessions must be a positive integer.");
+  }
+  const session_ttl_ms = options.sessionTtlMs ?? DEFAULT_HTTP_SESSION_TTL_MS;
+  if (!Number.isInteger(session_ttl_ms) || session_ttl_ms < 100) {
+    throw new Error("HTTP sessionTtlMs must be an integer >= 100.");
   }
 
   const allowedOrigins = options.allowedOrigins ?? [];
   const log = options.log ?? ((line: string) => process.stderr.write(line + "\n"));
   const companion = new Companion(config);
   const sessions = new Map<string, SessionEntry>();
-  // Old session ids that were recovered, mapped to the session that replaced them, so a caller that keeps
-  // sending its old id stays on one recovered session instead of getting a new one on every call.
   const recovered_sessions = new Map<string, string>();
+  let pending_opens = 0;
+
+  const prune_expired_sessions = async (now = Date.now()): Promise<void> => {
+    const expired: [string, SessionEntry][] = [];
+    for (const [sid, entry] of sessions) {
+      if (now - entry.last_active_at >= session_ttl_ms) {
+        expired.push([sid, entry]);
+      }
+    }
+    for (const [sid, entry] of expired) {
+      sessions.delete(sid);
+      for (const [old_id, new_id] of recovered_sessions) {
+        if (new_id === sid) recovered_sessions.delete(old_id);
+      }
+      try { await entry.transport.close(); } catch { /* ignore */ }
+      try { await entry.server.close(); } catch { /* ignore */ }
+    }
+    // Keep recovered_sessions bounded and free of dead targets.
+    for (const [old_id, new_id] of recovered_sessions) {
+      if (!sessions.has(new_id)) recovered_sessions.delete(old_id);
+    }
+    const max_recovered = max_sessions * 4;
+    while (recovered_sessions.size > max_recovered) {
+      const oldest = recovered_sessions.keys().next().value;
+      if (oldest === undefined) break;
+      recovered_sessions.delete(oldest);
+    }
+  };
+
+  const prune_interval = setInterval(() => {
+    void prune_expired_sessions();
+  }, Math.max(500, Math.min(session_ttl_ms, 60_000)));
+  prune_interval.unref();
+
   const find_session = (id: string): SessionEntry | undefined => {
     const direct = sessions.get(id);
     if (direct) return direct;
@@ -218,7 +264,7 @@ export async function startHttpServer(
       sessionIdGenerator: () => crypto.randomUUID(),
       onsessioninitialized: (sid) => {
         if (serverInstance) {
-          sessions.set(sid, { server: serverInstance, transport });
+          sessions.set(sid, { server: serverInstance, transport, last_active_at: Date.now() });
         }
       },
     });
@@ -232,7 +278,7 @@ export async function startHttpServer(
     const created = createServer(config, companion);
     serverInstance = created.server;
     await serverInstance.connect(transport);
-    return { server: serverInstance, transport };
+    return { server: serverInstance, transport, last_active_at: Date.now() };
   };
 
   const httpServer = http.createServer(async (req, res) => {
@@ -249,7 +295,7 @@ export async function startHttpServer(
           name: "browser-companion-mcp",
           version: VERSION,
           transport: "streamable-http",
-          authRequired: Boolean(authToken),
+          authRequired: true,
         });
         return;
       }
@@ -265,8 +311,8 @@ export async function startHttpServer(
         return;
       }
 
-      // 2. Bearer token authentication
-      if (authToken && !verifyBearerToken(req.headers.authorization, authToken)) {
+      // 2. Bearer token authentication (always required, including loopback)
+      if (!verifyBearerToken(req.headers.authorization, authToken)) {
         sendJson(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": "Bearer" });
         return;
       }
@@ -277,6 +323,8 @@ export async function startHttpServer(
         return;
       }
 
+      await prune_expired_sessions();
+
       const sessionHeader = req.headers["mcp-session-id"];
       const sessionId = Array.isArray(sessionHeader) ? sessionHeader[0] : sessionHeader;
 
@@ -284,18 +332,13 @@ export async function startHttpServer(
         const existing = find_session(sessionId);
         const parsedBody = method === "POST" ? await readJsonBody(req) : undefined;
         if (existing) {
+          existing.last_active_at = Date.now();
           const current_id = existing.transport.sessionId;
           if (current_id && current_id !== sessionId) set_session_header(req, current_id);
           await existing.transport.handleRequest(req, res, parsedBody);
           return;
         }
 
-        // 0.4.2 session recovery: the session id is unknown (server restarted, session closed, or lost).
-        // The MCP spec lets a server answer 404 here and asks clients to start a new session, but many
-        // clients, including the TypeScript SDK client, throw an error and do not start a new session.
-        // Recover instead, after the same
-        // origin and bearer checks above, so auth is unchanged. A DELETE of an unknown session has
-        // nothing to recover and keeps the 404.
         if (method === "DELETE") {
           sendJson(res, 404, {
             jsonrpc: "2.0",
@@ -304,33 +347,50 @@ export async function startHttpServer(
           });
           return;
         }
-        const recovered = await open_session();
-        if (method === "POST" && is_initialize_body(parsedBody)) {
-          // The caller is starting a new session itself; drop the stale id and let it initialize.
-          set_session_header(req, undefined);
-          await recovered.transport.handleRequest(req, res, parsedBody);
-        } else {
-          const version_header = req.headers["mcp-protocol-version"];
-          const protocol_version = (Array.isArray(version_header) ? version_header[0] : version_header) || "2025-03-26";
-          const primed = await prime_session(recovered.transport, protocol_version);
-          if (!primed || !recovered.transport.sessionId) {
-            await recovered.transport.close().catch(() => undefined);
-            sendJson(res, 404, {
-              jsonrpc: "2.0",
-              error: { code: -32001, message: "Session not found" },
-              id: null,
-            });
-            return;
-          }
-          set_session_header(req, recovered.transport.sessionId);
-          await recovered.transport.handleRequest(req, res, parsedBody);
+
+        if (sessions.size + pending_opens >= max_sessions) {
+          sendJson(res, 429, {
+            jsonrpc: "2.0",
+            error: { code: -32000, message: `Too many active MCP sessions (limit ${max_sessions})` },
+            id: null,
+          });
+          return;
         }
-        const new_id = recovered.transport.sessionId;
-        if (new_id && sessions.has(new_id)) {
-          recovered_sessions.set(sessionId, new_id);
-          log(`Recovered unknown MCP session by opening a new session for the caller (${method}).`);
-        } else {
-          await recovered.server.close().catch(() => undefined);
+
+        pending_opens += 1;
+        let recovered: SessionEntry;
+        try {
+          recovered = await open_session();
+          if (method === "POST" && is_initialize_body(parsedBody)) {
+            set_session_header(req, undefined);
+            await recovered.transport.handleRequest(req, res, parsedBody);
+          } else {
+            const version_header = req.headers["mcp-protocol-version"];
+            const protocol_version = (Array.isArray(version_header) ? version_header[0] : version_header) || "2025-03-26";
+            const primed = await prime_session(recovered.transport, protocol_version);
+            if (!primed || !recovered.transport.sessionId) {
+              await recovered.transport.close().catch(() => undefined);
+              sendJson(res, 404, {
+                jsonrpc: "2.0",
+                error: { code: -32001, message: "Session not found" },
+                id: null,
+              });
+              return;
+            }
+            set_session_header(req, recovered.transport.sessionId);
+            await recovered.transport.handleRequest(req, res, parsedBody);
+          }
+          const new_id = recovered.transport.sessionId;
+          if (new_id && sessions.has(new_id)) {
+            const entry = sessions.get(new_id);
+            if (entry) entry.last_active_at = Date.now();
+            recovered_sessions.set(sessionId, new_id);
+            log(`Recovered unknown MCP session by opening a new session for the caller (${method}).`);
+          } else {
+            await recovered.server.close().catch(() => undefined);
+          }
+        } finally {
+          pending_opens -= 1;
         }
         return;
       }
@@ -344,9 +404,23 @@ export async function startHttpServer(
         return;
       }
 
+      if (sessions.size + pending_opens >= max_sessions) {
+        sendJson(res, 429, {
+          jsonrpc: "2.0",
+          error: { code: -32000, message: `Too many active MCP sessions (limit ${max_sessions})` },
+          id: null,
+        });
+        return;
+      }
+
       const parsedBody = await readJsonBody(req);
-      const opened = await open_session();
-      await opened.transport.handleRequest(req, res, parsedBody);
+      pending_opens += 1;
+      try {
+        const opened = await open_session();
+        await opened.transport.handleRequest(req, res, parsedBody);
+      } finally {
+        pending_opens -= 1;
+      }
     } catch (err) {
       const e = err as Error & { statusCode?: number };
       if (!res.headersSent) {
@@ -375,18 +449,18 @@ export async function startHttpServer(
   const boundUrl = `http://${boundHost}:${addr.port}/mcp`;
 
   log(`browser-companion-mcp ${VERSION} listening on ${boundUrl} (healthz: http://${boundHost}:${addr.port}/healthz)`);
-  if (generatedAuthToken && authToken) {
-    log(`Generated Bearer auth token (pass via Authorization: Bearer <token>): ${authToken}`);
-  }
 
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    for (const { transport } of sessions.values()) {
+    clearInterval(prune_interval);
+    for (const { transport, server } of sessions.values()) {
       try { await transport.close(); } catch { /* ignore */ }
+      try { await server.close(); } catch { /* ignore */ }
     }
     sessions.clear();
+    recovered_sessions.clear();
     companion.disconnectAll();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
@@ -397,7 +471,7 @@ export async function startHttpServer(
     port: addr.port,
     url: boundUrl,
     authToken,
-    generatedAuthToken,
+    generatedAuthToken: false,
     companion,
     close,
   };

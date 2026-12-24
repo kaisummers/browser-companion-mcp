@@ -1,12 +1,14 @@
 import { keepNewWindowsBehindOs } from "./window-focus.js";
 import { spawn, execFileSync } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
-import { type BrowserProtocol, CdpClient, type ProtocolClient } from "./cdp.js";
+import { type BrowserProtocol, type BrowserTransportKind, CdpClient, type ProtocolClient } from "./cdp.js";
+import { get_process_start_time, load_or_create_companion_id, verify_process_start_time } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
@@ -15,6 +17,7 @@ import {
   choose_profile_slot,
   cmdline_uses_profile,
   inspect_profile_slot,
+  live_processes_using_profile,
   release_profile_slot_claim,
   slot_claimed_by_other_companion,
 } from "./profile-slots.js";
@@ -30,6 +33,12 @@ export interface InstanceMarker {
   protocol?: BrowserProtocol;
   /** Optional WebDriver BiDi sessionId recorded for reconnection if a prior session remains open. */
   bidiSessionId?: string;
+  /** AG-PRB-008: unique ID of the companion instance that launched this browser. */
+  companionId?: string;
+  /** AG-PRB-008: OS process start time (e.g. /proc/<pid>/stat field 22) to defeat PID reuse. */
+  processStartTime?: string;
+  /** AG-INC-024: control transport ("pipe" for Chromium --remote-debugging-pipe, "websocket" for port/BiDi). */
+  transport?: BrowserTransportKind;
   /** Initial empty about:blank targetId(s) created on fresh launch so the first open_tab can clean them up. */
   starterTargetIds?: string[];
 }
@@ -37,6 +46,7 @@ export interface InstanceMarker {
 export interface BrowserHandle {
   client: ProtocolClient;
   protocol: BrowserProtocol;
+  transport?: BrowserTransportKind;
   port: number;
   pid?: number;
   attached: boolean;
@@ -261,21 +271,9 @@ export function inspectFirefoxProfileLock(profileDir: string): FirefoxLockState 
   return { locked: true, pid, alive: pidAlive(pid) };
 }
 
-/** PIDs whose command line references this dedicated profile directory. */
+/** Live browser PIDs whose explicit profile argument targets this dedicated profile directory (AG-INC-022). */
 export function findProcessesUsingProfile(profileDir: string): number[] {
-  const needle = path.resolve(profileDir);
-  const out: number[] = [];
-  if (process.platform !== "linux") return out;
-  let entries: string[] = [];
-  try { entries = fs.readdirSync("/proc"); } catch { return out; }
-  for (const ent of entries) {
-    if (!/^\d+$/.test(ent)) continue;
-    const pid = Number(ent);
-    if (pid === process.pid) continue;
-    const cmd = cmdlineOf(pid);
-    if (cmd && cmdline_uses_profile(cmd, needle)) out.push(pid);
-  }
-  return out;
+  return live_processes_using_profile(profileDir);
 }
 
 /**
@@ -371,6 +369,7 @@ export function firefoxProfileWasUsed(profileDir: string): boolean {
 
 export class BrowserManager {
   profileDir: string;
+  readonly companionId: string;
   private handle?: BrowserHandle;
 
   constructor(readonly config: CompanionConfig) {
@@ -380,6 +379,7 @@ export class BrowserManager {
       dir = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(dir, config.browserBin));
     }
     this.profileDir = dir;
+    this.companionId = config.companionId ?? load_or_create_companion_id(path.resolve(config.profileDir));
   }
 
   private markerPath(): string {
@@ -419,31 +419,56 @@ export class BrowserManager {
    * browser that happens to expose debugging. Uses the marker written at launch, confirmed via the
    * process command line where the OS exposes it.
    */
+  private verifyMarkerOwnership(m: InstanceMarker): boolean {
+    if (path.resolve(m.profileDir) !== path.resolve(this.profileDir)) return false;
+    // AG-PRB-008 / AG-INC-019: missing or mismatched companionId means NOT MINE.
+    if (!m.companionId || m.companionId !== this.companionId) return false;
+    if (!pidAlive(m.pid) && !groupAlive(m.pid)) return false;
+    if (m.processStartTime && pidAlive(m.pid) && !verify_process_start_time(m.pid, m.processStartTime)) {
+      return false;
+    }
+    return true;
+  }
+
   private async verifyCompanion(port: number): Promise<InstanceMarker | undefined> {
     const m = this.readMarker();
-    if (!m || m.port !== port || path.resolve(m.profileDir) !== this.profileDir) return undefined;
-    if (!pidAlive(m.pid) && !groupAlive(m.pid)) return undefined;
+    if (!m || !this.verifyMarkerOwnership(m)) return undefined;
+    if (m.transport === "pipe") {
+      // Pipe transport cannot be reattached after the owning handle closes.
+      if (this.handle && !this.handle.client.isClosed && this.handle.transport === "pipe" && this.handle.pid === m.pid) {
+        return { ...m, protocol: "cdp", transport: "pipe" };
+      }
+      return undefined;
+    }
+    if (m.port !== port || port <= 0) return undefined;
     const cmd = cmdlineOf(m.pid);
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
     if (protocol === "bidi") {
       if (cmd && !cmd.includes(this.profileDir)) return undefined;
       if (!(await probeBidi(port))) return undefined;
-      return { ...m, protocol: "bidi" };
+      return { ...m, protocol: "bidi", transport: "websocket" };
     }
     if (cmd && !cmd.includes(`--user-data-dir=${this.profileDir}`)) return undefined;
     if (!(await probeCdp(port))) return undefined;
-    return { ...m, protocol: "cdp" };
+    return { ...m, protocol: "cdp", transport: "websocket" };
   }
 
-  /** Find a running companion instance (marker port, then configured port). */
+  /** Find a running companion instance (active pipe handle, marker port, then configured port). */
   async findRunning(): Promise<InstanceMarker | undefined> {
     const m = this.readMarker();
     if (m) {
+      if (m.transport === "pipe") {
+        if (this.verifyMarkerOwnership(m) && this.handle && !this.handle.client.isClosed && this.handle.transport === "pipe" && this.handle.pid === m.pid) {
+          return { ...m, protocol: "cdp", transport: "pipe" };
+        }
+        return undefined;
+      }
       const ok = await this.verifyCompanion(m.port);
       if (ok) return ok;
     }
-    if (this.config.port !== 0 && (!m || m.port !== this.config.port)) {
-      return this.verifyCompanion(this.config.port);
+    const configuredPort = this.config.cdpPort ?? this.config.port;
+    if (configuredPort !== 0 && (!m || m.port !== configuredPort)) {
+      return this.verifyCompanion(configuredPort);
     }
     return undefined;
   }
@@ -483,6 +508,7 @@ export class BrowserManager {
       this.handle = {
         client: adapter,
         protocol: "bidi",
+        transport: "websocket",
         port: m.port,
         pid: m.pid,
         attached: !launchedNow,
@@ -512,7 +538,7 @@ export class BrowserManager {
       });
     }
     await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
-    this.handle = { client, protocol: "cdp", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
+    this.handle = { client, protocol: "cdp", transport: "websocket", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
     return this.handle;
   }
 
@@ -530,14 +556,19 @@ export class BrowserManager {
   /** Slot chosen by the last fallback selection (reported in status). */
   profile_slot?: number;
 
-  /** Did this companion itself launch (or attach to) the companion browser recorded in this slot's marker? */
+  /** Did this companion itself launch the companion browser recorded in this slot's marker? */
   private slot_has_own_browser(dir: string): boolean {
     try {
       const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as InstanceMarker;
       if (typeof m.pid !== "number" || path.resolve(m.profileDir) !== path.resolve(dir)) return false;
+      // AG-PRB-008 / AG-INC-019: require exact companionId match.
+      if (!m.companionId || m.companionId !== this.companionId) return false;
       if (!pidAlive(m.pid) && !groupAlive(m.pid)) return false;
-      // A browser another live companion claimed or locked belongs to that companion: never attach to it.
-      if (slot_claimed_by_other_companion(dir) !== undefined) return false;
+      if (m.processStartTime && pidAlive(m.pid) && !verify_process_start_time(m.pid, m.processStartTime)) return false;
+      if (m.transport === "pipe") {
+        return Boolean(this.handle && !this.handle.client.isClosed && this.handle.transport === "pipe" && this.handle.pid === m.pid);
+      }
+      if (slot_claimed_by_other_companion(dir, this.companionId) !== undefined) return false;
       const cmd = cmdlineOf(m.pid);
       return !cmd || cmdline_uses_profile(cmd, dir);
     } catch {
@@ -556,6 +587,7 @@ export class BrowserManager {
     const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
     const choice = await choose_profile_slot(base, max_slots, {
       skip_dirs,
+      companion_id: this.companionId,
       reusable: (dir) => this.slot_has_own_browser(dir),
     });
     if (path.resolve(choice.dir) !== path.resolve(this.profileDir)) {
@@ -646,15 +678,24 @@ export class BrowserManager {
       clearStaleSessionState(this.profileDir);
     }
 
-    let port = this.config.port;
-    if (port === 0) port = await freeLoopbackPort();
-    else if (!(await portFree(port))) {
-      if (this.config.port === 9222) port = await freeLoopbackPort();
-      else throw new Error(`Port ${port} on 127.0.0.1 is already in use by another process`);
-    }
-
     const isFirefox = isFirefoxBinary(bin.path);
     const protocol: BrowserProtocol = isFirefox ? "bidi" : "cdp";
+    // AG-INC-024 (0.5.0): Chromium-family uses --remote-debugging-pipe by default (no TCP port opened).
+    // Firefox uses WebDriver BiDi over loopback port; Chromium uses port mode only with explicit --cdp-port / BCM_CDP_PORT.
+    const use_pipe = !isFirefox && this.config.cdpPort === undefined;
+    const transport: BrowserTransportKind = use_pipe ? "pipe" : "websocket";
+
+    let port = 0;
+    if (!use_pipe) {
+      const requested_port = isFirefox ? this.config.port : (this.config.cdpPort ?? this.config.port);
+      port = requested_port;
+      if (port === 0) port = await freeLoopbackPort();
+      else if (!(await portFree(port))) {
+        if (requested_port === 9222) port = await freeLoopbackPort();
+        else throw new Error(`Port ${port} on 127.0.0.1 is already in use by another process`);
+      }
+    }
+
     let args: string[];
     if (isFirefox) {
       writeFirefoxUserPrefs(this.profileDir, restoreSession);
@@ -668,8 +709,9 @@ export class BrowserManager {
     } else {
       args = [
         `--user-data-dir=${this.profileDir}`,
-        `--remote-debugging-address=${LOOPBACK}`,
-        `--remote-debugging-port=${port}`,
+        ...(use_pipe
+          ? ["--remote-debugging-pipe"]
+          : [`--remote-debugging-address=${LOOPBACK}`, `--remote-debugging-port=${port}`]),
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -685,9 +727,6 @@ export class BrowserManager {
       if (this.config.tabGroups) {
         const extDir = bundledExtensionDir();
         if (extDir) {
-          // Chrome ignores --load-extension ("--load-extension is not allowed in Google Chrome"), so the
-          // companion loads the bundled helper over CDP (Extensions.loadUnpacked) instead. That load is
-          // blocked by --disable-extensions-except, so that flag is no longer passed.
           args.push("--load-extension=" + extDir);
         }
       }
@@ -698,37 +737,87 @@ export class BrowserManager {
     const logFd = fs.openSync(path.join(this.profileDir, "browser-companion-browser.log"), "a", 0o600);
     const child = spawn(bin.path, args, {
       detached: true,
-      stdio: ["ignore", logFd, logFd],
+      stdio: use_pipe ? ["ignore", logFd, logFd, "pipe", "pipe"] : ["ignore", logFd, logFd],
       env: isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env,
     });
     fs.closeSync(logFd);
-    child.unref();
+    if (!use_pipe) child.unref();
     if (!child.pid) throw new Error("Failed to spawn browser");
-    // The first (starter) window must not jump in front of the user's work either.
     if (!headless) await keepNewWindowsBehindOs(child.pid, 20_000);
+    const start_time = get_process_start_time(child.pid) ?? undefined;
     const marker: InstanceMarker = {
       pid: child.pid,
       port,
       profileDir: this.profileDir,
       browserBin: bin.path,
       protocol,
+      transport,
+      companionId: this.companionId,
+      ...(start_time ? { processStartTime: start_time } : {}),
       headless,
       startedAt: new Date().toISOString(),
     };
     this.writeMarker(marker);
 
+    const pipe_client = use_pipe
+      ? CdpClient.fromPipe(child.stdio[3] as Writable, child.stdio[4] as Readable)
+      : undefined;
+
+    const record_starters = async (h: BrowserHandle): Promise<void> => {
+      if (restoreSession) return;
+      try {
+        const { targetInfos } = await h.client.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>("Target.getTargets");
+        const starters = targetInfos
+          .filter((t) => t.type === "page" && (!t.url || t.url === "about:blank" || t.url === "about:home" || t.url === "about:newtab" || t.url === "chrome://newtab/" || t.url === "brave://newtab/"))
+          .map((t) => t.targetId);
+        if (starters.length) {
+          const latest = this.readMarker() ?? marker;
+          latest.starterTargetIds = starters;
+          this.writeMarker(latest);
+        }
+      } catch {}
+    };
+
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       if (!pidAlive(child.pid) && !groupAlive(child.pid)) {
+        pipe_client?.close();
         const exit_log = this.readBrowserLogTail();
         if (
           (this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS) > 0 &&
-          (is_profile_in_use_error(exit_log) || inspect_profile_slot(this.profileDir, { own_pids: [child.pid] }).held)
+          (is_profile_in_use_error(exit_log) || inspect_profile_slot(this.profileDir, { own_pids: [child.pid], companion_id: this.companionId }).held)
         ) {
           return "retry-next-slot";
         }
         throw new Error(`Browser exited during startup. See ${path.join(this.profileDir, "browser-companion-browser.log")}`);
       }
+
+      if (use_pipe && pipe_client) {
+        try {
+          const ver = await pipe_client.send<{ product?: string }>("Browser.getVersion", {}, undefined, 1500);
+          await pipe_client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
+          const h: BrowserHandle = {
+            client: pipe_client,
+            protocol: "cdp",
+            transport: "pipe",
+            port: 0,
+            pid: child.pid,
+            attached: false,
+            browser: ver?.product || "Chromium",
+          };
+          this.handle = h;
+          await record_starters(h);
+          return { ...h, reused: false };
+        } catch {
+          if (pipe_client.isClosed) {
+            await sleep(100);
+            continue;
+          }
+          await sleep(150);
+          continue;
+        }
+      }
+
       const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
       if (ready) {
         if (protocol === "bidi" && !firefoxProfileWasUsed(this.profileDir)) {
@@ -741,28 +830,17 @@ export class BrowserManager {
           );
         }
         const h = await this.attach(marker, true);
-        // Record initial empty starter targetId(s) so open_tab can clean up the stray blank window.
-        if (!restoreSession) {
-          try {
-            const { targetInfos } = await h.client.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>("Target.getTargets");
-            const starters = targetInfos
-              .filter((t) => t.type === "page" && (!t.url || t.url === "about:blank" || t.url === "about:home" || t.url === "about:newtab" || t.url === "chrome://newtab/" || t.url === "brave://newtab/"))
-              .map((t) => t.targetId);
-            if (starters.length) {
-              const latest = this.readMarker() ?? marker;
-              latest.starterTargetIds = starters;
-              this.writeMarker(latest);
-            }
-          } catch {}
-        }
+        await record_starters(h);
         return { ...h, reused: false };
       }
       await sleep(150);
     }
+    pipe_client?.close();
     await this.terminateLaunchedBrowser(child.pid, protocol === "bidi");
     const logTail = this.readBrowserLogTail();
     throw new Error(
-      `Timed out waiting for the browser ${protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint on 127.0.0.1` +
+      `Timed out waiting for the browser ${use_pipe ? "CDP pipe" : protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint` +
+      (use_pipe ? "" : " on 127.0.0.1") +
       (logTail ? `. Browser log: ${logTail}` : ""),
     );
   }
@@ -781,7 +859,7 @@ export class BrowserManager {
     if ((lock.locked && lock.alive) || holders.length > 0 || markerAlive) {
       // Our companion may still be starting or BiDi may be briefly unavailable: try to reuse it.
       const m = this.readMarker();
-      if (m && m.port) {
+      if (m && m.port && m.companionId === this.companionId) {
         const probe = await probeBidi(m.port, 1500);
         if (probe) {
           throw new ReuseRunningFirefox();
@@ -910,16 +988,23 @@ export class BrowserManager {
     let detected: string | undefined;
     let detectError: string | undefined;
     try { detected = findBrowserBinary(this.config.browserBin).path; } catch (e) { detectError = (e as Error).message; }
+    const protocol = running
+      ? (running.protocol ?? (isFirefoxBinary(running.browserBin) ? "bidi" : "cdp"))
+      : (detected ? (isFirefoxBinary(detected) ? "bidi" : "cdp") : undefined);
+    const transport: BrowserTransportKind = running?.transport
+      ?? (protocol === "bidi" ? "websocket" : (this.config.cdpPort !== undefined ? "websocket" : "pipe"));
     return {
       running: !!running,
-      cdpHost: LOOPBACK,
-      port: running?.port ?? this.config.port,
+      companionId: this.companionId,
+      transport,
+      cdpHost: transport === "pipe" ? null : LOOPBACK,
+      port: transport === "pipe" ? 0 : (running?.port ?? this.config.cdpPort ?? this.config.port),
       pid: running?.pid,
-      protocol: running ? (running.protocol ?? (isFirefoxBinary(running.browserBin) ? "bidi" : "cdp")) : (detected ? (isFirefoxBinary(detected) ? "bidi" : "cdp") : undefined),
+      protocol,
       browser: running
         ? ((running.protocol === "bidi" || isFirefoxBinary(running.browserBin))
             ? (this.handle?.browser ?? "Firefox")
-            : (await probeCdp(running.port))?.Browser)
+            : (running.transport === "pipe" ? (this.handle?.browser ?? "Chromium") : (await probeCdp(running.port))?.Browser))
         : undefined,
       browserBinary: detected,
       browserBinaryError: detectError,

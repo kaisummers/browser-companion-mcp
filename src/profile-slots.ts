@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { get_process_start_time } from "./companion-identity.js";
 
 /**
- * BCM-CR-013 (0.4.3): numbered profile-slot fallback.
+ * BCM-CR-013 / AG-INC-022 / AG-PRB-008: numbered profile-slot fallback.
  *
  * When the companion profile a browser would use is already held by a running browser or another companion,
  * the companion uses the next free numbered slot beside it: <base>-001, <base>-002, ... up to
@@ -19,6 +20,37 @@ export const SLOT_CLAIM_FILE = "browser-companion-slot-claim.json";
 const SERVER_LOCK_FILE = "browser-companion-server.lock";
 /** Browser marker written when the companion launches a browser (see config.ts MARKER_FILE). */
 const BROWSER_MARKER_FILE = "browser-companion-instance.json";
+
+const KNOWN_BROWSER_BASENAMES = new Set([
+  "chrome",
+  "google-chrome",
+  "google-chrome-stable",
+  "google-chrome-beta",
+  "google-chrome-unstable",
+  "chromium",
+  "chromium-browser",
+  "brave",
+  "brave-browser",
+  "brave-browser-stable",
+  "brave-browser-beta",
+  "brave-browser-nightly",
+  "msedge",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "microsoft-edge-beta",
+  "microsoft-edge-dev",
+  "firefox",
+  "firefox-bin",
+  "firefox-esr",
+  "firefox-nightly",
+  "librewolf",
+  "waterfox",
+  "zen",
+  "zen-bin",
+  "vivaldi",
+  "vivaldi-bin",
+  "opera",
+]);
 
 export function pid_alive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -47,6 +79,45 @@ export function profile_slot_dir(base_dir: string, slot: number): string {
 }
 
 /**
+ * True when argv[0] is a known browser executable (NOT node, npx, test runners, shells, or wrappers).
+ * AG-INC-022: prevents non-browser processes whose command line mentions the folder from marking a slot held.
+ */
+export function is_browser_executable(argv0: string): boolean {
+  const trimmed = (argv0 ?? "").trim();
+  if (!trimmed) return false;
+  const base = path.basename(trimmed).toLowerCase().replace(/\.exe$/, "");
+  return KNOWN_BROWSER_BASENAMES.has(base);
+}
+
+/**
+ * True when `argv` belongs to a known browser binary AND passes an explicit profile argument
+ * (--user-data-dir=<dir>, --user-data-dir <dir>, -profile <dir>, --profile <dir>, -profile=<dir>, --profile=<dir>)
+ * that resolves to `profile_dir` exactly.
+ */
+export function argv_uses_profile_as_browser(argv: readonly string[], profile_dir: string): boolean {
+  if (argv.length < 2 || !is_browser_executable(argv[0])) return false;
+  const target = path.resolve(profile_dir);
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg) continue;
+    let candidate: string | undefined;
+    if (arg.startsWith("--user-data-dir=")) {
+      candidate = arg.slice("--user-data-dir=".length);
+    } else if (arg === "--user-data-dir" && i + 1 < argv.length) {
+      candidate = argv[++i];
+    } else if (arg.startsWith("--profile=")) {
+      candidate = arg.slice("--profile=".length);
+    } else if (arg.startsWith("-profile=")) {
+      candidate = arg.slice("-profile=".length);
+    } else if ((arg === "-profile" || arg === "--profile") && i + 1 < argv.length) {
+      candidate = argv[++i];
+    }
+    if (candidate && path.resolve(candidate) === target) return true;
+  }
+  return false;
+}
+
+/**
  * True when a command line refers to exactly this profile directory. A plain substring test would also
  * match the sibling slot <dir>-001, so the match must end at the end of the argument or at a separator.
  */
@@ -62,14 +133,23 @@ export function cmdline_uses_profile(cmdline: string, profile_dir: string): bool
   }
 }
 
-function cmdline_of(pid: number): string {
+function argv_of(pid: number): string[] {
   try {
-    if (process.platform === "linux") return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ");
+    if (process.platform === "linux") {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (!raw) return [];
+      const parts = raw.split("\0");
+      while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+      return parts;
+    }
   } catch { /* gone */ }
-  return "";
+  return [];
 }
 
-/** Live PIDs (other than this process) whose command line uses exactly this profile directory. */
+/**
+ * Live browser PIDs (other than this process) whose explicit profile argument resolves to exactly
+ * this profile directory. Non-browser processes (node, test runners, shells) are ignored (AG-INC-022).
+ */
 export function live_processes_using_profile(profile_dir: string): number[] {
   const out: number[] = [];
   if (process.platform !== "linux") return out;
@@ -79,8 +159,10 @@ export function live_processes_using_profile(profile_dir: string): number[] {
     if (!/^\d+$/.test(ent)) continue;
     const pid = Number(ent);
     if (pid === process.pid) continue;
-    const cmd = cmdline_of(pid);
-    if (cmd && cmdline_uses_profile(cmd, profile_dir) && pid_alive(pid)) out.push(pid);
+    const argv = argv_of(pid);
+    if (argv.length >= 2 && argv_uses_profile_as_browser(argv, profile_dir) && pid_alive(pid)) {
+      out.push(pid);
+    }
   }
   return out;
 }
@@ -105,6 +187,8 @@ export interface SlotHoldState {
 export interface SlotInspectOptions {
   /** PIDs that belong to this companion (its own browser); they do not count as holders. */
   own_pids?: number[];
+  /** AG-PRB-008: unique ID of this companion instance. */
+  companion_id?: string;
 }
 
 /**
@@ -122,8 +206,11 @@ export function inspect_profile_slot(dir: string, opts: SlotInspectOptions = {})
   }
   // Advisory claim written by a companion that is starting (or running) a browser in this slot.
   const claim = read_json(path.join(dir, SLOT_CLAIM_FILE));
-  if (claim && typeof claim.pid === "number" && is_other_live(claim.pid)) {
-    return { held: true, pid: claim.pid, reason: "claimed by another companion" };
+  if (claim && typeof claim.pid === "number") {
+    const foreign_companion = Boolean(opts.companion_id && typeof claim.companionId === "string" && claim.companionId !== opts.companion_id);
+    if ((is_other_live(claim.pid) || (foreign_companion && pid_alive(claim.pid)))) {
+      return { held: true, pid: claim.pid, reason: "claimed by another companion" };
+    }
   }
   // Chromium family: SingletonLock symlink -> "<hostname>-<pid>".
   const singleton = read_link(path.join(dir, "SingletonLock"));
@@ -145,9 +232,9 @@ export function inspect_profile_slot(dir: string, opts: SlotInspectOptions = {})
     const m = /\+(\d+)\s*$/.exec(ff_lock);
     if (m && is_other_live(Number(m[1]))) return { held: true, pid: Number(m[1]), reason: "Firefox profile lock" };
   }
-  // A live process whose command line names this profile (covers .parentlock without a readable PID).
+  // A live browser process whose explicit profile argument targets this exact folder (AG-INC-022).
   const users = live_processes_using_profile(dir).filter((pid) => !own.has(pid));
-  if (users.length > 0) return { held: true, pid: users[0], reason: "a running process uses this profile" };
+  if (users.length > 0) return { held: true, pid: users[0], reason: "a running browser uses this profile" };
   // Browser marker left by a companion launch whose browser is still alive.
   const marker = read_json(path.join(dir, BROWSER_MARKER_FILE));
   if (marker && typeof marker.pid === "number" && !own.has(marker.pid) && (pid_alive(marker.pid) || group_alive(marker.pid))) {
@@ -170,13 +257,19 @@ export class SlotClaimedError extends Error {
 }
 
 /** Write this companion's advisory claim in a slot (replaces a stale claim left by a dead process). */
-export function claim_profile_slot(dir: string): SlotClaim {
+export function claim_profile_slot(dir: string, companion_id?: string): SlotClaim {
   const resolved = path.resolve(dir);
   const existing = held_claims.get(resolved);
   if (existing) return existing;
   fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
   const file = path.join(resolved, SLOT_CLAIM_FILE);
-  const body = JSON.stringify({ pid: process.pid, claimedAt: new Date().toISOString() });
+  const start_time = get_process_start_time(process.pid);
+  const body = JSON.stringify({
+    pid: process.pid,
+    ...(companion_id ? { companionId: companion_id } : {}),
+    ...(start_time ? { processStartTime: start_time } : {}),
+    claimedAt: new Date().toISOString(),
+  });
   let written = false;
   for (let attempt = 0; attempt < 3 && !written; attempt++) {
     try {
@@ -187,7 +280,10 @@ export function claim_profile_slot(dir: string): SlotClaim {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       const cur = read_json(file);
-      if (cur?.pid === process.pid) { written = true; break; }
+      if (cur?.pid === process.pid && (!companion_id || !cur.companionId || cur.companionId === companion_id)) {
+        written = true;
+        break;
+      }
       if (cur && typeof cur.pid === "number" && pid_alive(cur.pid)) throw new SlotClaimedError(resolved, cur.pid);
       try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     }
@@ -209,10 +305,12 @@ export function claim_profile_slot(dir: string): SlotClaim {
 }
 
 /** PID of another live companion that claimed this slot or locked it as its server profile, if any. */
-export function slot_claimed_by_other_companion(dir: string): number | undefined {
+export function slot_claimed_by_other_companion(dir: string, companion_id?: string): number | undefined {
   for (const name of [SLOT_CLAIM_FILE, SERVER_LOCK_FILE]) {
     const cur = read_json(path.join(dir, name));
-    if (cur && typeof cur.pid === "number" && cur.pid !== process.pid && pid_alive(cur.pid)) return cur.pid;
+    if (!cur || typeof cur.pid !== "number" || !pid_alive(cur.pid)) continue;
+    if (companion_id && typeof cur.companionId === "string" && cur.companionId !== companion_id) return cur.pid;
+    if (cur.pid !== process.pid) return cur.pid;
   }
   return undefined;
 }
@@ -277,7 +375,7 @@ export async function choose_profile_slot(base_dir: string, max_slots: number, o
     let claim: SlotClaim | undefined;
     if (opts.claim !== false) {
       try {
-        claim = claim_profile_slot(dir);
+        claim = claim_profile_slot(dir, opts.companion_id);
       } catch (err) {
         if (err instanceof SlotClaimedError) {
           holds.push(`${dir}: ${err.message}`);

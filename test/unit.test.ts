@@ -1175,14 +1175,17 @@ test("simulated daemon restart: detects verified stale companion PID, emits STAL
   }
 
   try {
-    // Persist owned state as if an earlier daemon launched Firefox before restarting
-    const prevStore = new OwnedBrowserStore(ownedBrowsersStatePath(dir));
+    const { load_or_create_companion_id } = await import("../src/companion-identity.js");
+    const cid = load_or_create_companion_id(dir);
+    // Persist owned state as if an earlier daemon of THIS companion launched Firefox before restarting
+    const prevStore = new OwnedBrowserStore(ownedBrowsersStatePath(dir), { companionId: cid });
     prevStore.record({
       browser: "firefox",
       pid: child.pid,
       profileDir: ffProfile,
       port: 34971,
       protocol: "bidi",
+      companionId: cid,
       startedAt: new Date().toISOString(),
     });
 
@@ -1348,7 +1351,7 @@ test("Firefox profile lock symlink fallback discovers verified companion PID whe
     // owned-browsers.json does NOT exist yet. 0.4.2: the lock fallback only counts a Firefox the companion
     // launched, shown by the companion marker in that profile naming the same pid.
     if (process.platform === "linux") {
-      fs.writeFileSync(path.join(ffProfile, "browser-companion-instance.json"), JSON.stringify({ pid: child.pid, port: 34971, profileDir: ffProfile, browserBin: "firefox", headless: true, startedAt: new Date().toISOString() }));
+      fs.writeFileSync(path.join(ffProfile, "browser-companion-instance.json"), JSON.stringify({ pid: child.pid, port: 34971, profileDir: ffProfile, browserBin: "firefox", companionId: comp.companion_id, headless: true, startedAt: new Date().toISOString() }));
       const payload = comp.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
       assert.ok(payload);
       assert.equal(payload.code, "STALE_BIDI_SESSION");

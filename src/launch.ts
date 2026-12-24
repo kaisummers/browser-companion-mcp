@@ -33,6 +33,8 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { process.stdout.write(HELP); return 0; }
   const config = loadConfig(args);
+  // Standalone launcher exposes a detached loopback CDP URL for external callers, so opt into port mode.
+  if (config.cdpPort === undefined) config.cdpPort = config.port;
   const mgr = new BrowserManager(config);
   const emit = (obj: Record<string, unknown>, text: string) => process.stdout.write(args.json ? JSON.stringify(obj) + "\n" : text + "\n");
 

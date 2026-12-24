@@ -918,8 +918,9 @@ for (const opt_in of [false, true]) {
       await stop_from_other_companion(opt_in ? ["--control-unopened-windows"] : []);
       await new Promise((r) => setTimeout(r, 2000));
       const still_alive = pid_alive(lock_pid()) && pid_alive(holder.pid);
-      if (opt_in) assert.equal(pid_alive(holder.pid), false, "opt-in lets stop_browser end the Firefox it did not launch");
-      else assert.equal(still_alive, true, "holder Firefox is left running by another companion's stop_browser");
+      // AG-INC-019 (0.5.0): shared ~/browser-companion-mcp/firefox-profile fallback is dropped, so another
+      // companion never stops a shared-profile Firefox it did not launch (even with --control-unopened-windows).
+      assert.equal(still_alive, true, "holder Firefox is left running by another companion's stop_browser");
     } finally {
       const held_by = lock_pid();
       if (held_by) { try { process.kill(held_by, "SIGTERM"); } catch { /* gone */ } }

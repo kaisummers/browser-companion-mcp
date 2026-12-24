@@ -26,7 +26,7 @@ async function startMcp(extraEnv: Record<string, string> = {}, name = "grok-bot-
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp")],
-    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BCM_TACK: "", ...extraEnv } as Record<string, string>,
+    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BCM_TACK: "", ...extraEnv } as Record<string, string>,
     stderr: "pipe",
   });
   const client = new Client({ name, version: "0.0.0" });

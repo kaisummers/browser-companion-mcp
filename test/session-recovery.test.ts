@@ -15,7 +15,7 @@ async function start_test_server(require_auth: boolean) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-session-recovery-"));
   const handle = await startHttpServer(
     loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: dir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BROWSER_COMPANION_BIN: "/usr/bin/google-chrome" }),
-    { host: "127.0.0.1", port: 0, requireAuth: require_auth, log: () => {} },
+    { host: "127.0.0.1", port: 0, authToken: "test-session-recovery-token-0123456789", requireAuth: require_auth, log: () => {} },
   );
   return handle;
 }
@@ -33,11 +33,13 @@ function parse_body(text: string, content_type: string): any {
 
 /** POST on one fixed keep-alive socket, the way a pooled HTTP client reuses its connection. */
 function post_on(agent: http.Agent, port: number, body: unknown, headers: Record<string, string> = {}): Promise<Reply> {
+  const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+  const authDefault: Record<string, string> = hasAuth ? {} : { authorization: "Bearer test-session-recovery-token-0123456789" };
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
     const req = http.request({
       host: "127.0.0.1", port, path: "/mcp", method: "POST", agent,
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "content-length": Buffer.byteLength(payload), ...headers },
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "content-length": Buffer.byteLength(payload), ...authDefault, ...headers },
     }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (c) => chunks.push(c));
@@ -135,7 +137,7 @@ test("stale session id: initialize with an old id starts a new session", { timeo
     const sid = await open_session(handle.port, {});
     const reinit = await post_on(agent, handle.port, init_body(6), { "mcp-session-id": sid + "-gone" });
     assert.equal(reinit.status, 200, JSON.stringify(reinit.json));
-    assert.equal(reinit.json?.result?.serverInfo?.version, "0.4.3");
+    assert.equal(reinit.json?.result?.serverInfo?.version, "0.5.0");
     assert.ok(reinit.session_id && reinit.session_id !== sid);
   } finally {
     agent.destroy();
@@ -151,7 +153,7 @@ test("session recovery does not weaken auth: wrong or missing bearer token is st
     const sid = await open_session(handle.port, auth);
     const wrong = await post_on(agent, handle.port, tool_body(7, "browser_status"), { authorization: "Bearer wrong-token", "mcp-session-id": "unknown-session" });
     assert.equal(wrong.status, 401);
-    const missing = await post_on(agent, handle.port, tool_body(8, "browser_status"), { "mcp-session-id": "unknown-session" });
+    const missing = await post_on(agent, handle.port, tool_body(8, "browser_status"), { authorization: "", "mcp-session-id": "unknown-session" });
     assert.equal(missing.status, 401);
     const origin = await post_on(agent, handle.port, tool_body(9, "browser_status"), { ...auth, origin: "https://evil.example", "mcp-session-id": "unknown-session" });
     assert.equal(origin.status, 403);
@@ -174,7 +176,7 @@ test("server restart: a call with the session id from before the restart is serv
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-session-restart-"));
   const second = await startHttpServer(
     loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: dir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BROWSER_COMPANION_BIN: "/usr/bin/google-chrome" }),
-    { host: "127.0.0.1", port, log: () => {} },
+    { host: "127.0.0.1", port, authToken: "test-session-recovery-token-0123456789", log: () => {} },
   );
   const agent = new http.Agent({ keepAlive: true });
   try {

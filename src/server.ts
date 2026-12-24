@@ -5,7 +5,7 @@ import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.4.3";
+export const VERSION = "0.5.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
@@ -305,7 +305,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       targetId,
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
-      savePath: z.string().optional().describe("Optional file path to also save the image."),
+      savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
     },
     annotations: { readOnlyHint: true },

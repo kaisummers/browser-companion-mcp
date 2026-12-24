@@ -43,7 +43,7 @@ async function startMcp(): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp")],
-    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
+    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
     stderr: "pipe",
   });
   const c = new Client({ name: "bcm-test", version: "0.0.0" });
@@ -222,8 +222,8 @@ test("screenshot_tab returns a valid PNG (viewport and full page) and can save",
   const buf = Buffer.from(img.data, "base64");
   assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const vh = buf.readUInt32BE(20);
-  const save = path.join(profileDir, "shot.webp");
-  const f = await call("screenshot_tab", { targetId: ctx.tab, fullPage: true, format: "webp", savePath: save });
+  const save = path.join(profileDir, "screenshots", "shot.webp");
+  const f = await call("screenshot_tab", { targetId: ctx.tab, fullPage: true, format: "webp", savePath: "shot.webp" });
   assert.equal(f.isError, false, f.text);
   const wb = fs.readFileSync(save);
   assert.equal(wb.subarray(0, 4).toString(), "RIFF");
@@ -603,7 +603,7 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--browser", customBin, ...extraArgs],
-      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
+      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
       stderr: "pipe",
     });
     const c = new Client({ name: "bcm-mb-test", version: "0.0.0" });

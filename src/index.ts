@@ -18,7 +18,10 @@ Browser & CDP Options:
                                (env BCM_ALLOWED_BROWSERS; default: primary startup browser only)
   --profile-dir <path>         Dedicated profile dir (env BROWSER_COMPANION_PROFILE_DIR,
                                default $XDG_DATA_HOME/browser-companion-mcp/profile)
-  --port <n>                   Loopback CDP port, 0 = auto (env BROWSER_COMPANION_PORT, default 9222)
+  --port <n>                   Loopback debugging port for Firefox BiDi / port mode, 0 = auto
+                               (env BROWSER_COMPANION_PORT, default 9222)
+  --cdp-port <n>               Opt-in TCP CDP port for Chromium-family browsers, 0 = auto (env BCM_CDP_PORT).
+                               Default: --remote-debugging-pipe (no TCP port opened on 127.0.0.1)
   --instance <name>            Named companion instance with its own profile folder and automatic port
                                (env BCM_INSTANCE); a second server on the same profile moves to the next free
                                numbered profile slot (see --max-profile-slots)
@@ -46,9 +49,10 @@ Transport Modes (default: stdio):
   --http                       Enable direct self-hosted Streamable HTTP MCP mode (/mcp and /healthz)
   --http-port <n>              HTTP listen port, 0 = auto (env BCM_HTTP_PORT, default 3847)
   --http-host, --host <host>   HTTP bind host (env BCM_HTTP_HOST, default 127.0.0.1)
-  --auth-token, --token <tok>  Bearer auth token for --http (env BCM_AUTH_TOKEN)
-  --require-auth               Require Bearer auth in --http mode (auto-generates token if none set;
-                               always enforced when bound to a non-loopback host)
+  --auth-token, --token <tok>  Required Bearer auth token for --http (env BCM_AUTH_TOKEN; required even on 127.0.0.1)
+  --require-auth               Deprecated no-op (Bearer auth is always required in --http mode)
+  --http-max-sessions <n>      Max concurrent --http MCP sessions (env BCM_HTTP_MAX_SESSIONS, default 32)
+  --http-session-ttl-ms <ms>   Idle --http session expiry in ms (env BCM_HTTP_SESSION_TTL_MS, default 1800000)
   --allowed-origins <csv>      Extra allowed Origin headers for --http (env BCM_ALLOWED_ORIGINS)
 
   --relay <wss-url>            Connect outbound to a vendor-neutral WebSocket MCP relay (env BCM_RELAY_URL)
@@ -63,6 +67,8 @@ Other environment variables:
   BROWSER_COMPANION_EXTRA_ARGS Extra browser flags (cannot override debugging or profile flags)
   BCM_UPLOAD_DIRS              Extra folders upload_file may read from, separated by the path separator
                                (default: only <profile>/companion-uploads)
+  BCM_SCREENSHOT_DIR           Dedicated folder for screenshot_tab savePath
+                               (default: <profile>/screenshots; paths outside this folder are refused)
 
   -h, --help                   Show this help
 `;
@@ -100,6 +106,8 @@ try {
       authToken: transport.authToken,
       requireAuth: transport.requireAuth,
       allowedOrigins: transport.allowedOrigins,
+      maxSessions: transport.httpMaxSessions,
+      sessionTtlMs: transport.httpSessionTtlMs,
     });
     const shutdown = () => {
       void handle.close().finally(() => process.exit(0));

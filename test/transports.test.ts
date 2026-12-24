@@ -256,16 +256,20 @@ test("verifyBearerToken and isOriginAllowed enforce auth and CSRF guards", () =>
 // ---------- Integration tests for --http Streamable HTTP transport ----------
 test("--http transport: healthz, bearer auth, Origin CSRF guard, MCP round-trip, and privacy stand-off", async () => {
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
+  await assert.rejects(
+    () => startHttpServer(cfg, { host: "127.0.0.1", port: 0, log: () => {} }),
+    /requires an auth token/i,
+  );
   const handle = await startHttpServer(cfg, {
     host: "127.0.0.1",
     port: 0,
-    requireAuth: true,
+    authToken: "test-http-bearer-token-0123456789abcdef",
     log: () => {},
   });
 
   try {
     assert.ok(handle.authToken && handle.authToken.length >= 32);
-    assert.equal(handle.generatedAuthToken, true);
+    assert.equal(handle.generatedAuthToken, false);
 
     const base = `http://127.0.0.1:${handle.port}`;
 

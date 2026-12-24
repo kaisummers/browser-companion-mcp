@@ -30,6 +30,8 @@ import {
   resolvePrimaryBrowserKey,
 } from "./discovery.js";
 import { OwnershipStore, OwnedTab } from "./ownership.js";
+import { get_process_start_time } from "./companion-identity.js";
+import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -128,8 +130,10 @@ function shifted_char(key: string): string {
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
+  readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
   private readonly createSecondaryManagerFn?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
@@ -159,9 +163,13 @@ export class Companion {
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
+    this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
-    this.ownership = new OwnershipStore(this.browser.profileDir);
-    this.ownedBrowsers = opts.ownedBrowsers ?? new OwnedBrowserStore(ownedBrowsersStatePath(this.browser.profileDir));
+    this.ownership = new OwnershipStore(this.browser.profileDir, { companionId: this.companion_id });
+    this.custom_owned_browsers = Boolean(opts.ownedBrowsers);
+    this.ownedBrowsers =
+      opts.ownedBrowsers ??
+      new OwnedBrowserStore(ownedBrowsersStatePath(this.browser.profileDir), { companionId: this.companion_id });
     this.terminateOwnedProcessFn = opts.terminateOwnedProcess ?? terminateVerifiedOwnedProcess;
     this.detectBrowsersFn = opts.detectBrowsers ?? (() => detectInstalledBrowsers(this.config.browserBin));
     this.createSecondaryManagerFn = opts.createSecondaryManager;
@@ -240,7 +248,7 @@ export class Companion {
       }
       const mgr = this.createSecondaryManagerFn
         ? this.createSecondaryManagerFn(key, binPath ?? "", dir)
-        : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+        : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0, companionId: this.companion_id });
       this.secondaryManagers.set(key, mgr);
     }
   }
@@ -251,7 +259,7 @@ export class Companion {
     const dir = secondaryProfileDir(this.browser.profileDir, key);
     const mgr = this.createSecondaryManagerFn
       ? this.createSecondaryManagerFn(key, binPath, dir)
-      : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+      : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0, companionId: this.companion_id });
     this.secondaryManagers.set(key, mgr);
     return mgr;
   }
@@ -410,6 +418,7 @@ export class Companion {
       const marker = manager.readMarker();
       const pid = handle.pid ?? marker?.pid;
       const protocol = handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp");
+      const sec_transport = handle.transport ?? handle.client.transport ?? marker?.transport ?? "websocket";
       if (typeof pid === "number" && pid > 0) {
         this.ownedBrowsers.record({
           browser: knownKey,
@@ -417,22 +426,28 @@ export class Companion {
           profileDir: manager.profileDir,
           port: handle.port,
           protocol,
+          companionId: this.companion_id,
+          processStartTime: marker?.processStartTime ?? get_process_start_time(pid) ?? undefined,
           startedAt: marker?.startedAt ?? new Date().toISOString(),
         });
       }
       return {
         launched: !handle.attached,
         reused: handle.attached,
+        companionId: this.companion_id,
+        transport: sec_transport,
         port: handle.port,
         pid: handle.pid ?? marker?.pid,
         browser: handle.browser,
         browserKey: knownKey,
-        protocol: handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp"),
-        cdpHost: "127.0.0.1",
+        protocol,
+        cdpHost: sec_transport === "pipe" ? null : "127.0.0.1",
         profileDir: manager.profileDir,
       };
     }
     const h = await this.browser.launch({ headless: opts.headless, browserBin: knownKey ? undefined : opts.browser, restoreSession: opts.restoreSession });
+    // AG-INC-022: keep tab-ownership and owned-browsers state inside the chosen profile slot.
+    this.syncStateStoresToProfileDir(this.browser.profileDir);
     const marker = this.browser.readMarker();
     if (marker?.browserBin) {
       this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
@@ -440,6 +455,7 @@ export class Companion {
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     this.ensureClientEventHooks(h, primaryKey);
     const primaryPid = h.pid ?? marker?.pid;
+    const primary_transport = h.transport ?? h.client.transport ?? marker?.transport ?? "websocket";
     if (typeof primaryPid === "number" && primaryPid > 0) {
       this.ownedBrowsers.record({
         browser: primaryKey,
@@ -447,34 +463,49 @@ export class Companion {
         profileDir: this.browser.profileDir,
         port: h.port,
         protocol: h.protocol ?? h.client.protocol ?? "cdp",
+        companionId: this.companion_id,
+        processStartTime: marker?.processStartTime ?? get_process_start_time(primaryPid) ?? undefined,
         startedAt: marker?.startedAt ?? new Date().toISOString(),
       });
     }
     return {
       launched: !h.reused,
       reused: h.reused,
+      companionId: this.companion_id,
+      transport: primary_transport,
       port: h.port,
       pid: h.pid,
       browser: h.browser,
       browserKey: primaryKey,
       protocol: h.protocol ?? h.client.protocol ?? "cdp",
-      cdpHost: "127.0.0.1",
+      cdpHost: primary_transport === "pipe" ? null : "127.0.0.1",
       profileDir: this.browser.profileDir,
     };
+  }
+
+  private syncStateStoresToProfileDir(profileDir: string): void {
+    this.ownership.setProfileDir(profileDir);
+    if (!this.custom_owned_browsers) {
+      this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
+    }
   }
 
   private lookupVerifiedOwnedRecord(key: BrowserKey): OwnedBrowserRecord | null {
     const stored = this.ownedBrowsers.getVerified(key);
     if (stored) return stored;
-    // Fallback 1: check dedicated companion marker file (for browsers started before owned-browsers.json existed)
+    // AG-INC-019 / AG-PRB-008: only trust a marker that explicitly carries THIS companion's companionId
+    // AND passes PID + processStartTime + profileDir verification. Missing or foreign companionId = NOT MINE.
     const mgr = this.getManagerForKey(key);
     const marker = mgr?.readMarker();
     if (
       mgr &&
       marker &&
+      marker.companionId === this.companion_id &&
       typeof marker.pid === "number" &&
       marker.pid > 0 &&
-      verifyPidMatchesCompanionProfile(marker.pid, mgr.profileDir)
+      verifyPidMatchesCompanionProfile(marker.pid, mgr.profileDir, {
+        expectedStartTime: marker.processStartTime,
+      })
     ) {
       return {
         browser: key,
@@ -482,16 +513,18 @@ export class Companion {
         profileDir: mgr.profileDir,
         port: marker.port,
         protocol: marker.protocol ?? (key === "firefox" ? "bidi" : "cdp"),
+        companionId: marker.companionId,
+        processStartTime: marker.processStartTime,
         startedAt: marker.startedAt,
       };
     }
-    // Fallback 2 (Firefox): inspect dedicated companion Firefox profile lock symlink (e.g. 10.0.3.1:+<pid>)
-    // and apply the exact same verifyPidMatchesCompanionProfile guard so personal Firefox is never matched.
+    // AG-INC-019: shared ~/browser-companion-mcp/firefox-profile fallback is DROPPED.
+    // Only inspect this companion's own manager/secondary Firefox profile, requiring our companionId
+    // (unless --control-unopened-windows is explicitly enabled AND no foreign companionId marker exists).
     if (key === "firefox") {
       const candidates = [
         ...(mgr ? [mgr.profileDir] : []),
         secondaryProfileDir(this.browser.profileDir, "firefox"),
-        path.join(os.homedir(), "browser-companion-mcp", "firefox-profile"),
       ];
       const seen = new Set<string>();
       for (const dir of candidates) {
@@ -499,32 +532,35 @@ export class Companion {
         if (seen.has(resolved)) continue;
         seen.add(resolved);
         const lockPid = readFirefoxLockPid(resolved);
-        // 0.4.2: the lock alone does not prove this companion launched that Firefox. A Firefox someone
-        // else started on a companion profile (for example the holder in the held-profile case) has the
-        // same command line. Only treat the lock pid as ours when the companion marker in that profile
-        // names the same pid. --control-unopened-windows opts back in to acting on a Firefox this
-        // companion did not launch.
-        const launched_by_companion = (() => {
-          try {
-            const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { pid?: number };
-            return m.pid === lockPid;
-          } catch {
-            return false;
-          }
-        })();
-        if (lockPid && (launched_by_companion || this.config.control_unopened_windows) && verifyPidMatchesCompanionProfile(lockPid, resolved)) {
-          let port = marker?.port ?? 0;
-          try {
-            const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { port?: number };
-            if (typeof m.port === "number" && m.port > 0) port = m.port;
-          } catch { /* ignore */ }
+        if (!lockPid) continue;
+        let dirMarker: { pid?: number; port?: number; companionId?: string; processStartTime?: string; startedAt?: string } | undefined;
+        try {
+          dirMarker = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8"));
+        } catch {
+          dirMarker = undefined;
+        }
+        const foreign_marker = Boolean(dirMarker?.companionId && dirMarker.companionId !== this.companion_id);
+        if (foreign_marker) continue;
+        const launched_by_this_companion = Boolean(
+          dirMarker &&
+          dirMarker.pid === lockPid &&
+          dirMarker.companionId === this.companion_id,
+        );
+        if (
+          (launched_by_this_companion || this.config.control_unopened_windows) &&
+          verifyPidMatchesCompanionProfile(lockPid, resolved, {
+            expectedStartTime: launched_by_this_companion ? dirMarker?.processStartTime : undefined,
+          })
+        ) {
           return {
             browser: "firefox",
             pid: lockPid,
             profileDir: resolved,
-            port,
+            port: typeof dirMarker?.port === "number" && dirMarker.port > 0 ? dirMarker.port : (marker?.port ?? 0),
             protocol: "bidi",
-            startedAt: marker?.startedAt ?? new Date().toISOString(),
+            companionId: launched_by_this_companion ? this.companion_id : undefined,
+            processStartTime: launched_by_this_companion ? dirMarker?.processStartTime : undefined,
+            startedAt: dirMarker?.startedAt ?? marker?.startedAt ?? new Date().toISOString(),
           };
         }
       }
@@ -2903,9 +2939,10 @@ export class Companion {
       }
       let savedTo: string | undefined;
       if (opts.savePath) {
-        savedTo = path.resolve(opts.savePath);
-        fs.mkdirSync(path.dirname(savedTo), { recursive: true });
-        fs.writeFileSync(savedTo, Buffer.from(data, "base64"));
+        const screenshot_root = default_screenshot_dir(this.browser.profileDir, this.env);
+        savedTo = resolve_safe_screenshot_path(opts.savePath, screenshot_root);
+        fs.mkdirSync(path.dirname(savedTo), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(savedTo, Buffer.from(data, "base64"), { mode: 0o600 });
       }
       return {
         meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },

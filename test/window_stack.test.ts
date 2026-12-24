@@ -404,13 +404,17 @@ test("set_window_stack sets arbitrary depth on owned windows, enforces ownership
   }
 });
 
-test("bundled GNOME helper metadata and extension.js expose v3 bottom-pinning and SetWindowStack", () => {
+test("bundled GNOME helper metadata and extension.js expose v4 PID-only matching, unpin-on-focus, and SetWindowStack", () => {
   const ext_dir = path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm");
   const meta = JSON.parse(fs.readFileSync(path.join(ext_dir, "metadata.json"), "utf8"));
   const src = fs.readFileSync(path.join(ext_dir, "extension.js"), "utf8");
 
-  assert.equal(meta.version, 3);
-  assert.ok(src.includes("Ping() {\n    return '3';\n  }"));
+  assert.equal(meta.version, 4);
+  assert.ok(src.includes("Ping() {\n    return '4';\n  }"));
+  assert.ok(src.includes("_on_focus_changed"), "AG-INC-021: unpins window when user focuses it");
+  assert.ok(src.includes("GLib.idle_add"), "AG-INC-021: defers restack check on idle");
+  assert.ok(src.includes("_consume_arm"), "AG-INC-021: disarms KeepBehind after catching companion window");
+  assert.ok(!src.includes("Title hint substring match (attached browsers"), "AG-INC-020: title-only fallback removed");
   assert.match(src, /<method name="SetWindowStack">/);
   assert.ok(src.includes("SetWindowStack(pid, titleHint, depth)"));
   assert.ok(src.includes("connect('restacked'"));

@@ -38,12 +38,14 @@ export default class BrowserCompanionFocusExtension extends Extension {
   enable() {
     this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, this);
     this._dbus.export(Gio.DBus.session, OBJECT_PATH);
-    this._behind = new Map(); // browser pid -> expiry (monotonic microseconds)
+    this._behind = new Map(); // browser pid -> { until: monotonic us, remaining: number }
     this._watched = new Map(); // window -> initial-open focus guard cleanup function
     this._pinned_bottom = new Map(); // window -> unmanaging signal id
     this._restacking = false;
+    this._restack_idle_id = 0;
     this._created_id = global.display.connect('window-created', (_d, w) => this._on_window_created(w));
     this._restacked_id = global.display.connect('restacked', () => this._on_restacked());
+    this._focus_changed_id = global.display.connect('notify::focus-window', () => this._on_focus_changed());
   }
 
   disable() {
@@ -54,6 +56,14 @@ export default class BrowserCompanionFocusExtension extends Extension {
     if (this._restacked_id) {
       global.display.disconnect(this._restacked_id);
       this._restacked_id = 0;
+    }
+    if (this._focus_changed_id) {
+      global.display.disconnect(this._focus_changed_id);
+      this._focus_changed_id = 0;
+    }
+    if (this._restack_idle_id) {
+      GLib.source_remove(this._restack_idle_id);
+      this._restack_idle_id = 0;
     }
     for (const cleanup of [...(this._watched?.values() ?? [])]) cleanup();
     this._watched = null;
@@ -72,20 +82,26 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   Ping() {
-    return '3';
+    return '4';
   }
 
   /**
-   * Windows that this browser opens in the next `milliseconds` are placed at the bottom of the
-   * window stack (not minimised), kept at the bottom when other windows restack, and do not steal
-   * keyboard focus. 0 cancels arming for future windows (already-pinned windows stay at the bottom).
+   * Arm the next companion-requested window opened by `pid` within `milliseconds` to be placed
+   * at the bottom of the window stack without stealing focus.
+   * AG-INC-021: disarms after catching that single window so a window the user opens afterwards is not pinned.
    */
   KeepBehind(pid, milliseconds) {
     const target_pid = Number(pid) || 0;
     if (target_pid <= 1) return false;
     const ms = Math.min(Number(milliseconds) || 0, 30000);
-    if (ms > 0) this._behind.set(target_pid, GLib.get_monotonic_time() + ms * 1000);
-    else this._behind.delete(target_pid);
+    if (ms > 0) {
+      this._behind.set(target_pid, {
+        until: GLib.get_monotonic_time() + ms * 1000,
+        remaining: 1,
+      });
+    } else {
+      this._behind.delete(target_pid);
+    }
     return true;
   }
 
@@ -99,13 +115,24 @@ export default class BrowserCompanionFocusExtension extends Extension {
     }
   }
 
-  _is_armed(pid) {
+  _consume_arm(pid) {
     const now = GLib.get_monotonic_time();
-    for (const [p, until] of this._behind) if (until < now) this._behind.delete(p);
+    for (const [p, entry] of this._behind) {
+      if (entry.until < now || entry.remaining <= 0) this._behind.delete(p);
+    }
     if (this._behind.size === 0 || pid <= 1) return false;
-    if (this._behind.has(pid)) return true;
-    // Wrapper scripts: the companion starts the browser as a process-group leader, so match the group too.
-    return this._behind.has(this._process_group_of(pid));
+    let key = 0;
+    if (this._behind.has(pid)) {
+      key = pid;
+    } else {
+      const pgid = this._process_group_of(pid);
+      if (this._behind.has(pgid)) key = pgid;
+    }
+    if (!key) return false;
+    const entry = this._behind.get(key);
+    entry.remaining -= 1;
+    if (entry.remaining <= 0) this._behind.delete(key);
+    return true;
   }
 
   _matches_pid(w, target_pid) {
@@ -120,7 +147,6 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   _lower_desktop_icons(exclude_window) {
-    // Desktop icons are drawn in a window of their own, which must stay below all normal windows.
     for (const actor of global.get_window_actors()) {
       const d = actor.meta_window;
       if (d && d !== exclude_window && this._is_desktop_icon_window(d)) d.lower();
@@ -146,7 +172,6 @@ export default class BrowserCompanionFocusExtension extends Extension {
   _pin_window_bottom(w) {
     if (!w || !this._pinned_bottom) return;
     if (this._pinned_bottom.has(w)) {
-      // Re-insert so the most recently pinned window sits last (very bottom of stack).
       const existing_id = this._pinned_bottom.get(w);
       this._pinned_bottom.delete(w);
       this._pinned_bottom.set(w, existing_id);
@@ -162,6 +187,17 @@ export default class BrowserCompanionFocusExtension extends Extension {
     this._pinned_bottom.delete(w);
     if (sig_id) {
       try { w.disconnect(sig_id); } catch { /* already gone */ }
+    }
+  }
+
+  /**
+   * AG-INC-021: once the initial 700 ms open-guard has passed, focusing or clicking a pinned
+   * background window unpins it immediately so the user can bring it forward and keep it in focus.
+   */
+  _on_focus_changed() {
+    const focused = global.display.focus_window;
+    if (focused && this._pinned_bottom?.has(focused) && !this._watched?.has(focused)) {
+      this._unpin_window_bottom(focused);
     }
   }
 
@@ -181,11 +217,17 @@ export default class BrowserCompanionFocusExtension extends Extension {
 
   _enforce_pinned_bottom() {
     if (!this._pinned_bottom || this._pinned_bottom.size === 0) return;
+    const focused = global.display.focus_window;
+    if (focused && this._pinned_bottom.has(focused) && !this._watched?.has(focused)) {
+      this._unpin_window_bottom(focused);
+    }
+    if (this._pinned_bottom.size === 0) return;
     const sorted_low_to_high = this._normal_stack_windows(null);
     let seen_non_pinned = false;
     let needs_lower = false;
     for (const w of sorted_low_to_high) {
       if (this._pinned_bottom.has(w)) {
+        if (w === focused) continue;
         if (seen_non_pinned) {
           needs_lower = true;
           break;
@@ -196,8 +238,8 @@ export default class BrowserCompanionFocusExtension extends Extension {
     }
     if (!needs_lower) return;
     this._with_restack_guard(() => {
-      // Lower oldest pinned window first and newest last so the newest background window stays at the very bottom.
-      for (const w of this._pinned_bottom.keys()) {
+      for (const w of [...this._pinned_bottom.keys()]) {
+        if (w === focused) continue;
         if (!w.minimized && w.get_window_type() === Meta.WindowType.NORMAL) {
           w.lower();
         }
@@ -207,12 +249,17 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   _on_restacked() {
-    if (this._restacking) return;
-    this._enforce_pinned_bottom();
+    if (this._restacking || this._restack_idle_id) return;
+    // AG-INC-021: defer on idle so a user click's raise and focus-window change do not race.
+    this._restack_idle_id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      this._restack_idle_id = 0;
+      this._enforce_pinned_bottom();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   _on_window_created(w) {
-    if (!this._is_armed(w.get_pid())) return;
+    if (!this._consume_arm(w.get_pid())) return;
     this._pin_window_bottom(w);
     const focused = global.display.focus_window;
     const previous = focused && !this._watched.has(focused) && !this._pinned_bottom.has(focused) ? focused : null;
@@ -240,7 +287,6 @@ export default class BrowserCompanionFocusExtension extends Extension {
     ids.push([global.display, global.display.connect('notify::focus-window', () => {
       if (global.display.focus_window === w) send_back();
     })]);
-    // Release the initial creation focus guard after 700 ms; _pinned_bottom keeps the window at the bottom.
     timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
       timer = 0;
       cleanup();
@@ -248,29 +294,34 @@ export default class BrowserCompanionFocusExtension extends Extension {
     });
   }
 
+  /**
+   * AG-INC-020: match ONLY windows belonging to `pid` (or its process group).
+   * Title hint narrows within those PID-matched windows; NEVER falls back to title-only matching.
+   */
   _find_matching_window(pid, title_hint) {
     const target_pid = Number(pid) || 0;
+    if (target_pid <= 0) return null;
     const hint = (title_hint || '').trim().toLowerCase();
-    const windows = global
+    const pid_windows = global
       .get_window_actors()
       .map((a) => a.meta_window)
-      .filter((w) => w && !w.is_override_redirect() && w.get_window_type() === Meta.WindowType.NORMAL && !this._is_desktop_icon_window(w));
+      .filter((w) =>
+        w &&
+        !w.is_override_redirect() &&
+        w.get_window_type() === Meta.WindowType.NORMAL &&
+        !this._is_desktop_icon_window(w) &&
+        this._matches_pid(w, target_pid)
+      );
+    if (pid_windows.length === 0) return null;
 
     const has_title = (w) => hint.length > 0 && (w.get_title() || '').toLowerCase().includes(hint);
-    const has_pid = (w) => this._matches_pid(w, target_pid);
     const prefer_visible = (list) => list.find((w) => !w.minimized) || list[0];
 
-    // 1. Exact PID (or process group) + title hint match
-    let best = prefer_visible(windows.filter((w) => has_pid(w) && has_title(w)));
-    // 2. Title hint substring match (attached browsers & wrapper PID differences)
-    if (!best && hint.length > 0) {
-      best = prefer_visible(windows.filter((w) => has_title(w)));
+    if (hint.length > 0) {
+      const titled = pid_windows.filter(has_title);
+      if (titled.length > 0) return prefer_visible(titled);
     }
-    // 3. Exact PID (or process group) match
-    if (!best && target_pid > 0) {
-      best = prefer_visible(windows.filter((w) => has_pid(w)));
-    }
-    return best || null;
+    return prefer_visible(pid_windows) || null;
   }
 
   ActivateWindow(pid, titleHint) {
@@ -284,11 +335,6 @@ export default class BrowserCompanionFocusExtension extends Extension {
     return [true, best.get_title() || ''];
   }
 
-  /**
-   * Place a window at a given stack depth: "top" or "0" = front, "bottom" = last in stack and
-   * pinned to bottom, or a 0-based integer from the top (1 = behind top window, etc.).
-   * Returns [applied, position, total, matchedTitle].
-   */
   SetWindowStack(pid, titleHint, depth) {
     const target = this._find_matching_window(pid, titleHint);
     if (!target) {
