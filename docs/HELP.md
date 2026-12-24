@@ -137,9 +137,11 @@ If the companion daemon restarts while an older companion browser is still open 
 
 To opt out of forced stale-process recovery completely, start the server with `--no-process-recovery` or `BCM_PROCESS_RECOVERY=0`.
 
-### Raising Priority Browser Windows on GNOME Wayland (Linux)
+### Background Window Stacking & Priority Raising on GNOME Wayland (Linux)
 
-On GNOME Wayland, background apps cannot steal OS focus by default. To enable automatic cross-browser window raising (Firefox, Brave, and Chrome), install the bundled scoped GNOME Shell helper once:
+On GNOME Wayland, background windows opened by `open_tab` (`focusMode: "background"`, the default) are placed at the **bottom of the desktop window stack** (the last window in stacking order) and kept there as other windows open or focus, instead of being minimised. You can also move any companion-owned window to a specific stack depth with `set_window_stack` (`"top"` / `0`, `"bottom"`, or a 0-based depth from the top).
+
+To enable bottom-of-stack placement, arbitrary stack depth, and automatic cross-browser priority window raising (Firefox, Brave, and Chrome), install or upgrade to the bundled scoped GNOME Shell helper (v3) once:
 
 ```bash
 npx browser-companion-mcp install-gnome-helper
@@ -147,7 +149,7 @@ npx browser-companion-mcp install-gnome-helper
 
 - **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
 - **No reboot or computer restart is required.**
-- **Works immediately in the meantime:** Until you log out and back in (or if you prefer not to install the helper), `browser-companion-mcp` automatically fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
+- **Fallback when helper v3 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
 - To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
 
 ## Calling-agent brand labels

@@ -116,7 +116,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       tag: z.string().max(200).optional().describe('Optional group tag, e.g. "test-run-123".'),
       focus: z.boolean().optional().describe("Bring the new tab to the foreground (default false)."),
       newWindow: z.boolean().optional().describe("Open in a separate browser window instead of a tab in the existing window."),
-      focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
+      focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" (default) places the window at the bottom of the window stack and keeps it there (falls back to minimising if the OS stacking helper is unavailable).'),
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
       agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this tab (e.g. Grok, Claude)."),
       windowTargetId: z.string().min(1).optional().describe("Open as a tab inside the bot-owned window that holds this owned tab (from an earlier open_tab that created a new window). Refused if that window belongs to another agent or holds tabs the companion does not own."),
@@ -148,6 +148,17 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe('"maximized", "fullscreen" (edge-to-edge), "minimized", or "normal".'),
     },
   }, async ({ targetId: tid, width, height, left, top, windowState }) => run(companion, async () => json(await companion.setWindowBounds(tid, { width, height, left, top, windowState }))));
+
+  server.registerTool("set_window_stack", {
+    title: "Set owned window stack depth",
+    description: 'Place an owned window at a specific depth in the desktop window stack ("top" or 0 = front, "bottom" = last in stack and kept at bottom, or a 0-based integer from the top). Refuses windows that also hold a tab the companion does not own. Falls back to minimising for "bottom" when GNOME Shell Focus Helper v3+ is unavailable.',
+    inputSchema: {
+      targetId,
+      depth: z
+        .union([z.enum(["top", "bottom"]), z.number().int().min(0)])
+        .describe('Stack depth from the top: "top" or 0 = front, "bottom" = last in stack (kept at bottom), or a 0-based integer (1 = behind top window, 2 = third from top, etc.).'),
+    },
+  }, async ({ targetId: tid, depth }) => run(companion, async () => json(await companion.set_window_stack(tid, { depth }))));
 
   server.registerTool("focus_tab", {
     title: "Focus owned tab",

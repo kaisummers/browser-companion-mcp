@@ -196,8 +196,9 @@ The server exposes 34 MCP tools:
 | `list_browsers` | Installed supported browsers with protocol (`cdp` or `bidi`), allowlist status, running state, loopback debug port and owned tab counts |
 | `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`) |
 | `stop_browser` | Gracefully close companion browsers (only if verified to use the companion profile); no orphans. Optional `browser` stops one browser; optional `force: true` also terminates a verified stale companion-owned PID left over from a previous daemon (Snap Firefox via its systemd user scope when direct signals are denied). On an attached browser that holds personal tabs, only companion-owned tabs are closed |
-| `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand |
+| `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand. Default `focusMode: "background"` places new windows at the bottom of the window stack (kept at bottom with GNOME helper v3+, or minimised fallback) and reports `window_placement` / `background_fallback` |
 | `list_owned_tabs` | List owned tabs across all running browser instances (with `targetId`, `browser`, `tag`, URL, title; optional `browser` filter) |
+| `set_window_stack` | Place an owned window at a specific desktop stack depth (`"top"` or `0` = front, `"bottom"` = last in stack and pinned to bottom, or a 0-based integer from top). Same ownership rules as `set_window_bounds`. Falls back to minimising for `"bottom"` when GNOME helper v3+ is unavailable |
 | `focus_tab` | Bring an owned tab to the foreground. Returns `focused`, `visibilityState`, `hasFocus`, `windowRaised`, `raiseMethod`, and optionally `notified` / `caveat` so callers can tell whether the OS window actually came to the front |
 | `navigate_tab` | Navigate an owned tab |
 | `close_tab` | Close an owned tab (errors for unowned tabs) |
@@ -294,7 +295,7 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (exports only `Ping()`, `ActivateWindow(pid, titleHint)` and `KeepBehind(pid, milliseconds)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
    npx browser-companion-mcp install-gnome-helper
    ```

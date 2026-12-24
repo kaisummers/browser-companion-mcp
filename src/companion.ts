@@ -48,8 +48,13 @@ import {
   isLinuxWayland,
   keepNewWindowsBehindOs,
   raiseBrowserWindowOs,
+  set_window_stack_os,
+  type ExecFileFn,
   type OsRaiseOptions,
   type OsRaiseResult,
+  type OsStackOptions,
+  type OsStackResult,
+  type StackDepth,
 } from "./window-focus.js";
 import {
   detectSensitiveUrl,
@@ -96,6 +101,14 @@ export interface CompanionOptions {
   ownedBrowsers?: OwnedBrowserStore;
   /** Injectable companion-owned PID termination helper (tests). */
   terminateOwnedProcess?: typeof terminateVerifiedOwnedProcess;
+  /** Injectable OS keep-behind / bottom-stacking helper (tests). */
+  keep_windows_behind_os?: (
+    pid: number | undefined,
+    ms: number,
+    opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn },
+  ) => Promise<boolean>;
+  /** Injectable OS window stack depth helper (tests). */
+  set_window_stack_os?: (opts: OsStackOptions) => Promise<OsStackResult>;
 }
 
 // US keyboard layout: the character each digit or punctuation key types while Shift is held.
@@ -123,6 +136,12 @@ export class Companion {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  private readonly keep_windows_behind_os_fn: (
+    pid: number | undefined,
+    ms: number,
+    opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn },
+  ) => Promise<boolean>;
+  private readonly set_window_stack_os_fn: (opts: OsStackOptions) => Promise<OsStackResult>;
   private primaryKeyCache?: BrowserKey;
   private secondaryManagers = new Map<BrowserKey, BrowserManager>();
   private launchingBrowsers = new Map<BrowserKey, Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }>>();
@@ -150,6 +169,8 @@ export class Companion {
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
+    this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
+    this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -1613,8 +1634,9 @@ export class Companion {
     let extTabId: number | undefined;
     let cdpWindowId: number | string | undefined;
     let beforeIdsForWindow = new Set<string>();
-    // Preferred: the window opens behind the user's work. Fallback without the helper: minimise it.
-    const behind = (await keepNewWindowsBehindOs(h.pid, wantForeground ? 0 : 10_000, { platform: this.platform, env: this.env })) && !wantForeground;
+    // Preferred: place new background windows at the bottom of the stack and keep them there.
+    // Fallback when the OS helper cannot control stacking: minimise the window.
+    const behind = (await this.keep_windows_behind_os_fn(h.pid, wantForeground ? 0 : 10_000, { platform: this.platform, env: this.env })) && !wantForeground;
 
     if (opts.newWindow) {
       beforeIdsForWindow = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
@@ -1672,7 +1694,7 @@ export class Companion {
       await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
     }
 
-    if (behind) await keepNewWindowsBehindOs(h.pid, 0, { platform: this.platform, env: this.env });
+    if (behind) await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env });
 
     // Check privacy stand-off immediately after load before returning.
     const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
@@ -1694,6 +1716,22 @@ export class Companion {
         windowBounds = { applied: false, error: (err as Error).message };
       }
     }
+    let window_placement: "foreground" | "bottom_of_stack" | "minimized_fallback" | "existing_window";
+    let background_fallback = false;
+    let background_fallback_reason: string | undefined;
+    if (!opts.newWindow) {
+      window_placement = "existing_window";
+    } else if (wantForeground) {
+      window_placement = "foreground";
+    } else if (behind) {
+      window_placement = "bottom_of_stack";
+    } else {
+      window_placement = "minimized_fallback";
+      background_fallback = true;
+      background_fallback_reason = isLinuxWayland(this.platform, this.env)
+        ? "gnome_helper_unavailable"
+        : "not_gnome_wayland";
+    }
     return {
       targetId,
       ...confirmation,
@@ -1708,6 +1746,9 @@ export class Companion {
       labeledTitle: labeledTitle ?? info?.title ?? "",
       newWindow: Boolean(opts.newWindow),
       focusMode,
+      window_placement,
+      ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
+      ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
       tabGroup,
       privacyLocked: privacy.locked,
@@ -2043,7 +2084,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "focus");
     const protocol = h.protocol ?? h.client.protocol;
     const onWayland = isLinuxWayland(this.platform, this.env);
-    const helperReady = await keepNewWindowsBehindOs(h.pid, 0, { platform: this.platform, env: this.env });
+    const helperReady = await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env });
 
     // 1. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
     //    NOTE: On native Linux Wayland, xdg-shell has set_minimized and NO unset_minimized request —
@@ -2318,6 +2359,119 @@ export class Companion {
       result.applied = true;
     }
     return result;
+  }
+
+  /**
+   * Place an owned window at a specific depth in the desktop window stack.
+   * depth: "top" or 0 = front, "bottom" = last in stack (kept at bottom), or a 0-based integer from top.
+   * Refuses any window that also holds a tab not owned by this companion (same ownership rules as setWindowBounds).
+   * Falls back to minimising the window when depth is "bottom" and the OS stacking helper is unavailable.
+   */
+  async set_window_stack(
+    targetId: string | undefined,
+    opts: { depth: StackDepth },
+  ): Promise<Record<string, unknown>> {
+    const { depth } = opts;
+    const is_valid_depth =
+      depth === "top" ||
+      depth === "bottom" ||
+      (typeof depth === "number" && Number.isInteger(depth) && depth >= 0);
+    if (!is_valid_depth) {
+      throw new Error('depth must be "top", "bottom", or a non-negative integer (0 = top).');
+    }
+
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "change the stack depth of");
+    const windowId = await this.windowIdOf(h, id);
+    if (windowId === undefined) throw new Error("Could not find the window of this tab.");
+    for (const t of await this.liveTargets(h)) {
+      if (t.type !== "page" || t.targetId === id) continue;
+      let other: number | string | undefined;
+      try { other = await this.windowIdOf(h, t.targetId); } catch { other = undefined; }
+      if (other === undefined || String(other) !== String(windowId)) continue;
+      if (!this.ownership.isOwned(t.targetId)) {
+        throw new Error("This window also holds a tab the companion does not own; refusing to change its stack depth.");
+      }
+    }
+
+    // Privacy guard: never leak a privacy-locked tab title to D-Bus.
+    const is_locked = Boolean(this.privacyLocks.get(id)?.locked);
+    let title_hint = "";
+    if (!is_locked) {
+      const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
+      if (info?.title) {
+        title_hint = info.title;
+      } else if ((h.protocol ?? h.client.protocol) === "bidi") {
+        const dt = await this.evaluate<string>(h, sessionId, "document.title").catch(() => "");
+        if (typeof dt === "string" && dt.trim()) title_hint = dt.trim();
+      }
+    }
+
+    const stack_res = await this.set_window_stack_os_fn({
+      pid: h.pid,
+      title: title_hint || undefined,
+      depth,
+      privacy_locked: is_locked,
+      platform: this.platform,
+      env: this.env,
+    });
+
+    if (stack_res.applied) {
+      return {
+        targetId: id,
+        windowId,
+        browser: browserKey,
+        requested_depth: depth,
+        applied: true,
+        supported: true,
+        method: stack_res.method,
+        stack_position: stack_res.stack_position,
+        stack_total: stack_res.stack_total,
+        pinned_bottom: stack_res.pinned_bottom,
+        window_placement:
+          depth === "bottom"
+            ? "bottom_of_stack"
+            : depth === "top" || depth === 0
+              ? "top_of_stack"
+              : "stacked",
+      };
+    }
+
+    if (!stack_res.supported && depth === "bottom") {
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
+      return {
+        targetId: id,
+        windowId,
+        browser: browserKey,
+        requested_depth: depth,
+        applied: true,
+        supported: false,
+        method: "minimize_fallback",
+        stack_position: null,
+        stack_total: null,
+        pinned_bottom: false,
+        window_placement: "minimized_fallback",
+        background_fallback: true,
+        background_fallback_reason: stack_res.reason ?? "os_helper_unavailable",
+        note: "GNOME Shell Focus Helper v3+ is not active in this session; fell back to minimising the owned window.",
+      };
+    }
+
+    return {
+      targetId: id,
+      windowId,
+      browser: browserKey,
+      requested_depth: depth,
+      applied: false,
+      supported: stack_res.supported,
+      method: stack_res.method,
+      stack_position: null,
+      stack_total: stack_res.stack_total,
+      pinned_bottom: false,
+      reason: stack_res.reason ?? "stack_change_failed",
+      note: stack_res.supported
+        ? "Could not match the owned window in GNOME Shell to change its stack depth."
+        : "Setting arbitrary window stack depth requires GNOME Shell Focus Helper v3+ on Linux Wayland.",
+    };
   }
 
   /**

@@ -120,7 +120,8 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 Use these patterns whenever an agent brings a browser task to the user's attention or works alongside them:
 
 ### Foreground vs. Background Windows & Tabs
-- **Background work (`focusMode: "background"`):** Open helper tabs or secondary windows in the background so you never steal window focus while the user is reading or typing elsewhere.
+- **Background work (`focusMode: "background"`, default):** New background windows are placed at the bottom of the desktop window stack and kept there when GNOME Shell Focus Helper v3+ is active (`window_placement: "bottom_of_stack"`, `background_fallback: false`), without being minimised. When the helper is unavailable or on other platforms, they fall back to minimising (`window_placement: "minimized_fallback"`, `background_fallback: true`, `background_fallback_reason`).
+- **Explicit stack depth (`set_window_stack`):** Move an exclusively companion-owned window to `"top"` (or `0`), `"bottom"` (pinned to the bottom of the stack), or any 0-based numeric depth from the top (`1` = behind the frontmost window, etc.). Enforces the same ownership rules as `set_window_bounds` and never leaks privacy-locked tab titles to D-Bus.
 - **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step.
 - **Zero stray windows:** Fresh launches automatically clean up the browser's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
 
@@ -283,5 +284,5 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundl
 
 - Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
 - Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
-- Background windows: with helper v2, `open_tab` with `newWindow: true` and `focusMode: "background"` opens the window behind the user's windows, not minimised. With v1 or no helper it is minimised.
+- Background windows & stack depth (helper v3): `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.

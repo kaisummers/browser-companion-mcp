@@ -2,6 +2,17 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.4.3] - unreleased
+
+### Added
+- `set_window_stack` MCP tool: place any exclusively companion-owned window at a specific desktop stack depth (`"top"` or `0` = front, `"bottom"` = last in stack and pinned to bottom, or a 0-based integer from the top). Enforces the same window ownership checks as `set_window_bounds` and suppresses privacy-locked tab titles on D-Bus.
+- GNOME Shell Focus Helper v3 (`browser-companion-focus@ksdm`): adds persistent bottom-of-stack pinning via Mutter's `Meta.Display::restacked` signal and `sort_windows_by_stacking`, plus the `SetWindowStack(pid, titleHint, depth)` D-Bus method.
+- `open_tab` placement reporting: returns `window_placement` (`"bottom_of_stack"`, `"minimized_fallback"`, `"foreground"`, or `"existing_window"`), `background_fallback`, and `background_fallback_reason` so callers and tests can verify how a background window was placed.
+- Human-readable HTML documentation at `docs/index.html` alongside updated Markdown docs.
+
+### Changed
+- Background windows (`focusMode: "background"`, the default) now go to the bottom of the window stack and stay at the bottom as the last window in stacking order instead of being minimised, when GNOME Shell Focus Helper v3+ is active. Each new background window is placed at the bottom of the stack. When the OS stacking helper is missing, old, or not on GNOME Wayland, `open_tab` and `set_window_stack({ depth: "bottom" })` fall back to minimising and report the fallback.
+
 ## [0.4.2] - unreleased
 
 ### Fixed

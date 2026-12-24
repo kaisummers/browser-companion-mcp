@@ -1,7 +1,7 @@
 {
   "uuid": "browser-companion-focus@ksdm",
   "name": "Browser Companion Focus Helper",
-  "description": "Scoped session D-Bus window activation helper for browser-companion-mcp on GNOME Wayland (no Shell.Eval).",
+  "description": "Scoped session D-Bus window activation and stack-depth helper for browser-companion-mcp on GNOME Wayland (no Shell.Eval).",
   "shell-version": [
     "45",
     "46",
@@ -11,5 +11,5 @@
     "50",
     "51"
   ],
-  "version": 2
+  "version": 3
 }
