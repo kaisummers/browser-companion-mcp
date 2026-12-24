@@ -98,6 +98,20 @@ export interface CompanionOptions {
   terminateOwnedProcess?: typeof terminateVerifiedOwnedProcess;
 }
 
+// US keyboard layout: the character each digit or punctuation key types while Shift is held.
+const SHIFT_ONLY_MASK = 8;
+const shifted_us: Record<string, string> = {
+  "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*", "9": "(", "0": ")",
+  "`": "~", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?",
+};
+
+// Character a single-character key types while only Shift is held: letters become uppercase,
+// digits and punctuation become their shifted US symbol, and any other character is typed as given.
+function shifted_char(key: string): string {
+  if (/^[a-z]$/i.test(key)) return key.toUpperCase();
+  return shifted_us[key] ?? key;
+}
+
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
@@ -2657,11 +2671,16 @@ export class Companion {
     const s = special[key];
     const k = key === "Space" ? " " : key;
     const vk = s?.vk ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    const text = s ? s.text : (key.length === 1 && modMask === 0 ? key : undefined);
+    // v0.4.1: Chromium only inserts a character when keyDown carries text. With Shift alone the key types its
+    // shifted character (shift+k types K); with Ctrl, Alt or Meta held, alone or with Shift, no text is sent so
+    // shortcuts such as ctrl+a do not type. Special keys keep their own text (Shift+Space still types a space).
+    const text = s ? s.text : (key.length === 1 ? (modMask === 0 ? key : modMask === SHIFT_ONLY_MASK ? shifted_char(key) : undefined) : undefined);
+    // A real keyboard reports the uppercase letter in event.key while Shift is held.
+    const shifted_letter = modMask === SHIFT_ONLY_MASK && /^[a-z]$/i.test(key);
     // Chromium leaves event.code empty unless code is given; letters and digits get their physical code (AG-INC-016).
     const code = s?.code ?? (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^[0-9]$/.test(key) ? `Digit${key}` : undefined);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: shifted_letter ? key.toUpperCase() : k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: shifted_letter ? key.toUpperCase() : k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
   }
 
   // ---------- DOM-first extraction & vision fallback ----------
