@@ -832,8 +832,24 @@ test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a 
   const ff = process.env.BCM_TEST_FIREFOX ?? "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
   const shared = path.join(os.homedir(), "browser-companion-mcp", "firefox-profile");
   fs.mkdirSync(shared, { recursive: true });
+  // Test setup only: each SIGTERM kill of a holder counts as a crash in this profile. Once
+  // toolkit.startup.recent_crashes reaches 3, Firefox restarts itself into safe mode on startup,
+  // so the process the test starts exits and a restarted Firefox holds the profile instead.
+  const prefs_path = path.join(shared, "prefs.js");
+  if (fs.existsSync(prefs_path)) {
+    const prefs = fs.readFileSync(prefs_path, "utf8");
+    fs.writeFileSync(prefs_path, prefs.replace(/^user_pref\("toolkit\.startup\.recent_crashes".*\n?/m, ""));
+  }
   const holder = spawn(ff, ["--no-remote", "-profile", shared, "-headless", "about:blank"], { stdio: "ignore", detached: true });
-  const holder_alive = () => { try { process.kill(holder.pid!, 0); return true; } catch { return false; } };
+  // The holder is whichever Firefox holds the shared profile lock, even if Firefox restarted itself.
+  const lock_pid = (): number | undefined => {
+    try {
+      const m = /\+(\d+)$/.exec(fs.readlinkSync(path.join(shared, "lock")));
+      return m ? Number(m[1]) : undefined;
+    } catch { return undefined; }
+  };
+  const pid_alive = (pid: number | undefined) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };
+  const holder_alive = () => pid_alive(lock_pid()) || (() => { try { process.kill(holder.pid!, 0); return true; } catch { return false; } })();
   await new Promise((r) => setTimeout(r, 6000));
   const { BrowserManager } = await import("../src/browser.js");
   const mgr = new BrowserManager(loadConfig({ browser: ff, headless: true }, {}));
@@ -847,6 +863,8 @@ test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a 
     await mgr.stop();
   } finally {
     try { await mgr.stop(); } catch { /* ignore */ }
+    const held_by = lock_pid();
+    if (held_by && held_by !== holder.pid) { try { process.kill(held_by, "SIGTERM"); } catch { /* gone */ } }
     try { process.kill(-holder.pid!, "SIGTERM"); } catch { try { holder.kill("SIGTERM"); } catch { /* gone */ } }
     await new Promise((r) => setTimeout(r, 1500));
   }
