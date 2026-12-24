@@ -14,6 +14,8 @@ Options:
   --browser <path>       Browser binary (env BROWSER_COMPANION_BIN)
   --profile-dir <path>   Dedicated profile dir (env BROWSER_COMPANION_PROFILE_DIR)
   --port <n>             Loopback CDP port, 0 = auto (env BROWSER_COMPANION_PORT, default 9222)
+  --max-profile-slots <n> Numbered fallback profile slots <profile>-001..-<n> when the profile is held
+                         (0-99, 0 = off; env BCM_MAX_PROFILE_SLOTS, default 5)
   --headless / --headed  Headless or headed (default headed)
   --label <name>         Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --group-color <color>  Tab group color (env BROWSER_COMPANION_GROUP_COLOR, default "blue")

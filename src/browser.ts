@@ -10,6 +10,14 @@ import { type BrowserProtocol, CdpClient, type ProtocolClient } from "./cdp.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
+import {
+  DEFAULT_MAX_PROFILE_SLOTS,
+  choose_profile_slot,
+  cmdline_uses_profile,
+  inspect_profile_slot,
+  release_profile_slot_claim,
+  slot_claimed_by_other_companion,
+} from "./profile-slots.js";
 
 export interface InstanceMarker {
   pid: number;
@@ -49,6 +57,11 @@ export function new_firefox_session_profile_dir(held_profile_dir: string): strin
   const home = process.env.HOME || path.dirname(held_profile_dir);
   const base = path.join(home, "browser-companion-mcp", "firefox-sessions");
   return assertDedicatedProfileDir(path.join(base, `${process.pid}-${crypto.randomBytes(6).toString("hex")}`));
+}
+
+/** Browser log / error text that means the profile is locked by another running browser. */
+export function is_profile_in_use_error(text: string): boolean {
+  return /already running|profile (is )?(in use|locked)|cannot lock|lock file|ProcessSingleton|SingletonLock|another instance/i.test(text ?? "");
 }
 
 class ReuseRunningFirefox extends Error {
@@ -260,7 +273,7 @@ export function findProcessesUsingProfile(profileDir: string): number[] {
     const pid = Number(ent);
     if (pid === process.pid) continue;
     const cmd = cmdlineOf(pid);
-    if (cmd && cmd.includes(needle)) out.push(pid);
+    if (cmd && cmdline_uses_profile(cmd, needle)) out.push(pid);
   }
   return out;
 }
@@ -512,7 +525,85 @@ export class BrowserManager {
     return run;
   }
 
+  /** BCM-CR-013: slot-0 profile that numbered fallback slots (<base>-001 ...) are derived from. */
+  private slot_base_dir?: string;
+  /** Slot chosen by the last fallback selection (reported in status). */
+  profile_slot?: number;
+
+  /** Did this companion itself launch (or attach to) the companion browser recorded in this slot's marker? */
+  private slot_has_own_browser(dir: string): boolean {
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as InstanceMarker;
+      if (typeof m.pid !== "number" || path.resolve(m.profileDir) !== path.resolve(dir)) return false;
+      if (!pidAlive(m.pid) && !groupAlive(m.pid)) return false;
+      // A browser another live companion claimed or locked belongs to that companion: never attach to it.
+      if (slot_claimed_by_other_companion(dir) !== undefined) return false;
+      const cmd = cmdlineOf(m.pid);
+      return !cmd || cmdline_uses_profile(cmd, dir);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * BCM-CR-013: pick the profile slot for a new launch. Slot 0 is the base profile. A slot held by a live
+   * browser or another companion is skipped for the next numbered slot, up to --max-profile-slots. A slot that
+   * still holds a live browser this companion launched earlier (left open) is reused.
+   */
+  private async select_profile_slot(skip_dirs: string[]): Promise<void> {
+    const base = this.slot_base_dir ?? path.resolve(this.profileDir);
+    this.slot_base_dir = base;
+    const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
+    const choice = await choose_profile_slot(base, max_slots, {
+      skip_dirs,
+      reusable: (dir) => this.slot_has_own_browser(dir),
+    });
+    if (path.resolve(choice.dir) !== path.resolve(this.profileDir)) {
+      this.profileDir = assertDedicatedProfileDir(choice.dir);
+    }
+    this.profile_slot = choice.slot;
+  }
+
   private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+    const running = await this.findRunning();
+    if (running) {
+      const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
+      return { ...h, reused: true };
+    }
+    const bin_for_slot = findBrowserBinary(opts.browserBin ?? this.config.browserBin);
+    if (isFirefoxBinary(bin_for_slot.path)) {
+      const safe = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(this.profileDir, bin_for_slot.path));
+      if (safe !== this.profileDir) {
+        this.profileDir = safe;
+        this.slot_base_dir = undefined;
+      }
+    }
+    const skip_dirs: string[] = [];
+    for (;;) {
+      await this.select_profile_slot(skip_dirs);
+      try {
+        const result = await this.launchOnSelectedProfile(opts);
+        if (result === "retry-next-slot") {
+          skip_dirs.push(path.resolve(this.profileDir));
+          release_profile_slot_claim(this.profileDir);
+          continue;
+        }
+        return result;
+      } catch (err) {
+        // A profile lock error from the browser itself: try the next slot when fallback is allowed.
+        const msg = err instanceof Error ? err.message : String(err);
+        const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
+        if (max_slots > 0 && skip_dirs.length < max_slots && is_profile_in_use_error(msg)) {
+          skip_dirs.push(path.resolve(this.profileDir));
+          release_profile_slot_claim(this.profileDir);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  private async launchOnSelectedProfile(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<(BrowserHandle & { reused: boolean }) | "retry-next-slot"> {
     const running = await this.findRunning();
     if (running) {
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
@@ -541,10 +632,10 @@ export class BrowserManager {
           throw err;
         }
         if (err instanceof FirefoxProfileHeld) {
-          // 0.4.2: the profile is held by a Firefox this companion cannot control or attach to.
-          // Start in a new session profile folder instead of failing. The holder is left untouched.
-          this.profileDir = new_firefox_session_profile_dir(this.profileDir);
-          fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
+          // 0.4.3 (BCM-CR-013): held by a Firefox this companion cannot control or attach to.
+          // Move to the next numbered profile slot (<profile>-001, ...). The holder is left untouched.
+          if ((this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS) > 0) return "retry-next-slot";
+          throw err;
         } else {
           throw err;
         }
@@ -629,6 +720,13 @@ export class BrowserManager {
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       if (!pidAlive(child.pid) && !groupAlive(child.pid)) {
+        const exit_log = this.readBrowserLogTail();
+        if (
+          (this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS) > 0 &&
+          (is_profile_in_use_error(exit_log) || inspect_profile_slot(this.profileDir, { own_pids: [child.pid] }).held)
+        ) {
+          return "retry-next-slot";
+        }
         throw new Error(`Browser exited during startup. See ${path.join(this.profileDir, "browser-companion-browser.log")}`);
       }
       const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
@@ -789,6 +887,7 @@ export class BrowserManager {
     this.disconnect();
     try { fs.rmSync(this.markerPath(), { force: true }); } catch {}
     const gone = !pidAlive(running.pid) && !groupAlive(running.pid);
+    if (gone) release_profile_slot_claim(this.profileDir);
     return { stopped: gone, pid: running.pid, message: gone ? "Companion browser stopped." : "Companion browser did not exit." };
   }
 
@@ -825,6 +924,9 @@ export class BrowserManager {
       browserBinary: detected,
       browserBinaryError: detectError,
       profileDir: this.profileDir,
+      profileSlot: this.profile_slot ?? 0,
+      profileSlotBase: this.slot_base_dir ?? this.profileDir,
+      maxProfileSlots: this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS,
       headless: running?.headless,
       allowUnsafeUrls: this.config.allowUnsafeUrls,
       label: this.config.label,

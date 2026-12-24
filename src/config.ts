@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 
 export const DEFAULT_PORT = 9222;
 export const LOOPBACK = "127.0.0.1";
@@ -52,6 +53,8 @@ export interface CompanionConfig {
   instance?: string;
   /** True when --label / BROWSER_COMPANION_LABEL was explicitly provided (then tab titles keep that label instead of the agent brand). */
   labelExplicit?: boolean;
+  /** BCM-CR-013 (0.4.3): numbered fallback profile slots <profile>-001.. when the profile is held (default 5, 0 = off). */
+  max_profile_slots: number;
 }
 
 export interface CliOverrides {
@@ -70,6 +73,7 @@ export interface CliOverrides {
   agentName?: string;
   tack?: boolean;
   instance?: string;
+  max_profile_slots?: number;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -218,6 +222,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--tab-groups": out.tabGroups = true; break;
       case "--tack": out.tack = true; break;
       case "--instance": out.instance = validateInstanceName(val()); break;
+      case "--max-profile-slots": out.max_profile_slots = parse_max_profile_slots(val()); break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
       case "--process-recovery": out.processRecoveryEnabled = true; break;
@@ -291,6 +296,11 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     extraArgs: extra,
     allowedBrowsers,
     tack: overrides.tack ?? truthy(env.BCM_TACK ?? env.BROWSER_COMPANION_TACK),
+    max_profile_slots:
+      overrides.max_profile_slots ??
+      (env.BCM_MAX_PROFILE_SLOTS !== undefined && env.BCM_MAX_PROFILE_SLOTS.trim() !== ""
+        ? parse_max_profile_slots(env.BCM_MAX_PROFILE_SLOTS, "BCM_MAX_PROFILE_SLOTS")
+        : DEFAULT_MAX_PROFILE_SLOTS),
     control_unopened_windows:
       overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
     processRecoveryEnabled:

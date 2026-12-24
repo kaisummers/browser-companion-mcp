@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import path from "node:path";
 import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
@@ -19,14 +20,25 @@ Browser & CDP Options:
                                default $XDG_DATA_HOME/browser-companion-mcp/profile)
   --port <n>                   Loopback CDP port, 0 = auto (env BROWSER_COMPANION_PORT, default 9222)
   --instance <name>            Named companion instance with its own profile folder and automatic port
-                               (env BCM_INSTANCE); a second server on the same profile is refused
+                               (env BCM_INSTANCE); a second server on the same profile moves to the next free
+                               numbered profile slot (see --max-profile-slots)
+  --max-profile-slots <n>      Fallback profile slots <profile>-001..-<n> used when the profile is held by a
+                               running browser or companion (0-99, 0 = off; env BCM_MAX_PROFILE_SLOTS, default 5)
   --headless                   Launch headless (env BROWSER_COMPANION_HEADLESS=1)
+  --headed                     Force a visible window, overriding --headless / BROWSER_COMPANION_HEADLESS=1
+  --tack                       Allow open_tab to add a tab to a window that is already open (env BCM_TACK=1, default off:
+                               every open_tab that does not name an owned window opens a new window)
   --allow-unsafe-urls          Allow file:, chrome:, javascript: etc. (env BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1)
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
+  --tab-groups                 Enable the Tab Groups helper, overriding BROWSER_COMPANION_TAB_GROUPS=0
+  --restore-session            Restore the previous companion browser session instead of starting fresh
+                               (env BROWSER_COMPANION_RESTORE_SESSION=1, default off)
+  --no-restore-session         Start fresh, overriding --restore-session / BROWSER_COMPANION_RESTORE_SESSION=1
+  --process-recovery           Allow terminating stale verified companion-owned browser PIDs (default on)
   --no-process-recovery        Refuse terminating stale companion-owned browser PIDs (env BCM_PROCESS_RECOVERY=0)
   --control-unopened-windows   Allow stop to act on a Firefox on a companion profile that this companion did not launch (env BCM_CONTROL_UNOPENED_WINDOWS=1, default off)
 
@@ -45,6 +57,12 @@ Transport Modes (default: stdio):
   --e2ee-peer-pubkey <b64url>  Pin client 32-byte X25519 public key, required with --e2ee on --relay (implies --e2ee; env BCM_E2EE_PEER_PUBKEY)
   --relay-takeover             Take over the relay companion slot even if another companion is connected
                                (logged; env BCM_RELAY_TAKEOVER=1). Without it, a companion waits while the slot is in use.
+
+Other environment variables:
+  BROWSER_COMPANION_HOST       Must be 127.0.0.1, localhost or ::1; anything else is refused
+  BROWSER_COMPANION_EXTRA_ARGS Extra browser flags (cannot override debugging or profile flags)
+  BCM_UPLOAD_DIRS              Extra folders upload_file may read from, separated by the path separator
+                               (default: only <profile>/companion-uploads)
 
   -h, --help                   Show this help
 `;
@@ -68,7 +86,12 @@ try {
   }
   const config = loadConfig(args);
   const transport = loadTransportConfig(args);
-  acquireInstanceLock(config.profileDir, config.instance);
+  // BCM-CR-013: when another live companion server holds this profile, lock the next free numbered slot.
+  const instance_lock = acquireInstanceLock(config.profileDir, config.instance, { max_profile_slots: config.max_profile_slots });
+  if (path.resolve(instance_lock.profileDir) !== path.resolve(config.profileDir)) {
+    process.stderr.write("browser-companion-mcp: profile " + config.profileDir + " is held by another companion server; using profile slot " + instance_lock.profileDir + "\n");
+    config.profileDir = instance_lock.profileDir;
+  }
 
   if (transport.mode === "http") {
     const handle = await startHttpServer(config, {

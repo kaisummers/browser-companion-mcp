@@ -146,9 +146,13 @@ test("AG-CR-057: a second companion server on the same profile is refused while 
   const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
   try {
     fs.writeFileSync(path.join(dir, INSTANCE_LOCK_FILE), JSON.stringify({ pid: holder.pid, instance: "other-bot" }));
-    assert.throws(() => acquireInstanceLock(dir), /already running with the profile/);
+    // 0.4.3 (BCM-CR-013): with fallback disabled the second server is still refused; by default it moves to slot -001.
+    assert.throws(() => acquireInstanceLock(dir, undefined, { max_profile_slots: 0 }), /already running with the profile/);
+    const fallback = acquireInstanceLock(dir);
+    assert.equal(fallback.profileDir, path.resolve(dir + "-001"));
+    fallback.release();
     const bin = path.join(ROOT, "bin", "browser-companion-mcp");
-    const r = spawnSync(process.execPath, [bin, "--profile-dir", dir, "--port", "0"], { env: { ...process.env }, encoding: "utf8", timeout: 15000, input: "" });
+    const r = spawnSync(process.execPath, [bin, "--profile-dir", dir, "--port", "0"], { env: { ...process.env, BCM_MAX_PROFILE_SLOTS: "0" }, encoding: "utf8", timeout: 15000, input: "" });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /already running with the profile/);
     assert.match(r.stderr, /--instance/);

@@ -828,7 +828,7 @@ test("0.4.2: different /tmp Firefox profiles map to different snap-safe folders,
   assert.equal(snapSafeFirefoxProfileDir(path.join(home, ".local", "share", "browser-companion-mcp", "profile"), "/usr/bin/firefox", home), shared);
 });
 
-test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a new session profile is started and the holder is left alone", { skip: !process.env.BCM_TEST_FIREFOX && !fs.existsSync("/workspace/bcsb-firefox-verify/ff/firefox/firefox") && "Firefox not installed" }, async () => {
+test("0.4.2: Firefox profile held by a Firefox this companion cannot control: profile slot -001 is started and the holder is left alone", { skip: !process.env.BCM_TEST_FIREFOX && !fs.existsSync("/workspace/bcsb-firefox-verify/ff/firefox/firefox") && "Firefox not installed" }, async () => {
   const ff = process.env.BCM_TEST_FIREFOX ?? "/workspace/bcsb-firefox-verify/ff/firefox/firefox";
   const shared = path.join(os.homedir(), "browser-companion-mcp", "firefox-profile");
   fs.mkdirSync(shared, { recursive: true });
@@ -858,7 +858,8 @@ test("0.4.2: Firefox profile held by a Firefox this companion cannot control: a 
     const h = await mgr.launch({ browserBin: ff, headless: true });
     assert.equal(h.reused, false);
     assert.notEqual(path.resolve(mgr.profileDir), path.resolve(shared), "companion must not use the held profile");
-    assert.equal(path.dirname(mgr.profileDir), path.join(os.homedir(), "browser-companion-mcp", "firefox-sessions"));
+    // 0.4.3 (BCM-CR-013): the held profile falls back to the numbered slot <profile>-001 instead of a random session folder.
+    assert.equal(path.resolve(mgr.profileDir), path.resolve(shared + "-001"));
     assert.equal(holder_alive(), true, "holder Firefox is left running");
     await mgr.stop();
   } finally {
