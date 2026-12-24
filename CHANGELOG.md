@@ -5,7 +5,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 ## [0.4.1] - unreleased
 
 ### Fixed
-- `press_key` with Shift alone now types the shifted character into the focused field: `shift+k` types `K` (the page also sees `key` as `K`, as a real keyboard reports it), shifted digits and punctuation type their US layout symbols (for example `shift+1` types `!`), and `Shift+Space` still types a space. Before, any held modifier dropped the typed text, so Shift reached the page but nothing was typed. With Ctrl, Alt or Meta held, alone or with Shift, no text is sent, so shortcuts such as `ctrl+a` still select all and type nothing. The case-insensitive modifier names and letter key codes from 0.4.0 (AG-INC-016) are unchanged.
+- `press_key` with Shift alone now types the shifted character into the focused field: `shift+k` types `K`, shifted digits and punctuation type their US layout symbols (for example `shift+1` types `!`), and `Shift+Space` still types a space. Before, any held modifier dropped the typed text, so Shift reached the page but nothing was typed. With Ctrl, Alt or Meta held, alone or with Shift, no text is sent, so shortcuts such as `ctrl+a` still select all and type nothing. The case-insensitive modifier names and letter key codes from 0.4.0 (AG-INC-016) are unchanged.
 
 ## [0.4.0] - unreleased
 

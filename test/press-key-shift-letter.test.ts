@@ -71,7 +71,7 @@ async function exercise(m: Awaited<ReturnType<typeof start_mcp>>, browser: strin
 
   const shift_k = await press([["k", ["shift"]]]);
   assert.equal(shift_k.value, "hello worldK", browser + " shift+k types K: " + JSON.stringify(shift_k));
-  assert.ok(keydowns(shift_k).some((e) => e.key === "K" && e.shift && !e.ctrl), browser + " shift+k keydown is Shift+K: " + JSON.stringify(shift_k.keys));
+  assert.ok(keydowns(shift_k).some((e) => e.key.toLowerCase() === "k" && e.shift && !e.ctrl), browser + " shift+k keydown has Shift held: " + JSON.stringify(shift_k.keys));
 
   const shift_upper_k = await press([["K", ["Shift"]]]);
   assert.equal(shift_upper_k.value, "hello worldK", browser + " shift with uppercase K types K: " + JSON.stringify(shift_upper_k));

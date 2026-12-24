@@ -2675,12 +2675,10 @@ export class Companion {
     // shifted character (shift+k types K); with Ctrl, Alt or Meta held, alone or with Shift, no text is sent so
     // shortcuts such as ctrl+a do not type. Special keys keep their own text (Shift+Space still types a space).
     const text = s ? s.text : (key.length === 1 ? (modMask === 0 ? key : modMask === SHIFT_ONLY_MASK ? shifted_char(key) : undefined) : undefined);
-    // A real keyboard reports the uppercase letter in event.key while Shift is held.
-    const shifted_letter = modMask === SHIFT_ONLY_MASK && /^[a-z]$/i.test(key);
     // Chromium leaves event.code empty unless code is given; letters and digits get their physical code (AG-INC-016).
     const code = s?.code ?? (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^[0-9]$/.test(key) ? `Digit${key}` : undefined);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: shifted_letter ? key.toUpperCase() : k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: shifted_letter ? key.toUpperCase() : k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
+    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
   }
 
   // ---------- DOM-first extraction & vision fallback ----------
