@@ -1,0 +1,93 @@
+name: Publish to npm
+
+# Publishes browser-companion-mcp to npm when a version tag (v1.2.3, v1.2.3-rc.1, ...) reaches
+# GitHub. Tags can only arrive through the GitLab push mirror (the mirror-owned-tags ruleset),
+# every run waits for maintainer approval in the npm-publish environment, and npm only accepts it via
+# trusted publishing (OIDC) from this repo + this workflow file + that environment. No npm token
+# is stored in GitHub.
+#
+# dist-tag: versions with a pre-release part (-rc.N, -beta.N, ...) go to "beta"; plain versions
+# go to "latest". When a final release goes to latest, move or remove the beta tag by hand.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing + provenance
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - name: Update npm
+        run: npm install -g npm@11
+
+      - name: Check the tag matches package.json and pick the dist-tag
+        id: version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          package_version="$(node -p "require('./package.json').version")"
+          package_name="$(node -p "require('./package.json').name")"
+          if [ "$package_name" != "browser-companion-mcp" ]; then
+            echo "::error::package name is '$package_name', expected browser-companion-mcp"; exit 1
+          fi
+          if [ "$tag_version" != "$package_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $package_version"; exit 1
+          fi
+          if npm view "browser-companion-mcp@$package_version" version >/dev/null 2>&1; then
+            echo "::error::browser-companion-mcp@$package_version is already on npm"; exit 1
+          fi
+          case "$package_version" in
+            *-*) dist_tag=beta ;;
+            *)   dist_tag=latest ;;
+          esac
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing $package_version under dist-tag $dist_tag"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # The same core suite ci.yml runs on every push (the full desktop suite runs on a Linux laptop
+      # before a release, and the pre-release checks workflow covers Windows and macOS).
+      - name: Core test suite
+        run: node --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js dist/test/profile_slots.test.js dist/test/pipe_transport.test.js dist/test/v050_security_and_ownership.test.js dist/test/v050_review_fixes.test.js dist/test/v050_rc2_holder_and_fixes.test.js dist/test/v050_rc3_session_ownership.test.js dist/test/v050_rc4_ultrareview_fixes.test.js
+
+      - name: Show what will be published
+        run: npm pack --dry-run
+
+      - name: Publish
+        run: npm publish --provenance --access public --tag "${{ steps.version.outputs.dist_tag }}"
+
+      - name: Verify on npm
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            published="$(npm view "browser-companion-mcp@${{ steps.version.outputs.dist_tag }}" version 2>/dev/null || true)"
+            if [ "$published" = "${{ steps.version.outputs.version }}" ]; then
+              echo "npm ${{ steps.version.outputs.dist_tag }} -> $published"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::npm does not show ${{ steps.version.outputs.version }} under ${{ steps.version.outputs.dist_tag }} yet"; exit 1
