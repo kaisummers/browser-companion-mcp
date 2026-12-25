@@ -450,15 +450,25 @@ export function loadTransportConfig(
   }
   const mode: TransportConfig["mode"] = relayUrl ? "relay" : httpMode ? "http" : "stdio";
 
-  const httpPortRaw =
+  const parsed_http_port =
     overrides.httpPort ??
     (env.BCM_HTTP_PORT !== undefined
       ? Number(env.BCM_HTTP_PORT)
       : env.BROWSER_COMPANION_HTTP_PORT !== undefined
         ? Number(env.BROWSER_COMPANION_HTTP_PORT)
         : 3847);
-  if (!Number.isInteger(httpPortRaw) || httpPortRaw < 0 || httpPortRaw > 65535) {
-    throw new Error("HTTP port must be an integer 0-65535 (0 = auto)");
+  const http_port_valid =
+    Number.isInteger(parsed_http_port) && parsed_http_port >= 0 && parsed_http_port <= 65535;
+  // AG-INC-033: an invalid HTTP port is rejected only in HTTP mode, matching the HTTP session settings.
+  // stdio and relay ignore a leftover BCM_HTTP_PORT such as "notaport" and keep the default port.
+  let httpPortRaw = 3847;
+  if (mode === "http") {
+    if (!http_port_valid) {
+      throw new Error("HTTP port must be an integer 0-65535 (0 = auto)");
+    }
+    httpPortRaw = parsed_http_port;
+  } else if (http_port_valid) {
+    httpPortRaw = parsed_http_port;
   }
 
   const httpHost = (overrides.httpHost ?? env.BCM_HTTP_HOST ?? env.BROWSER_COMPANION_HTTP_HOST ?? LOOPBACK).trim() || LOOPBACK;

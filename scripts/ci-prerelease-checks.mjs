@@ -22,7 +22,7 @@
 // Usage: npm run build && node scripts/ci-prerelease-checks.mjs
 // Env:
 //   BCM_PRERELEASE_BROWSERS=chrome,firefox   only test these browser keys (default: every installed supported browser)
-//   BCM_PRERELEASE_WORK_DIR=<dir>            work folder for profiles (default: <cwd>/bcm-prerelease-<pid>)
+//   BCM_PRERELEASE_WORK_DIR=<dir>            parent folder; a fresh bcm-prerelease-* subfolder is created inside it and only that subfolder is removed (default parent: cwd)
 //   BCM_PRERELEASE_REPORT=<file>             JSON report path (default: bcm-prerelease-report.json in cwd)
 //   BCM_PRERELEASE_HEADLESS=1                launch browsers headless
 import http from "node:http";
@@ -38,7 +38,12 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLATFORM = process.platform;
 const HEADLESS = /^(1|true|yes)$/i.test(process.env.BCM_PRERELEASE_HEADLESS ?? "");
-const WORK_DIR = path.resolve(process.env.BCM_PRERELEASE_WORK_DIR ?? path.join(process.cwd(), "bcm-prerelease-" + process.pid));
+// AG-CR-105: always work inside a fresh mkdtemp folder, and delete only that folder.
+// A caller-supplied BCM_PRERELEASE_WORK_DIR is the parent and is never removed.
+const supplied_work_dir = process.env.BCM_PRERELEASE_WORK_DIR;
+const work_dir_base = path.resolve(supplied_work_dir ?? process.cwd());
+if (supplied_work_dir !== undefined) fs.mkdirSync(work_dir_base, { recursive: true });
+const WORK_DIR = fs.mkdtempSync(path.join(work_dir_base, "bcm-prerelease-"));
 const REPORT = path.resolve(process.env.BCM_PRERELEASE_REPORT ?? path.join(process.cwd(), "bcm-prerelease-report.json"));
 const ORDER = ["chrome", "edge", "firefox", "brave", "chromium"];
 const SLOW_DELAY_MS = 1500;

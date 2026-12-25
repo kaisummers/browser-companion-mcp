@@ -778,6 +778,28 @@ test("Item 6 (AG-INC-033): short BCM_AUTH_TOKEN and invalid HTTP session limits 
   );
 });
 
+test("Item 6 leftover (AG-INC-033): BCM_HTTP_PORT=notaport is ignored in stdio and relay, refused in HTTP", () => {
+  const bad_port_env = { BCM_HTTP_PORT: "notaport" };
+  const stdio = loadTransportConfig({}, bad_port_env);
+  assert.equal(stdio.mode, "stdio");
+  assert.equal(stdio.httpPort, 3847);
+
+  const relay = loadTransportConfig({ relay: "ws://127.0.0.1:9876", relayToken: "short-tok" }, bad_port_env);
+  assert.equal(relay.mode, "relay");
+  assert.equal(relay.httpPort, 3847);
+
+  assert.throws(
+    () => loadTransportConfig({ http: true }, bad_port_env),
+    /HTTP port must be an integer 0-65535/,
+  );
+  assert.throws(
+    () => loadTransportConfig({ http: true }, { BROWSER_COMPANION_HTTP_PORT: "notaport" }),
+    /HTTP port must be an integer 0-65535/,
+  );
+  const http_ok = loadTransportConfig({ http: true }, { BCM_HTTP_PORT: "4001" });
+  assert.equal(http_ok.httpPort, 4001);
+});
+
 // =================================================================================================
 // Item 7 (AG-INC-034): 0.4.x legacy browser upgrade handling
 // =================================================================================================

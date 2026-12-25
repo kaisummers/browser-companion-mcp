@@ -16,6 +16,8 @@ All notable changes to `browser-companion-mcp` are documented here.
 - **AG-INC-032:** every path that starts the primary browser now moves tab-ownership state to the chosen profile slot, and live owned tabs (including tabs in a secondary browser) are carried into the new slot's file. The `companionId` check on loaded entries is kept.
 - **AG-INC-030:** a Firefox profile locked by another Firefox falls back to the next slot again. Only log output written by the current launch is considered, so an old "already running" line cannot cause a false fallback.
 - **AG-INC-033:** the HTTP auth-token minimum length and HTTP session limits are checked only in HTTP mode, so stdio and relay start even when leftover HTTP settings are invalid. No minimum length was added for the relay token.
+- **AG-INC-033:** an invalid `BCM_HTTP_PORT` (for example `notaport`) is checked only in HTTP mode, so stdio and relay still start.
+- **AG-CR-105:** the pre-release checks script always works in a fresh `bcm-prerelease-*` folder and removes only that folder, so a caller-supplied `BCM_PRERELEASE_WORK_DIR` is left in place.
 - **AG-INC-036:** process start times on macOS and Windows no longer depend on timezone or language. A start time that cannot be read keeps the record but never allows stopping or signalling the process.
 - **AG-INC-037:** the process start-time check runs once when a browser is attached and is cached for that live connection, cleared on disconnect. Helper processes are started asynchronously, and a process is always re-verified before it is stopped.
 
