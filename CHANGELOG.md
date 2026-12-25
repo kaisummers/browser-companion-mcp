@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.5.0-rc.2] - unreleased
+
+### Fixed
+- `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
+
 ## [0.5.0-rc.1] - unreleased
 
 ### Release

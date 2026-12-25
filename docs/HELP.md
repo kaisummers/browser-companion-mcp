@@ -2,9 +2,9 @@
 
 This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions. The companion drives Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies).
 
-## 0.5.0-rc.1 (release candidate)
+## 0.5.0-rc.2 (release candidate)
 
-`0.5.0-rc.1` is a **release candidate**. Install it from npm with the **`beta`** tag:
+`0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
 
 ```bash
 npx -y browser-companion-mcp@beta
@@ -206,7 +206,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Always (every mode)**
 - **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
-- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.1`.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.2`.
 - **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.

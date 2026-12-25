@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Browser Companion MCP — Documentation (v0.5.0-rc.1)</title>
+  <title>Browser Companion MCP — Documentation (v0.5.0-rc.2)</title>
   <style>
     :root {
       --bg: #ffffff;
@@ -220,7 +220,7 @@
     <div class="header-inner">
       <a class="brand" href="#tldr">
         <span>Browser Companion MCP</span>
-        <span class="badge">v0.5.0-rc.1</span>
+        <span class="badge">v0.5.0-rc.2</span>
       </a>
       <nav aria-label="Documentation sections">
         <ul>
@@ -243,8 +243,8 @@
 
   <main>
     <section id="linux-beta">
-      <h2>0.5.0-rc.1 (release candidate)</h2>
-      <p><code>0.5.0-rc.1</code> is a <strong>release candidate</strong>. Install it from npm with the <strong><code>beta</code></strong> tag:</p>
+      <h2>0.5.0-rc.2 (release candidate)</h2>
+      <p><code>0.5.0-rc.2</code> is a <strong>release candidate</strong>. Install it from npm with the <strong><code>beta</code></strong> tag:</p>
       <div class="code-wrap">
         <pre><code>npx -y browser-companion-mcp@beta</code></pre>
         <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta" aria-label="Copy release candidate command">Copy</button>
@@ -505,7 +505,7 @@
         <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
-        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in <code>0.5.0-rc.1</code>.</li>
+        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in <code>0.5.0-rc.2</code>.</li>
         <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads from <code>&lt;profile&gt;/companion-uploads</code> or folders listed in <code>BCM_UPLOAD_DIRS</code>.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
         <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
@@ -537,7 +537,7 @@
   </main>
 
   <footer>
-    Browser Companion MCP v0.5.0-rc.1 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
+    Browser Companion MCP v0.5.0-rc.2 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
   </footer>
 
   <script>

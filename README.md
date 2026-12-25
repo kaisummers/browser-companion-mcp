@@ -37,9 +37,9 @@ npm run build
 
 Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
 
-## 0.5.0-rc.1 (release candidate)
+## 0.5.0-rc.2 (release candidate)
 
-`0.5.0-rc.1` is a **release candidate**. Install it from npm with the **`beta`** tag:
+`0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
 
 ```bash
 npx -y browser-companion-mcp@beta
@@ -415,7 +415,7 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   and filesystem roots are refused.
 - **Private pipe / loopback only.** Chromium-family browsers default to `--remote-debugging-pipe` (inherited stdio fds 3/4 — no TCP port at all). Firefox WebDriver BiDi and opt-in `--cdp-port` listen on `127.0.0.1` only. The server refuses to start if
   `BROWSER_COMPANION_HOST` names a non-loopback host and refuses CDP WebSocket URLs that are not loopback.
-- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.1`.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.2`.
 - **Attach only to our own instance.** Whoever launches the companion writes a marker
   (`browser-companion-instance.json`: pid, port, profile) in the profile dir. Before attaching, the server
   checks the marker, that the pid is alive, and (on Linux/macOS) that the process command line uses the
