@@ -187,7 +187,9 @@ function probeForeground() {
         "$sb=New-Object System.Text.StringBuilder 1024; [void][BcmFg]::GetWindowText($h,$sb,1024)",
         "$n=(Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName",
         "@{ hwnd=[int64]$h; pid=$p; title=$sb.ToString(); process=$n } | ConvertTo-Json -Compress",
-      ].join("; ");
+        // Newlines, not "; ": a "; " after the "{" of the C# class made Add-Type fail to compile
+        // (AddTypeCompilerError) on every foreground probe, so the Windows log filled with that noise.
+      ].join("\n");
       const j = JSON.parse(execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 30_000 }));
       return { supported: true, method: "GetForegroundWindow", ...j };
     }
