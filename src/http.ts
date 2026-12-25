@@ -4,7 +4,7 @@ import http, { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CompanionConfig, LOOPBACK } from "./config.js";
+import { CompanionConfig, LOOPBACK, MIN_AUTH_TOKEN_LENGTH } from "./config.js";
 import { Companion } from "./companion.js";
 import { createServer, VERSION } from "./server.js";
 
@@ -117,6 +117,7 @@ type SessionEntry = {
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   last_active_at: number;
+  active_requests: number;
 };
 
 /** Build a Node request/response pair for an internal request that must not reach the caller. */
@@ -203,6 +204,11 @@ export async function startHttpServer(
       "HTTP mode requires an auth token even on loopback (pass --auth-token <token> or set BCM_AUTH_TOKEN).",
     );
   }
+  if (authToken.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(
+      `HTTP auth token must be at least ${MIN_AUTH_TOKEN_LENGTH} characters long (got ${authToken.length}).`,
+    );
+  }
   const max_sessions = options.maxSessions ?? DEFAULT_HTTP_MAX_SESSIONS;
   if (!Number.isInteger(max_sessions) || max_sessions < 1) {
     throw new Error("HTTP maxSessions must be a positive integer.");
@@ -222,6 +228,7 @@ export async function startHttpServer(
   const prune_expired_sessions = async (now = Date.now()): Promise<void> => {
     const expired: [string, SessionEntry][] = [];
     for (const [sid, entry] of sessions) {
+      if (entry.active_requests > 0) continue;
       if (now - entry.last_active_at >= session_ttl_ms) {
         expired.push([sid, entry]);
       }
@@ -264,7 +271,7 @@ export async function startHttpServer(
       sessionIdGenerator: () => crypto.randomUUID(),
       onsessioninitialized: (sid) => {
         if (serverInstance) {
-          sessions.set(sid, { server: serverInstance, transport, last_active_at: Date.now() });
+          sessions.set(sid, { server: serverInstance, transport, last_active_at: Date.now(), active_requests: 0 });
         }
       },
     });
@@ -278,7 +285,7 @@ export async function startHttpServer(
     const created = createServer(config, companion);
     serverInstance = created.server;
     await serverInstance.connect(transport);
-    return { server: serverInstance, transport, last_active_at: Date.now() };
+    return { server: serverInstance, transport, last_active_at: Date.now(), active_requests: 0 };
   };
 
   const httpServer = http.createServer(async (req, res) => {
@@ -332,10 +339,16 @@ export async function startHttpServer(
         const existing = find_session(sessionId);
         const parsedBody = method === "POST" ? await readJsonBody(req) : undefined;
         if (existing) {
+          existing.active_requests += 1;
           existing.last_active_at = Date.now();
-          const current_id = existing.transport.sessionId;
-          if (current_id && current_id !== sessionId) set_session_header(req, current_id);
-          await existing.transport.handleRequest(req, res, parsedBody);
+          try {
+            const current_id = existing.transport.sessionId;
+            if (current_id && current_id !== sessionId) set_session_header(req, current_id);
+            await existing.transport.handleRequest(req, res, parsedBody);
+          } finally {
+            existing.active_requests = Math.max(0, existing.active_requests - 1);
+            existing.last_active_at = Date.now();
+          }
           return;
         }
 
@@ -418,6 +431,9 @@ export async function startHttpServer(
       try {
         const opened = await open_session();
         await opened.transport.handleRequest(req, res, parsedBody);
+        const opened_id = opened.transport.sessionId;
+        const entry = opened_id ? sessions.get(opened_id) : undefined;
+        if (entry) entry.last_active_at = Date.now();
       } finally {
         pending_opens -= 1;
       }

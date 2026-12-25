@@ -443,7 +443,7 @@ The same local protections apply in every transport, because they run inside the
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
 - `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>` (`BCM_AUTH_TOKEN`), caps concurrent sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
-- Every companion persists a unique `companionId` (UUID v4) and verifies OS process start time on markers and owned-browser records, so one companion never stops or hijacks another companion's browser.
+- Each profile folder persists a unique `companionId` (UUID v4) and verifies OS process start time on markers and owned-browser records, so one companion never stops or hijacks another companion's browser.
 - `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 

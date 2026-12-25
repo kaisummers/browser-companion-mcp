@@ -197,6 +197,7 @@ const BIDI_KEY_MAP: Record<string, string> = {
   Escape: "\uE00C",
   Backspace: "\uE003",
   Delete: "\uE017",
+  Insert: "\uE016",
   Space: " ",
   ArrowUp: "\uE013",
   ArrowDown: "\uE015",
@@ -211,6 +212,18 @@ const BIDI_KEY_MAP: Record<string, string> = {
   Ctrl: "\uE009",
   Meta: "\uE03D",
   Shift: "\uE008",
+  F1: "\uE031",
+  F2: "\uE032",
+  F3: "\uE033",
+  F4: "\uE034",
+  F5: "\uE035",
+  F6: "\uE036",
+  F7: "\uE037",
+  F8: "\uE038",
+  F9: "\uE039",
+  F10: "\uE03A",
+  F11: "\uE03B",
+  F12: "\uE03C",
 };
 
 function bidiKeyValue(key: string): string {

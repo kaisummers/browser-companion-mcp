@@ -21,7 +21,9 @@ Browser & CDP Options:
   --port <n>                   Loopback debugging port for Firefox BiDi / port mode, 0 = auto
                                (env BROWSER_COMPANION_PORT, default 9222)
   --cdp-port <n>               Opt-in TCP CDP port for Chromium-family browsers, 0 = auto (env BCM_CDP_PORT).
-                               Default: --remote-debugging-pipe (no TCP port opened on 127.0.0.1)
+                               WARNING: opens a local control port that other local programs can reach.
+                               Default on Linux/macOS: detached --remote-debugging-pipe holder over a private
+                               0700/0600 Unix socket (no TCP port; browser stays open across restarts)
   --instance <name>            Named companion instance with its own profile folder and automatic port
                                (env BCM_INSTANCE); a second server on the same profile moves to the next free
                                numbered profile slot (see --max-profile-slots)

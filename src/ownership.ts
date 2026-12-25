@@ -60,8 +60,11 @@ export class OwnershipStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(this._file, "utf8")) as StateFile;
       if (parsed && Array.isArray(parsed.owned)) {
+        // Note: an owned-tabs file written by 0.4.x has no companionId field and is
+        // intentionally treated as belonging to this companion for seamless in-place upgrades;
+        // once persisted again, our companionId is recorded. A file carrying a different
+        // companionId belongs to another companion and fails closed.
         if (this.companion_id && parsed.companionId && parsed.companionId !== this.companion_id) {
-          // Foreign companion's state file -> fail closed.
           return;
         }
         for (const t of parsed.owned) {

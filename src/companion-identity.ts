@@ -6,7 +6,8 @@ import path from "node:path";
 /**
  * AG-PRB-008 (0.5.0): unique per-companion identity and OS process start-time verification.
  *
- * Every companion instance persists a stable UUID v4 in its own base state directory so it can
+ * Each profile folder persists a stable UUID v4 (browser-companion-id.json) so companions using
+ * that profile can
  * prove ownership of its browsers, profile slots, and markers without guessing from shared folders,
  * window titles, or loose command-line substrings. Pairing PID with OS process start time prevents
  * acting on a recycled PID after a browser exits.

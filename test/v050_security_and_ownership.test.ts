@@ -353,7 +353,7 @@ test("AG-INC-023: HTTP mode refuses to start without auth token, caps sessions (
   );
 
   // 2. CLI flags parse cleanly
-  const parsed = parseArgs(["--http", "--auth-token", "tok123", "--http-max-sessions", "4", "--http-session-ttl-ms", "5000", "--cdp-port", "0"]);
+  const parsed = parseArgs(["--http", "--auth-token", "tok123-0123456789abcdef0123456789ab", "--http-max-sessions", "4", "--http-session-ttl-ms", "5000", "--cdp-port", "0"]);
   assert.equal(parsed.httpMaxSessions, 4);
   assert.equal(parsed.httpSessionTtlMs, 5000);
   assert.equal(parsed.cdpPort, 0);

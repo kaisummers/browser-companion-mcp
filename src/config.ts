@@ -4,6 +4,7 @@ import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 
 export const DEFAULT_PORT = 9222;
+export const MIN_AUTH_TOKEN_LENGTH = 32;
 export const LOOPBACK = "127.0.0.1";
 /** Marker file written inside the dedicated profile dir by whoever launched the companion browser. */
 export const MARKER_FILE = "browser-companion-instance.json";
@@ -461,7 +462,11 @@ export function loadTransportConfig(
   }
 
   const httpHost = (overrides.httpHost ?? env.BCM_HTTP_HOST ?? env.BROWSER_COMPANION_HTTP_HOST ?? LOOPBACK).trim() || LOOPBACK;
-  const authToken = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
+  const authTokenRaw = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
+  const authToken = authTokenRaw?.trim() || undefined;
+  if (authToken !== undefined && authToken.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(`Auth token must be at least ${MIN_AUTH_TOKEN_LENGTH} characters long (got ${authToken.length}).`);
+  }
   const requireAuth = overrides.requireAuth ?? truthy(env.BCM_REQUIRE_AUTH);
   const allowedOrigins =
     overrides.allowedOrigins ??

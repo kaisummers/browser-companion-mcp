@@ -94,7 +94,7 @@ above always runs locally inside the companion process, whichever way you connec
 `browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
 privately with your own Cloudflare Tunnel or Tailscale Funnel.
 
-- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`).
+- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
   if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
   requires auth.
 - Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
@@ -194,9 +194,9 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- Chromium-family browsers default to `--remote-debugging-pipe` (zero TCP debugging port; Firefox uses loopback WebDriver BiDi).
+- Chromium-family browsers default on Linux and macOS to a detached `--remote-debugging-pipe` holder over a private `0700`/`0600` Unix socket + 32-byte token (zero TCP debugging port, browser survives companion restarts; Windows named-pipe holder is not in 0.5.0; `--cdp-port` is an opt-in warning that opens a local control port reachable by other local programs; Firefox uses loopback WebDriver BiDi).
 - `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>`, with session caps and idle TTL.
-- Each companion stamps a unique `companionId` + OS process start time on its browsers and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
+- Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions on the same folder apart) and stamps `companionId` + OS process start time on its browsers and pipe holders and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**

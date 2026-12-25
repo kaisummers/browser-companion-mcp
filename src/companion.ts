@@ -127,6 +127,138 @@ function shifted_char(key: string): string {
   return shifted_us[key] ?? key;
 }
 
+const VALID_MODIFIER_BITS: Record<string, number> = {
+  alt: 1,
+  control: 2,
+  ctrl: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  shift: 8,
+};
+
+const SPECIAL_KEYS: Record<string, { code: string; vk: number; text?: string }> = {
+  Enter: { code: "Enter", vk: 13, text: "\r" },
+  Tab: { code: "Tab", vk: 9 },
+  Escape: { code: "Escape", vk: 27 },
+  Backspace: { code: "Backspace", vk: 8 },
+  Delete: { code: "Delete", vk: 46 },
+  Insert: { code: "Insert", vk: 45 },
+  Space: { code: "Space", vk: 32, text: " " },
+  ArrowUp: { code: "ArrowUp", vk: 38 },
+  ArrowDown: { code: "ArrowDown", vk: 40 },
+  ArrowLeft: { code: "ArrowLeft", vk: 37 },
+  ArrowRight: { code: "ArrowRight", vk: 39 },
+  Home: { code: "Home", vk: 36 },
+  End: { code: "End", vk: 35 },
+  PageUp: { code: "PageUp", vk: 33 },
+  PageDown: { code: "PageDown", vk: 34 },
+  F1: { code: "F1", vk: 112 },
+  F2: { code: "F2", vk: 113 },
+  F3: { code: "F3", vk: 114 },
+  F4: { code: "F4", vk: 115 },
+  F5: { code: "F5", vk: 116 },
+  F6: { code: "F6", vk: 117 },
+  F7: { code: "F7", vk: 118 },
+  F8: { code: "F8", vk: 119 },
+  F9: { code: "F9", vk: 120 },
+  F10: { code: "F10", vk: 121 },
+  F11: { code: "F11", vk: 122 },
+  F12: { code: "F12", vk: 123 },
+};
+
+const SPECIAL_KEYS_BY_LOWER: Record<string, string> = Object.fromEntries(
+  Object.keys(SPECIAL_KEYS).map((k) => [k.toLowerCase(), k]),
+);
+SPECIAL_KEYS_BY_LOWER.esc = "Escape";
+
+export interface ParsedPressKey {
+  key: string;
+  code?: string;
+  vk: number;
+  mod_mask: number;
+  text?: string;
+}
+
+/**
+ * AG-INC-026 (0.5.0): Parse and strictly validate press_key inputs.
+ * Supports combined forms ("Shift+k", "Ctrl+A", "Control+Shift+Z", "Alt+F4", "Ctrl++"),
+ * literal "+", F1-F12, standard named keys, and single printable characters.
+ * Rejects unknown key names and unknown modifiers with a clear error.
+ */
+export function parse_press_key(raw_key: string, explicit_modifiers: string[] = []): ParsedPressKey {
+  if (typeof raw_key !== "string" || raw_key.length === 0) {
+    throw new Error("press_key requires a non-empty key name.");
+  }
+
+  let base_part: string;
+  let combo_mods: string[] = [];
+  if (raw_key === "+") {
+    base_part = "+";
+  } else if (raw_key.includes("+")) {
+    if (raw_key.endsWith("++")) {
+      const prefix = raw_key.slice(0, -2);
+      combo_mods = prefix.split("+");
+      base_part = "+";
+    } else {
+      const parts = raw_key.split("+");
+      combo_mods = parts.slice(0, -1);
+      base_part = parts[parts.length - 1];
+    }
+    if (!base_part || combo_mods.some((m) => !m.trim())) {
+      throw new Error(
+        `Invalid key combination "${raw_key}". Use modifier combos like "Shift+k", "Ctrl+A", "Alt+F4", or "+" for a literal plus.`,
+      );
+    }
+  } else {
+    base_part = raw_key;
+  }
+
+  let mod_mask = 0;
+  for (const mod of [...combo_mods, ...explicit_modifiers]) {
+    const norm = String(mod).trim().toLowerCase();
+    const bit = VALID_MODIFIER_BITS[norm];
+    if (!bit) {
+      throw new Error(
+        `Unknown modifier "${mod}". Accepted modifiers: Alt, Control (Ctrl), Meta (Cmd, Command), Shift.`,
+      );
+    }
+    mod_mask |= bit;
+  }
+
+  const canonical = SPECIAL_KEYS_BY_LOWER[base_part.toLowerCase()];
+  if (canonical) {
+    const spec = SPECIAL_KEYS[canonical];
+    return {
+      key: canonical === "Space" ? " " : canonical,
+      code: spec.code,
+      vk: spec.vk,
+      mod_mask,
+      ...(spec.text ? { text: spec.text } : {}),
+    };
+  }
+
+  const chars = [...base_part];
+  if (chars.length === 1) {
+    const ch = chars[0];
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp < 0x20 || cp === 0x7f) {
+      throw new Error(`Control character key "${raw_key}" is not supported; use a named key such as Enter, Tab, Escape, or Backspace.`);
+    }
+    // When Ctrl/Alt/Meta is held without Shift (e.g. "Ctrl+A"), normalize uppercase ASCII letter to lowercase
+    // so shortcuts match consistently across Chromium CDP and Firefox BiDi.
+    const key = /^[A-Z]$/.test(ch) && mod_mask !== 0 && (mod_mask & SHIFT_ONLY_MASK) === 0 ? ch.toLowerCase() : ch;
+    const vk = ch.toUpperCase().charCodeAt(0);
+    const text = mod_mask === 0 ? ch : mod_mask === SHIFT_ONLY_MASK ? shifted_char(ch) : undefined;
+    const code = /^[a-z]$/i.test(ch) ? `Key${ch.toUpperCase()}` : /^[0-9]$/.test(ch) ? `Digit${ch}` : undefined;
+    return { key, code, vk, mod_mask, ...(text ? { text } : {}) };
+  }
+
+  throw new Error(
+    `Unknown key "${raw_key}". Accepted keys: single printable characters, named keys (Enter, Tab, Escape, Backspace, Delete, Insert, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, F1-F12), or modifier combos such as "Shift+k", "Ctrl+A", "Alt+F4".`,
+  );
+}
+
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
@@ -1674,13 +1806,16 @@ export class Companion {
     // Fallback when the OS helper cannot control stacking: minimise the window.
     const behind = (await this.keep_windows_behind_os_fn(h.pid, wantForeground ? 0 : 10_000, { platform: this.platform, env: this.env })) && !wantForeground;
 
+    // AG-INC-027: create on about:blank first, attach session + Runtime/Log capture, and THEN
+    // navigate to the target URL so console messages logged during initial page load are captured.
+    const initialUrl = "about:blank";
     if (opts.newWindow) {
       beforeIdsForWindow = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
       const swSession = await this.extensionWorkerSession(h, browserKey);
       if (swSession) {
         try {
           const created = await this.evaluate<{ windowId?: number; tabId?: number }>(
-            h, swSession, "globalThis.__browserCompanion.createWindow(" + JSON.stringify({ url, focused: wantForeground }) + ")"
+            h, swSession, "globalThis.__browserCompanion.createWindow(" + JSON.stringify({ url: initialUrl, focused: wantForeground }) + ")"
           );
           extWindowId = created?.windowId;
           extTabId = created?.tabId;
@@ -1688,7 +1823,7 @@ export class Companion {
           while (Date.now() < deadline && !targetId) {
             const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !beforeIdsForWindow.has(t.targetId));
             if (pages.length) {
-              const exact = pages.find((p) => p.url === url || p.url.startsWith(url));
+              const exact = pages.find((p) => p.url === initialUrl || p.url.startsWith(initialUrl));
               targetId = (exact ?? pages[pages.length - 1]).targetId;
               break;
             }
@@ -1697,7 +1832,7 @@ export class Companion {
         } catch { /* fall back to CDP Target.createTarget */ }
       }
       if (!targetId) {
-        const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
+        const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url: initialUrl, newWindow: true, background: !wantForeground });
         targetId = r.targetId;
         if (!wantForeground && !behind) {
           cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
@@ -1707,15 +1842,21 @@ export class Companion {
         cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
       }
     } else if (joinTargetId) {
-      targetId = await this.createTabInOwnedWindow(h, joinTargetId, url, wantForeground);
+      targetId = await this.createTabInOwnedWindow(h, joinTargetId, initialUrl, wantForeground);
     } else {
-      const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
+      const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url: initialUrl, background: !wantForeground });
       targetId = r.targetId;
     }
 
     const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey, owner, ...(newWindow ? { windowRoot: true } : {}) };
     this.ownership.add(tab);
     this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
+
+    // Attach and enable Runtime/Network/BiDi observation BEFORE navigating to the target URL.
+    const sessionId = await this.session(h, browserKey, targetId);
+    if (url !== "about:blank") {
+      await h.client.send("Page.navigate", { url }, sessionId);
+    }
 
     // Clean up any initial empty starter about:blank window now that our real tab/window exists.
     await this.cleanupStarterWindows(manager, h, targetId);
@@ -1724,7 +1865,6 @@ export class Companion {
     if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
       await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
     }
-    const sessionId = await this.session(h, browserKey, targetId);
     if (wantForeground) {
       await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
       await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
@@ -1931,11 +2071,13 @@ export class Companion {
     const existing = this.sessions.get(targetId);
     if (existing) return existing;
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-    await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.sessions.set(targetId, sessionId);
+    // AG-INC-027: map sessionToTarget BEFORE Page.enable / Runtime.enable so early console or
+    // network events arriving during observer setup are never dropped by handleObservationEvent.
+    this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
+    await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.obs(targetId).enabled = false;
     await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
-    this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     return sessionId;
   }
 
@@ -2861,27 +3003,30 @@ export class Companion {
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
-    // Modifier names are matched case-insensitively: the tool description advertises lowercase names (AG-INC-016).
-    const modBits: Record<string, number> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
-    const modMask = modifiers.reduce((m, k) => m | (modBits[String(k).trim().toLowerCase()] ?? 0), 0);
-    const special: Record<string, { code: string; vk: number; text?: string }> = {
-      Enter: { code: "Enter", vk: 13, text: "\r" }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
-      Backspace: { code: "Backspace", vk: 8 }, Delete: { code: "Delete", vk: 46 }, Space: { code: "Space", vk: 32, text: " " },
-      ArrowUp: { code: "ArrowUp", vk: 38 }, ArrowDown: { code: "ArrowDown", vk: 40 },
-      ArrowLeft: { code: "ArrowLeft", vk: 37 }, ArrowRight: { code: "ArrowRight", vk: 39 },
-      Home: { code: "Home", vk: 36 }, End: { code: "End", vk: 35 }, PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
-    };
-    const s = special[key];
-    const k = key === "Space" ? " " : key;
-    const vk = s?.vk ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    // v0.4.1: Chromium only inserts a character when keyDown carries text. With Shift alone the key types its
-    // shifted character (shift+k types K); with Ctrl, Alt or Meta held, alone or with Shift, no text is sent so
-    // shortcuts such as ctrl+a do not type. Special keys keep their own text (Shift+Space still types a space).
-    const text = s ? s.text : (key.length === 1 ? (modMask === 0 ? key : modMask === SHIFT_ONLY_MASK ? shifted_char(key) : undefined) : undefined);
-    // Chromium leaves event.code empty unless code is given; letters and digits get their physical code (AG-INC-016).
-    const code = s?.code ?? (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^[0-9]$/.test(key) ? `Digit${key}` : undefined);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+    const parsed = parse_press_key(key, modifiers);
+    await h.client.send(
+      "Input.dispatchKeyEvent",
+      {
+        type: "keyDown",
+        key: parsed.key,
+        code: parsed.code,
+        windowsVirtualKeyCode: parsed.vk,
+        modifiers: parsed.mod_mask,
+        ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+      },
+      sessionId,
+    );
+    await h.client.send(
+      "Input.dispatchKeyEvent",
+      {
+        type: "keyUp",
+        key: parsed.key,
+        code: parsed.code,
+        windowsVirtualKeyCode: parsed.vk,
+        modifiers: parsed.mod_mask,
+      },
+      sessionId,
+    );
   }
 
   // ---------- DOM-first extraction & vision fallback ----------

@@ -207,7 +207,7 @@ test("parseArgs and loadTransportConfig parse --http and --relay flags cleanly",
     "--http",
     "--http-port", "4000",
     "--host", "127.0.0.1",
-    "--auth-token", "tok-1",
+    "--auth-token", "tok-1-0123456789abcdef0123456789abcd",
     "--require-auth",
     "--allowed-origins", "https://app.example,http://localhost:3000",
   ]);
@@ -215,7 +215,7 @@ test("parseArgs and loadTransportConfig parse --http and --relay flags cleanly",
   assert.equal(httpCfg.mode, "http");
   assert.equal(httpCfg.httpPort, 4000);
   assert.equal(httpCfg.httpHost, "127.0.0.1");
-  assert.equal(httpCfg.authToken, "tok-1");
+  assert.equal(httpCfg.authToken, "tok-1-0123456789abcdef0123456789abcd");
   assert.equal(httpCfg.requireAuth, true);
   assert.deepEqual(httpCfg.allowedOrigins, ["https://app.example", "http://localhost:3000"]);
 
