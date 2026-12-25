@@ -4,6 +4,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### 0.5.0-rc.3
+- **Firefox BiDi holder owns the session:** client `session.end` and `session.new` are refused with a BiDi error and never forwarded. If the holder's BiDi session ends or its WebSocket to Firefox closes unexpectedly, the holder terminates Firefox and removes `bidi.sock` and `bidi.token`.
+- **Default browser on a fresh install:** when no browser is named, an OS default of Firefox no longer wins over an installed Chromium browser. Preference is Brave, then Chrome, then Chromium, then Edge, then Firefox. An explicit Firefox choice is still honoured.
+- **Docs:** Firefox's BiDi port still listens on `127.0.0.1`, but other local programs cannot use it while the holder keeps the single session.
+
 ### Security & Ownership Architecture (AG-PRB-008, AG-INC-019..025)
 - **Unique Companion ID & OS Process Identity (`AG-PRB-008`):** Each profile folder persists a unique UUID v4 (`browser-companion-id.json`, mode `0600`) and records both `companionId` and OS process start time (`/proc/<pid>/stat` field 22 on Linux, `ps lstart` on macOS, `CreationDate.Ticks` on Windows) on browser markers, pipe-holder markers, owned-browser records, and profile slot claims. Missing or mismatched `companionId`, or a recycled PID whose start time differs, is treated as **not mine**. Two companion servers started on the same profile folder are kept apart by the server instance lock (`browser-companion-server.lock`) and numbered profile-slot claim PIDs.
 - **Strict Firefox & Browser Shutdown Ownership (`AG-INC-019`):** Dropped the shared `~/browser-companion-mcp/firefox-profile` fallback during `stop_browser` and recovery. One companion can never stop or recover another companion's Firefox.
@@ -121,3 +126,5 @@ Firefox BiDi integration, cross-platform focus with the GNOME Focus Helper, stal
 ## [0.1.0]
 
 - Initial public release.
+
+Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

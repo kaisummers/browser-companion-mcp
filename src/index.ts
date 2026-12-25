@@ -25,6 +25,9 @@ Browser & CDP Options:
                                Default on Linux/macOS: detached browser holder over a private 0700/0600 Unix
                                socket + 32-byte token (Chromium --remote-debugging-pipe with zero TCP ports;
                                Firefox exclusive BiDi session holder; browsers stay open across restarts)
+                               Firefox BiDi still listens on 127.0.0.1, but other local programs cannot use it:
+                               the holder keeps Firefox's single BiDi session, blocks client session.end/session.new,
+                               and terminates Firefox if that session ever ends
   --instance <name>            Named companion instance with its own profile folder and automatic port
                                (env BCM_INSTANCE); a second server on the same profile moves to the next free
                                numbered profile slot (see --max-profile-slots)

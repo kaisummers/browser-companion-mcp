@@ -414,13 +414,20 @@ test("Firefox discovery detects standard, ESR, Developer Edition & Nightly acros
   });
   assert.equal(findBrowserBinaryForKey("firefox", undefined, linuxOpts)?.path, "/usr/bin/firefox-esr");
 
-  // OS default Firefox preferred when installed
+  // OS default Firefox does not beat an installed Chromium browser when no browser was named.
   const res = resolveBrowserBinary(undefined, {
     ...linuxOpts,
     isExecutable: (p) => p === "/usr/bin/brave-browser" || p === "/usr/bin/firefox-esr",
     detectDefault: () => "firefox-esr.desktop",
   });
-  assert.deepEqual([res.path, res.source], ["/usr/bin/firefox-esr", "system-default"]);
+  assert.deepEqual([res.path, res.source], ["/usr/bin/brave-browser", "fallback"]);
+  const explicitFirefox = resolveBrowserBinary("/usr/bin/firefox-esr", {
+    ...linuxOpts,
+    isExecutable: (p) => p === "/usr/bin/brave-browser" || p === "/usr/bin/firefox-esr",
+    detectDefault: () => "firefox-esr.desktop",
+  });
+  assert.equal(explicitFirefox.path, "/usr/bin/firefox-esr");
+  assert.equal(explicitFirefox.source, "explicit");
 
   // macOS & Windows detection
   const macFound = findBrowserBinaryForKey("firefox", undefined, {

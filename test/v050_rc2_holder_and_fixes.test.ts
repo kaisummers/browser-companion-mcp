@@ -38,7 +38,7 @@ function pid_alive(pid: number): boolean {
 // =================================================================================================
 
 test("0.5.0-rc.2 Bug 1 (unit): pipe_holder_paths separates browsers under <companionId>/<browserKey> and enforces 0700 on both", () => {
-  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-rt-"));
+  const runtime = fs.mkdtempSync("/tmp/bcm-t-");
   fs.chmodSync(runtime, 0o700);
   try {
     const cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -61,6 +61,23 @@ test("0.5.0-rc.2 Bug 1 (unit): pipe_holder_paths separates browsers under <compa
     assert.throws(() => ensure_and_verify_holder_dir(chrome_paths.dir), /mode 0755/);
   } finally {
     fs.rmSync(runtime, { recursive: true, force: true });
+  }
+});
+
+test("0.5.0-rc.3 small item: hashed fallback holder directory refuses mode 0755", () => {
+  const long_runtime = fs.mkdtempSync("/tmp/bcm-long-runtime-directory-name-");
+  fs.chmodSync(long_runtime, 0o700);
+  const cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  try {
+    const paths = pipe_holder_paths(cid, "chrome", "cdp", { XDG_RUNTIME_DIR: long_runtime });
+    assert.ok(paths.dir.includes("/bcm-"), "long runtime dir should use the hashed fallback layout: " + paths.dir);
+    ensure_and_verify_holder_dir(paths.dir);
+    fs.chmodSync(paths.dir, 0o755);
+    assert.throws(() => ensure_and_verify_holder_dir(paths.dir), /mode 0755/);
+  } finally {
+    fs.rmSync(long_runtime, { recursive: true, force: true });
+    const fallback = pipe_holder_paths(cid, "chrome", "cdp", { XDG_RUNTIME_DIR: long_runtime });
+    fs.rmSync(fallback.dir, { recursive: true, force: true });
   }
 });
 

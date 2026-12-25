@@ -83,6 +83,30 @@ export interface PipeHolderControlReply {
  * Guarantees that a delayed response belonging to a previous client epoch is NEVER delivered
  * to a newly connected client that reused the same local request ID (e.g. id: 1).
  */
+/** BiDi methods that would take or end the session the holder claimed. */
+export const HOLDER_OWNED_BIDI_SESSION_METHODS = new Set(["session.end", "session.new"]);
+
+export function is_holder_owned_bidi_session_command(method: unknown): boolean {
+  return typeof method === "string" && HOLDER_OWNED_BIDI_SESSION_METHODS.has(method);
+}
+
+/** Firefox reply that means the holder's claimed BiDi session is gone. */
+export function is_bidi_session_lost_reply(msg: Record<string, unknown>): boolean {
+  const err = typeof msg.error === "string" ? msg.error.toLowerCase() : "";
+  if (err === "invalid session id") return true;
+  const message = typeof msg.message === "string" ? msg.message.toLowerCase() : "";
+  return msg.type === "error" && message.includes("invalid session id");
+}
+
+export function bidi_session_ownership_error(client_id: unknown): Record<string, unknown> {
+  return {
+    type: "error",
+    id: client_id,
+    error: "unsupported operation",
+    message: "The holder owns the BiDi session; use browser.close or stop_browser instead",
+  };
+}
+
 export class HolderFrameRelay {
   private next_holder_id = 1;
   private client_epoch = 0;
@@ -727,6 +751,14 @@ async function run_holder_daemon(): Promise<void> {
       void terminate_browser_and_exit(0);
       return;
     }
+    if (protocol === "bidi" && is_holder_owned_bidi_session_command(parsed.method)) {
+      if (active_client && !active_client.destroyed) {
+        try {
+          active_client.write(JSON.stringify(bidi_session_ownership_error(parsed.id)) + "\0", "utf8");
+        } catch { /* ignore */ }
+      }
+      return;
+    }
     const rewritten = relay.rewrite_client_message(parsed);
     const out_str = JSON.stringify(rewritten);
     if (protocol === "cdp") {
@@ -739,6 +771,10 @@ async function run_holder_daemon(): Promise<void> {
   };
 
   const forward_browser_message = (msg: Record<string, unknown>) => {
+    if (protocol === "bidi" && !shutting_down && is_bidi_session_lost_reply(msg)) {
+      void terminate_browser_and_exit(1);
+      return;
+    }
     const rewritten = relay.rewrite_browser_message(msg);
     if (!rewritten) return;
     if (!active_client || active_client.destroyed) return;
