@@ -7,20 +7,31 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { get_process_start_time, verify_process_start_time } from "./companion-identity.js";
+import { LOOPBACK } from "./config.js";
 
 /**
- * AG-INC-024 (0.5.0, Option B): Minimal detached CDP pipe holder.
+ * AG-INC-024 (0.5.0-rc.2): Minimal detached browser control holder for BOTH Chromium CDP
+ * (--remote-debugging-pipe, fds 3/4) and Firefox WebDriver BiDi (single exclusive session).
  *
- * Keeps a Chromium-family browser alive across MCP companion restarts while still opening ZERO
- * TCP ports on loopback. The holder spawns the browser with --remote-debugging-pipe (fds 3/4)
- * and relays whole NUL-delimited JSON-RPC frames to a single authenticated local client over a
- * private 0700/0600 Unix domain socket guarded by a 32-byte random token.
+ * - Keeps browsers and windows alive across MCP companion restarts.
+ * - Exposes a private 0600 Unix domain socket inside a strictly verified 0700 directory
+ *   ($XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock),
+ *   guarded by a 32-byte random 0600 token checked in constant time.
+ * - Enforces one authenticated client at a time.
+ * - Rewrites JSON-RPC request IDs monotonically (never reset across client switches) so a
+ *   delayed reply to a disconnected client can never reach a newly attached client.
+ * - For Firefox BiDi, immediately claims Firefox's single allowed BiDi session on startup;
+ *   if another local program grabbed it first, kills Firefox and fails closed.
  *
  * Platform support: Linux and macOS (Unix domain sockets). Windows named-pipe holder is not in 0.5.0.
  */
 
-export const HOLDER_SOCKET_NAME = "cdp.sock";
-export const HOLDER_TOKEN_NAME = "cdp.token";
+export type HolderProtocol = "cdp" | "bidi";
+
+export const HOLDER_CDP_SOCKET_NAME = "cdp.sock";
+export const HOLDER_CDP_TOKEN_NAME = "cdp.token";
+export const HOLDER_BIDI_SOCKET_NAME = "bidi.sock";
+export const HOLDER_BIDI_TOKEN_NAME = "bidi.token";
 export const HOLDER_AUTH_TIMEOUT_MS = 2_000;
 export const HOLDER_MAX_AUTH_BYTES = 4_096;
 /** Conservative POSIX sun_path limit (104 bytes on macOS, 108 on Linux). */
@@ -33,125 +44,228 @@ export interface PipeHolderPaths {
 }
 
 export interface PipeHolderLaunchSpec {
+  protocol?: HolderProtocol;
+  browser_key: string;
   browser_bin: string;
   args: string[];
   log_path: string;
   socket_dir: string;
   companion_id: string;
+  /** Required when protocol === "bidi": loopback port Firefox binds for WebDriver BiDi. */
+  bidi_port?: number;
   env?: Record<string, string>;
 }
 
 export interface PipeHolderReady {
   ok: true;
+  protocol: HolderProtocol;
   holder_pid: number;
   holder_start_time?: string;
   browser_pid: number;
   browser_start_time?: string;
   socket_path: string;
   token_path: string;
+  bidi_session_id?: string;
+  browser_label?: string;
 }
 
 export interface PipeHolderControlReply {
   bcmHolder: "ok" | "busy" | "error";
+  protocol?: HolderProtocol;
   staleSessionIds?: string[];
+  bidiSessionId?: string;
+  browser?: string;
   error?: string;
+}
+
+/**
+ * Monotonic JSON-RPC proxy ID rewriter shared by Chromium CDP and Firefox BiDi holders.
+ * Guarantees that a delayed response belonging to a previous client epoch is NEVER delivered
+ * to a newly connected client that reused the same local request ID (e.g. id: 1).
+ */
+export class HolderFrameRelay {
+  private next_holder_id = 1;
+  private client_epoch = 0;
+  private pending = new Map<number, { epoch: number; client_id: number; method?: string }>();
+  readonly attached_sessions = new Set<string>();
+
+  /** Advance epoch whenever a client connects or disconnects. Never resets next_holder_id. */
+  next_epoch(): number {
+    this.client_epoch += 1;
+    if (this.pending.size > 4096) {
+      for (const [hid, entry] of this.pending) {
+        if (entry.epoch !== this.client_epoch) this.pending.delete(hid);
+        if (this.pending.size <= 2048) break;
+      }
+    }
+    return this.client_epoch;
+  }
+
+  get epoch(): number {
+    return this.client_epoch;
+  }
+
+  /** Rewrite an outgoing client JSON-RPC object with a monotonic holder ID. */
+  rewrite_client_message(msg: Record<string, unknown>): Record<string, unknown> {
+    if (typeof msg.id !== "number") return msg;
+    const client_id = msg.id;
+    const holder_id = this.next_holder_id++;
+    const method = typeof msg.method === "string" ? msg.method : undefined;
+    this.pending.set(holder_id, { epoch: this.client_epoch, client_id, method });
+    if (method === "Target.detachFromTarget") {
+      const params = msg.params as { sessionId?: unknown } | undefined;
+      if (typeof params?.sessionId === "string") this.attached_sessions.delete(params.sessionId);
+    }
+    return { ...msg, id: holder_id };
+  }
+
+  /**
+   * Process an incoming browser JSON-RPC object.
+   * Returns the rewritten object to forward to the active client, or null if it must be dropped
+   * (e.g., response to an earlier disconnected client epoch).
+   */
+  rewrite_browser_message(msg: Record<string, unknown>): Record<string, unknown> | null {
+    if (typeof msg.id === "number") {
+      const entry = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      if (entry?.method === "Target.attachToTarget") {
+        const res = msg.result as { sessionId?: unknown } | undefined;
+        if (typeof res?.sessionId === "string") this.attached_sessions.add(res.sessionId);
+      }
+      if (!entry || entry.epoch !== this.client_epoch) {
+        return null;
+      }
+      return { ...msg, id: entry.client_id };
+    }
+    if (msg.method === "Target.attachedToTarget") {
+      const params = msg.params as { sessionId?: unknown } | undefined;
+      if (typeof params?.sessionId === "string") this.attached_sessions.add(params.sessionId);
+    } else if (msg.method === "Target.detachedFromTarget") {
+      const params = msg.params as { sessionId?: unknown } | undefined;
+      if (typeof params?.sessionId === "string") this.attached_sessions.delete(params.sessionId);
+    }
+    return msg;
+  }
 }
 
 function current_uid(): number {
   if (typeof process.getuid !== "function") {
-    throw new Error("Unix-socket CDP pipe holder is only supported on Linux and macOS (Windows named-pipe holder is not in 0.5.0).");
+    throw new Error("Unix-socket browser holder is only supported on Linux and macOS (Windows named-pipe holder is not in 0.5.0).");
   }
   return process.getuid();
 }
 
 /**
- * Compute the private runtime directory, socket path, and token path for a companion ID.
- * Uses $XDG_RUNTIME_DIR/browser-companion-mcp/<companionId> when available, falling back to
- * os.tmpdir()/browser-companion-mcp-<uid>/<companionId> (or a compact hash path if sun_path > 104 bytes).
+ * Compute the private runtime directory, socket path, and token path keyed by companionId + browserKey.
+ * Uses $XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock when <= 104 bytes,
+ * falling back to os.tmpdir()/bcm-<uid>/<sha256-24>/{cdp|bidi}.sock when longer.
  */
-export function pipe_holder_paths(companion_id: string, env: NodeJS.ProcessEnv = process.env): PipeHolderPaths {
+export function pipe_holder_paths(
+  companion_id: string,
+  browser_key = "chromium",
+  protocol: HolderProtocol = "cdp",
+  env: NodeJS.ProcessEnv = process.env,
+): PipeHolderPaths {
   if (process.platform === "win32") {
-    throw new Error("Unix-socket CDP pipe holder is only supported on Linux and macOS (Windows named-pipe holder is not in 0.5.0).");
+    throw new Error("Unix-socket browser holder is only supported on Linux and macOS (Windows named-pipe holder is not in 0.5.0).");
   }
   const clean_id = companion_id.replace(/[^a-zA-Z0-9._-]/g, "_");
-  if (!clean_id) throw new Error("Invalid companionId for pipe holder path.");
+  const clean_key = browser_key.replace(/[^a-zA-Z0-9._-]/g, "_") || "chromium";
+  if (!clean_id) throw new Error("Invalid companionId for holder path.");
+  const sock_name = protocol === "bidi" ? HOLDER_BIDI_SOCKET_NAME : HOLDER_CDP_SOCKET_NAME;
+  const tok_name = protocol === "bidi" ? HOLDER_BIDI_TOKEN_NAME : HOLDER_CDP_TOKEN_NAME;
   const uid = current_uid();
   const runtime_dir = env.XDG_RUNTIME_DIR?.trim();
   const primary_base = runtime_dir
     ? path.join(runtime_dir, "browser-companion-mcp")
     : path.join(os.tmpdir(), `browser-companion-mcp-${uid}`);
-  const primary_dir = path.join(primary_base, clean_id);
-  const primary_sock = path.join(primary_dir, HOLDER_SOCKET_NAME);
+  const primary_dir = path.join(primary_base, clean_id, clean_key);
+  const primary_sock = path.join(primary_dir, sock_name);
   if (Buffer.byteLength(primary_sock, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
     return {
       dir: primary_dir,
       socket_path: primary_sock,
-      token_path: path.join(primary_dir, HOLDER_TOKEN_NAME),
+      token_path: path.join(primary_dir, tok_name),
     };
   }
-  // Fallback when XDG_RUNTIME_DIR / tmpdir is long (e.g. macOS /var/folders/...): keep sun_path <= 104 bytes.
-  const short_hash = crypto.createHash("sha256").update(companion_id).digest("hex").slice(0, 24);
+  const short_hash = crypto.createHash("sha256").update(`${companion_id}:${browser_key}`).digest("hex").slice(0, 24);
   const fallback_base = path.join(os.tmpdir(), `bcm-${uid}`);
   const fallback_dir = path.join(fallback_base, short_hash);
-  const fallback_sock = path.join(fallback_dir, HOLDER_SOCKET_NAME);
+  const fallback_sock = path.join(fallback_dir, sock_name);
   if (Buffer.byteLength(fallback_sock, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
     throw new Error(`Unix socket path exceeds ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${fallback_sock}`);
   }
   return {
     dir: fallback_dir,
     socket_path: fallback_sock,
-    token_path: path.join(fallback_dir, HOLDER_TOKEN_NAME),
+    token_path: path.join(fallback_dir, tok_name),
   };
 }
 
+function verify_strict_0700_dir(target: string, uid: number, label: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    fs.mkdirSync(target, { mode: 0o700 });
+    fs.chmodSync(target, 0o700);
+    st = fs.lstatSync(target);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} is not a real directory.`);
+  }
+  if (st.uid !== uid) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} is not owned by UID ${uid}.`);
+  }
+  const mode = st.mode & 0o777;
+  if (mode !== 0o700) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} has mode 0${mode.toString(8)} (required 0700).`);
+  }
+}
+
+function verify_owner_base_dir(target: string, uid: number, label: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    fs.chmodSync(target, 0o700);
+    st = fs.lstatSync(target);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} is not a real directory.`);
+  }
+  if (st.uid !== uid) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} is not owned by UID ${uid}.`);
+  }
+  if ((st.mode & 0o022) !== 0) {
+    throw new Error(`Refusing to start pipe holder: ${label} ${target} is group/world writable (mode ${(st.mode & 0o777).toString(8)}).`);
+  }
+}
+
 /**
- * Create (if absent) and strictly verify the holder directory and its parent:
- * - Parent directory must not be a symlink, must be a directory owned by current UID, and not group/world writable.
- * - Holder directory must not be a symlink, must be a directory owned by current UID, with EXACT mode 0o700.
- * Never silently chmods an existing directory with wrong permissions: refuses to start instead.
+ * Create (if absent) and strictly verify the holder directory and its parents:
+ * - When nested (<base>/<companionId>/<browserKey>), verifies <base> is owner-only non-symlink,
+ *   AND both <companionId> and <browserKey> have EXACT mode 0o700 and are real dirs owned by UID.
+ * - Never silently chmods an existing directory with wrong permissions: refuses to start instead.
  */
 export function ensure_and_verify_holder_dir(dir: string): void {
   const uid = current_uid();
   const resolved = path.resolve(dir);
   const parent = path.dirname(resolved);
+  const grand = path.dirname(parent);
 
-  let parent_stat: fs.Stats;
-  try {
-    parent_stat = fs.lstatSync(parent);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-    fs.chmodSync(parent, 0o700);
-    parent_stat = fs.lstatSync(parent);
-  }
-  if (parent_stat.isSymbolicLink() || !parent_stat.isDirectory()) {
-    throw new Error(`Refusing to start pipe holder: parent path ${parent} is not a real directory.`);
-  }
-  if (parent_stat.uid !== uid) {
-    throw new Error(`Refusing to start pipe holder: parent directory ${parent} is not owned by UID ${uid}.`);
-  }
-  if ((parent_stat.mode & 0o022) !== 0) {
-    throw new Error(`Refusing to start pipe holder: parent directory ${parent} is group/world writable (mode ${(parent_stat.mode & 0o777).toString(8)}).`);
-  }
-
-  let dir_stat: fs.Stats;
-  try {
-    dir_stat = fs.lstatSync(resolved);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    fs.mkdirSync(resolved, { mode: 0o700 });
-    fs.chmodSync(resolved, 0o700);
-    dir_stat = fs.lstatSync(resolved);
-  }
-  if (dir_stat.isSymbolicLink() || !dir_stat.isDirectory()) {
-    throw new Error(`Refusing to start pipe holder: socket directory ${resolved} is not a real directory.`);
-  }
-  if (dir_stat.uid !== uid) {
-    throw new Error(`Refusing to start pipe holder: socket directory ${resolved} is not owned by UID ${uid}.`);
-  }
-  const mode = dir_stat.mode & 0o777;
-  if (mode !== 0o700) {
-    throw new Error(`Refusing to start pipe holder: socket directory ${resolved} has mode 0${mode.toString(8)} (required 0700).`);
+  // Detect nested <base>/<companionId>/<browserKey> layout (parent sits inside browser-companion-mcp*).
+  const grand_base = path.basename(grand);
+  if (grand_base === "browser-companion-mcp" || grand_base.startsWith("browser-companion-mcp-")) {
+    verify_owner_base_dir(grand, uid, "runtime base directory");
+    verify_strict_0700_dir(parent, uid, "companion socket directory");
+    verify_strict_0700_dir(resolved, uid, "socket directory");
+  } else {
+    verify_owner_base_dir(parent, uid, "parent directory");
+    verify_strict_0700_dir(resolved, uid, "socket directory");
   }
 }
 
@@ -180,12 +294,13 @@ function cmdline_of(pid: number): string {
 
 /**
  * AG-PRB-008: verify that a recorded holder process is still alive, has the same OS process start time,
- * and (when cmdline is readable) is actually our pipe-holder.js for the expected companionId.
+ * and (when cmdline is readable) is actually our pipe-holder.js for the expected companionId (and browserKey).
  */
 export function is_holder_process_alive(
   holder_pid: number | undefined,
   holder_start_time: string | undefined,
   companion_id?: string,
+  browser_key?: string,
 ): boolean {
   if (!holder_pid || !Number.isInteger(holder_pid) || holder_pid <= 0) return false;
   if (!pid_alive(holder_pid)) return false;
@@ -194,6 +309,7 @@ export function is_holder_process_alive(
   if (cmd) {
     if (!cmd.includes("pipe-holder")) return false;
     if (companion_id && !cmd.includes(companion_id)) return false;
+    if (browser_key && cmd.includes("--browser-key") && !cmd.includes(`--browser-key ${browser_key}`)) return false;
   }
   return true;
 }
@@ -208,8 +324,9 @@ export function cleanup_stale_holder_files(opts: {
   holder_pid?: number;
   holder_start_time?: string;
   companion_id?: string;
+  browser_key?: string;
 }): boolean {
-  if (opts.holder_pid && is_holder_process_alive(opts.holder_pid, opts.holder_start_time, opts.companion_id)) {
+  if (opts.holder_pid && is_holder_process_alive(opts.holder_pid, opts.holder_start_time, opts.companion_id, opts.browser_key)) {
     return false;
   }
   if (opts.socket_path) {
@@ -247,17 +364,21 @@ export function pipe_holder_entry_path(): string {
 }
 
 /**
- * Spawn a detached pipe-holder process, send it the launch spec on stdin, and wait for its single
+ * Spawn a detached holder process, send it the launch spec on stdin, and wait for its single
  * JSON ready line on stdout. Once ready, closes stdio pipes and unrefs the holder so it survives
  * companion exit.
  */
-export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms = 10_000): Promise<PipeHolderReady> {
+export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms = 20_000): Promise<PipeHolderReady> {
   const entry = pipe_holder_entry_path();
-  const child = spawn(process.execPath, [entry, "--companion-id", spec.companion_id], {
-    detached: true,
-    stdio: ["pipe", "pipe", "pipe"],
-    env: spec.env ?? process.env,
-  });
+  const child = spawn(
+    process.execPath,
+    [entry, "--companion-id", spec.companion_id, "--browser-key", spec.browser_key],
+    {
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
+    },
+  );
 
   return new Promise<PipeHolderReady>((resolve, reject) => {
     let settled = false;
@@ -323,8 +444,7 @@ export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms =
 }
 
 /**
- * Send a graceful shutdown control frame to a running pipe holder over its authenticated Unix socket.
- * Resolves to true when the holder acknowledges/closes; falls back cleanly on error.
+ * Send a graceful shutdown control frame to a running holder over its authenticated Unix socket.
  */
 export async function request_holder_shutdown(socket_path: string, token: string, timeout_ms = 3_000): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -380,6 +500,83 @@ function constant_time_equal(a: Buffer, b: Buffer): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+async function claim_firefox_bidi_session(
+  port: number,
+  browser_pid: number,
+  deadline_ms: number,
+): Promise<{ ws: WebSocket; session_id: string; browser_label: string }> {
+  const ws_url = `ws://${LOOPBACK}:${port}/session`;
+  while (Date.now() < deadline_ms) {
+    if (!pid_alive(browser_pid)) {
+      throw new Error("Firefox exited before its WebDriver BiDi endpoint became ready.");
+    }
+    let ws: WebSocket | undefined;
+    try {
+      ws = await new Promise<WebSocket>((resolve, reject) => {
+        const sock = new WebSocket(ws_url);
+        const t = setTimeout(() => { try { sock.close(); } catch {} reject(new Error("connect timeout")); }, 1500);
+        sock.addEventListener("open", () => { clearTimeout(t); resolve(sock); });
+        sock.addEventListener("error", () => { clearTimeout(t); reject(new Error("connect error")); });
+      });
+    } catch {
+      await sleep(120);
+      continue;
+    }
+
+    // Connected to Firefox BiDi! Immediately claim the single allowed session with session.new.
+    try {
+      const reply = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("session.new timed out")), 5000);
+        const on_msg = (ev: MessageEvent) => {
+          let parsed: Record<string, unknown>;
+          try { parsed = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
+          if (parsed.id === 1) {
+            clearTimeout(t);
+            ws!.removeEventListener("message", on_msg);
+            resolve(parsed);
+          }
+        };
+        ws!.addEventListener("message", on_msg);
+        ws!.addEventListener("close", () => { clearTimeout(t); reject(new Error("BiDi socket closed during session.new")); }, { once: true });
+        ws!.send(JSON.stringify({
+          id: 1,
+          method: "session.new",
+          params: {
+            capabilities: {
+              alwaysMatch: {
+                unhandledPromptBehavior: { alert: "ignore", confirm: "ignore", prompt: "ignore", default: "ignore" },
+              },
+            },
+          },
+        }));
+      });
+
+      if (reply.type === "error" || reply.error) {
+        try { ws.close(); } catch { /* ignore */ }
+        // Startup race closed: another local program grabbed Firefox's single BiDi session first!
+        throw new Error(
+          `Refusing to keep Firefox running: WebDriver BiDi session.new was refused (${String(reply.error ?? "error")}: ${String(reply.message ?? "")}). Another client may have claimed the session.`,
+        );
+      }
+
+      const result = reply.result as { sessionId?: string; capabilities?: { browserName?: string; browserVersion?: string } } | undefined;
+      const session_id = typeof result?.sessionId === "string" ? result.sessionId : "";
+      const name = result?.capabilities?.browserName ?? "firefox";
+      const ver = result?.capabilities?.browserVersion;
+      const pretty = name.charAt(0).toUpperCase() + name.slice(1);
+      const browser_label = ver ? `${pretty}/${ver}` : pretty;
+      return { ws, session_id, browser_label };
+    } catch (err) {
+      try { ws.close(); } catch { /* ignore */ }
+      if (err instanceof Error && err.message.startsWith("Refusing to keep Firefox running")) {
+        throw err;
+      }
+      await sleep(150);
+    }
+  }
+  throw new Error(`Timed out waiting for Firefox WebDriver BiDi endpoint on 127.0.0.1:${port}`);
+}
+
 async function run_holder_daemon(): Promise<void> {
   process.on("SIGPIPE", () => { /* ignore broken stdio/socket pipe */ });
 
@@ -419,7 +616,10 @@ async function run_holder_daemon(): Promise<void> {
     return;
   }
 
-  // Strictly verify socket directory ownership and 0700 permissions before touching anything.
+  const protocol: HolderProtocol = spec.protocol === "bidi" ? "bidi" : "cdp";
+  const sock_name = protocol === "bidi" ? HOLDER_BIDI_SOCKET_NAME : HOLDER_CDP_SOCKET_NAME;
+  const tok_name = protocol === "bidi" ? HOLDER_BIDI_TOKEN_NAME : HOLDER_CDP_TOKEN_NAME;
+
   try {
     ensure_and_verify_holder_dir(spec.socket_dir);
   } catch (err) {
@@ -427,8 +627,8 @@ async function run_holder_daemon(): Promise<void> {
     return;
   }
 
-  const socket_path = path.join(spec.socket_dir, HOLDER_SOCKET_NAME);
-  const token_path = path.join(spec.socket_dir, HOLDER_TOKEN_NAME);
+  const socket_path = path.join(spec.socket_dir, sock_name);
+  const token_path = path.join(spec.socket_dir, tok_name);
 
   // Zero race window: umask 0077 before creating token file or listening on Unix socket.
   process.umask(0o077);
@@ -459,12 +659,42 @@ async function run_holder_daemon(): Promise<void> {
   let browser_proc: ChildProcess | undefined;
   let to_browser: Writable | undefined;
   let from_browser: Readable | undefined;
+  let bidi_ws: WebSocket | undefined;
+  let bidi_session_id: string | undefined;
+  let browser_label: string | undefined;
   let active_client: net.Socket | null = null;
-  let current_client_ids = new Set<number>();
-  let pending_attach_ids = new Set<number>();
-  let attached_sessions = new Set<string>();
   let browser_buf: Buffer = Buffer.alloc(0);
   let shutting_down = false;
+  const relay = new HolderFrameRelay();
+
+  const kill_browser_process = async (pid: number): Promise<void> => {
+    if (!pid_alive(pid)) return;
+    if (protocol === "cdp" && to_browser && !to_browser.destroyed) {
+      try {
+        to_browser.write(JSON.stringify({ id: 2_147_483_000, method: "Browser.close", params: {} }) + "\0", "utf8");
+      } catch { /* ignore */ }
+    } else if (protocol === "bidi" && bidi_ws && bidi_ws.readyState === WebSocket.OPEN) {
+      try {
+        bidi_ws.send(JSON.stringify({ id: 2_147_483_000, method: "browser.close", params: {} }));
+      } catch { /* ignore */ }
+    }
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && pid_alive(pid)) {
+      await sleep(80);
+    }
+    if (pid_alive(pid)) {
+      try { process.kill(-pid, "SIGTERM"); } catch { /* ignore */ }
+      try { process.kill(pid, "SIGTERM"); } catch { /* ignore */ }
+      const term_deadline = Date.now() + 2_500;
+      while (Date.now() < term_deadline && pid_alive(pid)) {
+        await sleep(80);
+      }
+    }
+    if (pid_alive(pid)) {
+      try { process.kill(-pid, "SIGKILL"); } catch { /* ignore */ }
+      try { process.kill(pid, "SIGKILL"); } catch { /* ignore */ }
+    }
+  };
 
   const terminate_browser_and_exit = async (code: number): Promise<void> => {
     if (shutting_down) return;
@@ -474,29 +704,10 @@ async function run_holder_daemon(): Promise<void> {
       try { active_client.destroy(); } catch { /* ignore */ }
     }
     active_client = null;
-    if (browser_proc && browser_proc.pid && pid_alive(browser_proc.pid)) {
-      try {
-        if (to_browser && !to_browser.destroyed) {
-          to_browser.write(JSON.stringify({ id: 2_147_483_000, method: "Browser.close", params: {} }) + "\0", "utf8");
-        }
-      } catch { /* ignore */ }
-      const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline && pid_alive(browser_proc.pid)) {
-        await sleep(80);
-      }
-      if (pid_alive(browser_proc.pid)) {
-        try { process.kill(-browser_proc.pid, "SIGTERM"); } catch { /* ignore */ }
-        try { process.kill(browser_proc.pid, "SIGTERM"); } catch { /* ignore */ }
-        const term_deadline = Date.now() + 2_500;
-        while (Date.now() < term_deadline && pid_alive(browser_proc.pid)) {
-          await sleep(80);
-        }
-      }
-      if (pid_alive(browser_proc.pid)) {
-        try { process.kill(-browser_proc.pid, "SIGKILL"); } catch { /* ignore */ }
-        try { process.kill(browser_proc.pid, "SIGKILL"); } catch { /* ignore */ }
-      }
+    if (browser_proc?.pid) {
+      await kill_browser_process(browser_proc.pid);
     }
+    try { bidi_ws?.close(); } catch { /* ignore */ }
     try { to_browser?.destroy(); } catch { /* ignore */ }
     try { from_browser?.destroy(); } catch { /* ignore */ }
     cleanup_files();
@@ -504,7 +715,7 @@ async function run_holder_daemon(): Promise<void> {
   };
 
   const handle_client_frame = (raw: Buffer) => {
-    if (raw.length === 0 || !to_browser || to_browser.destroyed) return;
+    if (raw.length === 0) return;
     let parsed: Record<string, unknown> | undefined;
     try {
       parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
@@ -516,23 +727,27 @@ async function run_holder_daemon(): Promise<void> {
       void terminate_browser_and_exit(0);
       return;
     }
-    if (typeof parsed.id === "number") {
-      current_client_ids.add(parsed.id);
-      if (parsed.method === "Target.attachToTarget") {
-        pending_attach_ids.add(parsed.id);
-      } else if (parsed.method === "Target.detachFromTarget") {
-        const params = parsed.params as { sessionId?: unknown } | undefined;
-        if (typeof params?.sessionId === "string") attached_sessions.delete(params.sessionId);
-      }
-    }
-    try {
-      to_browser.write(Buffer.concat([raw, Buffer.from([0])]));
-    } catch {
-      // Browser pipe closed; browser exit handler cleans up.
+    const rewritten = relay.rewrite_client_message(parsed);
+    const out_str = JSON.stringify(rewritten);
+    if (protocol === "cdp") {
+      if (!to_browser || to_browser.destroyed) return;
+      try { to_browser.write(out_str + "\0", "utf8"); } catch { /* handled by exit */ }
+    } else {
+      if (!bidi_ws || bidi_ws.readyState !== WebSocket.OPEN) return;
+      try { bidi_ws.send(out_str); } catch { /* handled by close */ }
     }
   };
 
-  const handle_browser_chunk = (chunk: Buffer) => {
+  const forward_browser_message = (msg: Record<string, unknown>) => {
+    const rewritten = relay.rewrite_browser_message(msg);
+    if (!rewritten) return;
+    if (!active_client || active_client.destroyed) return;
+    try {
+      active_client.write(JSON.stringify(rewritten) + "\0", "utf8");
+    } catch { /* ignore */ }
+  };
+
+  const handle_cdp_browser_chunk = (chunk: Buffer) => {
     browser_buf = browser_buf.length === 0 ? chunk : Buffer.concat([browser_buf, chunk]);
     for (;;) {
       const nul = browser_buf.indexOf(0);
@@ -540,41 +755,10 @@ async function run_holder_daemon(): Promise<void> {
       const raw = browser_buf.subarray(0, nul);
       browser_buf = browser_buf.subarray(nul + 1);
       if (raw.length === 0) continue;
-
       let parsed: Record<string, unknown> | undefined;
-      try {
-        parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
+      try { parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>; } catch { continue; }
       if (!parsed || typeof parsed !== "object") continue;
-
-      // Track live attached CDP sessions across client switches so a reconnecting companion can detach them.
-      if (typeof parsed.id === "number" && pending_attach_ids.has(parsed.id)) {
-        pending_attach_ids.delete(parsed.id);
-        const res = parsed.result as { sessionId?: unknown } | undefined;
-        if (typeof res?.sessionId === "string") attached_sessions.add(res.sessionId);
-      } else if (parsed.method === "Target.attachedToTarget") {
-        const params = parsed.params as { sessionId?: unknown } | undefined;
-        if (typeof params?.sessionId === "string") attached_sessions.add(params.sessionId);
-      } else if (parsed.method === "Target.detachedFromTarget") {
-        const params = parsed.params as { sessionId?: unknown } | undefined;
-        if (typeof params?.sessionId === "string") attached_sessions.delete(params.sessionId);
-      }
-
-      if (!active_client || active_client.destroyed) continue;
-
-      if (typeof parsed.id === "number") {
-        if (!current_client_ids.has(parsed.id)) {
-          // Drop responses belonging to a previously disconnected client's request IDs.
-          continue;
-        }
-        current_client_ids.delete(parsed.id);
-      }
-
-      try {
-        active_client.write(Buffer.concat([raw, Buffer.from([0])]));
-      } catch { /* ignore */ }
+      forward_browser_message(parsed);
     }
   };
 
@@ -590,8 +774,7 @@ async function run_holder_daemon(): Promise<void> {
       clearTimeout(auth_timer);
       if (active_client === sock) {
         active_client = null;
-        current_client_ids.clear();
-        // Keep attached_sessions intact so the next client knows which sessions survived on the pipe!
+        relay.next_epoch();
       }
     };
 
@@ -625,15 +808,17 @@ async function run_holder_daemon(): Promise<void> {
         }
         authed = true;
         active_client = sock;
-        current_client_ids = new Set<number>();
+        relay.next_epoch();
         const reply: PipeHolderControlReply = {
           bcmHolder: "ok",
-          staleSessionIds: [...attached_sessions],
+          protocol,
+          ...(protocol === "cdp" ? { staleSessionIds: [...relay.attached_sessions] } : {}),
+          ...(bidi_session_id ? { bidiSessionId: bidi_session_id } : {}),
+          ...(browser_label ? { browser: browser_label } : {}),
         };
         sock.write(JSON.stringify(reply) + "\0", "utf8");
       }
 
-      // Authenticated: relay whole NUL-delimited frames only.
       for (;;) {
         const nul = buf.indexOf(0);
         if (nul < 0) break;
@@ -668,8 +853,8 @@ async function run_holder_daemon(): Promise<void> {
     log_fd = fs.openSync(spec.log_path, "a", 0o600);
     browser_proc = spawn(spec.browser_bin, spec.args, {
       detached: true,
-      stdio: ["ignore", log_fd, log_fd, "pipe", "pipe"],
-      env: process.env,
+      stdio: protocol === "cdp" ? ["ignore", log_fd, log_fd, "pipe", "pipe"] : ["ignore", log_fd, log_fd],
+      env: spec.env ? { ...process.env, ...spec.env } : process.env,
     });
     fs.closeSync(log_fd);
     log_fd = undefined;
@@ -690,14 +875,46 @@ async function run_holder_daemon(): Promise<void> {
     return;
   }
 
-  to_browser = browser_proc.stdio[3] as Writable;
-  from_browser = browser_proc.stdio[4] as Readable;
-  from_browser.on("data", (c: Buffer | string) => {
-    handle_browser_chunk(Buffer.isBuffer(c) ? c : Buffer.from(c, "utf8"));
-  });
-  from_browser.on("end", () => { void terminate_browser_and_exit(0); });
-  from_browser.on("error", () => { void terminate_browser_and_exit(0); });
-  to_browser.on("error", () => { /* handled by browser exit */ });
+  if (protocol === "cdp") {
+    to_browser = browser_proc.stdio[3] as Writable;
+    from_browser = browser_proc.stdio[4] as Readable;
+    from_browser.on("data", (c: Buffer | string) => {
+      handle_cdp_browser_chunk(Buffer.isBuffer(c) ? c : Buffer.from(c, "utf8"));
+    });
+    from_browser.on("end", () => { void terminate_browser_and_exit(0); });
+    from_browser.on("error", () => { void terminate_browser_and_exit(0); });
+    to_browser.on("error", () => { /* handled by browser exit */ });
+  } else {
+    if (!spec.bidi_port || spec.bidi_port <= 0) {
+      await kill_browser_process(browser_proc.pid);
+      try { server.close(); } catch { /* ignore */ }
+      cleanup_files();
+      fail_startup(new Error("BiDi holder requires a valid bidi_port."));
+      return;
+    }
+    try {
+      const claimed = await claim_firefox_bidi_session(spec.bidi_port, browser_proc.pid, Date.now() + 18_000);
+      bidi_ws = claimed.ws;
+      bidi_session_id = claimed.session_id;
+      browser_label = claimed.browser_label;
+      // Advance monotonic counter past the startup session.new (id: 1) so no collision is possible.
+      relay.rewrite_client_message({ id: 1, method: "session.new" });
+      bidi_ws.addEventListener("message", (ev) => {
+        let parsed: Record<string, unknown> | undefined;
+        try { parsed = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
+        if (!parsed || typeof parsed !== "object") return;
+        forward_browser_message(parsed);
+      });
+      bidi_ws.addEventListener("close", () => { void terminate_browser_and_exit(0); });
+      bidi_ws.addEventListener("error", () => { void terminate_browser_and_exit(0); });
+    } catch (err) {
+      await kill_browser_process(browser_proc.pid);
+      try { server.close(); } catch { /* ignore */ }
+      cleanup_files();
+      fail_startup(err);
+      return;
+    }
+  }
 
   browser_proc.once("exit", () => {
     void terminate_browser_and_exit(0);
@@ -708,12 +925,15 @@ async function run_holder_daemon(): Promise<void> {
 
   const ready: PipeHolderReady = {
     ok: true,
+    protocol,
     holder_pid: process.pid,
     holder_start_time: get_process_start_time(process.pid) ?? undefined,
     browser_pid: browser_proc.pid,
     browser_start_time: get_process_start_time(browser_proc.pid) ?? undefined,
     socket_path,
     token_path,
+    ...(bidi_session_id ? { bidi_session_id } : {}),
+    ...(browser_label ? { browser_label } : {}),
   };
   process.stdout.write(JSON.stringify(ready) + "\n");
 }

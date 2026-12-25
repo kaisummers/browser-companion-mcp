@@ -22,8 +22,9 @@ Browser & CDP Options:
                                (env BROWSER_COMPANION_PORT, default 9222)
   --cdp-port <n>               Opt-in TCP CDP port for Chromium-family browsers, 0 = auto (env BCM_CDP_PORT).
                                WARNING: opens a local control port that other local programs can reach.
-                               Default on Linux/macOS: detached --remote-debugging-pipe holder over a private
-                               0700/0600 Unix socket (no TCP port; browser stays open across restarts)
+                               Default on Linux/macOS: detached browser holder over a private 0700/0600 Unix
+                               socket + 32-byte token (Chromium --remote-debugging-pipe with zero TCP ports;
+                               Firefox exclusive BiDi session holder; browsers stay open across restarts)
   --instance <name>            Named companion instance with its own profile folder and automatic port
                                (env BCM_INSTANCE); a second server on the same profile moves to the next free
                                numbered profile slot (see --max-profile-slots)

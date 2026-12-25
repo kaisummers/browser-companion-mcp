@@ -276,7 +276,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- Chromium-family browsers launch via a detached `--remote-debugging-pipe` holder over a private `0700`/`0600` Unix socket + 32-byte token by default on Linux and macOS (zero TCP ports on `127.0.0.1`, and browsers stay open across companion restarts; Windows named-pipe holder is not in 0.5.0; Firefox uses loopback BiDi).
+- Both Chromium-family browsers (`--remote-debugging-pipe`, zero TCP ports) and Firefox (exclusive single-session WebDriver BiDi) launch via a detached per-browser holder at `$XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock` (`0700`/`0600` Unix socket + 32-byte token) on Linux and macOS so browsers stay open across companion restarts (Windows named-pipe holder is not in 0.5.0).
 - `--http` always requires `Authorization: Bearer <token>` (even on loopback), caps sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
 - Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions started on the same folder apart) + OS process start time for strict ownership, and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.

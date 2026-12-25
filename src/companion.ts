@@ -177,7 +177,17 @@ export interface ParsedPressKey {
   code?: string;
   vk: number;
   mod_mask: number;
+  modifiers: string[];
   text?: string;
+}
+
+function modifier_names_from_mask(mask: number): string[] {
+  const out: string[] = [];
+  if (mask & 1) out.push("Alt");
+  if (mask & 2) out.push("Control");
+  if (mask & 4) out.push("Meta");
+  if (mask & 8) out.push("Shift");
+  return out;
 }
 
 /**
@@ -234,6 +244,7 @@ export function parse_press_key(raw_key: string, explicit_modifiers: string[] = 
       code: spec.code,
       vk: spec.vk,
       mod_mask,
+      modifiers: modifier_names_from_mask(mod_mask),
       ...(spec.text ? { text: spec.text } : {}),
     };
   }
@@ -251,7 +262,7 @@ export function parse_press_key(raw_key: string, explicit_modifiers: string[] = 
     const vk = ch.toUpperCase().charCodeAt(0);
     const text = mod_mask === 0 ? ch : mod_mask === SHIFT_ONLY_MASK ? shifted_char(ch) : undefined;
     const code = /^[a-z]$/i.test(ch) ? `Key${ch.toUpperCase()}` : /^[0-9]$/.test(ch) ? `Digit${ch}` : undefined;
-    return { key, code, vk, mod_mask, ...(text ? { text } : {}) };
+    return { key, code, vk, mod_mask, modifiers: modifier_names_from_mask(mod_mask), ...(text ? { text } : {}) };
   }
 
   throw new Error(
@@ -2996,8 +3007,9 @@ export class Companion {
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       await this.cursorHide(h, sessionId);
+      const parsed = parse_press_key(key, modifiers);
       await this.pressKeyOn(h, sessionId, key, modifiers);
-      return { targetId: id, key, modifiers };
+      return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }

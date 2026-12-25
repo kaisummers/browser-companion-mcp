@@ -1,4 +1,6 @@
+import net from "node:net";
 import { LOOPBACK, assertLoopbackWsUrl } from "./config.js";
+import type { PipeHolderControlReply } from "./pipe-holder.js";
 import type { BrowserProtocol, ProtocolClient } from "./cdp.js";
 
 interface Pending {
@@ -44,7 +46,9 @@ export async function probeBidi(port: number, timeoutMs = 1500): Promise<BidiPro
 
 /** Minimal W3C WebDriver BiDi WebSocket client (zero external dependencies; uses Node >=22 WebSocket). */
 export class BidiClient {
-  private ws!: WebSocket;
+  private ws?: WebSocket;
+  private sock?: net.Socket;
+  private read_buf: Buffer = Buffer.alloc(0);
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Set<(method: string, params: any) => void>();
@@ -63,9 +67,101 @@ export class BidiClient {
       ws.addEventListener("open", () => { clearTimeout(timer); resolve(); });
       ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Failed to connect to WebDriver BiDi WebSocket")); });
     });
-    c.ws.addEventListener("message", (ev) => c.onMessage(typeof ev.data === "string" ? ev.data : String(ev.data)));
-    c.ws.addEventListener("close", () => c.onClose());
+    c.ws!.addEventListener("message", (ev) => c.onMessage(typeof ev.data === "string" ? ev.data : String(ev.data)));
+    c.ws!.addEventListener("close", () => c.onClose());
     return c;
+  }
+
+  /**
+   * AG-INC-024 (Option A): connect to a detached Firefox BiDi holder over its private 0600 Unix
+   * domain socket, authenticate with the 32-byte random token, and speak NUL-delimited BiDi JSON-RPC.
+   */
+  static async connectHolderSocket(
+    socket_path: string,
+    token: string,
+    timeout_ms = 5_000,
+  ): Promise<{ client: BidiClient; sessionId?: string; browser?: string }> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let buf: Buffer = Buffer.alloc(0);
+      const sock = net.createConnection(socket_path);
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { sock.destroy(); } catch { /* ignore */ }
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error(`BiDi holder socket connect timed out: ${socket_path}`));
+      }, timeout_ms);
+
+      const on_data = (chunk: Buffer) => {
+        if (settled) return;
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        const nul = buf.indexOf(0);
+        if (nul < 0) {
+          if (buf.length > 64 * 1024) fail(new Error("BiDi holder handshake frame too large"));
+          return;
+        }
+        const raw = buf.subarray(0, nul).toString("utf8");
+        const leftover = buf.subarray(nul + 1);
+        let reply: PipeHolderControlReply;
+        try {
+          reply = JSON.parse(raw) as PipeHolderControlReply;
+        } catch {
+          fail(new Error("BiDi holder returned invalid handshake frame"));
+          return;
+        }
+        if (reply.bcmHolder === "busy") {
+          fail(new Error("BiDi holder is busy: another companion client is already attached"));
+          return;
+        }
+        if (reply.bcmHolder !== "ok") {
+          fail(new Error(reply.error || "BiDi holder rejected connection"));
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        sock.off("data", on_data);
+        sock.off("error", on_error);
+        sock.off("close", on_close);
+        const c = new BidiClient();
+        c.attachSocket(sock, leftover.length > 0 ? leftover : undefined);
+        resolve({ client: c, sessionId: reply.bidiSessionId, browser: reply.browser });
+      };
+
+      const on_error = (err: Error) => fail(new Error(`BiDi holder socket error: ${err.message}`));
+      const on_close = () => fail(new Error("BiDi holder closed connection during authentication"));
+
+      sock.once("connect", () => { sock.write(token + "\0", "utf8"); });
+      sock.on("data", on_data);
+      sock.once("error", on_error);
+      sock.once("close", on_close);
+    });
+  }
+
+  private attachSocket(sock: net.Socket, initial_buf?: Buffer): void {
+    this.sock = sock;
+    sock.on("data", (chunk: Buffer) => {
+      this.read_buf = this.read_buf.length === 0 ? chunk : Buffer.concat([this.read_buf, chunk]);
+      for (;;) {
+        const nul = this.read_buf.indexOf(0);
+        if (nul < 0) break;
+        const frame = this.read_buf.subarray(0, nul).toString("utf8");
+        this.read_buf = this.read_buf.subarray(nul + 1);
+        if (frame) this.onMessage(frame);
+      }
+    });
+    sock.on("close", () => this.onClose());
+    sock.on("error", () => this.onClose());
+    if (initial_buf && initial_buf.length > 0) {
+      queueMicrotask(() => {
+        if (!this.closed) sock.emit("data", initial_buf);
+      });
+    }
   }
 
   get isClosed(): boolean {
@@ -124,7 +220,11 @@ export class BidiClient {
         ),
         timer,
       });
-      this.ws.send(JSON.stringify(payload));
+      if (this.sock) {
+        this.sock.write(JSON.stringify(payload) + "\0", "utf8");
+      } else {
+        this.ws!.send(JSON.stringify(payload));
+      }
     });
   }
 
@@ -132,12 +232,15 @@ export class BidiClient {
   sendBestEffort(method: string, params: Record<string, unknown> = {}): void {
     if (this.closed) return;
     try {
-      this.ws.send(JSON.stringify({ id: this.nextId++, method, params }));
+      const raw = JSON.stringify({ id: this.nextId++, method, params });
+      if (this.sock) this.sock.write(raw + "\0", "utf8");
+      else this.ws?.send(raw);
     } catch { /* ignore */ }
   }
 
   close(): void {
-    try { this.ws.close(); } catch {}
+    try { this.ws?.close(); } catch {}
+    try { this.sock?.destroy(); } catch {}
     this.closed = true;
   }
 }
@@ -274,15 +377,32 @@ export class BidiProtocolAdapter implements ProtocolClient {
   readonly browser: string;
   private listeners = new Set<(method: string, params: any, sessionId?: string) => void>();
   private browserClosed = false;
+  private readonly holderBacked: boolean;
 
   private constructor(
     readonly raw: BidiClient,
     sessionId: string | undefined,
     browser: string,
+    holderBacked = false,
   ) {
     this.sessionId = sessionId;
     this.browser = browser;
+    this.holderBacked = holderBacked;
     raw.onEvent((method, params) => this.handleBidiEvent(method, params));
+  }
+
+  /** Connect to an existing detached Firefox BiDi holder over its 0600 Unix socket + 32-byte token. */
+  static async connectHolder(
+    socket_path: string,
+    token: string,
+    opts: { timeoutMs?: number } = {},
+  ): Promise<BidiProtocolAdapter> {
+    const { client, sessionId, browser } = await BidiClient.connectHolderSocket(
+      socket_path,
+      token,
+      opts.timeoutMs ?? 5_000,
+    );
+    return new BidiProtocolAdapter(client, sessionId, browser || "Firefox", true);
   }
 
   static async connect(
@@ -801,7 +921,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
   }
 
   close(): void {
-    if (!this.browserClosed && this.sessionId && !this.raw.isClosed) {
+    // When backed by the detached BiDi holder, disconnecting a companion client must NOT
+    // send session.end so the holder keeps Firefox's single BiDi session alive across restarts.
+    if (!this.holderBacked && !this.browserClosed && this.sessionId && !this.raw.isClosed) {
       this.raw.sendBestEffort("session.end", {});
     }
     this.raw.close();

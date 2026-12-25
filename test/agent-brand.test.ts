@@ -253,6 +253,8 @@ test("HTTP: X-Agent-Name header overrides MCP clientInfo.name for the cursor lab
     assert.equal(r.badge, "Roo");
     assert.ok(/^\[Roo(?: · [^\]]+)?\] /.test(r.title), r.title);
   } finally {
+    try { await handle.companion.stop(); } catch { /* ignore */ }
     await handle.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
