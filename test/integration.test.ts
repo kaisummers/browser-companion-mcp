@@ -43,7 +43,7 @@ async function startMcp(): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp")],
-    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
+    env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
     stderr: "pipe",
   });
   const c = new Client({ name: "bcm-test", version: "0.0.0" });
@@ -98,7 +98,7 @@ test("MCP server exposes the expected tools", async () => {
   assert.deepEqual(names, [
     "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
     "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key",
-    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
+    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
     "wait_for_user",
   ]);
 });
@@ -222,8 +222,8 @@ test("screenshot_tab returns a valid PNG (viewport and full page) and can save",
   const buf = Buffer.from(img.data, "base64");
   assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const vh = buf.readUInt32BE(20);
-  const save = path.join(profileDir, "shot.webp");
-  const f = await call("screenshot_tab", { targetId: ctx.tab, fullPage: true, format: "webp", savePath: save });
+  const save = path.join(profileDir, "screenshots", "shot.webp");
+  const f = await call("screenshot_tab", { targetId: ctx.tab, fullPage: true, format: "webp", savePath: "shot.webp" });
   assert.equal(f.isError, false, f.text);
   const wb = fs.readFileSync(save);
   assert.equal(wb.subarray(0, 4).toString(), "RIFF");
@@ -363,16 +363,22 @@ test("active-action fading viewport border fades in during actions, fades out wh
   const tabA = (await call("open_tab", { url: `${baseUrl}/`, tag: "border-test" })).json.targetId;
   const tabB = (await call("open_tab", { url: `${baseUrl}/safe`, tag: "border-test" })).json.targetId;
 
-  // Trigger a discrete click on tabA -> border should be created and immediately active (opacity=1)
+  // Trigger a discrete click on tabA -> border should be created and active (opacity=1).
+  // Record border state changes inside the page: on a hidden tab the click can take several seconds,
+  // longer than the 450ms the border stays lit, so reading the state after the call races the fade.
+  await call("evaluate_page", {
+    targetId: tabA,
+    expression: "(() => { window.__bcmBorderLog = []; const root = document.documentElement; new MutationObserver(() => { const el = document.getElementById('__bcm-active-border'); if (el) window.__bcmBorderLog.push(el.dataset.active + '/' + el.style.opacity); }).observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-active', 'style'] }); return true; })()",
+  });
   await call("click", { targetId: tabA, selector: "#go" });
+  const clickLog = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog" });
+  assert.ok(Array.isArray(clickLog.json.value) && clickLog.json.value.includes("true/1"), `border became active during click: ${JSON.stringify(clickLog.json.value)}`);
   const duringClick = await call("evaluate_page", {
     targetId: tabA,
     expression: "(() => { const el = document.getElementById('__bcm-active-border'); return el ? { opacity: el.style.opacity, active: el.dataset.active, pe: el.style.pointerEvents, z: el.style.zIndex } : null; })()",
   });
   assert.equal(duringClick.json.value.pe, "none");
   assert.equal(duringClick.json.value.z, "2147483646");
-  assert.equal(duringClick.json.value.opacity, "1");
-  assert.equal(duringClick.json.value.active, "true");
 
   // Wait past the 450ms grace window -> border fades out cleanly
   await sleep(600);
@@ -383,11 +389,22 @@ test("active-action fading viewport border fades in during actions, fades out wh
   assert.equal(afterIdle.json.value.opacity, "0");
   assert.equal(afterIdle.json.value.active, "false");
 
-  // type_text also pulses the border
+  // type_text also pulses the border (checked from the in-page log for the same reason)
+  await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog = []" });
   await call("type_text", { targetId: tabA, selector: "#name", text: "BorderCheck" });
-  const duringType = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" });
-  assert.equal(duringType.json.value, true, "border active during type_text");
+  const duringType = await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorderLog" });
+  assert.ok(Array.isArray(duringType.json.value) && duringType.json.value.includes("true/1"), `border active during type_text: ${JSON.stringify(duringType.json.value)}`);
   await sleep(600);
+  // Tab A is a hidden tab here, and Chrome throttles timers in hidden tabs, so its 450ms fade timer can
+  // fire well after the 600ms wait. Wait (bounded) until Tab A's own pulse has faded before Tab B is
+  // marked working, so the isolation check below only fails if Tab B's working state lights Tab A.
+  const fadeDeadline = Date.now() + 10000;
+  let aIdle = (await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" })).json.value;
+  while (aIdle !== false && Date.now() < fadeDeadline) {
+    await sleep(100);
+    aIdle = (await call("evaluate_page", { targetId: tabA, expression: "window.__bcmBorder && window.__bcmBorder.isVisible()" })).json.value;
+  }
+  assert.equal(aIdle, false, "Tab A border fades out after its own type_text pulse");
 
   // set_tab_working(true) on Tab B holds Tab B's border visible while Tab A stays idle (independent tabs)
   await call("set_tab_working", { targetId: tabB, active: true });
@@ -586,7 +603,7 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--browser", customBin, ...extraArgs],
-      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
+      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
       stderr: "pipe",
     });
     const c = new Client({ name: "bcm-mb-test", version: "0.0.0" });

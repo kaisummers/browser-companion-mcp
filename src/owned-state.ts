@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserProtocol } from "./cdp.js";
 import type { BrowserKey } from "./config.js";
+import { get_process_start_time, verify_process_start_time } from "./companion-identity.js";
 
 export const OWNED_BROWSERS_FILE = "owned-browsers.json";
 
@@ -14,6 +15,10 @@ export interface OwnedBrowserRecord {
   port: number;
   protocol: BrowserProtocol;
   startedAt: string;
+  /** AG-PRB-008: unique ID of the companion instance that launched this browser. */
+  companionId?: string;
+  /** AG-PRB-008: OS process start time (e.g. /proc/<pid>/stat field 22) to defeat PID reuse. */
+  processStartTime?: string;
   ownedTargets?: string[];
 }
 
@@ -96,7 +101,7 @@ export function classifyConnectionError(err: unknown): ConnectionErrorCode | nul
     return "STALE_BIDI_SESSION";
   }
   if (
-    /ECONNREFUSED|ECONNRESET|socket hang up|CDP .*timed out|CDP closed|Failed to connect to CDP|on port d+ is not responding/i.test(msg)
+    /ECONNREFUSED|ECONNRESET|socket hang up|CDP .*timed out|CDP closed|Failed to connect to CDP|on port \d+ is not responding/i.test(msg)
   ) {
     return "CDP_UNREACHABLE";
   }
@@ -109,7 +114,7 @@ export function classifyConnectionError(err: unknown): ConnectionErrorCode | nul
 /**
  * Derive the path to owned-browsers.json:
  * - Standard layout (<dataDir>/profile) -> <dataDir>/owned-browsers.json
- * - Custom / test profileDir -> <profileDir>/owned-browsers.json
+ * - Custom / numbered slot / test profileDir -> <profileDir>/owned-browsers.json
  */
 export function ownedBrowsersStatePath(profileDir: string, dataDir?: string): string {
   if (dataDir) return path.join(path.resolve(dataDir), OWNED_BROWSERS_FILE);
@@ -156,23 +161,38 @@ export function defaultGetCmdline(pid: number): string {
 /**
  * Strict safety check: a PID is ONLY considered a live companion-owned browser if:
  * 1. The PID is alive, AND
- * 2. Its live command line is non-empty and contains our exact resolved dedicated companion profileDir.
- * This prevents PID-reuse kills and guarantees a user's personal browser is NEVER matched.
+ * 2. When expectedStartTime is recorded, the OS process start time still matches (defeats PID reuse), AND
+ * 3. Its live command line is non-empty and contains our exact resolved dedicated companion profileDir.
  */
 export function verifyPidMatchesCompanionProfile(
   pid: number,
   profileDir: string,
-  opts: { isAlive?: (p: number) => boolean; getCmdline?: (p: number) => string; platform?: NodeJS.Platform } = {},
+  opts: {
+    isAlive?: (p: number) => boolean;
+    getCmdline?: (p: number) => string;
+    getStartTime?: (p: number) => string | null;
+    expectedStartTime?: string;
+    platform?: NodeJS.Platform;
+  } = {},
 ): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   const resolvedProfile = path.resolve(profileDir);
   if (!resolvedProfile || resolvedProfile === path.parse(resolvedProfile).root) return false;
   const isAlive = opts.isAlive ?? defaultIsPidAlive;
   const getCmdline = opts.getCmdline ?? defaultGetCmdline;
+  const platform = opts.platform ?? process.platform;
   if (!isAlive(pid)) return false;
+  if (
+    opts.expectedStartTime &&
+    !verify_process_start_time(pid, opts.expectedStartTime, {
+      get_start_time: opts.getStartTime,
+      platform,
+    })
+  ) {
+    return false;
+  }
   const cmd = getCmdline(pid);
   if (!cmd) return false;
-  const platform = opts.platform ?? process.platform;
   if (platform === "win32") {
     return cmd.toLowerCase().includes(resolvedProfile.toLowerCase());
   }
@@ -182,6 +202,8 @@ export function verifyPidMatchesCompanionProfile(
 export interface OwnedBrowserStoreOptions {
   isAlive?: (pid: number) => boolean;
   getCmdline?: (pid: number) => string;
+  getStartTime?: (pid: number) => string | null;
+  companionId?: string;
   platform?: NodeJS.Platform;
 }
 
@@ -192,23 +214,38 @@ interface PersistedOwnedState {
 
 /**
  * Persistent store of companion-launched browser PIDs (atomic write-rename, mode 0o600).
- * Every lookup re-verifies PID liveness and live cmdline containment of the dedicated companion profileDir,
- * automatically pruning dead or reused PIDs.
+ * Every lookup re-verifies companionId, PID liveness, OS process start time, and live cmdline containment
+ * of the dedicated companion profileDir, automatically pruning dead or reused PIDs owned by this companion.
  */
 export class OwnedBrowserStore {
   private readonly isAlive: (pid: number) => boolean;
   private readonly getCmdline: (pid: number) => string;
+  private readonly getStartTime: (pid: number) => string | null;
+  private readonly companionId?: string;
   private readonly platform: NodeJS.Platform;
+  private _filePath: string;
 
-  constructor(readonly filePath: string, opts: OwnedBrowserStoreOptions = {}) {
+  constructor(filePath: string, opts: OwnedBrowserStoreOptions = {}) {
+    this._filePath = filePath;
     this.isAlive = opts.isAlive ?? defaultIsPidAlive;
     this.getCmdline = opts.getCmdline ?? defaultGetCmdline;
     this.platform = opts.platform ?? process.platform;
+    this.getStartTime = opts.getStartTime ?? ((pid: number) => get_process_start_time(pid, this.platform));
+    this.companionId = opts.companionId;
+  }
+
+  get filePath(): string {
+    return this._filePath;
+  }
+
+  /** Re-target this store to a newly chosen profile slot directory (AG-INC-022). */
+  setFilePath(nextPath: string): void {
+    this._filePath = nextPath;
   }
 
   private readAll(): Record<string, OwnedBrowserRecord> {
     try {
-      const raw = fs.readFileSync(this.filePath, "utf8");
+      const raw = fs.readFileSync(this._filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedOwnedState>;
       if (parsed && parsed.version === 1 && parsed.browsers && typeof parsed.browsers === "object") {
         return { ...parsed.browsers };
@@ -220,20 +257,23 @@ export class OwnedBrowserStore {
   }
 
   private writeAll(browsers: Record<string, OwnedBrowserRecord>): void {
-    const dir = path.dirname(this.filePath);
+    const dir = path.dirname(this._filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    const tmp = `${this._filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
     const payload: PersistedOwnedState = { version: 1, browsers };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
+    fs.renameSync(tmp, this._filePath);
   }
 
   record(entry: OwnedBrowserRecord): void {
     if (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.profileDir) return;
     const all = this.readAll();
+    const start_time = entry.processStartTime ?? this.getStartTime(entry.pid) ?? undefined;
     all[entry.browser] = {
       ...entry,
       profileDir: path.resolve(entry.profileDir),
+      ...(this.companionId && !entry.companionId ? { companionId: this.companionId } : {}),
+      ...(start_time ? { processStartTime: start_time } : {}),
     };
     this.writeAll(all);
   }
@@ -241,6 +281,9 @@ export class OwnedBrowserStore {
   remove(browser: BrowserKey): void {
     const all = this.readAll();
     if (!(browser in all)) return;
+    if (this.companionId && all[browser]?.companionId && all[browser].companionId !== this.companionId) {
+      return;
+    }
     delete all[browser];
     this.writeAll(all);
   }
@@ -249,14 +292,24 @@ export class OwnedBrowserStore {
     return this.readAll()[browser];
   }
 
-  /** Return the persisted record ONLY if the PID is still alive and its live cmdline matches its dedicated companion profileDir. Prunes stale/reused PIDs. */
+  /**
+   * Return the persisted record ONLY if:
+   * - when this store has a companionId, the record carries the exact same companionId, AND
+   * - the PID is still alive, its OS process start time matches, and its live cmdline matches profileDir.
+   */
   getVerified(browser: BrowserKey): OwnedBrowserRecord | null {
     const all = this.readAll();
     const rec = all[browser];
     if (!rec) return null;
+    if (this.companionId && rec.companionId !== this.companionId) {
+      // Missing or foreign companionId -> NOT MINE; leave untouched.
+      return null;
+    }
     const ok = verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, {
       isAlive: this.isAlive,
       getCmdline: this.getCmdline,
+      getStartTime: this.getStartTime,
+      expectedStartTime: rec.processStartTime,
       platform: this.platform,
     });
     if (!ok) {
@@ -272,9 +325,14 @@ export class OwnedBrowserStore {
     const out: OwnedBrowserRecord[] = [];
     let dirty = false;
     for (const [key, rec] of Object.entries(all)) {
+      if (this.companionId && rec.companionId !== this.companionId) {
+        continue;
+      }
       const ok = verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, {
         isAlive: this.isAlive,
         getCmdline: this.getCmdline,
+        getStartTime: this.getStartTime,
+        expectedStartTime: rec.processStartTime,
         platform: this.platform,
       });
       if (ok) {
@@ -292,9 +350,7 @@ export class OwnedBrowserStore {
 }
 
 /**
- * Parse a Linux /proc/<pid>/cgroup file for a transient systemd user Snap scope
- * (e.g. "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-<uuid>.scope").
- * Returns the scope unit name or null if not a user Snap scope.
+ * Parse a Linux /proc/<pid>/cgroup file for a transient systemd user Snap scope.
  */
 export function parseSnapUserScopeFromCgroup(cgroupContent: string): string | null {
   for (const line of cgroupContent.split(/\r?\n/)) {
@@ -326,9 +382,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Safely terminate a verified companion-owned browser PID.
- * Re-verifies cmdline against profileDir immediately before signaling. Never touches non-companion processes.
- * On Linux Snap browsers (e.g. Ubuntu Snap Firefox under AppArmor enforce where direct kill returns EPERM),
- * falls back to `systemctl --user stop <snap.*.scope>` (and `kill --signal=SIGKILL` if force=true).
+ * Re-verifies process start time and cmdline against profileDir immediately before signaling.
  */
 export async function terminateVerifiedOwnedProcess(
   rec: OwnedBrowserRecord,
@@ -336,6 +390,7 @@ export async function terminateVerifiedOwnedProcess(
     force?: boolean;
     isAlive?: (pid: number) => boolean;
     getCmdline?: (pid: number) => string;
+    getStartTime?: (pid: number) => string | null;
     signalFn?: (pid: number, sig: NodeJS.Signals) => void;
     readCgroup?: (pid: number) => string;
     runSystemctl?: (args: string[], timeoutMs?: number) => boolean;
@@ -347,11 +402,19 @@ export async function terminateVerifiedOwnedProcess(
   const isAlive = opts.isAlive ?? defaultIsPidAlive;
   const getCmdline = opts.getCmdline ?? defaultGetCmdline;
   const platform = opts.platform ?? process.platform;
-  if (!verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, { isAlive, getCmdline, platform })) {
+  if (
+    !verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, {
+      isAlive,
+      getCmdline,
+      getStartTime: opts.getStartTime,
+      expectedStartTime: rec.processStartTime,
+      platform,
+    })
+  ) {
     return {
       stopped: false,
       pid: rec.pid,
-      message: `Refusing to terminate PID ${rec.pid}: process is not alive or command line no longer matches companion profile ${rec.profileDir}.`,
+      message: `Refusing to terminate PID ${rec.pid}: process is not alive, PID was recycled, or command line no longer matches companion profile ${rec.profileDir}.`,
     };
   }
 
@@ -382,7 +445,6 @@ export async function terminateVerifiedOwnedProcess(
   let dead = gotEperm ? !isAlive(rec.pid) : await waitExit(opts.waitMs ?? 3000);
   let method = "signal";
 
-  // Linux Snap AppArmor fallback: stop the transient systemd user scope cleanly
   if (!dead && platform === "linux") {
     const readCgroup = opts.readCgroup ?? defaultReadCgroup;
     const runSystemctl = opts.runSystemctl ?? defaultRunSystemctl;

@@ -1035,6 +1035,8 @@ test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS
     pid: 6161,
     browserKey: "firefox",
     platform: "linux",
+    // Pin an X11 session so this case does not depend on the host (fails on Wayland hosts otherwise).
+    env: { XDG_SESSION_TYPE: "x11", DISPLAY: ":0" },
     exec: async (file, args) => {
       xCalls.push({ file, args });
       if (file === "wmctrl" && args[0] === "-lp") return { stdout: "0x02a00003  0 6161 testhost Mozilla Firefox\n", stderr: "" };
@@ -1162,7 +1164,7 @@ test("simulated daemon restart: detects verified stale companion PID, emits STAL
   fs.mkdirSync(ffProfile, { recursive: true });
 
   // Spawn a real dummy child process whose /proc/<pid>/cmdline genuinely contains ffProfile
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], {
     stdio: "ignore",
     detached: true,
   });
@@ -1173,14 +1175,17 @@ test("simulated daemon restart: detects verified stale companion PID, emits STAL
   }
 
   try {
-    // Persist owned state as if an earlier daemon launched Firefox before restarting
-    const prevStore = new OwnedBrowserStore(ownedBrowsersStatePath(dir));
+    const { load_or_create_companion_id } = await import("../src/companion-identity.js");
+    const cid = load_or_create_companion_id(dir);
+    // Persist owned state as if an earlier daemon of THIS companion launched Firefox before restarting
+    const prevStore = new OwnedBrowserStore(ownedBrowsersStatePath(dir), { companionId: cid });
     prevStore.record({
       browser: "firefox",
       pid: child.pid,
       profileDir: ffProfile,
       port: 34971,
       protocol: "bidi",
+      companionId: cid,
       startedAt: new Date().toISOString(),
     });
 
@@ -1330,7 +1335,7 @@ test("Firefox profile lock symlink fallback discovers verified companion PID whe
   const ffProfile = path.join(dir, "browsers", "firefox");
   fs.mkdirSync(ffProfile, { recursive: true });
 
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--profile", ffProfile], {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], {
     stdio: "ignore",
     detached: true,
   });
@@ -1343,14 +1348,38 @@ test("Firefox profile lock symlink fallback discovers verified companion PID whe
     const comp = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), {
       primaryBrowserKey: "brave",
     });
-    // owned-browsers.json does NOT exist yet — lock symlink fallback must find & verify child.pid!
+    // owned-browsers.json does NOT exist yet. 0.4.2: the lock fallback only counts a Firefox the companion
+    // launched, shown by the companion marker in that profile naming the same pid.
     if (process.platform === "linux") {
+      fs.writeFileSync(path.join(ffProfile, "browser-companion-instance.json"), JSON.stringify({ pid: child.pid, port: 34971, profileDir: ffProfile, browserBin: "firefox", companionId: comp.companion_id, headless: true, startedAt: new Date().toISOString() }));
       const payload = comp.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
       assert.ok(payload);
       assert.equal(payload.code, "STALE_BIDI_SESSION");
       assert.equal(payload.ownedPid, child.pid);
       assert.equal(payload.canStopOwnedBrowser, true);
     }
+  } finally {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+    try { process.kill(child.pid!, "SIGKILL"); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("0.4.2: Firefox lock symlink without a companion marker is not treated as owned unless --control-unopened-windows is set", async () => {
+  if (process.platform !== "linux") return;
+  const { spawn } = await import("node:child_process");
+  const dir = tmp();
+  const ffProfile = path.join(dir, "browsers", "firefox");
+  fs.mkdirSync(ffProfile, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--profile", ffProfile], { stdio: "ignore", detached: true });
+  fs.symlinkSync(`10.0.3.1:+${child.pid}`, path.join(ffProfile, "lock"));
+  try {
+    const by_default = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true }), { primaryBrowserKey: "brave" });
+    const default_payload = by_default.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
+    assert.equal(default_payload?.ownedPid ?? null, null, "a Firefox the companion did not launch is not reported as owned");
+    const opted_in = new Companion(loadConfig({ profileDir: dir, port: 0, allowedBrowsers: ["brave", "firefox"], processRecoveryEnabled: true, control_unopened_windows: true }), { primaryBrowserKey: "brave" });
+    const opt_in_payload = opted_in.formatToolError(new Error("Failed to connect to WebDriver BiDi WebSocket on port 34971"), { browser: "firefox" });
+    assert.equal(opt_in_payload?.ownedPid, child.pid, "opt-in restores the lock fallback");
   } finally {
     try { process.kill(-child.pid!, "SIGKILL"); } catch {}
     try { process.kill(child.pid!, "SIGKILL"); } catch {}
@@ -1703,4 +1732,48 @@ test("openTab background newWindow on an attached browser retries Wayland minimi
   assert.equal(winStates[100], "normal");
   assert.equal(setCalls.some((c) => c.windowId === 100), false, "must never minimize a window holding personal tabs");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("keepNewWindowsBehindOs: asks the GNOME helper on Wayland only, and reports false for old or missing helpers", async () => {
+  const { keepNewWindowsBehindOs } = await import("../src/window-focus.js");
+  const wayland = { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" };
+  const calls: string[][] = [];
+  const exec = (reply: string | Error) => async (_file: string, args: string[]) => {
+    calls.push(args);
+    if (reply instanceof Error) throw reply;
+    return { stdout: reply, stderr: "" };
+  };
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec("(true,)") as any }), true);
+  assert.deepEqual(calls[0].slice(-3), ["org.gnome.Shell.Extensions.BrowserCompanionFocus.KeepBehind", "4242", "10000"]);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec("(false,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: wayland, exec: exec(new Error("UnknownMethod")) as any }), false);
+  const before = calls.length;
+  assert.equal(await keepNewWindowsBehindOs(undefined, 10_000, { platform: "linux", env: wayland, exec: exec("(true,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "linux", env: { XDG_SESSION_TYPE: "x11" }, exec: exec("(true,)") as any }), false);
+  assert.equal(await keepNewWindowsBehindOs(4242, 10_000, { platform: "darwin", env: {}, exec: exec("(true,)") as any }), false);
+  assert.equal(calls.length, before, "never calls the helper without a pid or off GNOME Wayland");
+});
+
+test("installGnomeHelper reports whether the bundled helper version is the one running", async () => {
+  const { installGnomeHelper } = await import("../src/gnome-helper.js");
+  const version = JSON.parse(fs.readFileSync(path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm", "metadata.json"), "utf8")).version as number;
+  const install = async (ping: string | undefined) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-helper-"));
+    try {
+      const exec = async (file: string) => {
+        if (file === "gdbus") { if (ping === undefined) throw new Error("not running"); return { stdout: `('${ping}',)`, stderr: "" }; }
+        return { stdout: "[]", stderr: "" };
+      };
+      return await installGnomeHelper({ env: { HOME: dir, XDG_DATA_HOME: dir }, exec: exec as any });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  };
+  const current = await install(String(version));
+  assert.equal(current.activeInCurrentSession, true);
+  assert.match(current.message, /live now/);
+  const upgraded = await install(String(version - 1));
+  assert.equal(upgraded.activeInCurrentSession, false);
+  assert.match(upgraded.message, /previous version keeps working/);
+  const fresh = await install(undefined);
+  assert.equal(fresh.activeInCurrentSession, false);
+  assert.match(fresh.message, /log out/i);
 });

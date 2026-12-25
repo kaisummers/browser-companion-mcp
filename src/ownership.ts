@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { type BrowserKey, STATE_FILE } from "./config.js";
+import { STATE_FILE, type BrowserKey } from "./config.js";
 
 export interface OwnedTab {
   targetId: string;
@@ -9,10 +9,15 @@ export interface OwnedTab {
   openedAt: string;
   /** Canonical browser key owning this tab (e.g. "brave", "chrome", "chromium", "edge", "custom"). */
   browser?: BrowserKey;
+  /** Calling agent (brand label) that opened this tab, when known. Other agents' windows are not reused by default. */
+  owner?: string;
+  /** True when this tab was opened as a new browser window (the window is then owned by the opening agent). */
+  windowRoot?: boolean;
 }
 
 interface StateFile {
   version: 1;
+  companionId?: string;
   owned: OwnedTab[];
 }
 
@@ -22,22 +27,46 @@ export class NotOwnedError extends Error {
   }
 }
 
-/** Persisted registry of tabs opened by this MCP server. */
+/**
+ * Persists the exact set of CDP targetIds created by this companion inside the dedicated profile dir.
+ * Every read/write reloads from disk so multiple calls or server restarts remain consistent and
+ * personal/manual tabs are never added unless created via open_tab.
+ */
 export class OwnershipStore {
-  readonly file: string;
+  private _file: string;
   private owned = new Map<string, OwnedTab>();
+  private readonly companion_id?: string;
 
-  constructor(profileDir: string) {
-    this.file = path.join(profileDir, STATE_FILE);
+  constructor(profileDir: string, opts: { companionId?: string } = {}) {
+    this._file = path.join(profileDir, STATE_FILE);
+    this.companion_id = opts.companionId;
     this.reload();
   }
 
-  /** Re-read from disk so concurrent/restarted servers see the latest ownership. */
-  reload(): void {
+  get file(): string {
+    return this._file;
+  }
+
+  /** AG-INC-022: move tab-ownership state into the chosen profile slot directory. */
+  setProfileDir(profileDir: string): void {
+    const next = path.join(path.resolve(profileDir), STATE_FILE);
+    if (next === this._file) return;
+    this._file = next;
+    this.reload();
+  }
+
+  private reload(): void {
     this.owned.clear();
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, "utf8")) as StateFile;
+      const parsed = JSON.parse(fs.readFileSync(this._file, "utf8")) as StateFile;
       if (parsed && Array.isArray(parsed.owned)) {
+        // Note: an owned-tabs file written by 0.4.x has no companionId field and is
+        // intentionally treated as belonging to this companion for seamless in-place upgrades;
+        // once persisted again, our companionId is recorded. A file carrying a different
+        // companionId belongs to another companion and fails closed.
+        if (this.companion_id && parsed.companionId && parsed.companionId !== this.companion_id) {
+          return;
+        }
         for (const t of parsed.owned) {
           if (t && typeof t.targetId === "string") this.owned.set(t.targetId, t);
         }
@@ -51,11 +80,15 @@ export class OwnershipStore {
   }
 
   private persist(): void {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const data: StateFile = { version: 1, owned: [...this.owned.values()] };
-    const tmp = `${this.file}.${process.pid}.tmp`;
+    fs.mkdirSync(path.dirname(this._file), { recursive: true, mode: 0o700 });
+    const data: StateFile = {
+      version: 1,
+      ...(this.companion_id ? { companionId: this.companion_id } : {}),
+      owned: [...this.owned.values()],
+    };
+    const tmp = `${this._file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, this.file);
+    fs.renameSync(tmp, this._file);
   }
 
   list(): OwnedTab[] {

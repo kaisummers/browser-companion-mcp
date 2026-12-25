@@ -291,3 +291,214 @@ export async function raiseBrowserWindowOs(opts: OsRaiseOptions): Promise<OsRais
   }
   return { attempted: false, raised: false, method: "protocol" };
 }
+
+/**
+ * Ask the GNOME helper (v2+) to open this browser's next windows behind the user's work, without
+ * minimising them. `ms` = 0 cancels. Returns false when the helper is missing or too old. Never throws.
+ */
+export async function keepNewWindowsBehindOs(
+  pid: number | undefined,
+  ms: number,
+  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn } = {},
+): Promise<boolean> {
+  if (!pid || pid <= 1 || !isLinuxWayland(opts.platform ?? process.platform, opts.env ?? process.env)) return false;
+  const exec = opts.exec ?? defaultExecFile;
+  try {
+    const { stdout } = await exec("gdbus", [
+      "call", "--session", "--dest", "org.gnome.Shell",
+      "--object-path", "/org/gnome/Shell/Extensions/BrowserCompanionFocus",
+      "--method", "org.gnome.Shell.Extensions.BrowserCompanionFocus.KeepBehind",
+      String(Math.floor(pid)), String(Math.floor(ms)),
+    ], { timeout: 2000 });
+    return /^\(\s*true\b/i.test(stdout.trim());
+  } catch {
+    return false;
+  }
+}
+
+export type StackDepth = "top" | "bottom" | number;
+
+export interface OsStackOptions {
+  pid?: number;
+  title?: string;
+  depth: StackDepth;
+  privacy_locked?: boolean;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  exec?: ExecFileFn;
+}
+
+export interface OsStackResult {
+  supported: boolean;
+  applied: boolean;
+  method: string;
+  stack_position: number | null;
+  stack_total: number | null;
+  pinned_bottom: boolean;
+  matched_title?: string;
+  reason?: string;
+}
+
+/**
+ * Query the running GNOME Shell Focus Helper version via Ping().
+ * Returns 0 when the helper is missing or not on Linux Wayland. Never throws.
+ */
+export async function get_gnome_helper_version_os(
+  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn } = {},
+): Promise<number> {
+  if (!isLinuxWayland(opts.platform ?? process.platform, opts.env ?? process.env)) return 0;
+  const exec = opts.exec ?? defaultExecFile;
+  try {
+    const { stdout } = await exec(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Shell",
+        "--object-path",
+        "/org/gnome/Shell/Extensions/BrowserCompanionFocus",
+        "--method",
+        "org.gnome.Shell.Extensions.BrowserCompanionFocus.Ping",
+      ],
+      { timeout: 2000 },
+    );
+    return Number(/\d+/.exec(stdout)?.[0] ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+/** Parse GVariant tuple output from SetWindowStack: (applied, position, total, matchedTitle). */
+export function parse_set_window_stack_reply(
+  stdout: string,
+): { applied: boolean; position: number; total: number; matched_title: string } | null {
+  const trimmed = stdout.trim();
+  const match = /^\(\s*(true|false)\s*,\s*(?:int32\s+)?(-?\d+)\s*,\s*(?:int32\s+)?(-?\d+)\s*,\s*(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")\s*\)$/i.exec(
+    trimmed,
+  );
+  if (!match) return null;
+  const applied = match[1].toLowerCase() === "true";
+  const position = Number(match[2]);
+  const total = Number(match[3]);
+  const raw_title = match[4] ?? match[5] ?? "";
+  const matched_title = raw_title.replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  return { applied, position, total, matched_title };
+}
+
+/**
+ * Ask the GNOME Shell Focus Helper (v3+) to place a browser window at a specific stack depth.
+ * Depth: "top" or 0 = front, "bottom" = last in stack (pinned to bottom), or a 0-based integer.
+ * Never throws.
+ */
+export async function set_window_stack_os(opts: OsStackOptions): Promise<OsStackResult> {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const exec = opts.exec ?? defaultExecFile;
+
+  const is_valid_depth =
+    opts.depth === "top" ||
+    opts.depth === "bottom" ||
+    (typeof opts.depth === "number" && Number.isInteger(opts.depth) && opts.depth >= 0);
+  if (!is_valid_depth) {
+    return {
+      supported: false,
+      applied: false,
+      method: "invalid",
+      stack_position: null,
+      stack_total: null,
+      pinned_bottom: false,
+      reason: "invalid_depth",
+    };
+  }
+
+  if (!isLinuxWayland(platform, env)) {
+    return {
+      supported: false,
+      applied: false,
+      method: "unsupported",
+      stack_position: null,
+      stack_total: null,
+      pinned_bottom: false,
+      reason: "not_gnome_wayland",
+    };
+  }
+
+  const pid = typeof opts.pid === "number" && opts.pid > 1 ? Math.floor(opts.pid) : 0;
+  if (!pid) {
+    return {
+      supported: false,
+      applied: false,
+      method: "unsupported",
+      stack_position: null,
+      stack_total: null,
+      pinned_bottom: false,
+      reason: "missing_pid",
+    };
+  }
+
+  const title_hint = opts.privacy_locked ? "" : (opts.title ?? "").trim();
+  const depth_arg = typeof opts.depth === "number" ? String(opts.depth) : opts.depth;
+
+  try {
+    const { stdout } = await exec(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Shell",
+        "--object-path",
+        "/org/gnome/Shell/Extensions/BrowserCompanionFocus",
+        "--method",
+        "org.gnome.Shell.Extensions.BrowserCompanionFocus.SetWindowStack",
+        String(pid),
+        gvariantString(title_hint),
+        gvariantString(depth_arg),
+      ],
+      { timeout: 2000 },
+    );
+    const parsed = parse_set_window_stack_reply(stdout);
+    if (!parsed) {
+      return {
+        supported: false,
+        applied: false,
+        method: "gnome-shell-dbus",
+        stack_position: null,
+        stack_total: null,
+        pinned_bottom: false,
+        reason: "unexpected_helper_reply",
+      };
+    }
+    if (!parsed.applied) {
+      return {
+        supported: true,
+        applied: false,
+        method: "gnome-shell-dbus",
+        stack_position: null,
+        stack_total: parsed.total,
+        pinned_bottom: false,
+        reason: "window_not_found",
+      };
+    }
+    return {
+      supported: true,
+      applied: true,
+      method: "gnome-shell-dbus",
+      stack_position: parsed.position,
+      stack_total: parsed.total,
+      pinned_bottom: opts.depth === "bottom",
+      matched_title: parsed.matched_title,
+    };
+  } catch {
+    return {
+      supported: false,
+      applied: false,
+      method: "gnome-shell-dbus",
+      stack_position: null,
+      stack_total: null,
+      pinned_bottom: false,
+      reason: "os_helper_unavailable",
+    };
+  }
+}

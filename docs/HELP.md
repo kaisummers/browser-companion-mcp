@@ -94,7 +94,7 @@ above always runs locally inside the companion process, whichever way you connec
 `browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
 privately with your own Cloudflare Tunnel or Tailscale Funnel.
 
-- `--require-auth` makes every `/mcp` request send `Authorization: Bearer <token>`. Set the token with `BCM_AUTH_TOKEN`;
+- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
   if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
   requires auth.
 - Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
@@ -108,10 +108,12 @@ loopback; remote relays must use `wss://`.
 
 ### End-to-end encryption (`--e2ee`, `--e2ee-peer-pubkey`)
 Without `--e2ee`, relay traffic is protected by TLS between the companion and the relay, and the relay can read MCP
-payloads. With `--e2ee`, payloads are encrypted end-to-end (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) between your
-companion and your MCP client, so the relay only forwards ciphertext, and plaintext requests are refused.
-`--e2ee-peer-pubkey <base64url>` additionally pins the client's public key (and turns on `--e2ee`), so a relay cannot
-substitute its own key.
+payloads. With `--e2ee`, payloads are encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) and plaintext requests
+are refused. The key exchange itself passes through the relay, so `--e2ee` on `--relay` also requires
+`--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) with the MCP client's public key; without it the companion
+stops at startup. With the client's key pinned, the companion only accepts that client, and the relay only forwards
+ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
+of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
 
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
@@ -135,9 +137,11 @@ If the companion daemon restarts while an older companion browser is still open 
 
 To opt out of forced stale-process recovery completely, start the server with `--no-process-recovery` or `BCM_PROCESS_RECOVERY=0`.
 
-### Raising Priority Browser Windows on GNOME Wayland (Linux)
+### Background Window Stacking & Priority Raising on GNOME Wayland (Linux)
 
-On GNOME Wayland, background apps cannot steal OS focus by default. To enable automatic cross-browser window raising (Firefox, Brave, and Chrome), install the bundled scoped GNOME Shell helper once:
+On GNOME Wayland, background windows opened by `open_tab` (`focusMode: "background"`, the default) are placed at the **bottom of the desktop window stack** (the last window in stacking order) and kept there as other windows open or focus, instead of being minimised. You can also move any companion-owned window to a specific stack depth with `set_window_stack` (`"top"` / `0`, `"bottom"`, or a 0-based depth from the top).
+
+To enable bottom-of-stack placement, arbitrary stack depth, and automatic cross-browser priority window raising (Firefox, Brave, and Chrome), install or upgrade to the bundled scoped GNOME Shell helper (v3) once:
 
 ```bash
 npx browser-companion-mcp install-gnome-helper
@@ -145,9 +149,60 @@ npx browser-companion-mcp install-gnome-helper
 
 - **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
 - **No reboot or computer restart is required.**
-- **Works immediately in the meantime:** Until you log out and back in (or if you prefer not to install the helper), `browser-companion-mcp` automatically fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
+- **GNOME Shell helper v4:** Matches windows by browser PID / process group only (never title alone), unpins a background window immediately when you click or focus it, and disarms `KeepBehind` after catching the single companion-requested window.
+- **Fallback when helper v3+/v4 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
 - To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
 
+## Profile slots: automatic fallback when a profile is in use (0.5.0)
+
+If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
+
+- **Idle folders are reused.** A profile folder left behind by a closed session is not "in use", so the companion keeps using it and your saved companion profile is not abandoned just because the folder exists.
+- **What counts as held:** another live companion server lock, another live companion's slot claim, a Chromium `SingletonLock` or Firefox `lock` whose PID is alive, a live process whose command line names exactly that profile, or a live companion browser marker. Locks left by processes that have exited are stale and ignored.
+- **No racing:** the companion writes its own small claim file (`browser-companion-slot-claim.json`) in the slot before the browser creates its own lock, so two companions starting at the same moment do not pick the same slot.
+- **Firefox (including Snap Firefox):** the shared `~/browser-companion-mcp/firefox-profile` falls back to `~/browser-companion-mcp/firefox-profile-001`, `-002`, and so on. A relay companion and a local companion can therefore each run Firefox side by side. This replaces the 0.4.2 random `firefox-sessions` folder.
+- **Second companion server on the same profile:** it moves to the next free numbered slot instead of being refused. Use `--max-profile-slots 0` to keep the strict single-profile refusal.
+- **Launch still fails on a lock:** if the browser itself reports the profile is locked, the next slot is tried.
+- **All slots held:** the launch fails with a clear error listing the slots in use and how to raise `--max-profile-slots`.
+- **Reporting:** `browser_status` returns `profileDir` (the profile actually used), `profileSlot` (0 = base), `profileSlotBase` and `maxProfileSlots`. A fallback is also logged to stderr.
+- Every slot is still checked against the personal-profile guards, so a fallback slot is never a personal browser profile.
+
+```bash
+# Default: up to 5 numbered fallback slots
+BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-port 38471
+
+# Allow up to 10 fallback slots
+browser-companion-mcp --max-profile-slots 10
+
+# Strict: never fall back, fail if the profile is held
+BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
+```
+
+## Privacy and security in local mode and relay mode
+
+The same local protections apply in every transport, because they run inside the companion process on your machine before any data is returned.
+
+**Always (every mode)**
+- **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
+- **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
+- **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
+- **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
+- **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
+- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
+- **No secrets in logs.** Tokens are read from environment variables, never logged.
+
+**Local mode (`stdio` and `--http`)**
+- `stdio` is only reachable by the local MCP client that started the companion.
+- Chromium-family browsers default on Linux and macOS to a detached `--remote-debugging-pipe` holder over a private `0700`/`0600` Unix socket + 32-byte token (zero TCP debugging port, browser survives companion restarts; Windows named-pipe holder is not in 0.5.0; `--cdp-port` is an opt-in warning that opens a local control port reachable by other local programs; Firefox uses loopback WebDriver BiDi).
+- `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>`, with session caps and idle TTL.
+- Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions on the same folder apart) and stamps `companionId` + OS process start time on its browsers and pipe holders and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
+- `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
+
+**Relay mode (`--relay`)**
+- The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
+- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 ## Calling-agent brand labels
 
 The bot cursor badge shows the brand of the AI harness driving the companion. When `--label` / `BROWSER_COMPANION_LABEL` is **not** set explicitly, owned tab title prefixes (e.g. `[Claude]`) and Chromium Tab Group names use the same brand; an explicit `--label` always keeps the tab titles and groups unchanged.
@@ -173,3 +228,5 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
+
+Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

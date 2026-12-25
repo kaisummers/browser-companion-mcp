@@ -232,7 +232,7 @@ export interface BrowserBinaryResolved extends BrowserBinary {
   source: "explicit" | "system-default" | "fallback";
 }
 
-/** Binary for the OS system-default browser, if it is an installed Chromium-family browser. */
+/** Binary for the OS system-default browser, if it is an installed Chromium-family browser. A Firefox default is ignored so Chromium is preferred. */
 export function systemDefaultChromiumBinary(opts: ResolveOptions = {}): string | undefined {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
@@ -263,6 +263,10 @@ export function systemDefaultChromiumBinary(opts: ResolveOptions = {}): string |
     }
   }
   if (!family) return undefined;
+  // A Firefox OS default is not a Chromium default. On a fresh install with no explicit
+  // browser, prefer the first installed Chromium browser and only fall back to Firefox
+  // when no Chromium-family browser is installed (or the user named Firefox explicitly).
+  if (family === "firefox") return undefined;
   return familyCandidates(family, env, platform).find((c) => exec(c));
 }
 

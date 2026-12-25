@@ -14,6 +14,8 @@ Options:
   --browser <path>       Browser binary (env BROWSER_COMPANION_BIN)
   --profile-dir <path>   Dedicated profile dir (env BROWSER_COMPANION_PROFILE_DIR)
   --port <n>             Loopback CDP port, 0 = auto (env BROWSER_COMPANION_PORT, default 9222)
+  --max-profile-slots <n> Numbered fallback profile slots <profile>-001..-<n> when the profile is held
+                         (0-99, 0 = off; env BCM_MAX_PROFILE_SLOTS, default 5)
   --headless / --headed  Headless or headed (default headed)
   --label <name>         Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --group-color <color>  Tab group color (env BROWSER_COMPANION_GROUP_COLOR, default "blue")
@@ -31,6 +33,8 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { process.stdout.write(HELP); return 0; }
   const config = loadConfig(args);
+  // Standalone launcher exposes a detached loopback CDP URL for external callers, so opt into port mode.
+  if (config.cdpPort === undefined) config.cdpPort = config.port;
   const mgr = new BrowserManager(config);
   const emit = (obj: Record<string, unknown>, text: string) => process.stdout.write(args.json ? JSON.stringify(obj) + "\n" : text + "\n");
 

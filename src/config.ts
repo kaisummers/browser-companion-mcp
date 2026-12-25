@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 
 export const DEFAULT_PORT = 9222;
+export const MIN_AUTH_TOKEN_LENGTH = 32;
 export const LOOPBACK = "127.0.0.1";
 /** Marker file written inside the dedicated profile dir by whoever launched the companion browser. */
 export const MARKER_FILE = "browser-companion-instance.json";
@@ -39,10 +41,25 @@ export interface CompanionConfig {
   allowedBrowsers: AllowedBrowsersSpec;
   /** Allow terminating stale verified companion-owned browser processes on force stop / recovery (default true). */
   processRecoveryEnabled: boolean;
+  /** Opt-in (0.4.2): allow stop and stale recovery to act on a Firefox on a companion profile that this companion did not launch (default false). */
+  control_unopened_windows: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
+  /**
+   * Opt-in (AG-REQ-004): allow open_tab to add a tab to a window that is already open (default false).
+   * Off by default: every open_tab that does not name an owned window opens a new browser window.
+   */
+  tack?: boolean;
+  /** Named companion instance (AG-CR-057): gives this companion its own profile folder and an automatic port. */
+  instance?: string;
   /** True when --label / BROWSER_COMPANION_LABEL was explicitly provided (then tab titles keep that label instead of the agent brand). */
   labelExplicit?: boolean;
+  /** BCM-CR-013: numbered fallback profile slots <profile>-001.. when the profile is held (default 5, 0 = off). */
+  max_profile_slots: number;
+  /** AG-INC-024 (0.5.0): explicit opt-in TCP CDP port (--cdp-port / BCM_CDP_PORT). When omitted, Chromium-family uses --remote-debugging-pipe. */
+  cdpPort?: number;
+  /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
+  companionId?: string;
 }
 
 export interface CliOverrides {
@@ -57,7 +74,13 @@ export interface CliOverrides {
   restoreSession?: boolean;
   allowedBrowsers?: AllowedBrowsersSpec;
   processRecoveryEnabled?: boolean;
+  control_unopened_windows?: boolean;
   agentName?: string;
+  tack?: boolean;
+  instance?: string;
+  max_profile_slots?: number;
+  cdpPort?: number;
+  companionId?: string;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -143,6 +166,9 @@ export interface TransportOverrides {
   relayToken?: string;
   e2ee?: boolean;
   e2eePeerPubKey?: string;
+  relayTakeover?: boolean;
+  httpMaxSessions?: number;
+  httpSessionTtlMs?: number;
 }
 
 export interface TransportConfig {
@@ -156,6 +182,24 @@ export interface TransportConfig {
   relayToken?: string;
   e2ee: boolean;
   e2eePeerPubKey?: string;
+  /** Explicit, logged takeover of a relay companion slot that another companion holds (AG-CR-057). */
+  relayTakeover?: boolean;
+  httpMaxSessions: number;
+  httpSessionTtlMs: number;
+}
+
+/** Validate an instance name: 1-32 letters, digits, dot, dash or underscore, starting with a letter or digit. */
+export function validateInstanceName(raw: string): string {
+  const v = raw.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(v)) {
+    throw new Error('Invalid instance name "' + raw + '". Use 1-32 letters, digits, dot, dash or underscore, starting with a letter or digit.');
+  }
+  return v;
+}
+
+/** Dedicated profile folder for a named instance: <data>/browser-companion-mcp/instances/<name>/profile. */
+export function instanceProfileDir(instance: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(path.dirname(defaultProfileDir(env)), "instances", instance, "profile");
 }
 
 export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & { help?: boolean; json?: boolean; stop?: boolean; status?: boolean } {
@@ -179,6 +223,12 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
         out.port = p;
         break;
       }
+      case "--cdp-port": {
+        const p = Number(val());
+        if (!Number.isInteger(p) || p < 0 || p > 65535) throw new Error("--cdp-port must be an integer 0-65535 (0 = auto)");
+        out.cdpPort = p;
+        break;
+      }
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
@@ -187,10 +237,14 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
+      case "--tack": out.tack = true; break;
+      case "--instance": out.instance = validateInstanceName(val()); break;
+      case "--max-profile-slots": out.max_profile_slots = parse_max_profile_slots(val()); break;
       case "--restore-session": out.restoreSession = true; break;
       case "--no-restore-session": out.restoreSession = false; break;
       case "--process-recovery": out.processRecoveryEnabled = true; break;
       case "--no-process-recovery": out.processRecoveryEnabled = false; break;
+      case "--control-unopened-windows": out.control_unopened_windows = true; break;
       case "--http": out.http = true; break;
       case "--http-port": {
         const p = Number(val());
@@ -206,9 +260,22 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--allowed-origins":
         out.allowedOrigins = val().split(",").map((s) => s.trim()).filter(Boolean);
         break;
+      case "--http-max-sessions": {
+        const n = Number(val());
+        if (!Number.isInteger(n) || n < 1 || n > 10000) throw new Error("--http-max-sessions must be an integer 1-10000");
+        out.httpMaxSessions = n;
+        break;
+      }
+      case "--http-session-ttl-ms": {
+        const n = Number(val());
+        if (!Number.isInteger(n) || n < 1000) throw new Error("--http-session-ttl-ms must be an integer >= 1000");
+        out.httpSessionTtlMs = n;
+        break;
+      }
       case "--relay": out.relay = val(); break;
       case "--relay-token": out.relayToken = val(); break;
       case "--e2ee": out.e2ee = true; break;
+      case "--relay-takeover": out.relayTakeover = true; break;
       case "--e2ee-peer-pubkey":
         out.e2ee = true;
         out.e2eePeerPubKey = val();
@@ -224,7 +291,10 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
 }
 
 export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv = process.env): CompanionConfig {
-  const portRaw = overrides.port ?? (env.BROWSER_COMPANION_PORT !== undefined ? Number(env.BROWSER_COMPANION_PORT) : DEFAULT_PORT);
+  const instanceRaw = overrides.instance ?? env.BCM_INSTANCE ?? env.BROWSER_COMPANION_INSTANCE;
+  const instance = instanceRaw !== undefined && instanceRaw.trim() !== "" ? validateInstanceName(instanceRaw) : undefined;
+  // A named instance gets an automatic free port unless a port is given, so two instances never share a port.
+  const portRaw = overrides.port ?? (env.BROWSER_COMPANION_PORT !== undefined ? Number(env.BROWSER_COMPANION_PORT) : instance ? 0 : DEFAULT_PORT);
   if (!Number.isInteger(portRaw) || portRaw < 0 || portRaw > 65535) throw new Error("CDP port must be an integer 0-65535 (0 = auto)");
   const extra = (env.BROWSER_COMPANION_EXTRA_ARGS ?? "").split(/\s+/).filter(Boolean);
   for (const a of extra) {
@@ -241,8 +311,17 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
   return {
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
-    profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? defaultProfileDir(env)),
+    profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? (instance ? instanceProfileDir(instance, env) : defaultProfileDir(env))),
+    instance,
     port: portRaw,
+    cdpPort: (() => {
+      const raw = overrides.cdpPort ?? (env.BCM_CDP_PORT !== undefined && env.BCM_CDP_PORT.trim() !== "" ? Number(env.BCM_CDP_PORT) : undefined);
+      if (raw !== undefined && (!Number.isInteger(raw) || raw < 0 || raw > 65535)) {
+        throw new Error("BCM_CDP_PORT must be an integer 0-65535 (0 = auto)");
+      }
+      return raw;
+    })(),
+    companionId: overrides.companionId,
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
     label,
@@ -253,6 +332,14 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     restoreSession,
     extraArgs: extra,
     allowedBrowsers,
+    tack: overrides.tack ?? truthy(env.BCM_TACK ?? env.BROWSER_COMPANION_TACK),
+    max_profile_slots:
+      overrides.max_profile_slots ??
+      (env.BCM_MAX_PROFILE_SLOTS !== undefined && env.BCM_MAX_PROFILE_SLOTS.trim() !== ""
+        ? parse_max_profile_slots(env.BCM_MAX_PROFILE_SLOTS, "BCM_MAX_PROFILE_SLOTS")
+        : DEFAULT_MAX_PROFILE_SLOTS),
+    control_unopened_windows:
+      overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)
@@ -375,7 +462,11 @@ export function loadTransportConfig(
   }
 
   const httpHost = (overrides.httpHost ?? env.BCM_HTTP_HOST ?? env.BROWSER_COMPANION_HTTP_HOST ?? LOOPBACK).trim() || LOOPBACK;
-  const authToken = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
+  const authTokenRaw = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
+  const authToken = authTokenRaw?.trim() || undefined;
+  if (authToken !== undefined && authToken.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(`Auth token must be at least ${MIN_AUTH_TOKEN_LENGTH} characters long (got ${authToken.length}).`);
+  }
   const requireAuth = overrides.requireAuth ?? truthy(env.BCM_REQUIRE_AUTH);
   const allowedOrigins =
     overrides.allowedOrigins ??
@@ -389,17 +480,37 @@ export function loadTransportConfig(
     undefined;
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
   const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
+  const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
+  const httpMaxSessions =
+    overrides.httpMaxSessions ??
+    (env.BCM_HTTP_MAX_SESSIONS !== undefined && env.BCM_HTTP_MAX_SESSIONS.trim() !== ""
+      ? Number(env.BCM_HTTP_MAX_SESSIONS)
+      : 32);
+  if (!Number.isInteger(httpMaxSessions) || httpMaxSessions < 1 || httpMaxSessions > 10000) {
+    throw new Error("BCM_HTTP_MAX_SESSIONS must be an integer 1-10000");
+  }
+  const httpSessionTtlMs =
+    overrides.httpSessionTtlMs ??
+    (env.BCM_HTTP_SESSION_TTL_MS !== undefined && env.BCM_HTTP_SESSION_TTL_MS.trim() !== ""
+      ? Number(env.BCM_HTTP_SESSION_TTL_MS)
+      : 30 * 60 * 1000);
+  if (!Number.isInteger(httpSessionTtlMs) || httpSessionTtlMs < 1000) {
+    throw new Error("BCM_HTTP_SESSION_TTL_MS must be an integer >= 1000");
+  }
 
   return {
     mode,
     httpHost,
     httpPort: httpPortRaw,
     authToken,
-    requireAuth,
+    requireAuth: true, // AG-INC-023: HTTP mode always requires Bearer auth (including loopback)
     allowedOrigins,
     relayUrl,
     relayToken,
     e2ee,
     e2eePeerPubKey,
+    relayTakeover,
+    httpMaxSessions,
+    httpSessionTtlMs,
   };
 }

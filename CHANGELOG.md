@@ -2,7 +2,83 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
-## [Unreleased]
+## [0.5.0] - unreleased
+
+### 0.5.0-rc.3
+- **Firefox BiDi holder owns the session:** client `session.end` and `session.new` are refused with a BiDi error and never forwarded. If the holder's BiDi session ends or its WebSocket to Firefox closes unexpectedly, the holder terminates Firefox and removes `bidi.sock` and `bidi.token`.
+- **Default browser on a fresh install:** when no browser is named, an OS default of Firefox no longer wins over an installed Chromium browser. Preference is Brave, then Chrome, then Chromium, then Edge, then Firefox. An explicit Firefox choice is still honoured.
+- **Docs:** Firefox's BiDi port still listens on `127.0.0.1`, but other local programs cannot use it while the holder keeps the single session.
+
+### Security & Ownership Architecture (AG-PRB-008, AG-INC-019..025)
+- **Unique Companion ID & OS Process Identity (`AG-PRB-008`):** Each profile folder persists a unique UUID v4 (`browser-companion-id.json`, mode `0600`) and records both `companionId` and OS process start time (`/proc/<pid>/stat` field 22 on Linux, `ps lstart` on macOS, `CreationDate.Ticks` on Windows) on browser markers, pipe-holder markers, owned-browser records, and profile slot claims. Missing or mismatched `companionId`, or a recycled PID whose start time differs, is treated as **not mine**. Two companion servers started on the same profile folder are kept apart by the server instance lock (`browser-companion-server.lock`) and numbered profile-slot claim PIDs.
+- **Strict Firefox & Browser Shutdown Ownership (`AG-INC-019`):** Dropped the shared `~/browser-companion-mcp/firefox-profile` fallback during `stop_browser` and recovery. One companion can never stop or recover another companion's Firefox.
+- **Detached Browser Control Holder for Both Chromium CDP & Firefox BiDi (`AG-INC-024`):** On Linux and macOS, **both** Chromium-family browsers (Brave, Chrome, Chromium, Edge) and Firefox now launch via a minimal detached holder process (`dist/src/pipe-holder.js`) keyed per browser under `$XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock` (`0700` companion + browser directories, `0600` Unix socket + 32-byte random `0600` token verified in constant time, single client at a time, monotonic proxy JSON-RPC ID rewriting so delayed replies from a disconnected client can never reach a new client). Chromium holders own `--remote-debugging-pipe` (fds 3/4, **zero TCP ports**) and detach lingering CDP sessions on reconnect; Firefox holders immediately claim Firefox's single allowed WebDriver BiDi session on startup (killing Firefox and failing closed if another local program grabbed it first) and hold it exclusively even while no companion is attached, keeping browsers alive across companion restarts. Windows named-pipe holder is not in 0.5.0. `--cdp-port <n>` / `BCM_CDP_PORT` remains an explicit opt-in (warning that it opens a local control port reachable by other local programs). `browser_status` and `launch_browser` report `transport: "pipe" | "websocket"` and `companionId`.
+- **Always-Authenticated HTTP Mode + Session Cap & Idle Expiry (`AG-INC-023`):** `--http` now **always requires** a Bearer auth token of at least 32 characters (`BCM_AUTH_TOKEN` / `--auth-token`), even on `127.0.0.1` / loopback, and refuses to start without one (`--require-auth` is kept as a deprecated no-op). Active HTTP sessions (including recovered sessions) are capped at `32` by default (`--http-max-sessions` / `BCM_HTTP_MAX_SESSIONS`, returning HTTP `429` when full) and idle sessions expire after 30 minutes (`--http-session-ttl-ms` / `BCM_HTTP_SESSION_TTL_MS`), skipping any session with an in-flight request and refreshing `last_active_at` on completion.
+- **Confined `screenshot_tab` `savePath` (`AG-INC-025`):** `savePath` is strictly confined inside the companion's screenshots directory (`<chosenProfileDir>/screenshots`, overridable via `BCM_SCREENSHOT_DIR`). Path traversal (`..`), out-of-root absolute paths, and destination or ancestor symlinks pointing outside that folder are refused before writing.
+
+### GNOME Shell Focus Helper v4 (AG-INC-020, AG-INC-021)
+- **PID-only Window Matching (`AG-INC-020`):** Removed the title-only fallback in `_find_matching_window` for both `SetWindowStack` and `ActivateWindow`. If no window matches the requested browser `pid` (or process group), the helper refuses rather than touching another application's window by title.
+- **User Focus Unpins Background Windows (`AG-INC-021`):** Clicking or focusing a pinned background window (after the initial 700 ms open-guard) immediately unpins it so it stays in focus where you put it. `restacked` enforcement is deferred on `GLib.idle_add` and skips the focused window so raise and focus never race. `KeepBehind` now disarms after catching the single companion-requested window so windows you open yourself afterwards are not pinned.
+
+### Profile Slots (AG-INC-022)
+- **Browser-only Process Check:** `live_processes_using_profile` now counts only real browser executables whose explicit profile argument (`--user-data-dir` or `-profile`/`--profile`) resolves to that exact folder — non-browser processes (`node`, test runners, shells) mentioning the path no longer mark a slot held.
+- **State Files in Chosen Slot:** Tab-ownership (`browser-companion-owned-tabs.json`) and `owned-browsers.json` automatically follow the selected numbered profile slot (e.g. `<profile>-001`) instead of staying in slot 0.
+
+### Bug Fixes (AG-INC-026, AG-INC-027)
+- **Strict `press_key` Parsing, Combos, and `F1`–`F12` (`AG-INC-026`):** `press_key` now splits combined key forms (`"Shift+k"`, `"Ctrl+A"`, `"Control+Shift+Z"`, `"Alt+F4"`, `"Ctrl++"`, while keeping literal `"+"`), reports the actually applied canonical `modifiers` and `key` in its response, supports `F1`–`F12` and `Insert` across both Chromium CDP and Firefox BiDi, and rejects unknown key names or unknown modifiers (such as `"super"`) with a clear error listing accepted values instead of silently succeeding.
+- **Early Page-Load Console Capture (`AG-INC-027`):** `open_tab` now creates new tabs on `about:blank`, registers `sessionToTarget` and enables Runtime/Network/BiDi observation capture BEFORE navigating to the requested URL, so console messages logged during initial page load appear reliably in `get_console_logs`.
+
+### Carried Forward from 0.4.3 RC
+## [0.4.3] - merged into 0.5.0
+
+### Added
+- `set_window_stack` MCP tool: place any exclusively companion-owned window at a specific desktop stack depth (`"top"` or `0` = front, `"bottom"` = last in stack and pinned to bottom, or a 0-based integer from the top). Enforces the same window ownership checks as `set_window_bounds` and suppresses privacy-locked tab titles on D-Bus.
+- GNOME Shell Focus Helper v3 (`browser-companion-focus@ksdm`): adds persistent bottom-of-stack pinning via Mutter's `Meta.Display::restacked` signal and `sort_windows_by_stacking`, plus the `SetWindowStack(pid, titleHint, depth)` D-Bus method.
+- `open_tab` placement reporting: returns `window_placement` (`"bottom_of_stack"`, `"minimized_fallback"`, `"foreground"`, or `"existing_window"`), `background_fallback`, and `background_fallback_reason` so callers and tests can verify how a background window was placed.
+- Human-readable HTML documentation at `docs/index.html` alongside updated Markdown docs.
+- `--max-profile-slots <n>` (env `BCM_MAX_PROFILE_SLOTS`, default `5`, `0` disables, range `0`-`99`): numbered profile-slot fallback. When the dedicated companion profile is held by a running browser or another live companion, the companion uses `<profile>-001`, `<profile>-002`, ... instead of failing. Applies to Brave, Chrome, Chromium, Edge and Firefox, including Snap Firefox (`~/browser-companion-mcp/firefox-profile-001`). Idle folders from closed sessions are reused. `browser_status` reports `profileDir`, `profileSlot`, `profileSlotBase` and `maxProfileSlots`.
+- `--help` now lists every option and environment variable, including `--headed`, `--tack`, `--tab-groups`, `--restore-session`, `--no-restore-session`, `--process-recovery`, `--max-profile-slots` and `BCM_UPLOAD_DIRS`.
+- Getting started steps for local mode, relay mode and the GNOME Shell helper v3, plus a privacy and security section covering local and relay mode, in the README, the Markdown guides and `docs/index.html`.
+
+### Changed
+- Background windows (`focusMode: "background"`, the default) now go to the bottom of the window stack and stay at the bottom as the last window in stacking order instead of being minimised, when GNOME Shell Focus Helper v3+ is active. Each new background window is placed at the bottom of the stack. When the OS stacking helper is missing, old, or not on GNOME Wayland, `open_tab` and `set_window_stack({ depth: "bottom" })` fall back to minimising and report the fallback.
+- A second companion server that starts on a profile another live companion server holds now moves to the next free numbered profile slot instead of being refused. `--max-profile-slots 0` keeps the refusal.
+- Firefox profile held by another Firefox: the companion now uses the next numbered slot (`firefox-profile-001`, ...) instead of a random folder under `~/browser-companion-mcp/firefox-sessions/`.
+- Matching processes to a profile no longer treats the sibling slot `<profile>-001` as the same profile.
+
+## [0.4.2] - unreleased
+
+### Fixed
+- Local HTTP sessions survive idle pauses: the local HTTP server (`--http`) now keeps an idle keep-alive connection open for 30 minutes instead of Node's default 5 seconds. Before, a caller that paused for more than 5 seconds, for example while it was busy with another task, could reuse the closed connection and its next call failed with a connection error, although the session was still valid.
+- Lost sessions recover: when a request carries an `mcp-session-id` the server no longer knows (after a server restart, or after the session was closed), the server opens a new session and serves the call, returning the new session id in the `mcp-session-id` response header. An `initialize` sent with an old id starts a new session. A caller that keeps sending its old id stays on the same recovered session. The MCP specification allows a 404 "Session not found" here and expects the client to start a new session, but clients such as the TypeScript SDK client throw an error instead, which left the caller stuck. Bearer token and Origin checks run before recovery, unchanged: a missing or wrong token is still refused with 401, and a cross-origin request with 403. A DELETE for an unknown session still returns 404.
+- Firefox profile clash in parallel runs: a Firefox profile under /tmp or /var/tmp now gets its own snap-safe folder under ~/browser-companion-mcp/firefox-profiles/, named from the profile path. Before, every such profile was mapped to the one shared ~/browser-companion-mcp/firefox-profile, so parallel test runs, or two companions with separate /tmp profiles, fought over one profile. Firefox then exited during startup, or its WebDriver BiDi connection closed, which made the Firefox set_window_bounds test (AG-REQ-005) fail in the parallel suite. Hidden profiles, including the default profile, still use the shared folder, so an existing Firefox profile is not moved.
+- Firefox profile held by another Firefox: when the companion Firefox profile is held by a live Firefox that this companion cannot control or attach to, the companion now starts Firefox in a new session profile folder under ~/browser-companion-mcp/firefox-sessions/ instead of failing with "profile is still held by a live process". The Firefox holding the old profile is left untouched, and personal Firefox profiles are never used or moved. A Firefox this companion can attach to is still reused as before.
+- Relay: confirmed that after a relay drop the companion reconnects with the same key and keeps its MCP server, so calls continue without a new `initialize` even though the relay gives a new relay session id. No relay change was needed.
+
+## [0.4.1] - unreleased
+
+### Fixed
+- `press_key` with Shift alone now types the shifted character into the focused field: `shift+k` types `K`, shifted digits and punctuation type their US layout symbols (for example `shift+1` types `!`), and `Shift+Space` still types a space. Before, any held modifier dropped the typed text, so Shift reached the page but nothing was typed. With Ctrl, Alt or Meta held, alone or with Shift, no text is sent, so shortcuts such as `ctrl+a` still select all and type nothing. The case-insensitive modifier names and letter key codes from 0.4.0 (AG-INC-016) are unchanged.
+
+## [0.4.0] - unreleased
+
+### Added
+- Each bot owns its own companion instance (AG-CR-057):
+  - `--relay`: before connecting, the companion asks the relay over HTTP whether another companion already holds this key's slot. If one does, it waits with backoff and checks again instead of connecting and displacing it. `--relay-takeover` (env `BCM_RELAY_TAKEOVER=1`) connects anyway and logs every takeover. Best effort until the relay itself refuses a second connection.
+  - A companion that is replaced on the relay reports that it was replaced and retries with backoff, reconnecting only once the relay has no companion. A close meaning "slot in use" is handled the same way.
+  - `--instance <name>` (env `BCM_INSTANCE`) gives a companion its own profile folder (`<data>/browser-companion-mcp/instances/<name>/profile`) and an automatic free port.
+  - One running companion server per profile folder: a second server that would use the same profile is refused while the first is alive, with a hint to use `--instance`. A lock left by a stopped server is replaced.
+- Window sizing and maximise (AG-REQ-005): new `set_window_bounds` tool maximises, minimises, restores, sets the width and height (optionally left/top), or fullscreens (edge-to-edge) the window of an owned tab, on Chromium-family browsers (CDP) and Firefox (WebDriver BiDi). `open_tab` accepts optional `width`, `height` and `windowState`. A window that also holds a tab the companion does not own is refused. Default bot-owned window isolation and `--tack` are unchanged.
+- Calling-agent brand labels: the visible bot cursor badge, and (unless `--label` / `BROWSER_COMPANION_LABEL` is set explicitly) the owned tab title prefix and Tab Group name, show the calling AI harness brand (e.g. `Grok`, `Cursor`, `Claude`, `Windsurf`, `Copilot`, `ChatGPT`, `Codex`, `Gemini`). Resolved per call in this order: optional `agentName` on `launch_browser` (session) / `open_tab` (tab), `X-Agent-Name` request header (HTTP, or relay-forwarded frame metadata), MCP `initialize` `clientInfo.name`, `--agent-name` / `BCM_AGENT_NAME`, then `Agent`. Unknown names are sanitised to plain text (max 16 chars); labels are rendered with `textContent` only.
+
+### Fixed
+- Relay `e2ee_v1`: `--e2ee` on `--relay` now requires the client's public key to be pinned with `--e2ee-peer-pubkey` (or `BCM_E2EE_PEER_PUBKEY`); without it the companion stops at startup with a message saying so. Existing setups that used `--e2ee` alone need the client key added.
+- Relay `e2ee_v1`: the record of used messages is kept when the key exchange is repeated or changes, so an earlier encrypted message is not accepted again.
+- Relay reconnect: the timers that wait before reconnecting, retrying after being replaced, or checking a busy relay slot are no longer unreferenced, so a companion with no browser open stays alive while it waits to reconnect instead of exiting. A deliberate shutdown still clears the timers and exits cleanly.
+- `press_key` (AG-INC-016): modifier names are recognised regardless of case, so the lowercase names in its description (`ctrl`, `shift`, `alt`, `meta`) apply and the page sees the modifier flags. On Chromium, letter and digit keys now report their physical `code` (for example `KeyK`).
+- Docs: README, HELP and INTEGRATION now say that `--e2ee` on `--relay` needs a pinned client key and describe what unpinned encryption does and does not protect.
+- GNOME Wayland: new background windows open behind the user's windows instead of minimised, so they still show in the dock and overview, and keyboard focus stays put. This needs GNOME helper v2 (new `KeepBehind(pid, milliseconds)` method): re-run `install-gnome-helper`, then log out and back in. With helper v1 or no helper, background windows are still minimised.
+- GNOME Wayland with helper v2: `focus_tab` no longer re-creates the Chromium window, which lifted the browser's other windows above the user's work.
 
 ### Added
 - `wait_for`: wait for a selector (visible, enabled, hidden or gone), text (or text gone), a URL containing a string or changed URL, and/or the page settling, with a timeout. On timeout it reports which conditions were met or unmet. Page-content conditions are not checked while the privacy lock is on.
@@ -19,10 +95,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 - Firefox: `click` and `fill_form` on controls inside a cross-site frame (`xframe=` refs) now work; synthetic pointer and key events were not delivered into those frames, so the companion activates or sets the control inside the frame and still reads the value back.
 - Chrome: `set_viewport` phone presets now lay out at the requested phone width even on pages without a mobile viewport meta tag (previously 980px). Touch emulation is unchanged.
 - A crashed owned tab is reported immediately on the next action instead of hanging until timeout.
-
-### Planned for v0.3.1
-- Window sizing & maximise: new `set_window_bounds` tool, plus optional `width` / `height` / `windowState` on `open_tab`, across Chromium-family CDP and Firefox WebDriver BiDi.
-- Calling-agent brand labels: the visible bot cursor badge, and (unless `--label` / `BROWSER_COMPANION_LABEL` is set explicitly) the owned tab title prefix and Tab Group name, show the calling AI harness brand (e.g. `Grok`, `Cursor`, `Claude`, `Windsurf`, `Copilot`, `ChatGPT`, `Codex`, `Gemini`). Resolved per call in this order: optional `agentName` on `launch_browser` (session) / `open_tab` (tab), `X-Agent-Name` request header (HTTP, or relay-forwarded frame metadata), MCP `initialize` `clientInfo.name`, `--agent-name` / `BCM_AGENT_NAME`, then `Agent`. Unknown names are sanitised to plain text (max 16 chars); labels are rendered with `textContent` only.
+- Leftover windows: after `close_tab`, `close_tabs_by_tag` or `close_all_owned_tabs` leaves a browser that the companion launched and still verifiably owns with no pages (or only its starter blank pages), the companion stops that browser and reports it in `stoppedEmptyBrowsers`. A browser the companion did not launch is never stopped this way. `browser_status` lists `browsersRunningWithNoTabs`.
 
 ## [0.3.0] - 2026-12-18
 
@@ -53,3 +126,5 @@ Firefox BiDi integration, cross-platform focus with the GNOME Focus Helper, stal
 ## [0.1.0]
 
 - Initial public release.
+
+Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

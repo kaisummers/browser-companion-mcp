@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser Companion MCP — Documentation (v0.5.0)</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --code-bg: #f1f5f9;
+      --code-text: #0f172a;
+      --radius: 10px;
+      --font-size: 16px;
+    }
+    html[data-theme="dark"] {
+      --bg: #111827;
+      --surface: #1f2937;
+      --border: #374151;
+      --text: #f1f5f9;
+      --muted: #cbd5e1;
+      --accent: #60a5fa;
+      --accent-soft: #1e3a5f;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: var(--font-size);
+      line-height: 1.6;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+    .header-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-weight: 700;
+      text-decoration: none;
+      color: var(--text);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+      line-height: 1.2;
+    }
+    nav ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.92rem;
+      font-weight: 500;
+    }
+    nav a:hover, nav a:focus { color: var(--accent); }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 34px;
+      padding: 0 0.75rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    main {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    .hero {
+      padding: 1.75rem;
+      border-radius: var(--radius);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 2.25rem;
+    }
+    .hero h1 { margin: 0 0 0.5rem; font-size: 1.85rem; line-height: 1.25; }
+    .hero p { margin: 0 0 1rem; color: var(--muted); max-width: 72ch; }
+    section { margin-bottom: 2.75rem; scroll-margin-top: 76px; }
+    h2 {
+      font-size: 1.35rem;
+      margin: 0 0 0.75rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px solid var(--border);
+    }
+    h3 { font-size: 1.08rem; margin: 1.25rem 0 0.5rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 0.12rem 0.35rem;
+      border-radius: 5px;
+    }
+    .code-wrap {
+      position: relative;
+      margin: 0.75rem 0 1rem;
+    }
+    pre {
+      margin: 0;
+      padding: 0.9rem 4.75rem 0.9rem 1rem;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+    pre code { background: transparent; padding: 0; font-size: inherit; }
+    .copy-btn {
+      position: absolute;
+      top: 50%;
+      right: 0.65rem;
+      transform: translateY(-50%);
+      height: 30px;
+      padding: 0 0.65rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.8rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 0.75rem 0 1rem;
+      font-size: 0.93rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.75rem;
+      vertical-align: top;
+    }
+    thead th {
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+    }
+    tbody tr:nth-child(even) { background: var(--surface); }
+    .callout {
+      padding: 1rem 1.15rem;
+      border-left: 3px solid var(--accent);
+      background: var(--surface);
+      border-radius: 0 var(--radius) var(--radius) 0;
+      margin: 1rem 0;
+    }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 1.5rem 1.25rem;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    @media (max-width: 680px) {
+      table, thead, tbody, th, td, tr { display: block; }
+      thead { display: none; }
+      tbody tr { padding: 0.65rem; border-radius: 8px; margin-bottom: 0.5rem; }
+      td { padding: 0.25rem 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="#tldr">
+        <span>Browser Companion MCP</span>
+        <span class="badge">v0.5.0</span>
+      </a>
+      <nav aria-label="Documentation sections">
+        <ul>
+          <li><a href="#tldr">Easy Mode</a></li>
+          <li><a href="#getting-started">Getting Started</a></li>
+          <li><a href="#background-stack">Background Stacking</a></li>
+          <li><a href="#set-window-stack">set_window_stack</a></li>
+          <li><a href="#gnome-helper">GNOME Helper v4</a></li>
+          <li><a href="#profile-slots">Profile Slots</a></li>
+          <li><a href="#privacy-security">Privacy &amp; Security</a></li>
+          <li><a href="#ai-docs">AI Docs</a></li>
+        </ul>
+      </nav>
+      <div class="controls">
+        <button class="btn" id="text-size-btn" type="button" aria-label="Cycle text size">A+</button>
+        <button class="btn" id="theme-btn" type="button" aria-label="Toggle light or dark theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="tldr" class="hero">
+      <h1>Safe, isolated browser control for AI assistants</h1>
+      <p>
+        Browser Companion MCP gives AI assistants structured control over a dedicated local browser window
+        (Brave, Chrome, Chromium, Edge over loopback CDP, and Firefox over native WebDriver BiDi) with strict
+        tab ownership, automatic privacy stand-off on logins, and true bottom-of-stack background windows.
+      </p>
+      <div class="code-wrap">
+        <pre><code>npx -y browser-companion-mcp</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp" aria-label="Copy quick start command">Copy</button>
+      </div>
+      <p style="margin-bottom:0">
+        On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v4 once to enable bottom-of-stack
+        background windows, arbitrary window stack depth, and priority window raising:
+      </p>
+      <div class="code-wrap" style="margin-bottom:0">
+        <pre><code>npx browser-companion-mcp install-gnome-helper</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
+      </div>
+    </section>
+
+    <section id="background-stack">
+      <h2>Background Windows: Bottom of the Window Stack</h2>
+      <p>
+        Starting in <strong>v0.5.0</strong>, opening a tab with <code>focusMode: "background"</code> (the default)
+        places the new companion window at the <strong>bottom of the desktop window stack</strong> — the last window
+        in stacking order — and keeps it at the bottom as other windows open, focus, or restack. Each new background
+        window also goes to the bottom, and background windows are <strong>not minimised</strong> on this path.
+      </p>
+      <div class="callout">
+        <strong>Fallback behaviour:</strong> If GNOME Shell Focus Helper v4+ is missing, older than v3, or you are
+        running outside GNOME Wayland (X11, macOS, Windows), <code>open_tab</code> automatically falls back to
+        minimising the background window so it never interrupts your work.
+      </div>
+      <h3>Placement fields returned by <code>open_tab</code></h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Field</th>
+            <th>Values</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>window_placement</code></td>
+            <td><code>"bottom_of_stack"</code>, <code>"minimized_fallback"</code>, <code>"foreground"</code>, <code>"existing_window"</code></td>
+            <td>Reports where the opened window actually ended up.</td>
+          </tr>
+          <tr>
+            <td><code>background_fallback</code></td>
+            <td><code>true</code> | <code>false</code></td>
+            <td>Present on new background windows; <code>true</code> when the minimise fallback was used.</td>
+          </tr>
+          <tr>
+            <td><code>background_fallback_reason</code></td>
+            <td><code>"gnome_helper_unavailable"</code> | <code>"not_gnome_wayland"</code></td>
+            <td>Present when <code>background_fallback</code> is <code>true</code>, explaining why stacking fell back to minimise.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="set-window-stack">
+      <h2><code>set_window_stack</code> Tool</h2>
+      <p>
+        Move any exclusively companion-owned window to an explicit depth in the desktop window stack.
+        <code>set_window_stack</code> enforces the exact same window ownership rules as <code>set_window_bounds</code>:
+        if the window holds any tab not owned by this companion, the call is refused. Privacy-locked tab titles are
+        never sent over D-Bus.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Description</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>targetId</code></td>
+            <td><code>string</code> (optional)</td>
+            <td>Owned tab ID identifying the window to move. Defaults to the last active owned tab.</td>
+          </tr>
+          <tr>
+            <td><code>depth</code></td>
+            <td><code>"top" | "bottom" | integer &gt;= 0</code></td>
+            <td><code>"top"</code> or <code>0</code> = front of stack; <code>"bottom"</code> = last in stack and pinned to bottom; integer <code>N</code> = 0-based depth from the top (<code>1</code> = directly behind the frontmost window).</td>
+          </tr>
+        </tbody>
+      </table>
+      <h3>Example tool call</h3>
+      <div class="code-wrap">
+        <pre><code>{
+  "targetId": "OWNED-TAB-1",
+  "depth": "bottom"
+}</code></pre>
+        <button class="copy-btn" type="button" data-copy='{"targetId":"OWNED-TAB-1","depth":"bottom"}' aria-label="Copy set_window_stack example">Copy</button>
+      </div>
+      <p>
+        When GNOME Shell Focus Helper v4+ is active, the result includes <code>applied: true</code>,
+        <code>stack_position</code> (0-based from top), <code>stack_total</code>, <code>pinned_bottom</code>,
+        and <code>window_placement</code>. Calling <code>focus_tab</code> or setting a non-bottom depth automatically
+        unpins a window from the bottom. When the helper is unavailable, <code>depth: "bottom"</code> falls back to
+        minimising the owned window (<code>window_placement: "minimized_fallback"</code>), while other depths report
+        <code>applied: false, supported: false</code> without minimising.
+      </p>
+    </section>
+
+    <section id="gnome-helper">
+      <h2>GNOME Shell Focus Helper v4 (Linux Wayland)</h2>
+      <p>
+        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version 4) exports a small,
+        scoped session D-Bus interface at <code>/org/gnome/Shell/Extensions/BrowserCompanionFocus</code> with no
+        <code>Shell.Eval</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>D-Bus Method</th>
+            <th>Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Ping()</code></td>
+            <td>Returns helper version <code>"3"</code>.</td>
+          </tr>
+          <tr>
+            <td><code>KeepBehind(pid, milliseconds)</code></td>
+            <td>Arms a browser PID so newly created normal windows are lowered to the bottom of the stack and pinned there via Mutter's <code>restacked</code> signal.</td>
+          </tr>
+          <tr>
+            <td><code>SetWindowStack(pid, titleHint, depth)</code></td>
+            <td>Places a matching normal window at <code>"top"</code>, <code>"bottom"</code> (pinned), or any 0-based depth using <code>Meta.Display.sort_windows_by_stacking</code>, <code>raise()</code>, and <code>lower()</code>.</td>
+          </tr>
+          <tr>
+            <td><code>ActivateWindow(pid, titleHint)</code></td>
+            <td>Unpins a window from the bottom and activates it for <code>focus_tab</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp install-gnome-helper</code>
+        followed by a one-time desktop log out and log back in (no reboot needed), because GNOME Shell on Wayland
+        loads extension updates when the Wayland session starts.
+      </p>
+    </section>
+
+    <section id="getting-started">
+      <h2>Getting Started &amp; How to Install (v0.5.0)</h2>
+      <p>Each box is one copy-paste command chain.</p>
+      <h3>Install from source</h3>
+      <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
+      <h3>Local mode over stdio</h3>
+      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
+      <h3>Local mode over HTTP (loopback, bearer token)</h3>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847</code></pre></div>
+      <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+      <h3>Relay mode with end-to-end encryption</h3>
+      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
+      <h3>GNOME Shell helper v4 on GNOME Wayland</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
+      <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
+      <h3>See every option</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp --help</code></pre></div>
+      <div>
+      <table>
+        <thead><tr><th>Option</th><th>Environment variable</th><th>Default</th></tr></thead>
+        <tbody>
+          <tr><td><code>--browser &lt;path&gt;</code></td><td><code>BROWSER_COMPANION_BIN</code></td><td>auto-detect</td></tr>
+          <tr><td><code>--allowed-browsers &lt;csv|all&gt;</code></td><td><code>BCM_ALLOWED_BROWSERS</code></td><td>primary browser only</td></tr>
+          <tr><td><code>--profile-dir &lt;path&gt;</code></td><td><code>BROWSER_COMPANION_PROFILE_DIR</code></td><td><code>~/.local/share/browser-companion-mcp/profile</code></td></tr>
+          <tr><td><code>--max-profile-slots &lt;n&gt;</code></td><td><code>BCM_MAX_PROFILE_SLOTS</code></td><td><code>5</code> (<code>0</code> disables, range <code>0</code>-<code>99</code>)</td></tr>
+          <tr><td><code>--instance &lt;name&gt;</code></td><td><code>BCM_INSTANCE</code></td><td>none</td></tr>
+          <tr><td><code>--port &lt;n&gt;</code></td><td><code>BROWSER_COMPANION_PORT</code></td><td><code>9222</code> (Firefox BiDi; <code>0</code> = auto)</td></tr>
+          <tr><td><code>--cdp-port &lt;n&gt;</code></td><td><code>BCM_CDP_PORT</code></td><td>unset — default on Linux/macOS is the detached per-browser Unix-socket holder (<code>&lt;companionId&gt;/&lt;browserKey&gt;/{cdp|bidi}.sock</code>, <code>0700</code>/<code>0600</code> + 32-byte token) for both Chromium (<code>--remote-debugging-pipe</code>, zero TCP ports) and Firefox (exclusive BiDi session holder); Windows named-pipe holder is not in 0.5.0. <strong>Warning:</strong> setting <code>--cdp-port</code> opens a local control port other local programs can reach.</td></tr>
+          <tr><td><code>--headless</code> / <code>--headed</code></td><td><code>BROWSER_COMPANION_HEADLESS=1</code></td><td>headed</td></tr>
+          <tr><td><code>--tack</code></td><td><code>BCM_TACK=1</code></td><td>off</td></tr>
+          <tr><td><code>--allow-unsafe-urls</code></td><td><code>BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1</code></td><td>off</td></tr>
+          <tr><td><code>--label &lt;name&gt;</code></td><td><code>BROWSER_COMPANION_LABEL</code></td><td><code>Agent</code></td></tr>
+          <tr><td><code>--agent-name &lt;name&gt;</code></td><td><code>BCM_AGENT_NAME</code></td><td>auto-detected brand</td></tr>
+          <tr><td><code>--group-color &lt;color&gt;</code></td><td><code>BROWSER_COMPANION_GROUP_COLOR</code></td><td><code>blue</code></td></tr>
+          <tr><td><code>--no-tab-groups</code> / <code>--tab-groups</code></td><td><code>BROWSER_COMPANION_TAB_GROUPS=0</code></td><td>enabled</td></tr>
+          <tr><td><code>--restore-session</code> / <code>--no-restore-session</code></td><td><code>BROWSER_COMPANION_RESTORE_SESSION=1</code></td><td>off</td></tr>
+          <tr><td><code>--process-recovery</code> / <code>--no-process-recovery</code></td><td><code>BCM_PROCESS_RECOVERY</code></td><td>on</td></tr>
+          <tr><td><code>--control-unopened-windows</code></td><td><code>BCM_CONTROL_UNOPENED_WINDOWS=1</code></td><td>off</td></tr>
+          <tr><td><code>--http</code></td><td><code>BCM_HTTP=1</code></td><td>off (stdio)</td></tr>
+          <tr><td><code>--http-port &lt;n&gt;</code></td><td><code>BCM_HTTP_PORT</code></td><td><code>3847</code></td></tr>
+          <tr><td><code>--http-host</code> / <code>--host &lt;host&gt;</code></td><td><code>BCM_HTTP_HOST</code></td><td><code>127.0.0.1</code></td></tr>
+          <tr><td><code>--auth-token</code> / <code>--token &lt;tok&gt;</code></td><td><code>BCM_AUTH_TOKEN</code></td><td><strong>required</strong> (&ge; 32 chars) for <code>--http</code> (including loopback)</td></tr>
+          <tr><td><code>--require-auth</code></td><td><code>BCM_REQUIRE_AUTH=1</code></td><td>deprecated no-op (always on)</td></tr>
+          <tr><td><code>--http-max-sessions &lt;n&gt;</code></td><td><code>BCM_HTTP_MAX_SESSIONS</code></td><td><code>32</code> (HTTP 429 at cap)</td></tr>
+          <tr><td><code>--http-session-ttl-ms &lt;ms&gt;</code></td><td><code>BCM_HTTP_SESSION_TTL_MS</code></td><td><code>1800000</code> (30 min idle expiry)</td></tr>
+          <tr><td><code>--allowed-origins &lt;csv&gt;</code></td><td><code>BCM_ALLOWED_ORIGINS</code></td><td>loopback origins only</td></tr>
+          <tr><td><code>--relay &lt;wss-url&gt;</code></td><td><code>BCM_RELAY_URL</code></td><td>none</td></tr>
+          <tr><td><code>--relay-token &lt;tok&gt;</code></td><td><code>BCM_RELAY_TOKEN</code></td><td>none</td></tr>
+          <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
+          <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
+          <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
+          <tr><td>(none)</td><td><code>BCM_UPLOAD_DIRS</code></td><td>only <code>&lt;profile&gt;/companion-uploads</code></td></tr>
+          <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>
+          <tr><td>(none)</td><td><code>BROWSER_COMPANION_HOST</code></td><td>loopback only</td></tr>
+          <tr><td><code>-h</code>, <code>--help</code></td><td>–</td><td>show every option</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </section>
+
+    <section id="profile-slots">
+      <h2>Profile Slots: Automatic Fallback When a Profile Is in Use</h2>
+      <p>
+        Starting in <strong>v0.5.0</strong>, if the dedicated companion profile a browser would open is already held by a
+        running browser or another live companion, the companion starts in the next free numbered profile slot beside it
+        instead of failing: <code>&lt;profile&gt;-001</code>, <code>&lt;profile&gt;-002</code>, and so on, up to
+        <code>--max-profile-slots</code> (default <strong>5</strong>). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
+      </p>
+      <ul>
+        <li><strong>Idle folders are reused.</strong> A profile folder left by a closed session is not "in use", so your saved companion profile is kept.</li>
+        <li><strong>What counts as held:</strong> another live companion server lock or slot claim, a Chromium <code>SingletonLock</code> or Firefox <code>lock</code> with a live PID, a live process whose command line names exactly that profile, or a live companion browser marker. Locks from exited processes are ignored.</li>
+        <li><strong>No racing:</strong> the companion writes its own claim file in the slot before the browser creates its lock.</li>
+        <li><strong>Firefox, including Snap Firefox:</strong> <code>~/browser-companion-mcp/firefox-profile</code> falls back to <code>firefox-profile-001</code>, <code>-002</code>, and so on, so a relay companion and a local companion can each run Firefox side by side.</li>
+        <li><strong>Second companion server on the same profile:</strong> moves to the next free slot instead of being refused. <code>--max-profile-slots 0</code> keeps the strict refusal.</li>
+        <li><strong>All slots held:</strong> a clear error lists the slots in use and how to raise <code>--max-profile-slots</code>.</li>
+        <li><strong>Reporting:</strong> <code>browser_status</code> returns <code>profileDir</code>, <code>profileSlot</code>, <code>profileSlotBase</code> and <code>maxProfileSlots</code>.</li>
+        <li>Every slot is checked against the personal-profile guards, so a fallback slot is never a personal browser profile.</li>
+      </ul>
+    </section>
+
+    <section id="privacy-security">
+      <h2>Privacy and Security in Local Mode and Relay Mode</h2>
+      <p>The same local protections apply in every transport, because they run inside the companion on your machine before any data is returned.</p>
+      <h3>Every mode</h3>
+      <ul>
+        <li><strong>Dedicated companion profiles only.</strong> The companion never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile. Personal profile paths are refused, and numbered fallback slots are dedicated companion profiles too.</li>
+        <li><strong>Attach only to its own browser.</strong> A marker in the companion profile, the live PID and the process command line are checked first.</li>
+        <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
+        <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
+        <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
+        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads from <code>&lt;profile&gt;/companion-uploads</code> or folders listed in <code>BCM_UPLOAD_DIRS</code>.</li>
+        <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
+        <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
+      </ul>
+      <h3>Local mode (<code>stdio</code> and <code>--http</code>)</h3>
+      <ul>
+        <li><code>stdio</code> is reachable only by the local MCP client that started the companion.</li>
+        <li><code>--http</code> binds to <code>127.0.0.1</code> by default. <code>--require-auth</code> requires a bearer token, and a non-loopback bind always enforces bearer auth. Other browser origins get <code>403</code>.</li>
+        <li><code>--instance &lt;name&gt;</code> gives each bot its own profile folder and port, and profile slots keep companions apart when a profile is held.</li>
+      </ul>
+      <h3>Relay mode (<code>--relay</code>)</h3>
+      <ul>
+        <li>The companion connects outbound over <code>wss://</code>; cleartext <code>ws://</code> is refused off loopback.</li>
+        <li><code>--e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code> encrypts MCP payloads end to end (<code>e2ee_v1</code>), so the relay only forwards ciphertext. The pinned client key stops a relay from answering the key exchange itself, and <code>--e2ee</code> without a pin is refused.</li>
+        <li>The relay token comes from <code>BCM_RELAY_TOKEN</code>, not the command line.</li>
+      </ul>
+    </section>
+
+    <section id="ai-docs">
+      <h2>AI-Optimised Markdown Documentation</h2>
+      <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
+      <ul>
+        <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
+        <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
+        <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
+        <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("theme-btn");
+      const sizeBtn = document.getElementById("text-size-btn");
+      const sizes = [16, 18, 20];
+      let sizeIdx = 0;
+
+      themeBtn.addEventListener("click", function () {
+        const dark = root.getAttribute("data-theme") === "dark";
+        root.setAttribute("data-theme", dark ? "light" : "dark");
+        themeBtn.textContent = dark ? "Dark" : "Light";
+      });
+
+      sizeBtn.addEventListener("click", function () {
+        sizeIdx = (sizeIdx + 1) % sizes.length;
+        root.style.setProperty("--font-size", sizes[sizeIdx] + "px");
+        sizeBtn.textContent = sizes[sizeIdx] === 16 ? "A+" : sizes[sizeIdx] + "px";
+      });
+
+      document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const text = btn.getAttribute("data-copy") || "";
+          navigator.clipboard?.writeText(text).then(function () {
+            const orig = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(function () { btn.textContent = orig; }, 1500);
+          });
+        });
+      });
+    })();
+  </script>
+<p>Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</p>
+</body>
+</html>

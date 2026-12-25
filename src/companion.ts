@@ -11,7 +11,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
-import { BrowserManager, BrowserHandle, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
+import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
   OwnedBrowserStore,
@@ -30,6 +30,8 @@ import {
   resolvePrimaryBrowserKey,
 } from "./discovery.js";
 import { OwnershipStore, OwnedTab } from "./ownership.js";
+import { get_process_start_time } from "./companion-identity.js";
+import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -46,13 +48,20 @@ import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand 
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
+  keepNewWindowsBehindOs,
   raiseBrowserWindowOs,
+  set_window_stack_os,
+  type ExecFileFn,
   type OsRaiseOptions,
   type OsRaiseResult,
+  type OsStackOptions,
+  type OsStackResult,
+  type StackDepth,
 } from "./window-focus.js";
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
+  PRIVACY_WATCH_SCRIPT,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -66,6 +75,7 @@ import {
   sanitizeText,
   sanitizeUrl,
   type DialogInfo,
+  type NetworkEntry,
   type RecordingState,
   type TabObservation,
 } from "./observe.js";
@@ -93,19 +103,192 @@ export interface CompanionOptions {
   ownedBrowsers?: OwnedBrowserStore;
   /** Injectable companion-owned PID termination helper (tests). */
   terminateOwnedProcess?: typeof terminateVerifiedOwnedProcess;
+  /** Injectable OS keep-behind / bottom-stacking helper (tests). */
+  keep_windows_behind_os?: (
+    pid: number | undefined,
+    ms: number,
+    opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn },
+  ) => Promise<boolean>;
+  /** Injectable OS window stack depth helper (tests). */
+  set_window_stack_os?: (opts: OsStackOptions) => Promise<OsStackResult>;
+}
+
+// US keyboard layout: the character each digit or punctuation key types while Shift is held.
+const SHIFT_ONLY_MASK = 8;
+const shifted_us: Record<string, string> = {
+  "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*", "9": "(", "0": ")",
+  "`": "~", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?",
+};
+
+// Character a single-character key types while only Shift is held: letters become uppercase,
+// digits and punctuation become their shifted US symbol, and any other character is typed as given.
+function shifted_char(key: string): string {
+  if (/^[a-z]$/i.test(key)) return key.toUpperCase();
+  return shifted_us[key] ?? key;
+}
+
+const VALID_MODIFIER_BITS: Record<string, number> = {
+  alt: 1,
+  control: 2,
+  ctrl: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  shift: 8,
+};
+
+const SPECIAL_KEYS: Record<string, { code: string; vk: number; text?: string }> = {
+  Enter: { code: "Enter", vk: 13, text: "\r" },
+  Tab: { code: "Tab", vk: 9 },
+  Escape: { code: "Escape", vk: 27 },
+  Backspace: { code: "Backspace", vk: 8 },
+  Delete: { code: "Delete", vk: 46 },
+  Insert: { code: "Insert", vk: 45 },
+  Space: { code: "Space", vk: 32, text: " " },
+  ArrowUp: { code: "ArrowUp", vk: 38 },
+  ArrowDown: { code: "ArrowDown", vk: 40 },
+  ArrowLeft: { code: "ArrowLeft", vk: 37 },
+  ArrowRight: { code: "ArrowRight", vk: 39 },
+  Home: { code: "Home", vk: 36 },
+  End: { code: "End", vk: 35 },
+  PageUp: { code: "PageUp", vk: 33 },
+  PageDown: { code: "PageDown", vk: 34 },
+  F1: { code: "F1", vk: 112 },
+  F2: { code: "F2", vk: 113 },
+  F3: { code: "F3", vk: 114 },
+  F4: { code: "F4", vk: 115 },
+  F5: { code: "F5", vk: 116 },
+  F6: { code: "F6", vk: 117 },
+  F7: { code: "F7", vk: 118 },
+  F8: { code: "F8", vk: 119 },
+  F9: { code: "F9", vk: 120 },
+  F10: { code: "F10", vk: 121 },
+  F11: { code: "F11", vk: 122 },
+  F12: { code: "F12", vk: 123 },
+};
+
+const SPECIAL_KEYS_BY_LOWER: Record<string, string> = Object.fromEntries(
+  Object.keys(SPECIAL_KEYS).map((k) => [k.toLowerCase(), k]),
+);
+SPECIAL_KEYS_BY_LOWER.esc = "Escape";
+
+export interface ParsedPressKey {
+  key: string;
+  code?: string;
+  vk: number;
+  mod_mask: number;
+  modifiers: string[];
+  text?: string;
+}
+
+function modifier_names_from_mask(mask: number): string[] {
+  const out: string[] = [];
+  if (mask & 1) out.push("Alt");
+  if (mask & 2) out.push("Control");
+  if (mask & 4) out.push("Meta");
+  if (mask & 8) out.push("Shift");
+  return out;
+}
+
+/**
+ * AG-INC-026 (0.5.0): Parse and strictly validate press_key inputs.
+ * Supports combined forms ("Shift+k", "Ctrl+A", "Control+Shift+Z", "Alt+F4", "Ctrl++"),
+ * literal "+", F1-F12, standard named keys, and single printable characters.
+ * Rejects unknown key names and unknown modifiers with a clear error.
+ */
+export function parse_press_key(raw_key: string, explicit_modifiers: string[] = []): ParsedPressKey {
+  if (typeof raw_key !== "string" || raw_key.length === 0) {
+    throw new Error("press_key requires a non-empty key name.");
+  }
+
+  let base_part: string;
+  let combo_mods: string[] = [];
+  if (raw_key === "+") {
+    base_part = "+";
+  } else if (raw_key.includes("+")) {
+    if (raw_key.endsWith("++")) {
+      const prefix = raw_key.slice(0, -2);
+      combo_mods = prefix.split("+");
+      base_part = "+";
+    } else {
+      const parts = raw_key.split("+");
+      combo_mods = parts.slice(0, -1);
+      base_part = parts[parts.length - 1];
+    }
+    if (!base_part || combo_mods.some((m) => !m.trim())) {
+      throw new Error(
+        `Invalid key combination "${raw_key}". Use modifier combos like "Shift+k", "Ctrl+A", "Alt+F4", or "+" for a literal plus.`,
+      );
+    }
+  } else {
+    base_part = raw_key;
+  }
+
+  let mod_mask = 0;
+  for (const mod of [...combo_mods, ...explicit_modifiers]) {
+    const norm = String(mod).trim().toLowerCase();
+    const bit = VALID_MODIFIER_BITS[norm];
+    if (!bit) {
+      throw new Error(
+        `Unknown modifier "${mod}". Accepted modifiers: Alt, Control (Ctrl), Meta (Cmd, Command), Shift.`,
+      );
+    }
+    mod_mask |= bit;
+  }
+
+  const canonical = SPECIAL_KEYS_BY_LOWER[base_part.toLowerCase()];
+  if (canonical) {
+    const spec = SPECIAL_KEYS[canonical];
+    return {
+      key: canonical === "Space" ? " " : canonical,
+      code: spec.code,
+      vk: spec.vk,
+      mod_mask,
+      modifiers: modifier_names_from_mask(mod_mask),
+      ...(spec.text ? { text: spec.text } : {}),
+    };
+  }
+
+  const chars = [...base_part];
+  if (chars.length === 1) {
+    const ch = chars[0];
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp < 0x20 || cp === 0x7f) {
+      throw new Error(`Control character key "${raw_key}" is not supported; use a named key such as Enter, Tab, Escape, or Backspace.`);
+    }
+    // When Ctrl/Alt/Meta is held without Shift (e.g. "Ctrl+A"), normalize uppercase ASCII letter to lowercase
+    // so shortcuts match consistently across Chromium CDP and Firefox BiDi.
+    const key = /^[A-Z]$/.test(ch) && mod_mask !== 0 && (mod_mask & SHIFT_ONLY_MASK) === 0 ? ch.toLowerCase() : ch;
+    const vk = ch.toUpperCase().charCodeAt(0);
+    const text = mod_mask === 0 ? ch : mod_mask === SHIFT_ONLY_MASK ? shifted_char(ch) : undefined;
+    const code = /^[a-z]$/i.test(ch) ? `Key${ch.toUpperCase()}` : /^[0-9]$/.test(ch) ? `Digit${ch}` : undefined;
+    return { key, code, vk, mod_mask, modifiers: modifier_names_from_mask(mod_mask), ...(text ? { text } : {}) };
+  }
+
+  throw new Error(
+    `Unknown key "${raw_key}". Accepted keys: single printable characters, named keys (Enter, Tab, Escape, Backspace, Delete, Insert, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, F1-F12), or modifier combos such as "Shift+k", "Ctrl+A", "Alt+F4".`,
+  );
 }
 
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
+  readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
   private readonly createSecondaryManagerFn?: (key: BrowserKey, binPath: string, profileDir: string) => BrowserManager;
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  private readonly keep_windows_behind_os_fn: (
+    pid: number | undefined,
+    ms: number,
+    opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exec?: ExecFileFn },
+  ) => Promise<boolean>;
+  private readonly set_window_stack_os_fn: (opts: OsStackOptions) => Promise<OsStackResult>;
   private primaryKeyCache?: BrowserKey;
   private secondaryManagers = new Map<BrowserKey, BrowserManager>();
   private launchingBrowsers = new Map<BrowserKey, Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }>>();
@@ -123,9 +306,13 @@ export class Companion {
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
+    this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
-    this.ownership = new OwnershipStore(this.browser.profileDir);
-    this.ownedBrowsers = opts.ownedBrowsers ?? new OwnedBrowserStore(ownedBrowsersStatePath(this.browser.profileDir));
+    this.ownership = new OwnershipStore(this.browser.profileDir, { companionId: this.companion_id });
+    this.custom_owned_browsers = Boolean(opts.ownedBrowsers);
+    this.ownedBrowsers =
+      opts.ownedBrowsers ??
+      new OwnedBrowserStore(ownedBrowsersStatePath(this.browser.profileDir), { companionId: this.companion_id });
     this.terminateOwnedProcessFn = opts.terminateOwnedProcess ?? terminateVerifiedOwnedProcess;
     this.detectBrowsersFn = opts.detectBrowsers ?? (() => detectInstalledBrowsers(this.config.browserBin));
     this.createSecondaryManagerFn = opts.createSecondaryManager;
@@ -133,6 +320,8 @@ export class Companion {
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
+    this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
+    this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -202,7 +391,7 @@ export class Companion {
       }
       const mgr = this.createSecondaryManagerFn
         ? this.createSecondaryManagerFn(key, binPath ?? "", dir)
-        : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+        : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0, companionId: this.companion_id });
       this.secondaryManagers.set(key, mgr);
     }
   }
@@ -213,7 +402,7 @@ export class Companion {
     const dir = secondaryProfileDir(this.browser.profileDir, key);
     const mgr = this.createSecondaryManagerFn
       ? this.createSecondaryManagerFn(key, binPath, dir)
-      : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0 });
+      : new BrowserManager({ ...this.config, browserBin: binPath, profileDir: dir, port: 0, companionId: this.companion_id });
     this.secondaryManagers.set(key, mgr);
     return mgr;
   }
@@ -303,6 +492,7 @@ export class Companion {
       privacyLockedTabs: lockedCount,
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
+      browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
     };
   }
 
@@ -371,6 +561,7 @@ export class Companion {
       const marker = manager.readMarker();
       const pid = handle.pid ?? marker?.pid;
       const protocol = handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp");
+      const sec_transport = handle.transport ?? handle.client.transport ?? marker?.transport ?? "websocket";
       if (typeof pid === "number" && pid > 0) {
         this.ownedBrowsers.record({
           browser: knownKey,
@@ -378,22 +569,28 @@ export class Companion {
           profileDir: manager.profileDir,
           port: handle.port,
           protocol,
+          companionId: this.companion_id,
+          processStartTime: marker?.processStartTime ?? get_process_start_time(pid) ?? undefined,
           startedAt: marker?.startedAt ?? new Date().toISOString(),
         });
       }
       return {
         launched: !handle.attached,
         reused: handle.attached,
+        companionId: this.companion_id,
+        transport: sec_transport,
         port: handle.port,
         pid: handle.pid ?? marker?.pid,
         browser: handle.browser,
         browserKey: knownKey,
-        protocol: handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp"),
-        cdpHost: "127.0.0.1",
+        protocol,
+        cdpHost: sec_transport === "pipe" ? null : "127.0.0.1",
         profileDir: manager.profileDir,
       };
     }
     const h = await this.browser.launch({ headless: opts.headless, browserBin: knownKey ? undefined : opts.browser, restoreSession: opts.restoreSession });
+    // AG-INC-022: keep tab-ownership and owned-browsers state inside the chosen profile slot.
+    this.syncStateStoresToProfileDir(this.browser.profileDir);
     const marker = this.browser.readMarker();
     if (marker?.browserBin) {
       this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
@@ -401,6 +598,7 @@ export class Companion {
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     this.ensureClientEventHooks(h, primaryKey);
     const primaryPid = h.pid ?? marker?.pid;
+    const primary_transport = h.transport ?? h.client.transport ?? marker?.transport ?? "websocket";
     if (typeof primaryPid === "number" && primaryPid > 0) {
       this.ownedBrowsers.record({
         browser: primaryKey,
@@ -408,34 +606,49 @@ export class Companion {
         profileDir: this.browser.profileDir,
         port: h.port,
         protocol: h.protocol ?? h.client.protocol ?? "cdp",
+        companionId: this.companion_id,
+        processStartTime: marker?.processStartTime ?? get_process_start_time(primaryPid) ?? undefined,
         startedAt: marker?.startedAt ?? new Date().toISOString(),
       });
     }
     return {
       launched: !h.reused,
       reused: h.reused,
+      companionId: this.companion_id,
+      transport: primary_transport,
       port: h.port,
       pid: h.pid,
       browser: h.browser,
       browserKey: primaryKey,
       protocol: h.protocol ?? h.client.protocol ?? "cdp",
-      cdpHost: "127.0.0.1",
+      cdpHost: primary_transport === "pipe" ? null : "127.0.0.1",
       profileDir: this.browser.profileDir,
     };
+  }
+
+  private syncStateStoresToProfileDir(profileDir: string): void {
+    this.ownership.setProfileDir(profileDir);
+    if (!this.custom_owned_browsers) {
+      this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
+    }
   }
 
   private lookupVerifiedOwnedRecord(key: BrowserKey): OwnedBrowserRecord | null {
     const stored = this.ownedBrowsers.getVerified(key);
     if (stored) return stored;
-    // Fallback 1: check dedicated companion marker file (for browsers started before owned-browsers.json existed)
+    // AG-INC-019 / AG-PRB-008: only trust a marker that explicitly carries THIS companion's companionId
+    // AND passes PID + processStartTime + profileDir verification. Missing or foreign companionId = NOT MINE.
     const mgr = this.getManagerForKey(key);
     const marker = mgr?.readMarker();
     if (
       mgr &&
       marker &&
+      marker.companionId === this.companion_id &&
       typeof marker.pid === "number" &&
       marker.pid > 0 &&
-      verifyPidMatchesCompanionProfile(marker.pid, mgr.profileDir)
+      verifyPidMatchesCompanionProfile(marker.pid, mgr.profileDir, {
+        expectedStartTime: marker.processStartTime,
+      })
     ) {
       return {
         browser: key,
@@ -443,16 +656,18 @@ export class Companion {
         profileDir: mgr.profileDir,
         port: marker.port,
         protocol: marker.protocol ?? (key === "firefox" ? "bidi" : "cdp"),
+        companionId: marker.companionId,
+        processStartTime: marker.processStartTime,
         startedAt: marker.startedAt,
       };
     }
-    // Fallback 2 (Firefox): inspect dedicated companion Firefox profile lock symlink (e.g. 10.0.3.1:+<pid>)
-    // and apply the exact same verifyPidMatchesCompanionProfile guard so personal Firefox is never matched.
+    // AG-INC-019: shared ~/browser-companion-mcp/firefox-profile fallback is DROPPED.
+    // Only inspect this companion's own manager/secondary Firefox profile, requiring our companionId
+    // (unless --control-unopened-windows is explicitly enabled AND no foreign companionId marker exists).
     if (key === "firefox") {
       const candidates = [
         ...(mgr ? [mgr.profileDir] : []),
         secondaryProfileDir(this.browser.profileDir, "firefox"),
-        path.join(os.homedir(), "browser-companion-mcp", "firefox-profile"),
       ];
       const seen = new Set<string>();
       for (const dir of candidates) {
@@ -460,19 +675,35 @@ export class Companion {
         if (seen.has(resolved)) continue;
         seen.add(resolved);
         const lockPid = readFirefoxLockPid(resolved);
-        if (lockPid && verifyPidMatchesCompanionProfile(lockPid, resolved)) {
-          let port = marker?.port ?? 0;
-          try {
-            const m = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8")) as { port?: number };
-            if (typeof m.port === "number" && m.port > 0) port = m.port;
-          } catch { /* ignore */ }
+        if (!lockPid) continue;
+        let dirMarker: { pid?: number; port?: number; companionId?: string; processStartTime?: string; startedAt?: string } | undefined;
+        try {
+          dirMarker = JSON.parse(fs.readFileSync(path.join(resolved, MARKER_FILE), "utf8"));
+        } catch {
+          dirMarker = undefined;
+        }
+        const foreign_marker = Boolean(dirMarker?.companionId && dirMarker.companionId !== this.companion_id);
+        if (foreign_marker) continue;
+        const launched_by_this_companion = Boolean(
+          dirMarker &&
+          dirMarker.pid === lockPid &&
+          dirMarker.companionId === this.companion_id,
+        );
+        if (
+          (launched_by_this_companion || this.config.control_unopened_windows) &&
+          verifyPidMatchesCompanionProfile(lockPid, resolved, {
+            expectedStartTime: launched_by_this_companion ? dirMarker?.processStartTime : undefined,
+          })
+        ) {
           return {
             browser: "firefox",
             pid: lockPid,
             profileDir: resolved,
-            port,
+            port: typeof dirMarker?.port === "number" && dirMarker.port > 0 ? dirMarker.port : (marker?.port ?? 0),
             protocol: "bidi",
-            startedAt: marker?.startedAt ?? new Date().toISOString(),
+            companionId: launched_by_this_companion ? this.companion_id : undefined,
+            processStartTime: launched_by_this_companion ? dirMarker?.processStartTime : undefined,
+            startedAt: dirMarker?.startedAt ?? marker?.startedAt ?? new Date().toISOString(),
           };
         }
       }
@@ -639,7 +870,13 @@ export class Companion {
       try {
         const h = await mgr.connect();
         if (h.attached && (await this.hasPersonalTabs(h))) {
-          return await this.cleanupAttachedOwnedTabs(h, key, primaryKey);
+          // "Attached" also covers a companion-launched browser that this server reconnected to (e.g. after
+          // an MCP restart). If that browser is verified as companion-owned (its process runs on the
+          // dedicated companion profile), stop it even when it holds a tab the companion does not own.
+          // A browser the companion did not launch is never terminated here.
+          const verifiedOwned = this.lookupVerifiedOwnedRecord(key);
+          const samePid = !verifiedOwned || typeof h.pid !== "number" || h.pid === verifiedOwned.pid;
+          if (!verifiedOwned || !samePid) return await this.cleanupAttachedOwnedTabs(h, key, primaryKey);
         }
       } catch {
         // not connectable -> proceed to normal stop / stale-PID recovery
@@ -960,6 +1197,11 @@ export class Companion {
       lockedAt: new Date().toISOString(),
     };
     this.privacyLocks.set(targetId, state);
+    {
+      // AG-CR-024: entries captured on the sensitive page are never kept.
+      const o = this.observations.get(targetId);
+      if (o) { o.pendConsole = []; o.pendNetwork = []; }
+    }
     this.workingTabs.delete(targetId);
     const tag = this.ownership.get(targetId)?.tag;
     try {
@@ -1264,8 +1506,33 @@ export class Companion {
 
   // ---------- bundled MV3 Tab Groups extension ----------
 
+  private readonly extensionLoadTried = new WeakSet<object>();
+
+  /**
+   * Load the bundled helper extension over CDP when it is not running. Google Chrome ignores the
+   * --load-extension switch, so this is how the helper gets into the dedicated companion profile.
+   */
+  private async loadBundledExtension(h: BrowserHandle): Promise<void> {
+    if (this.extensionLoadTried.has(h.client)) return;
+    this.extensionLoadTried.add(h.client);
+    const dir = bundledExtensionDir();
+    if (!dir) return;
+    try {
+      await h.client.send("Extensions.loadUnpacked", { path: dir });
+    } catch {
+      // Not supported by this browser: callers fall back as before.
+    }
+  }
+
   private async extensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
     if (!this.config.tabGroups || h.protocol === "bidi" || h.client.protocol === "bidi") return undefined;
+    const found = await this.findExtensionWorkerSession(h, browserKey);
+    if (found) return found;
+    await this.loadBundledExtension(h);
+    return this.findExtensionWorkerSession(h, browserKey);
+  }
+
+  private async findExtensionWorkerSession(h: BrowserHandle, browserKey: BrowserKey): Promise<string | undefined> {
     const cached = this.extWorkerSessions.get(browserKey);
     if (cached) {
       const live = await this.liveTargets(h);
@@ -1277,8 +1544,9 @@ export class Companion {
     const deadline = Date.now() + 2000;
     while (Date.now() < deadline) {
       const live = await this.liveTargets(h);
-      const sw = live.find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
-      if (sw) {
+      // Several extensions can have a background.js worker; check each one for the companion marker.
+      const workers = live.filter((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
+      for (const sw of workers) {
         try {
           const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
           const ok = await this.evaluate<boolean>(h, sessionId, 'typeof globalThis.__browserCompanion === "object"');
@@ -1345,6 +1613,106 @@ export class Companion {
     return closed;
   }
 
+  /** Calling agent label for window ownership (same resolution as the cursor badge, without a per-tab override). */
+  private callingAgentLabel(paramName?: string): string {
+    const call = agentCallStore.getStore();
+    return pickAgentLabel({
+      paramName: paramName ?? call?.paramName ?? call?.sessionParamName,
+      headerName: call?.headerName,
+      clientInfoName: call?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL,
+    });
+  }
+
+  /**
+   * windowTargetId: the named tab must be owned, and its window must be a window the calling agent opened
+   * (a windowRoot tab recorded for that owner), and must hold no tab that the companion does not own.
+   */
+  private async assertOwnedWindowOfCaller(h: BrowserHandle, windowTargetId: string, owner: string): Promise<void> {
+    this.ownership.assertOwned(windowTargetId, "open a tab in its window");
+    const winId = await this.windowIdOf(h, windowTargetId).catch(() => undefined);
+    if (winId === undefined) throw new Error(`Cannot resolve the window of owned tab ${windowTargetId}.`);
+    const live = (await this.liveTargets(h)).filter((t) => t.type === "page");
+    const inWindow: string[] = [];
+    for (const t of live) {
+      const w = await this.windowIdOf(h, t.targetId).catch(() => undefined);
+      if (w !== undefined && String(w) === String(winId)) inWindow.push(t.targetId);
+    }
+    const unowned = inWindow.filter((id) => !this.ownership.isOwned(id));
+    if (unowned.length) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: it holds tab(s) the companion does not own.`);
+    }
+    const roots = inWindow.map((id) => this.ownership.get(id)).filter((t) => t?.windowRoot);
+    const root = roots.find((t) => t?.targetId === windowTargetId) ?? roots[0];
+    if (!root) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: it is not a window opened by open_tab as a new window.`);
+    }
+    if ((root.owner ?? owner) !== owner) {
+      throw new Error(`Refusing to add a tab to the window of ${windowTargetId}: that window is owned by another agent (${root.owner}).`);
+    }
+  }
+
+  /** Create a tab inside the owned window holding joinTargetId, via the bundled extension (Chromium only). */
+  private async createTabInOwnedWindow(h: BrowserHandle, joinTargetId: string, url: string, wantForeground: boolean): Promise<string> {
+    const browserKey = this.tryPrimaryBrowserKey() ?? "custom";
+    const winId = await this.windowIdOf(h, joinTargetId);
+    const sw = await this.extensionWorkerSession(h, browserKey).catch(() => undefined);
+    if (!sw || typeof winId !== "number") {
+      throw new Error("Adding a tab to an owned window needs the bundled Chromium helper extension, which is not available here. Open a new window instead.");
+    }
+    // The extension addresses windows by its own ids; map through the tab URL/window match.
+    const before = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
+    const joinInfo = (await this.liveTargets(h)).find((t) => t.targetId === joinTargetId);
+    const extWin = await this.evaluate<number | undefined>(
+      h, sw,
+      "chrome.tabs.query({}).then(ts => { const m = ts.find(t => (t.url || t.pendingUrl || '') === " + JSON.stringify(joinInfo?.url ?? "") + "); return m ? m.windowId : undefined; })",
+    ).catch(() => undefined);
+    if (typeof extWin !== "number") throw new Error(`Could not find the window of owned tab ${joinTargetId} in the helper extension.`);
+    await this.evaluate(
+      h, sw,
+      "globalThis.__browserCompanion.createTabInWindow(" + JSON.stringify({ windowId: extWin, url, active: wantForeground }) + ")",
+    );
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !before.has(t.targetId));
+      for (const p of pages) {
+        const w = await this.windowIdOf(h, p.targetId).catch(() => undefined);
+        if (w !== undefined && String(w) === String(winId)) return p.targetId;
+      }
+      await sleep(50);
+    }
+    throw new Error(`The new tab did not appear in the owned window of ${joinTargetId}.`);
+  }
+
+  /**
+   * Confirm that the tab (and, for a new window, its window) really exists before reporting success.
+   * A result is only `opened: true` when the target is live and its window id could be read.
+   */
+  private async confirmOpened(
+    h: BrowserHandle,
+    targetId: string,
+    newWindow: boolean,
+    beforeIds: Set<string>,
+  ): Promise<{ opened: boolean; status: "opened" | "not_confirmed"; windowConfirmed: boolean; windowCreated: boolean; confirmedWindowId?: number | string; notConfirmedReason?: string }> {
+    const live = (await this.liveTargets(h).catch(() => [])).find((t) => t.type === "page" && t.targetId === targetId);
+    const winId = live ? await this.windowIdOf(h, targetId).catch(() => undefined) : undefined;
+    if (!live) return { opened: false, status: "not_confirmed", windowConfirmed: false, windowCreated: false, notConfirmedReason: "target not found after open" };
+    if (winId === undefined) return { opened: false, status: "not_confirmed", windowConfirmed: false, windowCreated: false, notConfirmedReason: "window id could not be read" };
+    let windowCreated = false;
+    if (newWindow) {
+      windowCreated = true;
+      for (const t of (await this.liveTargets(h)).filter((t) => t.type === "page" && beforeIds.has(t.targetId))) {
+        const w = await this.windowIdOf(h, t.targetId).catch(() => undefined);
+        if (w !== undefined && String(w) === String(winId)) { windowCreated = false; break; }
+      }
+      if (!windowCreated) {
+        return { opened: false, status: "not_confirmed", windowConfirmed: true, windowCreated: false, confirmedWindowId: winId, notConfirmedReason: "new window landed in an already open window" };
+      }
+    }
+    return { opened: true, status: "opened", windowConfirmed: true, windowCreated, confirmedWindowId: winId };
+  }
+
   /**
    * Resolve the browser instance to open a tab in.
    * When requestedBrowser is omitted, connects to the already-running primary browser.
@@ -1405,9 +1773,39 @@ export class Companion {
     newWindow?: boolean;
     focusMode?: "foreground" | "background";
     browser?: string;
+    /** Open as a tab inside the window that holds this owned tab (must be owned by the calling agent). */
+    windowTargetId?: string;
+    /** Per-call --tack opt-in: allow a plain tab in an already open window. */
+    tack?: boolean;
+    /** Calling agent label, used for window ownership. */
+    agentName?: string;
+    /** AG-REQ-005: optional window size/state applied to the opened tab's window. */
+    width?: number;
+    height?: number;
+    windowState?: string;
   }): Promise<Record<string, unknown>> {
     const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
     const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser);
+    const tack = Boolean(this.config.tack) || opts.tack === true;
+    const owner = this.callingAgentLabel(opts.agentName);
+    let joinTargetId: string | undefined;
+    let newWindow: boolean;
+    if (opts.windowTargetId) {
+      // Join an existing window only when that window belongs to the calling agent.
+      await this.assertOwnedWindowOfCaller(h, opts.windowTargetId, owner);
+      joinTargetId = opts.windowTargetId;
+      newWindow = false;
+    } else if (opts.newWindow === true) {
+      newWindow = true;
+    } else if (tack) {
+      // --tack opt-in keeps the legacy behaviour: a tab in the existing window unless newWindow was asked for.
+      newWindow = false;
+    } else {
+      // Default isolation: never add a tab to a window that is already open; open a new window instead.
+      // newWindow: false without --tack or windowTargetId is treated the same way.
+      newWindow = true;
+    }
+    opts = { ...opts, newWindow };
     const focusMode: "foreground" | "background" = opts.focusMode ?? (opts.focus ? "foreground" : "background");
     const wantForeground = focusMode === "foreground";
     let targetId: string | undefined;
@@ -1415,14 +1813,20 @@ export class Companion {
     let extTabId: number | undefined;
     let cdpWindowId: number | string | undefined;
     let beforeIdsForWindow = new Set<string>();
+    // Preferred: place new background windows at the bottom of the stack and keep them there.
+    // Fallback when the OS helper cannot control stacking: minimise the window.
+    const behind = (await this.keep_windows_behind_os_fn(h.pid, wantForeground ? 0 : 10_000, { platform: this.platform, env: this.env })) && !wantForeground;
 
+    // AG-INC-027: create on about:blank first, attach session + Runtime/Log capture, and THEN
+    // navigate to the target URL so console messages logged during initial page load are captured.
+    const initialUrl = "about:blank";
     if (opts.newWindow) {
       beforeIdsForWindow = new Set((await this.liveTargets(h)).filter((t) => t.type === "page").map((t) => t.targetId));
       const swSession = await this.extensionWorkerSession(h, browserKey);
       if (swSession) {
         try {
           const created = await this.evaluate<{ windowId?: number; tabId?: number }>(
-            h, swSession, "globalThis.__browserCompanion.createWindow(" + JSON.stringify({ url, focused: wantForeground }) + ")"
+            h, swSession, "globalThis.__browserCompanion.createWindow(" + JSON.stringify({ url: initialUrl, focused: wantForeground }) + ")"
           );
           extWindowId = created?.windowId;
           extTabId = created?.tabId;
@@ -1430,7 +1834,7 @@ export class Companion {
           while (Date.now() < deadline && !targetId) {
             const pages = (await this.liveTargets(h)).filter((t) => t.type === "page" && !beforeIdsForWindow.has(t.targetId));
             if (pages.length) {
-              const exact = pages.find((p) => p.url === url || p.url.startsWith(url));
+              const exact = pages.find((p) => p.url === initialUrl || p.url.startsWith(initialUrl));
               targetId = (exact ?? pages[pages.length - 1]).targetId;
               break;
             }
@@ -1439,23 +1843,31 @@ export class Companion {
         } catch { /* fall back to CDP Target.createTarget */ }
       }
       if (!targetId) {
-        const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, newWindow: true, background: !wantForeground });
+        const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url: initialUrl, newWindow: true, background: !wantForeground });
         targetId = r.targetId;
-        if (!wantForeground) {
+        if (!wantForeground && !behind) {
           cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
         }
-      } else if (!wantForeground) {
+      } else if (!wantForeground && !behind) {
         // Extension-created background window: apply the same Wayland-safe minimize.
         cdpWindowId = await this.minimizeTargetWindow(h, targetId, beforeIdsForWindow);
       }
+    } else if (joinTargetId) {
+      targetId = await this.createTabInOwnedWindow(h, joinTargetId, initialUrl, wantForeground);
     } else {
-      const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url, background: !wantForeground });
+      const r = await h.client.send<{ targetId: string }>("Target.createTarget", { url: initialUrl, background: !wantForeground });
       targetId = r.targetId;
     }
 
-    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey };
+    const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey, owner, ...(newWindow ? { windowRoot: true } : {}) };
     this.ownership.add(tab);
     this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
+
+    // Attach and enable Runtime/Network/BiDi observation BEFORE navigating to the target URL.
+    const sessionId = await this.session(h, browserKey, targetId);
+    if (url !== "about:blank") {
+      await h.client.send("Page.navigate", { url }, sessionId);
+    }
 
     // Clean up any initial empty starter about:blank window now that our real tab/window exists.
     await this.cleanupStarterWindows(manager, h, targetId);
@@ -1464,11 +1876,12 @@ export class Companion {
     if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
       await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
     }
-    const sessionId = await this.session(h, browserKey, targetId);
     if (wantForeground) {
       await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
       await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
     }
+
+    if (behind) await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env });
 
     // Check privacy stand-off immediately after load before returning.
     const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
@@ -1481,8 +1894,38 @@ export class Companion {
     if (info) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
+    let windowBounds: Record<string, unknown> | undefined;
+    if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
+      try {
+        windowBounds = await this.setWindowBounds(targetId, { width: opts.width, height: opts.height, windowState: opts.windowState });
+      } catch (err) {
+        windowBounds = { applied: false, error: (err as Error).message };
+      }
+    }
+    let window_placement: "foreground" | "bottom_of_stack" | "minimized_fallback" | "existing_window";
+    let background_fallback = false;
+    let background_fallback_reason: string | undefined;
+    if (!opts.newWindow) {
+      window_placement = "existing_window";
+    } else if (wantForeground) {
+      window_placement = "foreground";
+    } else if (behind) {
+      window_placement = "bottom_of_stack";
+    } else {
+      window_placement = "minimized_fallback";
+      background_fallback = true;
+      background_fallback_reason = isLinuxWayland(this.platform, this.env)
+        ? "gnome_helper_unavailable"
+        : "not_gnome_wayland";
+    }
     return {
       targetId,
+      ...confirmation,
+      ...(windowBounds ? { windowBounds } : {}),
+      owner,
+      isolation: tack ? "tack" : "isolated",
+      tack,
       browser: browserKey,
       tag: opts.tag,
       url: finalUrl,
@@ -1490,6 +1933,9 @@ export class Companion {
       labeledTitle: labeledTitle ?? info?.title ?? "",
       newWindow: Boolean(opts.newWindow),
       focusMode,
+      window_placement,
+      ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
+      ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
       tabGroup,
       privacyLocked: privacy.locked,
@@ -1636,11 +2082,13 @@ export class Companion {
     const existing = this.sessions.get(targetId);
     if (existing) return existing;
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-    await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.sessions.set(targetId, sessionId);
+    // AG-INC-027: map sessionToTarget BEFORE Page.enable / Runtime.enable so early console or
+    // network events arriving during observer setup are never dropped by handleObservationEvent.
+    this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
+    await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.obs(targetId).enabled = false;
     await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
-    this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     return sessionId;
   }
 
@@ -1825,6 +2273,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "focus");
     const protocol = h.protocol ?? h.client.protocol;
     const onWayland = isLinuxWayland(this.platform, this.env);
+    const helperReady = await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env });
 
     // 1. Restore ONLY the window containing targetId if it was minimized (CDP & BiDi).
     //    NOTE: On native Linux Wayland, xdg-shell has set_minimized and NO unset_minimized request —
@@ -1845,11 +2294,12 @@ export class Companion {
         const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
         if (info?.url) infoUrl = info.url;
         if (info?.title) infoTitle = info.title;
+        // Re-creating the window makes GNOME lift the browser's other windows, so only do it without the helper.
         const r = await this.evaluate<{ focused?: boolean; reparented?: boolean }>(
           h,
           swSession,
           "globalThis.__browserCompanion.focusTab(" +
-            JSON.stringify({ url: infoUrl, title: infoTitle, reparentWindow: onWayland }) +
+            JSON.stringify({ url: infoUrl, title: infoTitle, reparentWindow: onWayland && !helperReady }) +
             ")",
         ).catch(() => undefined);
         extFocused = Boolean(r?.focused);
@@ -1980,6 +2430,11 @@ export class Companion {
     };
   }
 
+  private browserKeysOf(ids: string[]): BrowserKey[] {
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    return ids.map((id) => this.ownership.get(id)?.browser ?? primaryKey);
+  }
+
   private async closeIds(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
@@ -2015,6 +2470,259 @@ export class Companion {
     return closed;
   }
 
+  /**
+   * AG-REQ-005: maximise, minimise, restore, resize (width/height, optional position) or fullscreen an owned tab's window.
+   * Only a window whose every page tab is owned by this companion is changed, so a window shared with the
+   * user's own tabs (for example with --tack) is never resized. Works over CDP (Browser.setWindowBounds) and
+   * Firefox WebDriver BiDi (browser.setClientWindowState through the BiDi adapter).
+   */
+  async setWindowBounds(
+    targetId: string | undefined,
+    opts: { width?: number; height?: number; left?: number; top?: number; windowState?: string },
+  ): Promise<Record<string, unknown>> {
+    const states = ["normal", "maximized", "minimized", "fullscreen"];
+    if (opts.windowState !== undefined && !states.includes(opts.windowState)) {
+      throw new Error(`windowState must be one of ${states.join(", ")}.`);
+    }
+    const sizeGiven = opts.width !== undefined || opts.height !== undefined || opts.left !== undefined || opts.top !== undefined;
+    if (!sizeGiven && opts.windowState === undefined) throw new Error("Provide width and/or height, or windowState.");
+    if ((opts.width !== undefined) !== (opts.height !== undefined)) throw new Error("Provide both width and height.");
+    for (const [k, v] of Object.entries({ width: opts.width, height: opts.height })) {
+      if (v !== undefined && (!Number.isInteger(v) || v < 100 || v > 16384)) throw new Error(`${k} must be an integer between 100 and 16384.`);
+    }
+    for (const [k, v] of Object.entries({ left: opts.left, top: opts.top })) {
+      if (v !== undefined && (!Number.isInteger(v) || v < -16384 || v > 16384)) throw new Error(`${k} must be an integer.`);
+    }
+    if (sizeGiven && opts.windowState !== undefined && opts.windowState !== "normal") {
+      throw new Error("width/height can only be set together with windowState \"normal\" (or no windowState).");
+    }
+    const { h, targetId: id } = await this.requireOwned(targetId, "resize the window of");
+    const windowId = await this.windowIdOf(h, id);
+    if (windowId === undefined) throw new Error("Could not find the window of this tab.");
+    for (const t of await this.liveTargets(h)) {
+      if (t.type !== "page" || t.targetId === id) continue;
+      let other: number | string | undefined;
+      try { other = await this.windowIdOf(h, t.targetId); } catch { other = undefined; }
+      if (other === undefined || String(other) !== String(windowId)) continue;
+      if (!this.ownership.isOwned(t.targetId)) {
+        throw new Error("This window also holds a tab the companion does not own; refusing to change its size or state.");
+      }
+    }
+    type Bounds = { windowState?: string; left?: number; top?: number; width?: number; height?: number };
+    const readBounds = async (): Promise<Bounds> => {
+      try {
+        const r = await h.client.send<{ bounds?: Bounds }>("Browser.getWindowBounds", { windowId });
+        if (r?.bounds) return r.bounds;
+      } catch { /* BiDi adapter has no Browser.getWindowBounds */ }
+      const r = await h.client.send<{ bounds?: Bounds }>("Browser.getWindowForTarget", { targetId: id });
+      return r?.bounds ?? {};
+    };
+    const before = await readBounds();
+    if (sizeGiven) {
+      // CDP refuses size changes unless the window is normal; restore it first.
+      if (before.windowState && before.windowState !== "normal") {
+        await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+        await sleep(150);
+      }
+      const bounds: Bounds = {};
+      if (opts.width !== undefined) { bounds.width = opts.width; bounds.height = opts.height; }
+      if (opts.left !== undefined) bounds.left = opts.left;
+      if (opts.top !== undefined) bounds.top = opts.top;
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds });
+    } else if (opts.windowState !== undefined) {
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: opts.windowState } });
+    }
+    await sleep(250);
+    const after = await readBounds();
+    const result: Record<string, unknown> = {
+      targetId: id,
+      windowId,
+      protocol: h.protocol ?? h.client.protocol ?? "cdp",
+      requested: { ...(opts.windowState !== undefined ? { windowState: opts.windowState } : {}), ...(sizeGiven ? { width: opts.width, height: opts.height, left: opts.left, top: opts.top } : {}) },
+      bounds: after,
+    };
+    if (opts.windowState !== undefined && !sizeGiven && after.windowState && after.windowState !== opts.windowState) {
+      result.applied = false;
+      result.note = `The browser reports windowState "${after.windowState}" instead of "${opts.windowState}"; the window manager or browser may not allow it.`;
+    } else {
+      result.applied = true;
+    }
+    return result;
+  }
+
+  /**
+   * Place an owned window at a specific depth in the desktop window stack.
+   * depth: "top" or 0 = front, "bottom" = last in stack (kept at bottom), or a 0-based integer from top.
+   * Refuses any window that also holds a tab not owned by this companion (same ownership rules as setWindowBounds).
+   * Falls back to minimising the window when depth is "bottom" and the OS stacking helper is unavailable.
+   */
+  async set_window_stack(
+    targetId: string | undefined,
+    opts: { depth: StackDepth },
+  ): Promise<Record<string, unknown>> {
+    const { depth } = opts;
+    const is_valid_depth =
+      depth === "top" ||
+      depth === "bottom" ||
+      (typeof depth === "number" && Number.isInteger(depth) && depth >= 0);
+    if (!is_valid_depth) {
+      throw new Error('depth must be "top", "bottom", or a non-negative integer (0 = top).');
+    }
+
+    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "change the stack depth of");
+    const windowId = await this.windowIdOf(h, id);
+    if (windowId === undefined) throw new Error("Could not find the window of this tab.");
+    for (const t of await this.liveTargets(h)) {
+      if (t.type !== "page" || t.targetId === id) continue;
+      let other: number | string | undefined;
+      try { other = await this.windowIdOf(h, t.targetId); } catch { other = undefined; }
+      if (other === undefined || String(other) !== String(windowId)) continue;
+      if (!this.ownership.isOwned(t.targetId)) {
+        throw new Error("This window also holds a tab the companion does not own; refusing to change its stack depth.");
+      }
+    }
+
+    // Privacy guard: never leak a privacy-locked tab title to D-Bus.
+    const is_locked = Boolean(this.privacyLocks.get(id)?.locked);
+    let title_hint = "";
+    if (!is_locked) {
+      const info = (await this.liveTargets(h).catch(() => [])).find((t) => t.targetId === id);
+      if (info?.title) {
+        title_hint = info.title;
+      } else if ((h.protocol ?? h.client.protocol) === "bidi") {
+        const dt = await this.evaluate<string>(h, sessionId, "document.title").catch(() => "");
+        if (typeof dt === "string" && dt.trim()) title_hint = dt.trim();
+      }
+    }
+
+    const stack_res = await this.set_window_stack_os_fn({
+      pid: h.pid,
+      title: title_hint || undefined,
+      depth,
+      privacy_locked: is_locked,
+      platform: this.platform,
+      env: this.env,
+    });
+
+    if (stack_res.applied) {
+      return {
+        targetId: id,
+        windowId,
+        browser: browserKey,
+        requested_depth: depth,
+        applied: true,
+        supported: true,
+        method: stack_res.method,
+        stack_position: stack_res.stack_position,
+        stack_total: stack_res.stack_total,
+        pinned_bottom: stack_res.pinned_bottom,
+        window_placement:
+          depth === "bottom"
+            ? "bottom_of_stack"
+            : depth === "top" || depth === 0
+              ? "top_of_stack"
+              : "stacked",
+      };
+    }
+
+    if (!stack_res.supported && depth === "bottom") {
+      await h.client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } }).catch(() => undefined);
+      return {
+        targetId: id,
+        windowId,
+        browser: browserKey,
+        requested_depth: depth,
+        applied: true,
+        supported: false,
+        method: "minimize_fallback",
+        stack_position: null,
+        stack_total: null,
+        pinned_bottom: false,
+        window_placement: "minimized_fallback",
+        background_fallback: true,
+        background_fallback_reason: stack_res.reason ?? "os_helper_unavailable",
+        note: "GNOME Shell Focus Helper v3+ is not active in this session; fell back to minimising the owned window.",
+      };
+    }
+
+    return {
+      targetId: id,
+      windowId,
+      browser: browserKey,
+      requested_depth: depth,
+      applied: false,
+      supported: stack_res.supported,
+      method: stack_res.method,
+      stack_position: null,
+      stack_total: stack_res.stack_total,
+      pinned_bottom: false,
+      reason: stack_res.reason ?? "stack_change_failed",
+      note: stack_res.supported
+        ? "Could not match the owned window in GNOME Shell to change its stack depth."
+        : "Setting arbitrary window stack depth requires GNOME Shell Focus Helper v3+ on Linux Wayland.",
+    };
+  }
+
+  /**
+   * Leftover-window fix: after owned tabs are closed, stop a browser that the companion launched and still
+   * verifiably owns when it has no page left (or only its own starter blank pages). A browser the companion
+   * did not launch (an attached browser, such as the user's own) is never stopped here, and neither is a
+   * browser that still holds any other page.
+   */
+  private async stopEmptyLaunchedBrowsers(keys: Iterable<BrowserKey>): Promise<Array<Record<string, unknown>>> {
+    const out: Array<Record<string, unknown>> = [];
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    for (const key of new Set(keys)) {
+      const mgr = this.getManagerForKey(key);
+      if (!mgr) continue;
+      const running = await mgr.findRunning().catch(() => undefined);
+      if (!running) continue;
+      const verified = this.lookupVerifiedOwnedRecord(key);
+      if (!verified || verified.pid !== running.pid) continue;
+      let h: BrowserHandle;
+      try { h = await mgr.connect(); } catch { continue; }
+      let pages: Array<{ targetId: string; type: string; url: string }>;
+      try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      // Give the browser a moment to finish closing targets.
+      if (pages.length > 0) {
+        await sleep(300);
+        try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      }
+      const starters = new Set(mgr.getStarterTargetIds());
+      const leftoverOnly = pages.every((t) => !this.ownership.isOwned(t.targetId) && (starters.has(t.targetId) || STARTER_URLS.has((t.url ?? "").trim())));
+      if (!leftoverOnly) continue;
+      const r = await mgr.stop();
+      if (r.stopped) {
+        for (const t of this.ownership.list()) {
+          if ((t.browser ?? primaryKey) === key) this.ownership.remove([t.targetId]);
+        }
+        this.ownedBrowsers.remove(key);
+        this.clearTabRuntimeState(key, primaryKey);
+      }
+      out.push({ browser: key, pid: running.pid, stopped: r.stopped, reason: "no pages left after close", message: r.message });
+    }
+    return out;
+  }
+
+  /** Browsers that are running but have no page tab at all (reported by browser_status). */
+  private async browsersRunningWithNoTabs(): Promise<Array<Record<string, unknown>>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const inst of await this.getRunningInstances()) {
+      try {
+        const pages = (await this.liveTargets(inst.handle)).filter((t) => t.type === "page");
+        if (pages.length === 0) {
+          const verified = this.lookupVerifiedOwnedRecord(inst.browserKey);
+          out.push({
+            browser: inst.browserKey,
+            pid: inst.handle.pid ?? null,
+            companionLaunched: Boolean(verified && verified.pid === inst.handle.pid),
+          });
+        }
+      } catch { /* ignore */ }
+    }
+    return out;
+  }
+
   async closeTab(targetId: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
     if (!targetId) throw new Error("targetId is required");
     this.ownership.assertOwned(targetId, "close");
@@ -2025,20 +2733,26 @@ export class Companion {
         if (warn) return warn;
       }
     }
+    const keys = this.browserKeysOf( [targetId]);
     const closed = await this.closeIds([targetId]);
-    return { closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async closeTabsByTag(tag: string): Promise<Record<string, unknown>> {
     const ids = this.ownership.byTag(tag).map((t) => t.targetId);
+    const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    return { tag, closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { tag, closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async closeAllOwnedTabs(): Promise<Record<string, unknown>> {
     const ids = this.ownership.list().map((t) => t.targetId);
+    const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    return { closed, count: closed.length };
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
   async allPageTargetIds(): Promise<string[]> {
@@ -2095,7 +2809,7 @@ export class Companion {
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
-      await this.borderPulse(h, sessionId, 450, ctx);
+    await this.borderPulse(h, sessionId, 450, ctx);
       const activeSid = this.sessions.get(id) ?? sessionId;
       const pt = await this.point(h, activeSid, p);
       const button = p.button ?? "left";
@@ -2104,7 +2818,9 @@ export class Companion {
       const finalSid = this.sessions.get(id) ?? activeSid;
       // Firefox does not deliver synthetic pointer clicks into cross-site frames, so activate
       // those elements with a scripted click inside their frame instead.
-      const xm = p.selector && this.isBidi(h) && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      // Firefox does not deliver synthetic clicks into cross-site frames; Chromium does not deliver them
+      // into cross-site frames of hidden (later / background) tabs. Activate the element inside its frame.
+      const xm = p.selector && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
       if (xm) {
         await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
         const ok = await this.evalInFrame<boolean>(h, this.sessions.get(id) ?? sessionId, xm[1], withHelpers(`
@@ -2229,6 +2945,35 @@ export class Companion {
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
+      const txm = p.selector && !this.isBidi(h) ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      const tFrame = txm && (await this.isOopif(h, sessionId, txm[1])) ? txm : null;
+      if (tFrame) {
+        // AG-CR-026: in Chromium, key events sent to the tab session never reach a cross-site frame of a
+        // hidden tab. Focus the field inside its frame and send the keys on the frame's own session.
+        const fsid = await this.oopifSession(h, tFrame[1]);
+        const ok = await this.evalInFrame<boolean>(h, sessionId, tFrame[1], withHelpers(`
+  let f; try { f = bcmFind(${jsString(tFrame[2])}); } catch { f = null; }
+  if (!f) return false;
+  f.el.focus();
+  const root = f.el.getRootNode(); return root.activeElement === f.el || f.el.contains(root.activeElement);`));
+        if (!ok) throw new Error(`Could not focus element for typing: ${p.selector}`);
+        if (p.clear) {
+          await this.evalInFrame(h, sessionId, tFrame[1], withHelpers(`
+  const f = bcmFind(${jsString(tFrame[2])});
+  if (f && typeof f.el.select === "function") f.el.select();
+  return true;`));
+          await this.pressKeyOn(h, fsid, "Delete");
+        }
+        for (const ch of Array.from(p.text)) {
+          if (ch === "\n") { await this.pressKeyOn(h, fsid, "Enter"); continue; }
+          if (ch === "\t") { await this.pressKeyOn(h, fsid, "Tab"); continue; }
+          const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
+          await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, fsid);
+          await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, fsid);
+        }
+        if (p.submit) await this.pressKeyOn(h, fsid, "Enter");
+        return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+      }
       if (p.selector) {
         const pt = await this.point(h, sessionId, { selector: p.selector });
         await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
@@ -2262,27 +3007,38 @@ export class Companion {
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       await this.cursorHide(h, sessionId);
+      const parsed = parse_press_key(key, modifiers);
       await this.pressKeyOn(h, sessionId, key, modifiers);
-      return { targetId: id, key, modifiers };
+      return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
-    const modMask = modifiers.reduce((m, k) => m | ({ Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 }[k] ?? 0), 0);
-    const special: Record<string, { code: string; vk: number; text?: string }> = {
-      Enter: { code: "Enter", vk: 13, text: "\r" }, Tab: { code: "Tab", vk: 9 }, Escape: { code: "Escape", vk: 27 },
-      Backspace: { code: "Backspace", vk: 8 }, Delete: { code: "Delete", vk: 46 }, Space: { code: "Space", vk: 32, text: " " },
-      ArrowUp: { code: "ArrowUp", vk: 38 }, ArrowDown: { code: "ArrowDown", vk: 40 },
-      ArrowLeft: { code: "ArrowLeft", vk: 37 }, ArrowRight: { code: "ArrowRight", vk: 39 },
-      Home: { code: "Home", vk: 36 }, End: { code: "End", vk: 35 }, PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
-    };
-    const s = special[key];
-    const k = key === "Space" ? " " : key;
-    const vk = s?.vk ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    const text = s ? s.text : (key.length === 1 && modMask === 0 ? key : undefined);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask, ...(text ? { text, unmodifiedText: text } : {}) }, sessionId);
-    await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: s?.code, windowsVirtualKeyCode: vk, modifiers: modMask }, sessionId);
+    const parsed = parse_press_key(key, modifiers);
+    await h.client.send(
+      "Input.dispatchKeyEvent",
+      {
+        type: "keyDown",
+        key: parsed.key,
+        code: parsed.code,
+        windowsVirtualKeyCode: parsed.vk,
+        modifiers: parsed.mod_mask,
+        ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+      },
+      sessionId,
+    );
+    await h.client.send(
+      "Input.dispatchKeyEvent",
+      {
+        type: "keyUp",
+        key: parsed.key,
+        code: parsed.code,
+        windowsVirtualKeyCode: parsed.vk,
+        modifiers: parsed.mod_mask,
+      },
+      sessionId,
+    );
   }
 
   // ---------- DOM-first extraction & vision fallback ----------
@@ -2340,9 +3096,10 @@ export class Companion {
       }
       let savedTo: string | undefined;
       if (opts.savePath) {
-        savedTo = path.resolve(opts.savePath);
-        fs.mkdirSync(path.dirname(savedTo), { recursive: true });
-        fs.writeFileSync(savedTo, Buffer.from(data, "base64"));
+        const screenshot_root = default_screenshot_dir(this.browser.profileDir, this.env);
+        savedTo = resolve_safe_screenshot_path(opts.savePath, screenshot_root);
+        fs.mkdirSync(path.dirname(savedTo), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(savedTo, Buffer.from(data, "base64"), { mode: 0o600 });
       }
       return {
         meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
@@ -2417,12 +3174,22 @@ export class Companion {
     if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; }
-    if (locked) return; // AG-CR-024: nothing is captured while the privacy lock is on.
+    // AG-CR-024: nothing is captured while the privacy lock is on.
+    if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+      // A main-frame navigation: entries still waiting for their privacy check cannot be attributed safely.
+      o.navSeq++;
+      o.pendConsole = [];
+      o.pendNetwork = [];
+    }
+    const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
+    if (!isLog) return;
+    if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
     if (method === "Runtime.consoleAPICalled") {
-      pushConsole(o, { at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
+      o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
     } else if (method === "Runtime.exceptionThrown") {
       const d = params?.exceptionDetails ?? {};
-      pushConsole(o, {
+      o.pendConsole.push({
         at: new Date().toISOString(), level: "pageerror",
         text: sanitizeText(String(d.exception?.description ?? d.text ?? "Uncaught error")),
         ...(d.url ? { url: sanitizeUrl(d.url) } : {}),
@@ -2430,34 +3197,114 @@ export class Companion {
       });
     } else if (method === "Log.entryAdded") {
       const e = params?.entry ?? {};
-      pushConsole(o, { at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
+      o.pendConsole.push({ at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
     } else if (method === "Network.requestWillBeSent") {
-      const id = String(params?.requestId ?? "");
-      const existing = o.network.find((n) => n.id === id);
-      if (existing && params?.redirectResponse) {
-        existing.status = params.redirectResponse.status;
-      }
-      pushNetwork(o, {
-        id, at: new Date().toISOString(), startedAt: Date.now(),
+      o.pendNetwork.push({
+        id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(),
         method: String(params?.request?.method ?? "GET"),
         url: sanitizeUrl(params?.request?.url),
         ...(params?.type ? { type: String(params.type) } : {}),
+        ...(params?.redirectResponse ? { status: params.redirectResponse.status } : {}),
       });
-    } else if (method === "Network.responseReceived") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) {
-        e.status = params?.response?.status;
-        if (params?.type) e.type = String(params.type);
-        e.durationMs = Date.now() - e.startedAt;
-      }
-    } else if (method === "Network.loadingFinished") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) e.durationMs = Date.now() - e.startedAt;
-    } else if (method === "Network.loadingFailed") {
-      const e = [...o.network].reverse().find((n) => n.id === String(params?.requestId ?? ""));
-      if (e) { e.failed = sanitizeText(String(params?.errorText ?? "failed"), 200); e.durationMs = Date.now() - e.startedAt; }
+    } else {
+      o.pendNetwork.push({ id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(), method: "", url: "", failed: "__update__:" + method + ":" + JSON.stringify({ s: params?.response?.status, t: params?.type, e: params?.errorText }) });
     }
-    void h;
+    if (o.pendConsole.length > 2000) o.pendConsole.splice(0, o.pendConsole.length - 2000);
+    if (o.pendNetwork.length > 4000) o.pendNetwork.splice(0, o.pendNetwork.length - 4000);
+    o.flushCtx = { h, browserKey };
+    this.scheduleLogFlush(tid);
+    void sessionId;
+  }
+
+  private scheduleLogFlush(tid: string): void {
+    const o = this.obs(tid);
+    if (o.flush) return;
+    o.flush = (async () => {
+      await sleep(150);
+      await this.flushPendingLogs(tid);
+    })().catch(() => undefined).then(() => { o.flush = undefined; if (o.pendConsole.length || o.pendNetwork.length) this.scheduleLogFlush(tid); });
+  }
+
+  /**
+   * AG-CR-024: boolean-only privacy probe that also reports whether a private field was present at any
+   * moment since the previous probe (sticky page watch), including cross-site frames.
+   */
+  private async probePrivate(h: BrowserHandle, targetId: string, sessionId: string): Promise<{ now: boolean; seen: boolean; failed: boolean }> {
+    if (this.privacyLocks.get(targetId)?.locked) return { now: true, seen: true, failed: false };
+    if (this.observations.get(targetId)?.dialog) return { now: false, seen: false, failed: true };
+    const url = await this.getTargetUrl(h, targetId).catch(() => undefined);
+    if (detectSensitiveUrl(url)) return { now: true, seen: true, failed: false };
+    let now = false, seen = false;
+    try {
+      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
+      now = Boolean(res?.reason);
+      seen = Boolean(res?.seen) || now;
+      if (res?.crossOriginFrames?.length) {
+        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
+        if (!now) {
+          const tree = await this.frameTree(h, sessionId).catch(() => []);
+          const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
+          for (const f of kids) {
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
+            if (fr?.reason) now = true;
+            if (fr?.reason || fr?.seen) seen = true;
+          }
+        }
+      }
+    } catch {
+      return { now, seen, failed: true };
+    }
+    void targetId;
+    return { now, seen, failed: false };
+  }
+
+  private async flushPendingLogs(tid: string, attempt = 0): Promise<void> {
+    const o = this.observations.get(tid);
+    if (!o || !o.flushCtx) return;
+    if (!o.pendConsole.length && !o.pendNetwork.length) return;
+    const h = o.flushCtx.h as BrowserHandle;
+    const sid = this.sessions.get(tid);
+    const pc = o.pendConsole; const pn = o.pendNetwork;
+    o.pendConsole = []; o.pendNetwork = [];
+    const nav = o.navSeq;
+    const drop = () => { for (const n of pn) if (n.method !== "") o.droppedRequests.add(n.id); };
+    if (!sid || !this.ownership.isOwned(tid)) { drop(); return; }
+    if (this.privacyLocks.get(tid)?.locked) { drop(); return; }
+    const pr = await this.probePrivate(h, tid, sid);
+    if (o.navSeq !== nav) { drop(); return; } // navigated while checking: cannot prove these were captured on a safe page
+    if (pr.failed && this.observations.get(tid)?.dialog) {
+      // Dialog blocks page scripts; retry shortly, but never keep entries indefinitely.
+      if (attempt < 20) { o.pendConsole = pc.concat(o.pendConsole); o.pendNetwork = pn.concat(o.pendNetwork); await sleep(250); return this.flushPendingLogs(tid, attempt + 1); }
+      drop(); return;
+    }
+    if (pr.failed || pr.now || pr.seen) { drop(); return; }
+    for (const e of pc) pushConsole(o, e);
+    for (const n of pn) {
+      if (n.method !== "") {
+        const { failed, ...rest } = n;
+        const existing = o.network.find((x) => x.id === n.id);
+        if (existing && failed === undefined && n.status !== undefined && rest.status !== undefined && existing.status === undefined) existing.status = n.status;
+        pushNetwork(o, rest as NetworkEntry);
+        continue;
+      }
+      if (o.droppedRequests.has(n.id)) continue;
+      const e = [...o.network].reverse().find((x) => x.id === n.id);
+      if (!e) continue;
+      const kind = String(n.failed).split(":")[1];
+      const info = JSON.parse(String(n.failed).slice(String(n.failed).indexOf(":", String(n.failed).indexOf(":") + 1) + 1));
+      if (kind === "Network.responseReceived") { e.status = info.s; if (info.t) e.type = String(info.t); }
+      else if (kind === "Network.loadingFailed") { e.failed = sanitizeText(String(info.e ?? "failed"), 200); }
+      e.durationMs = Date.now() - e.startedAt;
+    }
+  }
+
+  /** Wait for pending log entries to be privacy-checked (bounded). */
+  private async settleLogs(tid: string): Promise<void> {
+    const o = this.obs(tid);
+    for (let i = 0; i < 40 && (o.flush || o.pendConsole.length || o.pendNetwork.length); i++) {
+      if (!o.flush && (o.pendConsole.length || o.pendNetwork.length)) await this.flushPendingLogs(tid);
+      else await sleep(100);
+    }
   }
 
   private handleDownloadEvent(method: string, params: any): void {
@@ -3147,6 +3994,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read console logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    await this.settleLogs(id);
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.console;
@@ -3166,6 +4014,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read network logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
+    await this.settleLogs(id);
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Network logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.network;
@@ -3271,6 +4120,9 @@ export class Companion {
       await h.client.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
       if (!this.isBidi(h)) {
         await h.client.send("Emulation.setTouchEmulationEnabled", { enabled: false }, sessionId).catch(() => undefined);
+        // AG-CR-027: hidden tabs (later tabs, background windows) do not apply a cleared override until
+        // their next frame. Capturing a screenshot forces that frame without activating or raising the tab.
+        await h.client.send("Page.captureScreenshot", { format: "png" }, this.sessions.get(id) ?? sessionId, 5000).catch(() => undefined);
       }
       o.viewport = undefined;
       const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })").catch(() => undefined);
@@ -3330,6 +4182,7 @@ export class Companion {
     const dir = path.join(this.companionDir("recordings"), new Date().toISOString().replace(/[:.]/g, "-") + "-" + id.slice(0, 8));
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const rec: RecordingState = { dir, frames: 0, startedAt: Date.now(), maxMs, paused: false, format: "png" };
+    let recBusy = false;
     o.recording = rec;
     const tick = async () => {
       if (o.recording !== rec) return;
@@ -3345,13 +4198,31 @@ export class Companion {
       const url = await this.getTargetUrl(h, id).catch(() => undefined);
       const locked = Boolean(this.privacyLocks.get(id)?.locked) || Boolean(detectSensitiveUrl(url));
       if (locked) { rec.paused = true; return; } // paused while privacy-locked: no frames captured
-      rec.paused = false;
+      if (recBusy) return;
+      recBusy = true;
       try {
-        await this.evaluate(h, sid, REC_SHOW_JS).catch(() => undefined);
-        const { data } = await h.client.send<{ data: string }>("Page.captureScreenshot", { format: "png" }, sid, 5000);
+        // AG-CR-027: check for private fields before each frame (also resets the sticky watch)...
+        const before = await this.probePrivate(h, id, sid);
+        if (before.now || before.failed || Boolean(this.privacyLocks.get(id)?.locked)) { rec.paused = true; return; }
+        rec.paused = false;
+        let data: string | undefined;
+        try {
+          await this.evaluate(h, sid, REC_SHOW_JS).catch(() => undefined);
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", { format: "png" }, sid, 5000));
+        } catch { return; /* skip frame */ }
+        // ...and again after it was taken: discard the frame if a private field appeared meanwhile.
+        const after = await this.probePrivate(h, id, this.sessions.get(id) ?? sid);
+        if (after.now || after.seen || after.failed || Boolean(this.privacyLocks.get(id)?.locked) || o.recording !== rec) {
+          rec.paused = after.now || Boolean(this.privacyLocks.get(id)?.locked);
+          rec.discarded = (rec.discarded ?? 0) + 1;
+          return;
+        }
+        if (!data) return;
         rec.frames++;
         fs.writeFileSync(path.join(dir, "frame-" + String(rec.frames).padStart(5, "0") + ".png"), Buffer.from(data, "base64"));
-      } catch { /* skip frame */ }
+      } finally {
+        recBusy = false;
+      }
     };
     rec.timer = setInterval(() => { void tick(); }, interval);
     rec.timer.unref?.();
@@ -3362,7 +4233,7 @@ export class Companion {
   private recordingStatus(id: string): Record<string, unknown> {
     const rec = this.obs(id).recording;
     if (!rec) return { targetId: id, recording: false };
-    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
+    return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, discardedFrames: rec.discarded ?? 0, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
   }
 
   /** AG-CR-026: collect frames (same-origin via the page, cross-origin via the protocol frame tree) and open shadow roots. */

@@ -19,6 +19,12 @@ export interface RelayClientOptions {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   log?: (line: string) => void;
+  /**
+   * AG-CR-057: explicit takeover of a relay companion slot that another companion holds. Off by default:
+   * the companion then waits (checking the relay status) instead of connecting and displacing it.
+   * Every takeover is logged.
+   */
+  takeover?: boolean;
   onPermanentClose?: (code: number, reason: string) => void;
 }
 
@@ -28,6 +34,10 @@ export interface RelayClientHandle {
   readonly connected: boolean;
   readonly sessionId?: string;
   readonly permanentCloseCode?: number;
+  /** True while this companion is waiting because another companion holds the relay slot. */
+  readonly waitingForSlot: boolean;
+  /** True if this companion was replaced by another companion connection (and is retrying). */
+  readonly replaced: boolean;
   waitForOpen: (timeoutMs?: number) => Promise<void>;
   close: () => Promise<void>;
 }
@@ -69,6 +79,8 @@ export function validateRelayUrl(rawUrl: string): URL {
   } catch {
     throw new Error(`Invalid relay URL: "${rawUrl}"`);
   }
+  // AG-INC-008: an https:// address (as printed by setup pages) means the same TLS endpoint; use wss://.
+  if (u.protocol === "https:") { u.protocol = "wss:"; return u; }
   if (u.protocol === "wss:") return u;
   if (u.protocol === "ws:" && isLoopbackHost(u.hostname)) return u;
   throw new Error(
@@ -146,16 +158,83 @@ class RelayMcpTransport implements Transport {
  * Connect outbound to any compatible WebSocket MCP relay (--relay <url> mode).
  * 100% vendor-neutral; supports plaintext-over-TLS and optional e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM).
  */
+
+/**
+ * AG-INC-009: after being displaced (4003 "Replaced by newer companion session"), ask the relay over plain
+ * HTTP(S) whether a companion is connected for this key, without opening a companion socket.
+ * "online" = another companion holds the slot; "offline" = nobody does; "unknown" = could not tell.
+ */
+async function probeRelayCompanionState(relayUrl: URL, token: string | undefined): Promise<"online" | "offline" | "unknown"> {
+  const statusUrl = new URL(relayUrl.toString());
+  statusUrl.protocol = relayUrl.protocol === "ws:" ? "http:" : "https:";
+  statusUrl.pathname = statusUrl.pathname.replace(/\/+$/, "") + "/status";
+  try {
+    const res = await fetch(statusUrl, {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text().catch(() => "");
+    if (res.status === 503 && /COMPANION_OFFLINE/.test(text)) return "offline";
+    if (res.ok) return "online";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * AG-INC-008: ask the relay once over plain HTTP(S) whether it accepts the key, so a rejected key is
+ * reported plainly instead of an endless "Relay disconnected (code 1006); reconnecting" loop.
+ * Returns the HTTP status when the relay refuses the key (401/403), otherwise undefined.
+ * Network errors are ignored: the WebSocket connection then reports them as before.
+ */
+async function probeRelayAuth(relayUrl: URL, token: string): Promise<number | undefined> {
+  const httpUrl = new URL(relayUrl.toString());
+  httpUrl.protocol = relayUrl.protocol === "ws:" ? "http:" : "https:";
+  try {
+    const res = await fetch(httpUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    return res.status === 401 || res.status === 403 ? res.status : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function startRelayClient(
   config: CompanionConfig,
   options: RelayClientOptions,
 ): Promise<RelayClientHandle> {
   const relayUrl = validateRelayUrl(options.relayUrl);
   const log = options.log ?? ((line: string) => process.stderr.write(line + "\n"));
+  // AG-INC-008: without a key the relay just drops the connection (code 1006) and the companion retries forever.
+  if (!options.token || !String(options.token).trim()) {
+    throw new Error(
+      `No relay API key is set for ${relayUrl.origin}${relayUrl.pathname}. Set BCM_RELAY_TOKEN (for example from the system keyring) and start again.`,
+    );
+  }
+  const rejected = await probeRelayAuth(relayUrl, String(options.token));
+  if (rejected) {
+    throw new Error(
+      `The relay ${relayUrl.origin}${relayUrl.pathname} rejected the API key (HTTP ${rejected}). Check BCM_RELAY_TOKEN; the key may be wrong, revoked, or for a different relay.`,
+    );
+  }
   const pingIntervalMs = options.pingIntervalMs ?? 60_000;
   const initialBackoffMs = options.initialBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
   const e2eeEnabled = Boolean(options.e2ee || options.e2eePeerPubKey);
+  // e2ee_v1 on the relay requires the peer's public key to be pinned (--e2ee-peer-pubkey / BCM_E2EE_PEER_PUBKEY).
+  if (e2eeEnabled && !(options.e2eePeerPubKey && options.e2eePeerPubKey.trim())) {
+    throw new Error(
+      "--e2ee on --relay requires the client's pinned public key. Pass --e2ee-peer-pubkey <base64url> (or set BCM_E2EE_PEER_PUBKEY) with the 32-byte X25519 public key of the MCP client, then start again.",
+    );
+  }
 
   const e2ee = e2eeEnabled
     ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })
@@ -185,6 +264,10 @@ export async function startRelayClient(
   let pingTimer: NodeJS.Timeout | undefined;
   let reconnectTimer: NodeJS.Timeout | undefined;
   let backoffMs = initialBackoffMs;
+  let waitingForSlot = false;
+  let replaced = false;
+  let takeoverPending = Boolean(options.takeover);
+  const takeover = Boolean(options.takeover);
   let openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   const sendFrame = (obj: unknown): void => {
@@ -324,6 +407,50 @@ export async function startRelayClient(
     }
   };
 
+  const scheduleSlotCheck = (waitMs: number, why: string): void => {
+    waitingForSlot = true;
+    const delay = Math.min(Math.max(waitMs, 1000), Math.max(maxBackoffMs, 60000));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (closed) return;
+      void probeRelayCompanionState(relayUrl, options.token).then((state) => {
+        if (closed) return;
+        if (state === "offline") {
+          waitingForSlot = false;
+          log(`Relay has no companion connected; ${why} reconnecting.`);
+          connect();
+        } else {
+          scheduleSlotCheck(Math.min(delay * 2, Math.max(maxBackoffMs, 60000)), why);
+        }
+      });
+    }, delay);
+  };
+
+  // AG-CR-057 condition 1 (companion side, best effort until the relay refuses a second connection itself):
+  // before opening a companion socket, ask the relay over HTTP whether a companion already holds this key's
+  // slot. If one does, wait instead of connecting, because connecting would displace it. Only an explicit
+  // --relay-takeover connects anyway, and that takeover is logged.
+  const connectWhenSlotFree = async (first: boolean): Promise<void> => {
+    if (closed) return;
+    if (takeoverPending) {
+      takeoverPending = false;
+      const state = await probeRelayCompanionState(relayUrl, options.token);
+      if (closed) return;
+      log(`Relay takeover requested (--relay-takeover): connecting as companion${state === "online" ? " and replacing the companion currently connected for this key" : ""}.`);
+      connect();
+      return;
+    }
+    const state = await probeRelayCompanionState(relayUrl, options.token);
+    if (closed) return;
+    if (state === "online") {
+      log(`Relay companion slot is in use by another companion${first ? "" : " (this companion was replaced)"}; not connecting, so it is not displaced. Waiting with backoff until the slot is free. Use --relay-takeover to take the slot deliberately.`);
+      scheduleSlotCheck(Math.max(backoffMs, 5000), "slot free;");
+      backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+      return;
+    }
+    connect();
+  };
+
   const connect = () => {
     if (closed) return;
     const headers: Record<string, string> = {};
@@ -374,7 +501,11 @@ export async function startRelayClient(
 
       if (closed) return;
 
-      if (PERMANENT_CLOSE_CODES.has(code)) {
+      // AG-INC-009: the relay closes the previous companion with 4003 "Replaced by newer companion session"
+      // when another companion-role connection takes the slot. That is a displacement, not a rejection,
+      // so reconnect with backoff instead of stopping for good.
+      const displaced = (code === 4003 && /replaced/i.test(reason)) || /slot[ _-]?in[ _-]?use/i.test(reason);
+      if (PERMANENT_CLOSE_CODES.has(code) && !displaced) {
         permanentCloseCode = code;
         closed = true;
         log(`Relay closed permanently (code ${code}${reason ? `: ${reason}` : ""}); not reconnecting.`);
@@ -387,16 +518,39 @@ export async function startRelayClient(
 
       const delay = backoffMs;
       backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+      if (displaced) {
+        // Do not take the slot back from a companion that is still connected: that would make two
+        // companions replace each other in a loop. Reconnect only once the relay reports no companion.
+        replaced = true;
+        log(`This companion was replaced on the relay (code ${code}${reason ? `: ${reason}` : ""}); it will retry with backoff and reconnect once the relay has no companion, without displacing the one now connected.`);
+        const waitThenCheck = (waitMs: number): void => {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = undefined;
+            if (closed) return;
+            void probeRelayCompanionState(relayUrl, options.token).then((state) => {
+              if (closed) return;
+              if (state === "offline") {
+                log("Relay has no companion connected; reconnecting.");
+                connect();
+              } else {
+                waitThenCheck(Math.min(Math.max(waitMs * 2, 5000), Math.max(maxBackoffMs, 60000)));
+              }
+            });
+          }, waitMs);
+        };
+        waitThenCheck(Math.max(delay, 5000));
+        return;
+      }
       log(`Relay disconnected (code ${code}); reconnecting in ${delay}ms...`);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
-        connect();
+        // AG-CR-057: after a drop, another companion may have taken the slot; check before reconnecting.
+        void connectWhenSlotFree(false);
       }, delay);
-      reconnectTimer.unref?.();
     });
   };
 
-  connect();
+  void connectWhenSlotFree(true);
 
   const waitForOpen = (timeoutMs = 10_000): Promise<void> => {
     if (connected) return Promise.resolve();
@@ -432,6 +586,8 @@ export async function startRelayClient(
     get connected() { return connected; },
     get sessionId() { return sessionId; },
     get permanentCloseCode() { return permanentCloseCode; },
+    get waitingForSlot() { return waitingForSlot; },
+    get replaced() { return replaced; },
     waitForOpen,
     close,
   };

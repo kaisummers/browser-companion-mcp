@@ -5,7 +5,7 @@ import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.5.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
@@ -110,17 +110,22 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   // ---------- tabs ----------
   server.registerTool("open_tab", {
     title: "Open owned tab",
-    description: "Open a new tab in the companion browser and record it as owned by this server. Only http:// and https:// URLs are allowed by default. Optional tag groups tabs for close_tabs_by_tag.",
+    description: "Open a page in the companion browser and record it as owned by this server. By default it opens in a new browser window owned by the calling agent; the result reports opened/status so the caller can tell whether the window was confirmed. Only http:// and https:// URLs are allowed by default. Optional tag groups tabs for close_tabs_by_tag.",
     inputSchema: {
       url: z.string().optional().describe("http(s) URL to open. Defaults to about:blank."),
       tag: z.string().max(200).optional().describe('Optional group tag, e.g. "test-run-123".'),
       focus: z.boolean().optional().describe("Bring the new tab to the foreground (default false)."),
       newWindow: z.boolean().optional().describe("Open in a separate browser window instead of a tab in the existing window."),
-      focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" opens it unfocused behind the active window.'),
+      focusMode: z.enum(["foreground", "background"]).optional().describe('"foreground" focuses/brings the window/tab to the front; "background" (default) places the window at the bottom of the window stack and keeps it there (falls back to minimising if the OS stacking helper is unavailable).'),
       browser: z.string().optional().describe('Optional canonical browser key ("brave", "chrome", "chromium", "edge", "firefox", or "custom"). Defaults to the primary startup browser; secondary browsers require --allowed-browsers / BCM_ALLOWED_BROWSERS opt-in and launch on demand with isolated profiles.'),
       agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this tab (e.g. Grok, Claude)."),
+      windowTargetId: z.string().min(1).optional().describe("Open as a tab inside the bot-owned window that holds this owned tab (from an earlier open_tab that created a new window). Refused if that window belongs to another agent or holds tabs the companion does not own."),
+      width: z.number().int().min(100).max(16384).optional().describe("Optional window width in pixels (with height)."),
+      height: z.number().int().min(100).max(16384).optional().describe("Optional window height in pixels (with width)."),
+      windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe("Optional window state: maximized, fullscreen (edge-to-edge), minimized or normal."),
+      tack: z.boolean().optional().describe("Opt-in (--tack): allow a plain tab in an already open window. Off by default: open_tab opens a new window unless windowTargetId names a window owned by the calling agent."),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode, browser }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser })), { browser }));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState })), { browser }));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",
@@ -130,6 +135,30 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
     annotations: { readOnlyHint: true },
   }, async ({ browser }) => run(companion, async () => json(await companion.listOwnedTabs({ browser })), { browser }));
+
+  server.registerTool("set_window_bounds", {
+    title: "Resize, maximise or fullscreen an owned window",
+    description: "Change the window that holds an owned tab: maximise it, minimise it, restore it (normal), set its width and height (optionally left/top), or make it fullscreen edge-to-edge. Works on Chromium-family browsers (CDP) and Firefox (WebDriver BiDi). Refuses a window that also holds a tab the companion does not own. Returns the resulting window bounds and state.",
+    inputSchema: {
+      targetId,
+      width: z.number().int().min(100).max(16384).optional().describe("Window width in pixels (with height)."),
+      height: z.number().int().min(100).max(16384).optional().describe("Window height in pixels (with width)."),
+      left: z.number().int().optional().describe("Optional window left position in pixels."),
+      top: z.number().int().optional().describe("Optional window top position in pixels."),
+      windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe('"maximized", "fullscreen" (edge-to-edge), "minimized", or "normal".'),
+    },
+  }, async ({ targetId: tid, width, height, left, top, windowState }) => run(companion, async () => json(await companion.setWindowBounds(tid, { width, height, left, top, windowState }))));
+
+  server.registerTool("set_window_stack", {
+    title: "Set owned window stack depth",
+    description: 'Place an owned window at a specific depth in the desktop window stack ("top" or 0 = front, "bottom" = last in stack and kept at bottom, or a 0-based integer from the top). Refuses windows that also hold a tab the companion does not own. Falls back to minimising for "bottom" when GNOME Shell Focus Helper v3+ is unavailable.',
+    inputSchema: {
+      targetId,
+      depth: z
+        .union([z.enum(["top", "bottom"]), z.number().int().min(0)])
+        .describe('Stack depth from the top: "top" or 0 = front, "bottom" = last in stack (kept at bottom), or a 0-based integer (1 = behind top window, 2 = third from top, etc.).'),
+    },
+  }, async ({ targetId: tid, depth }) => run(companion, async () => json(await companion.set_window_stack(tid, { depth }))));
 
   server.registerTool("focus_tab", {
     title: "Focus owned tab",
@@ -276,7 +305,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       targetId,
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
-      savePath: z.string().optional().describe("Optional file path to also save the image."),
+      savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
     },
     annotations: { readOnlyHint: true },

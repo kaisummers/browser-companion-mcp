@@ -207,7 +207,7 @@ test("parseArgs and loadTransportConfig parse --http and --relay flags cleanly",
     "--http",
     "--http-port", "4000",
     "--host", "127.0.0.1",
-    "--auth-token", "tok-1",
+    "--auth-token", "tok-1-0123456789abcdef0123456789abcd",
     "--require-auth",
     "--allowed-origins", "https://app.example,http://localhost:3000",
   ]);
@@ -215,7 +215,7 @@ test("parseArgs and loadTransportConfig parse --http and --relay flags cleanly",
   assert.equal(httpCfg.mode, "http");
   assert.equal(httpCfg.httpPort, 4000);
   assert.equal(httpCfg.httpHost, "127.0.0.1");
-  assert.equal(httpCfg.authToken, "tok-1");
+  assert.equal(httpCfg.authToken, "tok-1-0123456789abcdef0123456789abcd");
   assert.equal(httpCfg.requireAuth, true);
   assert.deepEqual(httpCfg.allowedOrigins, ["https://app.example", "http://localhost:3000"]);
 
@@ -234,7 +234,10 @@ test("validateRelayUrl enforces wss:// except loopback ws://", () => {
   assert.equal(validateRelayUrl("ws://127.0.0.1:8787/connect").protocol, "ws:");
   assert.equal(validateRelayUrl("ws://localhost:8787/connect").protocol, "ws:");
   assert.throws(() => validateRelayUrl("ws://relay.example/connect"), /insecure relay URL/i);
-  assert.throws(() => validateRelayUrl("https://relay.example/connect"), /insecure relay URL/i);
+  // AG-INC-008: https:// is accepted and treated as wss://; plain http:// is still refused.
+  assert.equal(validateRelayUrl("https://relay.example/connect").href, "wss://relay.example/connect");
+  assert.throws(() => validateRelayUrl("http://relay.example/connect"), /insecure relay URL/i);
+  assert.throws(() => validateRelayUrl("http://127.0.0.1:8787/connect"), /insecure relay URL/i);
 });
 
 test("verifyBearerToken and isOriginAllowed enforce auth and CSRF guards", () => {
@@ -253,16 +256,20 @@ test("verifyBearerToken and isOriginAllowed enforce auth and CSRF guards", () =>
 // ---------- Integration tests for --http Streamable HTTP transport ----------
 test("--http transport: healthz, bearer auth, Origin CSRF guard, MCP round-trip, and privacy stand-off", async () => {
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
+  await assert.rejects(
+    () => startHttpServer(cfg, { host: "127.0.0.1", port: 0, log: () => {} }),
+    /requires an auth token/i,
+  );
   const handle = await startHttpServer(cfg, {
     host: "127.0.0.1",
     port: 0,
-    requireAuth: true,
+    authToken: "test-http-bearer-token-0123456789abcdef",
     log: () => {},
   });
 
   try {
     assert.ok(handle.authToken && handle.authToken.length >= 32);
-    assert.equal(handle.generatedAuthToken, true);
+    assert.equal(handle.generatedAuthToken, false);
 
     const base = `http://127.0.0.1:${handle.port}`;
 
@@ -465,6 +472,7 @@ test("--relay transport (e2ee_v1 mode): opaque ciphertext, plaintext rejected, a
     relayUrl: mockRelay.url,
     token: "relay-e2ee-key",
     e2ee: true,
+    e2eePeerPubKey: agentE2ee.publicKeyBase64Url,
     pingIntervalMs: 0,
     log: () => {},
   });
@@ -549,4 +557,42 @@ test("--relay transport (e2ee_v1 mode): opaque ciphertext, plaintext rejected, a
     await client.close();
     await mockRelay.close();
   }
+});
+
+// AG-INC-008: missing or rejected relay keys stop with a clear message instead of reconnecting forever.
+test("relay: missing API key stops with a clear message; rejected key is reported plainly (AG-INC-008)", async () => {
+  const http = await import("node:http");
+  let seenAuth: string | undefined;
+  const srv = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization;
+    if (seenAuth === "Bearer good-test-key") { res.writeHead(405); res.end(); }
+    else { res.writeHead(401); res.end(); }
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as { port: number }).port;
+  const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
+  try {
+    await assert.rejects(
+      startRelayClient(cfg, { relayUrl: `ws://127.0.0.1:${port}/relay`, pingIntervalMs: 0, log: () => {} }),
+      /No relay API key is set/,
+    );
+    await assert.rejects(
+      startRelayClient(cfg, { relayUrl: `ws://127.0.0.1:${port}/relay`, token: "wrong-test-key", pingIntervalMs: 0, log: () => {} }),
+      /rejected the API key \(HTTP 401\)/,
+    );
+    assert.equal(seenAuth, "Bearer wrong-test-key");
+  } finally {
+    srv.close();
+  }
+});
+
+test("relay: CLI accepts the https:// relay address and reports a missing key (AG-INC-008)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const bin = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "bin", "browser-companion-mcp");
+  const env = { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir } as Record<string, string>;
+  delete env.BCM_RELAY_TOKEN; delete env.BROWSER_COMPANION_RELAY_TOKEN; delete env.BCM_AUTH_TOKEN; delete env.BROWSER_COMPANION_AUTH_TOKEN;
+  const r = spawnSync(process.execPath, [bin, "--relay", "https://127.0.0.1:9/api/v1/relay"], { env, encoding: "utf8", timeout: 20000 });
+  assert.equal(r.status, 1);
+  assert.doesNotMatch(r.stderr, /Refusing insecure relay URL/);
+  assert.match(r.stderr, /No relay API key is set/);
 });
