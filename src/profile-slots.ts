@@ -96,7 +96,7 @@ export function is_browser_executable(argv0: string): boolean {
  */
 export function argv_uses_profile_as_browser(argv: readonly string[], profile_dir: string): boolean {
   if (argv.length < 2 || !is_browser_executable(argv[0])) return false;
-  const target = path.resolve(profile_dir);
+  const target = resolve_profile_for_match(profile_dir);
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg) continue;
@@ -112,7 +112,7 @@ export function argv_uses_profile_as_browser(argv: readonly string[], profile_di
     } else if ((arg === "-profile" || arg === "--profile") && i + 1 < argv.length) {
       candidate = argv[++i];
     }
-    if (candidate && path.resolve(candidate) === target) return true;
+    if (candidate && resolve_profile_for_match(candidate) === target) return true;
   }
   return false;
 }
@@ -121,8 +121,19 @@ export function argv_uses_profile_as_browser(argv: readonly string[], profile_di
  * True when a command line refers to exactly this profile directory. A plain substring test would also
  * match the sibling slot <dir>-001, so the match must end at the end of the argument or at a separator.
  */
+/**
+ * Resolve a profile path for command-line matching. A POSIX absolute path such as "/h/profile"
+ * (used by simulated Linux fixtures) must not gain a Windows drive letter on a Windows host.
+ */
+function resolve_profile_for_match(profile_dir: string): string {
+  if (process.platform === "win32" && profile_dir.startsWith("/") && !profile_dir.startsWith("//")) {
+    return path.posix.resolve(profile_dir);
+  }
+  return path.resolve(profile_dir);
+}
+
 export function cmdline_uses_profile(cmdline: string, profile_dir: string): boolean {
-  const needle = path.resolve(profile_dir);
+  const needle = resolve_profile_for_match(profile_dir);
   let from = 0;
   for (;;) {
     const at = cmdline.indexOf(needle, from);

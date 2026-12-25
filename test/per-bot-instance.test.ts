@@ -12,9 +12,10 @@ import type { Socket } from "node:net";
 import { loadConfig, parseArgs, instanceProfileDir } from "../src/config.js";
 import { startRelayClient, RELAY_SUBPROTOCOL } from "../src/relay.js";
 import { acquireInstanceLock, INSTANCE_LOCK_FILE } from "../src/instance-lock.js";
+import { fileURLToPath } from "node:url";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 let tmpRoot: string;
 before(() => { tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-perbot-")); });
 after(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }); });

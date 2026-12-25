@@ -7,6 +7,7 @@ import { validateUrl } from "../src/urls.js";
 import { normalizeLoopbackHost, assertLoopbackWsUrl, assertDedicatedProfileDir, loadConfig, parseArgs, defaultProfileDir } from "../src/config.js";
 import { OwnershipStore, NotOwnedError } from "../src/ownership.js";
 import { Companion } from "../src/companion.js";
+import { fileURLToPath } from "node:url";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "bcm-unit-"));
 
@@ -66,7 +67,8 @@ test("CLI argument parsing and config precedence", () => {
   assert.throws(() => parseArgs(["--port", "99999"]), /port/);
   const c = loadConfig({ port: 9333 }, { BROWSER_COMPANION_PORT: "9444", BROWSER_COMPANION_PROFILE_DIR: "/tmp/bcm-prof" });
   assert.equal(c.port, 9333);
-  assert.equal(c.profileDir, "/tmp/bcm-prof");
+  // On Windows path.resolve("/tmp/bcm-prof") is "<drive>:\tmp\bcm-prof".
+  assert.equal(c.profileDir, path.resolve("/tmp/bcm-prof"));
   assert.throws(() => loadConfig({}, { BROWSER_COMPANION_EXTRA_ARGS: "--remote-debugging-address=0.0.0.0" }), /may not override/);
 });
 
@@ -237,7 +239,7 @@ test("label, group-color and tab-groups CLI flags and env vars", () => {
 });
 
 test("bundled MV3 Tab Groups extension requests only tabs and tabGroups permissions", () => {
-  const manifestPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "extension", "manifest.json");
+  const manifestPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "extension", "manifest.json");
   const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(m.manifest_version, 3);
   assert.deepEqual(m.permissions.sort(), ["tabGroups", "tabs"]);
@@ -1072,7 +1074,10 @@ test("OwnedBrowserStore persists with 0600 mode, verifies live cmdline against c
   });
 
   const stat = fs.statSync(statePath);
-  assert.equal(stat.mode & 0o777, 0o600, "owned-browsers.json must have 0600 permissions");
+  // Windows does not store POSIX permission bits (files read back as 0666), so check 0600 elsewhere.
+  if (process.platform !== "win32") {
+    assert.equal(stat.mode & 0o777, 0o600, "owned-browsers.json must have 0600 permissions");
+  }
   assert.equal(store.getVerified("firefox")?.pid, 99991);
 
   // PID reuse / personal browser profile -> MUST refuse and prune!

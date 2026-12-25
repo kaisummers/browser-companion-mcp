@@ -30,7 +30,10 @@ const PLATFORM = process.platform;
 const LABEL = "CI Bot";
 const TAG = "bcm-ci";
 const HEADLESS = /^(1|true|yes)$/i.test(process.env.BCM_CI_HEADLESS ?? "");
-const STRICT_OS_FOCUS = PLATFORM === "win32" || /^(1|true|yes)$/i.test(process.env.BCM_CI_STRICT_OS_FOCUS ?? "");
+// AG-INC-042: hosted Windows runners have no interactive foreground window (the probe reports "Idle"),
+// so the OS foreground check is reported as info there. Elsewhere Windows stays strict.
+const HOSTED_WINDOWS_CI = PLATFORM === "win32" && process.env.GITHUB_ACTIONS === "true";
+const STRICT_OS_FOCUS = !HOSTED_WINDOWS_CI && (PLATFORM === "win32" || /^(1|true|yes)$/i.test(process.env.BCM_CI_STRICT_OS_FOCUS ?? ""));
 const PROFILE_DIR = path.resolve(process.env.BCM_CI_PROFILE_DIR ?? path.join(ROOT, "bcm-ci-profile-" + process.pid));
 const REPORT = path.resolve(process.env.BCM_CI_REPORT ?? path.join(process.cwd(), "bcm-ci-report.json"));
 const SCREENSHOT_DIR = path.resolve(process.env.BCM_CI_SCREENSHOT_DIR ?? path.join(process.cwd(), "bcm-ci-screenshots"));
@@ -152,7 +155,8 @@ function probeForeground() {
         "$sb=New-Object System.Text.StringBuilder 1024; [void][BcmFg]::GetWindowText($h,$sb,1024)",
         "$n=(Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName",
         "@{ hwnd=[int64]$h; pid=$p; title=$sb.ToString(); process=$n } | ConvertTo-Json -Compress",
-      ].join("; ");
+      ].join("
+");
       const j = JSON.parse(execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 30_000 }));
       return { supported: true, method: "GetForegroundWindow", ...j };
     }
@@ -280,7 +284,13 @@ async function captureStep(browser, targetId, fileName, tabIdentity, stepName, l
   if (targetId) badge = await evaluate(targetId, badgeScript(browser, tabIdentity, stepName, lines));
   // Read the badge back from the live DOM so the assertion covers what is actually rendered.
   const rendered = targetId ? await evaluate(targetId, "(() => { const el = document.getElementById('__bcm-ci-step-badge'); return el ? { badge: el.children[0]?.textContent ?? '', lines: [...el.children].slice(2).map((d) => d.textContent) } : null; })()") : null;
-  const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: file }) : { ok: false, text: "no targetId" };
+  // AG-INC-042: save under a relative filename inside the companion screenshots folder (absolute paths
+  // outside it are refused), then copy the saved file into the CI artifact directory.
+  const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: fileName }) : { ok: false, text: "no targetId" };
+  const saved_to = typeof shot.json?.savedTo === "string" ? shot.json.savedTo : undefined;
+  if (shot.ok && saved_to && fs.existsSync(saved_to)) {
+    try { fs.copyFileSync(saved_to, file); } catch { /* checked below by pngInfo */ }
+  }
   const infoP = pngInfo(file);
   const entry = { browser, tab: tabIdentity, step: stepName, file: fileName, path: file, ...infoP, badge: rendered?.badge ?? badge?.badge ?? null, badgeLines: rendered?.lines ?? badge?.lines ?? [], badgeTimestamp: badge?.timestamp ?? null };
   const bc = badgeBrowserCheck(browser, entry.badge, entry.badgeLines);

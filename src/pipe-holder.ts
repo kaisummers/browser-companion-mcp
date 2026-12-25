@@ -45,6 +45,13 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 104;
 export const HOLDER_BIDI_CLAIM_TIMEOUT_MS = 16_000;
 export const HOLDER_PARENT_STARTUP_MARGIN_MS = 6_000;
 export const HOLDER_PARENT_STARTUP_TIMEOUT_MS = HOLDER_BIDI_CLAIM_TIMEOUT_MS + HOLDER_PARENT_STARTUP_MARGIN_MS;
+/** AG-INC-043: hosted CI runners start Firefox slowly (snap, sandbox setup), so test runs get a longer claim deadline. */
+export const HOLDER_BIDI_CLAIM_TIMEOUT_CI_MS = 45_000;
+
+export function holder_bidi_claim_timeout_ms(env: NodeJS.ProcessEnv = process.env): number {
+  const in_ci = env.CI === "true" || env.GITHUB_ACTIONS === "true";
+  return in_ci ? HOLDER_BIDI_CLAIM_TIMEOUT_CI_MS : HOLDER_BIDI_CLAIM_TIMEOUT_MS;
+}
 
 export class PipeHolderStartupError extends Error {
   readonly reason?: string;
@@ -444,7 +451,7 @@ async function stop_process_group_exact(pid: number, expected_start_time?: strin
 
 export async function spawn_pipe_holder(
   spec: PipeHolderLaunchSpec,
-  timeout_ms = (spec.startup_timeout_ms ?? HOLDER_BIDI_CLAIM_TIMEOUT_MS) + HOLDER_PARENT_STARTUP_MARGIN_MS,
+  timeout_ms = (spec.startup_timeout_ms ?? holder_bidi_claim_timeout_ms()) + HOLDER_PARENT_STARTUP_MARGIN_MS,
 ): Promise<PipeHolderReady> {
   const entry = pipe_holder_entry_path();
   const child = spawn(
@@ -1085,7 +1092,7 @@ async function run_holder_daemon(): Promise<void> {
       fail_startup(new Error("BiDi holder requires a valid bidi_port."));
       return;
     }
-    const claim_timeout_ms = spec.startup_timeout_ms ?? HOLDER_BIDI_CLAIM_TIMEOUT_MS;
+    const claim_timeout_ms = spec.startup_timeout_ms ?? holder_bidi_claim_timeout_ms();
     try {
       const claimed = await claim_firefox_bidi_session(spec.bidi_port, spawned_pid, Date.now() + claim_timeout_ms);
       bidi_ws = claimed.ws;

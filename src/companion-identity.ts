@@ -66,9 +66,19 @@ export function load_or_create_companion_id(base_dir: string): string {
  * Parse the output of `LC_ALL=C TZ=UTC ps -p <pid> -o lstart=` (e.g. "Fri Dec 25 01:57:00 2026")
  * into UTC epoch seconds as a decimal string so it is completely independent of timezone and locale.
  */
+const LSTART_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
 export function parse_macos_lstart_to_epoch_sec(raw: string): string | null {
   const trimmed = raw.trim().replace(/\s+/g, " ");
   if (!trimmed) return null;
+  // Parse the C-locale ctime form explicitly ("Fri Dec 25 01:57:00 2026") as UTC, so the result does
+  // not depend on Date.parse accepting a non-ISO string. Fall back to Date.parse for other forms.
+  const m = /^(?:[A-Za-z]{3} )?([A-Za-z]{3}) (\d{1,2}) (\d{1,2}):(\d{2}):(\d{2}) (\d{4})$/.exec(trimmed);
+  const month_index = m ? LSTART_MONTHS.indexOf(m[1].toLowerCase()) : -1;
+  if (m && month_index >= 0) {
+    const ms_utc = Date.UTC(Number(m[6]), month_index, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+    return String(Math.floor(ms_utc / 1000));
+  }
   const ms = Date.parse(`${trimmed} UTC`);
   if (!Number.isFinite(ms)) return null;
   return String(Math.floor(ms / 1000));

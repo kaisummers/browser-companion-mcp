@@ -5,7 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
+import { CompanionConfig, DEFAULT_PORT, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
 import { type BrowserProtocol, type BrowserTransportKind, CdpClient, type PipeCdpClient, type ProtocolClient } from "./cdp.js";
 import {
   PipeHolderStartupError,
@@ -112,6 +112,54 @@ export class LegacyBrowserHoldingProfileError extends Error {
   }
 }
 
+/**
+ * Canonical directory path: realpath when it exists, otherwise path.resolve.
+ * macOS temp dirs (/var -> /private/var) and Windows 8.3 short names (RUNNER~1) otherwise make the
+ * same folder compare unequal (AG-INC-039 / AG-INC-041).
+ */
+export function canonical_profile_path(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/** True when two profile paths name the same directory after canonicalization (case-insensitive on Windows). */
+export function same_profile_path(a: string, b: string): boolean {
+  const left = canonical_profile_path(a);
+  const right = canonical_profile_path(b);
+  if (process.platform === "win32") return left.toLowerCase() === right.toLowerCase();
+  return left === right;
+}
+
+/**
+ * Path spellings of `profile_dir` that a browser command line may legitimately contain:
+ * the resolved path, the canonical path, and the macOS /var <-> /private/var alias.
+ */
+export function profile_path_spellings(profile_dir: string): string[] {
+  const out = new Set<string>();
+  const resolved = path.resolve(profile_dir);
+  out.add(resolved);
+  out.add(canonical_profile_path(profile_dir));
+  for (const v of [...out]) {
+    if (v.startsWith("/private/var/")) out.add(v.slice("/private".length));
+    else if (v.startsWith("/var/")) out.add("/private" + v);
+  }
+  return [...out];
+}
+
+/** True when `cmd` contains any spelling of `profile_dir` (optionally preceded by `prefix`). */
+export function cmdline_mentions_profile(cmd: string, profile_dir: string, prefix = ""): boolean {
+  if (!cmd) return false;
+  const hay = process.platform === "win32" ? cmd.toLowerCase() : cmd;
+  return profile_path_spellings(profile_dir).some((spelling) => {
+    const needle = prefix + spelling;
+    return hay.includes(process.platform === "win32" ? needle.toLowerCase() : needle);
+  });
+}
+
 export function cmdlineHasExactProfileArg(
   cmd: string,
   profileDir: string,
@@ -119,14 +167,23 @@ export function cmdlineHasExactProfileArg(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!cmd) return false;
-  const resolved = path.resolve(profileDir);
+  // Resolve with the path rules of the platform being checked, so a simulated Linux path is not
+  // rewritten with a Windows drive letter when the tests run on Windows.
+  const platform_path = platform === "win32" ? path.win32 : path.posix;
   const hay = platform === "win32" ? cmd.toLowerCase() : cmd;
-  const needle_path = platform === "win32" ? resolved.toLowerCase() : resolved;
-  const escaped = needle_path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (protocol === "bidi") {
-    return new RegExp(`(?:^|\\s)--?profile(?:=|\\s+)["']?${escaped}["']?(?=$|\\s)`).test(hay);
+  const spellings = new Set<string>([platform_path.resolve(profileDir)]);
+  if (platform === process.platform) {
+    for (const spelling of profile_path_spellings(profileDir)) spellings.add(spelling);
   }
-  return new RegExp(`(?:^|\\s)--user-data-dir=["']?${escaped}["']?(?=$|\\s)`).test(hay);
+  for (const spelling of spellings) {
+    const needle_path = platform === "win32" ? spelling.toLowerCase() : spelling;
+    const escaped = needle_path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const matched = protocol === "bidi"
+      ? new RegExp(`(?:^|\\s)--?profile(?:=|\\s+)["']?${escaped}["']?(?=$|\\s)`).test(hay)
+      : new RegExp(`(?:^|\\s)--user-data-dir=["']?${escaped}["']?(?=$|\\s)`).test(hay);
+    if (matched) return true;
+  }
+  return false;
 }
 
 export interface BrowserManagerDeps {
@@ -417,7 +474,9 @@ export function snapSafeFirefoxProfileDir(profileDir: string, binPath: string, h
   if (!home) return profileDir;
   const resolved = path.resolve(profileDir);
   const hidden = pathHasHiddenSegment(resolved, home);
-  const inTmp = resolved === "/tmp" || resolved.startsWith("/tmp/") || resolved.startsWith("/var/tmp/");
+  const posix_form = profileDir.replace(/\\/g, "/");
+  const inTmp = resolved === "/tmp" || resolved.startsWith("/tmp/") || resolved.startsWith("/var/tmp/")
+    || posix_form === "/tmp" || posix_form.startsWith("/tmp/") || posix_form.startsWith("/var/tmp/");
   if (!hidden && !inTmp) return resolved;
   // 0.4.2: a profile under /tmp (or /var/tmp) belongs to one companion or test run, so give each one its
   // own folder under $HOME. Before, every /tmp profile was mapped to the one shared firefox-profile, so
@@ -525,7 +584,7 @@ export class BrowserManager {
    * process command line where the OS exposes it.
    */
   private async verifyMarkerOwnershipAsync(m: InstanceMarker, opts: { strict?: boolean } = {}): Promise<boolean> {
-    if (path.resolve(m.profileDir) !== path.resolve(this.profileDir)) return false;
+    if (!same_profile_path(m.profileDir, this.profileDir)) return false;
     // AG-PRB-008 / AG-INC-019: missing or mismatched companionId means NOT MINE.
     if (!m.companionId || m.companionId !== this.companionId) return false;
     const alive = this.is_alive_fn(m.pid);
@@ -552,8 +611,8 @@ export class BrowserManager {
     const cmd = this.get_cmdline_fn(m.pid);
     if (cmd) {
       if (protocol === "bidi") {
-        if (!cmd.includes(this.profileDir)) return false;
-      } else if (!cmd.includes(`--user-data-dir=${this.profileDir}`)) {
+        if (!cmdline_mentions_profile(cmd, this.profileDir)) return false;
+      } else if (!cmdline_mentions_profile(cmd, this.profileDir, "--user-data-dir=")) {
         return false;
       }
     }
@@ -579,7 +638,7 @@ export class BrowserManager {
     if (!m || typeof m.pid !== "number" || m.pid <= 0) return null;
     // Only 0.4.x records (which have NO companionId) qualify as legacy.
     if (m.companionId) return null;
-    if (!m.profileDir || path.resolve(m.profileDir) !== dir) return null;
+    if (!m.profileDir || !same_profile_path(m.profileDir, dir)) return null;
     if (typeof m.startedAt !== "string") return null;
     const recorded_ms = Date.parse(m.startedAt);
     if (!Number.isFinite(recorded_ms)) return null;
@@ -671,11 +730,11 @@ export class BrowserManager {
     if (m.port !== port || port <= 0) return undefined;
     const cmd = this.get_cmdline_fn(m.pid);
     if (protocol === "bidi") {
-      if (cmd && !cmd.includes(this.profileDir)) return undefined;
+      if (cmd && !cmdline_mentions_profile(cmd, this.profileDir)) return undefined;
       if (!(await probeBidi(port))) return undefined;
       return { ...m, protocol: "bidi", transport: "websocket" };
     }
-    if (cmd && !cmd.includes(`--user-data-dir=${this.profileDir}`)) return undefined;
+    if (cmd && !cmdline_mentions_profile(cmd, this.profileDir, "--user-data-dir=")) return undefined;
     if (!(await probeCdp(port))) return undefined;
     return { ...m, protocol: "cdp", transport: "websocket" };
   }
@@ -892,7 +951,7 @@ export class BrowserManager {
   private slot_has_own_browser(dir: string): boolean {
     try {
       const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as InstanceMarker;
-      if (typeof m.pid !== "number" || path.resolve(m.profileDir) !== path.resolve(dir)) return false;
+      if (typeof m.pid !== "number" || !same_profile_path(m.profileDir, dir)) return false;
       // AG-PRB-008 / AG-INC-019: require exact companionId match.
       if (!m.companionId || m.companionId !== this.companionId) return false;
       if (!pidAlive(m.pid) && !groupAlive(m.pid)) return false;
@@ -1042,6 +1101,7 @@ export class BrowserManager {
     if (!use_pipe) {
       const requested_port = isFirefox ? this.config.port : (this.config.cdpPort ?? this.config.port);
       port = requested_port;
+      if (isFirefox && port === DEFAULT_PORT) port = 0;
       if (port === 0) port = await freeLoopbackPort();
       else if (!(await portFree(port))) {
         if (requested_port === 9222) port = await freeLoopbackPort();
@@ -1084,6 +1144,12 @@ export class BrowserManager {
         }
       }
       if (headless) args.push("--headless=new");
+      // AG-INC-043: hosted CI runners (Linux containers, Windows) cannot use the Chromium/Edge sandbox.
+      // Only relax it in CI, and only when the caller did not already pass the flag.
+      const in_ci = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
+      if (in_ci && !args.includes("--no-sandbox") && !this.config.extraArgs.includes("--no-sandbox")) {
+        args.push("--no-sandbox");
+      }
       if (!restoreSession) args.push("about:blank");
     }
 
@@ -1350,7 +1416,7 @@ export class BrowserManager {
 
   private markerPidAlive(): boolean {
     const m = this.readMarker();
-    if (!m || path.resolve(m.profileDir) !== path.resolve(this.profileDir)) return false;
+    if (!m || !same_profile_path(m.profileDir, this.profileDir)) return false;
     return pidAlive(m.pid) || groupAlive(m.pid);
   }
 

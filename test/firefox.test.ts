@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -44,6 +45,7 @@ import {
 } from "../src/bidi.js";
 import { Companion } from "../src/companion.js";
 import { PrivacyStandOffError } from "../src/privacy.js";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "bcm-ff-"));
 
@@ -787,7 +789,10 @@ test("Firefox dedicated profile avoids hidden home dirs and isolated env never p
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("concurrent Firefox launches are serialized and never overlap on one profile", async () => {
+test("concurrent Firefox launches are serialized and never overlap on one profile", {
+  // The fake Firefox is an extension-less POSIX shell script, which Windows cannot spawn (AG-INC-041).
+  skip: process.platform === "win32" && "fake Firefox is a POSIX shell script",
+}, async () => {
   const dir = tmp();
   const binDir = tmp();
   const bin = path.join(binDir, "firefox");
@@ -805,16 +810,20 @@ test("concurrent Firefox launches are serialized and never overlap on one profil
   fs.writeFileSync(bin, script, { mode: 0o755 });
   const { BrowserManager } = await import("../src/browser.js");
   const mgr = new BrowserManager(loadConfig({ profileDir: dir, port: 0, browser: bin }));
-  const results = await Promise.allSettled([mgr.launch({ browserBin: bin }), mgr.launch({ browserBin: bin })]);
-  const lines = fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").trim().split(/\n/).filter(Boolean) : [];
-  assert.ok(lines.some((l) => l.startsWith("start")), "fake Firefox was spawned");
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i].startsWith("start")) assert.ok(lines[i - 1].startsWith("end"), `overlapping Firefox spawns: ${lines.join(", ")}`);
+  try {
+    const results = await Promise.allSettled([mgr.launch({ browserBin: bin }), mgr.launch({ browserBin: bin })]);
+    const lines = fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").trim().split(/\n/).filter(Boolean) : [];
+    assert.ok(lines.some((l) => l.startsWith("start")), "fake Firefox was spawned");
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].startsWith("start")) assert.ok(lines[i - 1].startsWith("end"), `overlapping Firefox spawns: ${lines.join(", ")}`);
+    }
+    assert.ok(results.every((r) => r.status === "rejected"), "fake Firefox never opens BiDi, so both calls fail cleanly");
+  } finally {
+    await mgr.stop().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
   }
-  assert.ok(results.every((r) => r.status === "rejected"), "fake Firefox never opens BiDi, so both calls fail cleanly");
-  await mgr.stop().catch(() => undefined);
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.rmSync(binDir, { recursive: true, force: true });
 });
 
 test("0.4.2: different /tmp Firefox profiles map to different snap-safe folders, and the same one is stable", () => {
@@ -883,7 +892,7 @@ test("0.4.2: Firefox profile held by a Firefox this companion cannot control: pr
 async function stop_from_other_companion(extra_args: string[]): Promise<void> {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-other-stop-"));
   const transport = new StdioClientTransport({
     command: process.execPath,

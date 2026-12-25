@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -9,6 +10,7 @@ import { BidiClient } from "../src/bidi.js";
 import { loadConfig } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { resolveBrowserBinary } from "../src/discovery.js";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 import {
   bidi_session_ownership_error,
   is_bidi_session_lost_reply,
@@ -20,7 +22,7 @@ import {
 function find_firefox(): string | undefined {
   if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
   const on_path = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, "firefox"));
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const beside = path.resolve(root, "..", "bcsb-firefox-verify", "ff", "firefox", "firefox");
   return [...on_path, "/usr/bin/firefox", "/usr/local/bin/firefox", "/snap/bin/firefox", beside].find((f) => fs.existsSync(f));
 }
@@ -180,6 +182,7 @@ test("0.5.0-rc.3 live Firefox E2E: holder refuses client session.end and session
     if (holder_pid && pid_alive(holder_pid)) { try { process.kill(holder_pid, "SIGKILL"); } catch { /* ignore */ } }
     if (browser_pid && pid_alive(browser_pid)) { try { process.kill(browser_pid, "SIGKILL"); } catch { /* ignore */ } }
     fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
   }
 });
 

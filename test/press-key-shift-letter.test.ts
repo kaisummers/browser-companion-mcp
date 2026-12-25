@@ -8,8 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const HTML = "<!doctype html><html><head><meta charset='utf-8'><title>shift keys</title></head><body><input id='f' autofocus><script>" +
   "window.__log=[];for(const t of ['keydown','keyup'])document.addEventListener(t,(e)=>{window.__log.push({type:t,key:e.key,code:e.code,ctrl:e.ctrlKey,shift:e.shiftKey,alt:e.altKey,meta:e.metaKey});},true);" +
   "<\/script></body></html>";

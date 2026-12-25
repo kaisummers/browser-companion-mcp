@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ import { BrowserManager } from "../src/browser.js";
 import { loadConfig } from "../src/config.js";
 import { Companion, parse_press_key } from "../src/companion.js";
 import { findBrowserBinary } from "../src/discovery.js";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 import {
   HolderFrameRelay,
   ensure_and_verify_holder_dir,
@@ -20,7 +22,7 @@ import {
 function find_firefox(): string | undefined {
   if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
   const on_path = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, "firefox"));
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const beside = path.resolve(root, "..", "bcsb-firefox-verify", "ff", "firefox", "firefox");
   return [...on_path, "/usr/bin/firefox", "/usr/local/bin/firefox", "/snap/bin/firefox", beside].find((f) => fs.existsSync(f));
 }
@@ -293,6 +295,7 @@ test("0.5.0-rc.2 Option A (live Firefox BiDi E2E): detached BiDi holder survives
     if (token_path) { try { fs.rmSync(token_path, { force: true }); } catch { /* ignore */ } }
     srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
   }
 });
 

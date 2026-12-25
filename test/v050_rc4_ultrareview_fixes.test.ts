@@ -26,6 +26,7 @@ import {
 import { MARKER_FILE, loadConfig, loadTransportConfig, type CompanionConfig } from "../src/config.js";
 import { OwnedBrowserStore } from "../src/owned-state.js";
 import { OwnershipStore } from "../src/ownership.js";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 import {
   HOLDER_BIDI_CLAIM_TIMEOUT_MS,
   HOLDER_PARENT_STARTUP_TIMEOUT_MS,
@@ -356,6 +357,7 @@ test("Item 3 (AG-INC-030): fresh 'already running' in Firefox log falls back to 
   } finally {
     await mgr.stop().catch(() => undefined);
     fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profileBase]);
   }
 });
 
@@ -389,6 +391,7 @@ test("Item 3 (AG-INC-030): stale 'already running' in old log + unrelated crash 
     assert.equal(fs.existsSync(profileBase + "-001"), false, "slot -001 must not have been created");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profileBase]);
   }
 });
 

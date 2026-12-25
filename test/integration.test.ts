@@ -10,8 +10,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CdpClient } from "../src/cdp.js";
 import { probeCdp } from "../src/discovery.js";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Companion Test Page</title></head>
 <body style="height:3000px">
 <h1>Companion Test Page</h1>

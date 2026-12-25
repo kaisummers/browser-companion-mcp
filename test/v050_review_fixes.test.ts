@@ -11,11 +11,13 @@ import { Companion, parse_press_key } from "../src/companion.js";
 import { findBrowserBinary } from "../src/discovery.js";
 import { startHttpServer } from "../src/http.js";
 import { acquireInstanceLock } from "../src/instance-lock.js";
+import { fileURLToPath } from "node:url";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function find_firefox(): string | undefined {
   if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
   const on_path = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, "firefox"));
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const beside = path.resolve(root, "..", "bcsb-firefox-verify", "ff", "firefox", "firefox");
   return [...on_path, "/usr/bin/firefox", "/usr/local/bin/firefox", "/snap/bin/firefox", beside].find((f) => fs.existsSync(f));
 }
@@ -273,7 +275,7 @@ async function run_key_and_console_e2e(browser_bin: string, label: string) {
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
 
-  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin }, {}));
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
   try {
     await comp.launch({ headless: true });
     const tab = (await comp.openTab({ url: base_url, tag: "inc-026-027" })) as any;
@@ -291,10 +293,11 @@ async function run_key_and_console_e2e(browser_bin: string, label: string) {
     const after_shift_k = (await comp.evaluatePage(tid, "document.getElementById('box').value")) as any;
     assert.equal(after_shift_k.value, "helloK", `${label}: Shift+k must type K`);
 
-    // AG-INC-026: "Ctrl+A" selects all and types nothing
-    await comp.pressKey(tid, "Ctrl+A");
+    // AG-INC-026: select-all. On macOS Control+A moves to the start of the line; Meta+A selects all.
+    const select_all = process.platform === "darwin" ? "Meta+a" : "Control+a";
+    await comp.pressKey(tid, select_all);
     const after_ctrl_a = (await comp.evaluatePage(tid, "JSON.stringify({v:document.getElementById('box').value,s:document.getElementById('box').selectionStart,e:document.getElementById('box').selectionEnd})")) as any;
-    assert.deepEqual(JSON.parse(after_ctrl_a.value), { v: "helloK", s: 0, e: 6 }, `${label}: Ctrl+A must select all`);
+    assert.deepEqual(JSON.parse(after_ctrl_a.value), { v: "helloK", s: 0, e: 6 }, `${label}: ${select_all} must select all`);
 
     // AG-INC-026: "F5" dispatches F5 keydown
     await comp.evaluatePage(tid, "window.__keys = []; true");
@@ -311,6 +314,7 @@ async function run_key_and_console_e2e(browser_bin: string, label: string) {
     try { await comp.stop(); } catch { /* ignore */ }
     srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
   }
 }
 
