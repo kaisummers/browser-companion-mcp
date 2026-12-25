@@ -49,7 +49,8 @@ export function resolve_safe_screenshot_path(save_path: string, allowed_root: st
   }
 
   fs.mkdirSync(allowed_root, { recursive: true, mode: 0o700 });
-  const real_root = fs.realpathSync(allowed_root);
+  // Windows 8.3 short names (RUNNER~1) expand only with realpathSync.native, same as the candidate path.
+  const real_root = fs.realpathSync.native(allowed_root);
 
   const refuse = (detail?: string): never => {
     throw new Error(
@@ -86,7 +87,7 @@ export function resolve_safe_screenshot_path(save_path: string, allowed_root: st
   }
 
   // Check every existing path component from real_root down to cur for symlinks escaping real_root.
-  const real_existing = fs.realpathSync(cur);
+  const real_existing = fs.realpathSync.native(cur);
   if (real_existing !== real_root && !is_inside_root(real_root, real_existing)) {
     refuse("ancestor symbolic link points outside screenshots directory");
   }

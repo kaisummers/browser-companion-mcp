@@ -647,7 +647,9 @@ async function claim_firefox_bidi_session(
     }
     try {
       const reply = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("session.new timed out")), Math.min(5000, claim_remaining));
+        // Wait for the session.new reply for the rest of the claim deadline. A 5s cap aborted slow CI
+        // Firefox startup and the retry then hit "Maximum number of active sessions" (macOS test 94 / Linux live).
+        const t = setTimeout(() => reject(new Error("session.new timed out")), claim_remaining);
         const on_msg = (ev: MessageEvent) => {
           let parsed: Record<string, unknown>;
           try { parsed = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }

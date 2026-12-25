@@ -439,13 +439,13 @@ test("AG-INC-025: resolve_safe_screenshot_path confines saves to screenshots dir
 
     // Valid relative filename and nested path
     const ok1 = resolve_safe_screenshot_path("page.png", root);
-    assert.equal(ok1, path.join(fs.realpathSync(root), "page.png"));
+    assert.equal(ok1, path.join(fs.realpathSync.native(root), "page.png"));
     const ok2 = resolve_safe_screenshot_path("nested/shot.webp", root);
-    assert.equal(ok2, path.join(fs.realpathSync(root), "nested", "shot.webp"));
+    assert.equal(ok2, path.join(fs.realpathSync.native(root), "nested", "shot.webp"));
 
     // Valid absolute path inside root
     const ok3 = resolve_safe_screenshot_path(path.join(root, "abs.png"), root);
-    assert.equal(ok3, path.join(fs.realpathSync(root), "abs.png"));
+    assert.equal(ok3, path.join(fs.realpathSync.native(root), "abs.png"));
 
     // Path traversal refused
     assert.throws(() => resolve_safe_screenshot_path("../escape.png", root), /outside the companion screenshots folder/i);

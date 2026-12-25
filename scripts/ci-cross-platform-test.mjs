@@ -141,6 +141,38 @@ function companionProcesses() {
 }
 let PROFILE_USED_FF_FALLBACK = false;
 
+// AG-INC-043: when launch_browser fails on a hosted runner, print the tail of the browser's own log so a
+// runner-only startup failure is visible in the CI output. The browser writes browser-companion-browser.log
+// in its profile dir (primary browser: PROFILE_DIR; others: PROFILE_DIR/browsers/<key>), including slot -NNN folders.
+const BROWSER_LOG_NAMES = ["browser-companion-browser.log", "browser.log"];
+function logBrowserLogTail(browser, launch, max_lines = 60) {
+  const dirs = new Set([PROFILE_DIR, path.join(PROFILE_DIR, "browsers", browser)]);
+  if (typeof launch?.json?.profileDir === "string") dirs.add(launch.json.profileDir);
+  for (let slot = 1; slot <= 5; slot++) {
+    const suffix = "-" + String(slot).padStart(3, "0");
+    dirs.add(PROFILE_DIR + suffix);
+    dirs.add(path.join(PROFILE_DIR, "browsers", browser + suffix));
+  }
+  if (browser === "firefox") {
+    dirs.add(path.join(os.homedir(), "browser-companion-mcp", "firefox-profile"));
+    const ff_root = path.join(os.homedir(), "browser-companion-mcp", "firefox-profiles");
+    try { for (const name of fs.readdirSync(ff_root)) dirs.add(path.join(ff_root, name)); } catch { /* none */ }
+  }
+  let found = 0;
+  for (const dir of dirs) {
+    for (const name of BROWSER_LOG_NAMES) {
+      const file = path.join(dir, name);
+      let raw;
+      try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+      found++;
+      const lines = raw.replace(/\s+$/, "").split(/\n/).slice(-max_lines);
+      log(`${browser}: last ${lines.length} line(s) of ${file}`);
+      for (const line of lines) console.log("    " + line);
+    }
+  }
+  if (!found) log(`${browser}: no browser log found under ${PROFILE_DIR}`);
+}
+
 // ---------------------------------------------------------------- OS foreground window probes
 function probeForeground() {
   if (HEADLESS) return { supported: false, reason: "headless" };
@@ -306,7 +338,10 @@ async function testBrowser(browser, base) {
   const R = (report.browsers[browser] = {});
   const launch = await call("launch_browser", { browser, headless: HEADLESS });
   R.launch = launch.json ?? launch.text;
-  if (!check(browser, "launch_browser", launch.ok, { res: launch.json ?? launch.text })) return;
+  if (!check(browser, "launch_browser", launch.ok, { res: launch.json ?? launch.text })) {
+    logBrowserLogTail(browser, launch);
+    return;
+  }
   if (browser === "firefox" && typeof launch.json?.profileDir === "string" && norm(launch.json.profileDir).includes(norm(path.join(os.homedir(), "browser-companion-mcp", "firefox-profile")))) PROFILE_USED_FF_FALLBACK = true;
   await sleep(1000);
 

@@ -150,9 +150,49 @@ export function profile_path_spellings(profile_dir: string): string[] {
   return [...out];
 }
 
+/**
+ * Profile directory arguments from a browser command line
+ * (--user-data-dir, --profile, -profile), with surrounding quotes removed.
+ * Windows may spell the same folder as an 8.3 short name (RUNNER~1) or as the long name,
+ * so callers compare the extracted argument with same_profile_path.
+ */
+export function extract_profile_arguments_from_cmdline(cmd: string, flags: readonly string[]): string[] {
+  const found: string[] = [];
+  if (!cmd) return found;
+  const names = [...flags].sort((a, b) => b.length - a.length);
+  const alt = names.map((flag) => flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const re = new RegExp(`(?:^|[\\s\\0])(?:${alt})(?:=|[ \\t]+)`, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(cmd))) {
+    let i = match.index + match[0].length;
+    while (cmd[i] === " " || cmd[i] === "\t") i++;
+    if (i >= cmd.length) break;
+    const quote = cmd[i];
+    let value: string;
+    if (quote === '"' || quote === "'") {
+      const end = cmd.indexOf(quote, i + 1);
+      value = end < 0 ? cmd.slice(i + 1) : cmd.slice(i + 1, end);
+      re.lastIndex = end < 0 ? cmd.length : end + 1;
+    } else {
+      let end = i;
+      while (end < cmd.length && cmd[end] !== " " && cmd[end] !== "\t" && cmd[end] !== "\0") end++;
+      value = cmd.slice(i, end);
+      re.lastIndex = end;
+    }
+    if (value) found.push(value);
+  }
+  return found;
+}
+
 /** True when `cmd` contains any spelling of `profile_dir` (optionally preceded by `prefix`). */
 export function cmdline_mentions_profile(cmd: string, profile_dir: string, prefix = ""): boolean {
   if (!cmd) return false;
+  // Prefer the explicit profile argument, compared after canonicalisation, so RUNNER~1 matches the long path.
+  const flags = prefix === "--user-data-dir=" ? ["--user-data-dir"] : ["--user-data-dir", "--profile", "-profile"];
+  const extracted = extract_profile_arguments_from_cmdline(cmd, flags);
+  if (extracted.length > 0) {
+    return extracted.some((candidate) => same_profile_path(candidate, profile_dir));
+  }
   const hay = process.platform === "win32" ? cmd.toLowerCase() : cmd;
   return profile_path_spellings(profile_dir).some((spelling) => {
     const needle = prefix + spelling;
@@ -182,6 +222,12 @@ export function cmdlineHasExactProfileArg(
       ? new RegExp(`(?:^|\\s)--?profile(?:=|\\s+)["']?${escaped}["']?(?=$|\\s)`).test(hay)
       : new RegExp(`(?:^|\\s)--user-data-dir=["']?${escaped}["']?(?=$|\\s)`).test(hay);
     if (matched) return true;
+  }
+  // Spelling match missed: extract the profile argument and compare canonical paths (Windows RUNNER~1 vs long name).
+  if (platform === process.platform) {
+    const flags = protocol === "bidi" ? ["--profile", "-profile"] : ["--user-data-dir"];
+    const extracted = extract_profile_arguments_from_cmdline(cmd, flags);
+    if (extracted.some((candidate) => same_profile_path(candidate, profileDir))) return true;
   }
   return false;
 }
@@ -1150,6 +1196,15 @@ export class BrowserManager {
       if (in_ci && !args.includes("--no-sandbox") && !this.config.extraArgs.includes("--no-sandbox")) {
         args.push("--no-sandbox");
       }
+      // AG-INC-043: hosted runners also fail on the setuid helper and on a small /dev/shm, and Linux
+      // runners have no usable GPU. Same CI-only scope as --no-sandbox; never duplicated.
+      if (in_ci) {
+        const ci_flags = ["--disable-setuid-sandbox", "--disable-dev-shm-usage"];
+        if (this.platform === "linux") ci_flags.push("--disable-gpu");
+        for (const flag of ci_flags) {
+          if (!args.includes(flag) && !this.config.extraArgs.includes(flag)) args.push(flag);
+        }
+      }
       if (!restoreSession) args.push("about:blank");
     }
 
@@ -1325,7 +1380,9 @@ export class BrowserManager {
       return { ...h, reused: false };
     }
 
-    const deadline = Date.now() + 20_000;
+    // AG-INC-043: slow hosted Ubuntu runners can take well over 20s to open the CDP pipe for Edge/Chromium.
+    const endpoint_wait_ms = (process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") ? 45_000 : 20_000;
+    const deadline = Date.now() + endpoint_wait_ms;
     while (Date.now() < deadline) {
       if (!pidAlive(launchedPid) && !groupAlive(launchedPid)) {
         pipe_client?.close();
