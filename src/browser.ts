@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CompanionConfig, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
 import { type BrowserProtocol, type BrowserTransportKind, CdpClient, type PipeCdpClient, type ProtocolClient } from "./cdp.js";
 import {
+  PipeHolderStartupError,
   cleanup_stale_holder_files,
   ensure_and_verify_holder_dir,
   is_holder_process_alive,
@@ -16,7 +17,14 @@ import {
   request_holder_shutdown,
   spawn_pipe_holder,
 } from "./pipe-holder.js";
-import { get_process_start_time, load_or_create_companion_id, verify_process_start_time } from "./companion-identity.js";
+import {
+  check_process_start_time_async,
+  get_process_start_epoch_ms,
+  get_process_start_time,
+  get_process_start_time_async,
+  load_or_create_companion_id,
+  verify_process_start_time,
+} from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
@@ -25,6 +33,7 @@ import {
   choose_profile_slot,
   cmdline_uses_profile,
   inspect_profile_slot,
+  is_profile_in_use_error,
   live_processes_using_profile,
   release_profile_slot_claim,
   slot_claimed_by_other_companion,
@@ -59,6 +68,75 @@ export interface InstanceMarker {
   starterTargetIds?: string[];
 }
 
+/**
+ * AG-INC-035: choose browser control transport.
+ * Chromium-family uses --remote-debugging-pipe on Linux/macOS unless --cdp-port is explicitly set.
+ * On Windows, pipe-holder Unix sockets are unavailable, so Chromium falls back to loopback port mode (config.port).
+ */
+export function resolve_browser_transport(opts: {
+  is_firefox: boolean;
+  cdp_port?: number;
+  platform?: NodeJS.Platform;
+}): { use_pipe: boolean; transport: BrowserTransportKind } {
+  const platform = opts.platform ?? process.platform;
+  const use_pipe = !opts.is_firefox && opts.cdp_port === undefined && platform !== "win32";
+  return { use_pipe, transport: use_pipe ? "pipe" : "websocket" };
+}
+
+/** Tolerance between OS process start time and marker startedAt for verified 0.4.x legacy browser checks (AG-INC-034). */
+export const LEGACY_START_TIME_TOLERANCE_MS = 120_000;
+
+export interface LegacyBrowserInfo {
+  pid: number;
+  port: number;
+  profileDir: string;
+  browserBin: string;
+  protocol: BrowserProtocol;
+  startedAt: string;
+  message: string;
+}
+
+export function formatLegacyBrowserMessage(info: { pid: number; profileDir: string }): string {
+  return (
+    `A browser started by an older companion (0.4.x, PID ${info.pid}) is still open on profile ${info.profileDir}. ` +
+    `Run stop_browser({ legacy: true }) to close it, or pass useNewSlot: true to launch_browser / open_tab to open a fresh browser on a new profile slot.`
+  );
+}
+
+export class LegacyBrowserHoldingProfileError extends Error {
+  readonly legacyBrowser: LegacyBrowserInfo;
+  constructor(info: LegacyBrowserInfo) {
+    super(info.message);
+    this.name = "LegacyBrowserHoldingProfileError";
+    this.legacyBrowser = info;
+  }
+}
+
+export function cmdlineHasExactProfileArg(
+  cmd: string,
+  profileDir: string,
+  protocol: BrowserProtocol,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!cmd) return false;
+  const resolved = path.resolve(profileDir);
+  const hay = platform === "win32" ? cmd.toLowerCase() : cmd;
+  const needle_path = platform === "win32" ? resolved.toLowerCase() : resolved;
+  const escaped = needle_path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (protocol === "bidi") {
+    return new RegExp(`(?:^|\\s)--?profile(?:=|\\s+)["']?${escaped}["']?(?=$|\\s)`).test(hay);
+  }
+  return new RegExp(`(?:^|\\s)--user-data-dir=["']?${escaped}["']?(?=$|\\s)`).test(hay);
+}
+
+export interface BrowserManagerDeps {
+  platform?: NodeJS.Platform;
+  isAlive?: (pid: number) => boolean;
+  getCmdline?: (pid: number) => string;
+  getStartTime?: (pid: number) => Promise<string | null> | string | null;
+  getStartEpochMs?: (pid: number) => number | null;
+}
+
 export interface BrowserHandle {
   client: ProtocolClient;
   protocol: BrowserProtocol;
@@ -85,10 +163,7 @@ export function new_firefox_session_profile_dir(held_profile_dir: string): strin
   return assertDedicatedProfileDir(path.join(base, `${process.pid}-${crypto.randomBytes(6).toString("hex")}`));
 }
 
-/** Browser log / error text that means the profile is locked by another running browser. */
-export function is_profile_in_use_error(text: string): boolean {
-  return /already running|profile (is )?(in use|locked)|cannot lock|lock file|ProcessSingleton|SingletonLock|another instance/i.test(text ?? "");
-}
+export { is_profile_in_use_error };
 
 class ReuseRunningFirefox extends Error {
   constructor() { super("reuse-running-firefox"); }
@@ -387,8 +462,15 @@ export class BrowserManager {
   profileDir: string;
   readonly companionId: string;
   private handle?: BrowserHandle;
+  /** AG-INC-037: ownership verification cached against the live ProtocolClient instance (cleared on disconnect). */
+  private verified_connection?: { client: ProtocolClient; marker: InstanceMarker };
+  private readonly platform: NodeJS.Platform;
+  private readonly is_alive_fn: (pid: number) => boolean;
+  private readonly get_cmdline_fn: (pid: number) => string;
+  private readonly get_start_time_async_fn: (pid: number) => Promise<string | null>;
+  private readonly get_start_epoch_ms_fn: (pid: number) => number | null;
 
-  constructor(readonly config: CompanionConfig) {
+  constructor(readonly config: CompanionConfig, deps: BrowserManagerDeps = {}) {
     normalizeLoopbackHost(process.env.BROWSER_COMPANION_HOST);
     let dir = assertDedicatedProfileDir(config.profileDir);
     if (config.browserBin && isFirefoxBinary(config.browserBin)) {
@@ -396,6 +478,13 @@ export class BrowserManager {
     }
     this.profileDir = dir;
     this.companionId = config.companionId ?? load_or_create_companion_id(path.resolve(config.profileDir));
+    this.platform = deps.platform ?? process.platform;
+    this.is_alive_fn = deps.isAlive ?? pidAlive;
+    this.get_cmdline_fn = deps.getCmdline ?? cmdlineOf;
+    this.get_start_time_async_fn = deps.getStartTime
+      ? (pid: number) => Promise.resolve(deps.getStartTime!(pid))
+      : (pid: number) => get_process_start_time_async(pid, this.platform);
+    this.get_start_epoch_ms_fn = deps.getStartEpochMs ?? ((pid: number) => get_process_start_epoch_ms(pid, this.platform));
   }
 
   private markerPath(): string {
@@ -435,26 +524,32 @@ export class BrowserManager {
    * browser that happens to expose debugging. Uses the marker written at launch, confirmed via the
    * process command line where the OS exposes it.
    */
-  private verifyMarkerOwnership(m: InstanceMarker): boolean {
+  private async verifyMarkerOwnershipAsync(m: InstanceMarker, opts: { strict?: boolean } = {}): Promise<boolean> {
     if (path.resolve(m.profileDir) !== path.resolve(this.profileDir)) return false;
     // AG-PRB-008 / AG-INC-019: missing or mismatched companionId means NOT MINE.
     if (!m.companionId || m.companionId !== this.companionId) return false;
-    if (!pidAlive(m.pid) && !groupAlive(m.pid)) return false;
-    if (m.processStartTime && pidAlive(m.pid) && !verify_process_start_time(m.pid, m.processStartTime)) {
-      return false;
+    const alive = this.is_alive_fn(m.pid);
+    if (!alive && !groupAlive(m.pid)) return false;
+    if (m.processStartTime && alive) {
+      const st = await check_process_start_time_async(m.pid, m.processStartTime, {
+        get_start_time: this.get_start_time_async_fn,
+        platform: this.platform,
+      });
+      if (st === "mismatch") return false;
+      if (st === "unreadable" && opts.strict !== false) return false;
     }
     return true;
   }
 
   /** AG-PRB-008 + AG-INC-024: verify ownership of a detached CDP or BiDi holder and its browser. */
-  private verifyPipeHolderOwnership(m: InstanceMarker): boolean {
-    if (!this.verifyMarkerOwnership(m)) return false;
+  private async verifyPipeHolderOwnershipAsync(m: InstanceMarker, opts: { strict?: boolean } = {}): Promise<boolean> {
+    if (!(await this.verifyMarkerOwnershipAsync(m, opts))) return false;
     if (!m.holderPid || !m.socketPath || !m.tokenPath) return false;
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
     const browser_key = browserKeyFromBinary(m.browserBin) ?? (protocol === "bidi" ? "firefox" : "custom");
     if (!is_holder_process_alive(m.holderPid, m.holderStartTime, this.companionId, browser_key)) return false;
     if (!fs.existsSync(m.socketPath) || !fs.existsSync(m.tokenPath)) return false;
-    const cmd = cmdlineOf(m.pid);
+    const cmd = this.get_cmdline_fn(m.pid);
     if (cmd) {
       if (protocol === "bidi") {
         if (!cmd.includes(this.profileDir)) return false;
@@ -465,18 +560,116 @@ export class BrowserManager {
     return true;
   }
 
+  /**
+   * AG-INC-034: strictly verify whether a 0.4.x legacy companion browser (a marker with NO companionId)
+   * is still holding this profile. Requires ALL THREE to hold:
+   * 1. Process is alive.
+   * 2. Live cmdline contains the exact profile argument.
+   * 3. Process OS start time is consistent with marker.startedAt within LEGACY_START_TIME_TOLERANCE_MS.
+   * If anything cannot be read or is unclear, returns null (fail closed; never attach).
+   */
+  inspectLegacyBrowser(profileDirOverride?: string): LegacyBrowserInfo | null {
+    const dir = path.resolve(profileDirOverride ?? this.slot_base_dir ?? this.profileDir);
+    let m: InstanceMarker;
+    try {
+      m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as InstanceMarker;
+    } catch {
+      return null;
+    }
+    if (!m || typeof m.pid !== "number" || m.pid <= 0) return null;
+    // Only 0.4.x records (which have NO companionId) qualify as legacy.
+    if (m.companionId) return null;
+    if (!m.profileDir || path.resolve(m.profileDir) !== dir) return null;
+    if (typeof m.startedAt !== "string") return null;
+    const recorded_ms = Date.parse(m.startedAt);
+    if (!Number.isFinite(recorded_ms)) return null;
+    // 1. Process alive
+    if (!this.is_alive_fn(m.pid)) return null;
+    // 2. Exact profile argument in live cmdline
+    const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
+    const cmd = this.get_cmdline_fn(m.pid);
+    if (!cmdlineHasExactProfileArg(cmd, dir, protocol, this.platform)) return null;
+    // 3. Process start time consistent with startedAt within tolerance
+    const start_epoch_ms = this.get_start_epoch_ms_fn(m.pid);
+    if (start_epoch_ms === null) return null;
+    if (Math.abs(start_epoch_ms - recorded_ms) > LEGACY_START_TIME_TOLERANCE_MS) return null;
+    return {
+      pid: m.pid,
+      port: m.port,
+      profileDir: dir,
+      browserBin: m.browserBin,
+      protocol,
+      startedAt: m.startedAt,
+      message: formatLegacyBrowserMessage({ pid: m.pid, profileDir: dir }),
+    };
+  }
+
+  /**
+   * AG-INC-034: one-off verified legacy stop (`stop_browser({ legacy: true })`).
+   * Re-verifies all three conditions immediately before signalling. Never attaches to the browser.
+   */
+  async stopLegacyBrowser(opts: { force?: boolean } = {}): Promise<{ stopped: boolean; legacy: true; pid?: number; method?: string; message: string }> {
+    const legacy = this.inspectLegacyBrowser();
+    if (!legacy) {
+      return {
+        stopped: false,
+        legacy: true,
+        message: "No verified 0.4.x legacy browser is running on this profile (refusing to stop unverified processes).",
+      };
+    }
+    // Re-verify right before signalling
+    const rechecked = this.inspectLegacyBrowser(legacy.profileDir);
+    if (!rechecked || rechecked.pid !== legacy.pid) {
+      return {
+        stopped: false,
+        legacy: true,
+        message: "Legacy browser verification changed before signalling; refusing to stop.",
+      };
+    }
+    const sig: NodeJS.Signals = opts.force ? "SIGKILL" : "SIGTERM";
+    try { process.kill(-legacy.pid, sig); } catch { /* ignore */ }
+    try { process.kill(legacy.pid, sig); } catch { /* ignore */ }
+    let exited = await this.waitGroupExit(legacy.pid, opts.force ? 2000 : 4000);
+    if (!exited && !opts.force) {
+      // Re-verify before escalating to SIGKILL
+      const still_verified = this.inspectLegacyBrowser(legacy.profileDir);
+      if (still_verified && still_verified.pid === legacy.pid) {
+        try { process.kill(-legacy.pid, "SIGKILL"); } catch { /* ignore */ }
+        try { process.kill(legacy.pid, "SIGKILL"); } catch { /* ignore */ }
+        exited = await this.waitGroupExit(legacy.pid, 2000);
+      }
+    }
+    if (exited) {
+      try { fs.rmSync(path.join(legacy.profileDir, MARKER_FILE), { force: true }); } catch { /* ignore */ }
+      release_profile_slot_claim(legacy.profileDir);
+      return {
+        stopped: true,
+        legacy: true,
+        pid: legacy.pid,
+        method: opts.force ? "sigkill" : "sigterm",
+        message: `Stopped verified 0.4.x legacy browser (PID ${legacy.pid}) on ${legacy.profileDir}.`,
+      };
+    }
+    return {
+      stopped: false,
+      legacy: true,
+      pid: legacy.pid,
+      message: `Verified 0.4.x legacy browser (PID ${legacy.pid}) did not exit.`,
+    };
+  }
+
   private async verifyCompanion(port: number): Promise<InstanceMarker | undefined> {
     const m = this.readMarker();
-    if (!m || !this.verifyMarkerOwnership(m)) return undefined;
+    if (!m || !(await this.verifyMarkerOwnershipAsync(m))) return undefined;
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
     if (m.transport === "pipe" || (m.holderPid && m.socketPath && m.tokenPath)) {
-      if (this.verifyPipeHolderOwnership(m)) {
+      if (await this.verifyPipeHolderOwnershipAsync(m)) {
         return { ...m, protocol, transport: protocol === "bidi" ? "websocket" : "pipe" };
       }
       return undefined;
     }
     if (m.port !== port || port <= 0) return undefined;
-    const cmd = cmdlineOf(m.pid);
+    const cmd = this.get_cmdline_fn(m.pid);
     if (protocol === "bidi") {
       if (cmd && !cmd.includes(this.profileDir)) return undefined;
       if (!(await probeBidi(port))) return undefined;
@@ -493,7 +686,7 @@ export class BrowserManager {
     if (m) {
       const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
       if (m.transport === "pipe" || (m.holderPid && m.socketPath && m.tokenPath)) {
-        if (this.verifyPipeHolderOwnership(m)) {
+        if (await this.verifyPipeHolderOwnershipAsync(m)) {
           return { ...m, protocol, transport: protocol === "bidi" ? "websocket" : "pipe" };
         }
         return undefined;
@@ -508,15 +701,30 @@ export class BrowserManager {
     return undefined;
   }
 
-  /** Connect to the running companion, if any. */
+  /**
+   * Connect to the running companion, if any.
+   * AG-INC-037: once a live ProtocolClient is attached and verified, reuse the connection-scoped
+   * verification cache without re-running OS start-time checks on every tool call.
+   */
   async connect(): Promise<BrowserHandle> {
-    if (this.handle && !this.handle.client.isClosed) {
-      const running = await this.findRunning();
-      if (running) return this.handle;
+    if (
+      this.handle &&
+      !this.handle.client.isClosed &&
+      this.verified_connection &&
+      this.verified_connection.client === this.handle.client
+    ) {
+      return this.handle;
+    }
+    if (this.handle?.client.isClosed) {
       this.handle = undefined;
+      this.verified_connection = undefined;
     }
     const running = await this.findRunning();
-    if (!running) throw new Error("Companion browser is not running. Call launch_browser first (or start it with browser-companion-launch).");
+    if (!running) {
+      const legacy = this.inspectLegacyBrowser();
+      if (legacy) throw new LegacyBrowserHoldingProfileError(legacy);
+      throw new Error("Companion browser is not running. Call launch_browser first (or start it with browser-companion-launch).");
+    }
     return this.attach(running);
   }
 
@@ -549,7 +757,7 @@ export class BrowserManager {
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
     const browserKey = browserKeyFromBinary(m.browserBin) ?? (protocol === "bidi" ? "firefox" : "custom");
     if (m.transport === "pipe") {
-      if (!this.verifyPipeHolderOwnership(m)) {
+      if (!(await this.verifyPipeHolderOwnershipAsync(m))) {
         throw new BrowserConnectionError({
           code: "CDP_UNREACHABLE",
           message: `Pipe holder ownership check failed for ${browserKey} (PID ${m.pid})`,
@@ -584,12 +792,13 @@ export class BrowserManager {
         attached: !launchedNow,
         browser: ver?.product || "Chromium",
       };
+      this.verified_connection = { client, marker: m };
       return this.handle;
     }
     if (protocol === "bidi") {
       let adapter: BidiProtocolAdapter;
       if (m.holderPid && m.socketPath && m.tokenPath) {
-        if (!this.verifyPipeHolderOwnership(m)) {
+        if (!(await this.verifyPipeHolderOwnershipAsync(m))) {
           throw new BrowserConnectionError({
             code: "STALE_BIDI_SESSION",
             message: `BiDi holder ownership check failed for ${browserKey} (PID ${m.pid})`,
@@ -635,6 +844,7 @@ export class BrowserManager {
         attached: !launchedNow,
         browser: adapter.browser,
       };
+      this.verified_connection = { client: adapter, marker: m };
       return this.handle;
     }
     const v = await probeCdp(m.port, 3000);
@@ -660,13 +870,14 @@ export class BrowserManager {
     }
     await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     this.handle = { client, protocol: "cdp", transport: "websocket", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
+    this.verified_connection = { client, marker: m };
     return this.handle;
   }
 
   private launchChain: Promise<unknown> = Promise.resolve();
 
   /** Launch the dedicated browser, or reuse an already-running companion instance. Concurrent calls are serialized. */
-  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
     const run = this.launchChain.then(() => this.launchExclusive(opts), () => this.launchExclusive(opts));
     this.launchChain = run.then(() => undefined, () => undefined);
     return run;
@@ -729,7 +940,7 @@ export class BrowserManager {
     this.profile_slot = choice.slot;
   }
 
-  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
     const running = await this.findRunning();
     if (running) {
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
@@ -743,7 +954,13 @@ export class BrowserManager {
         this.slot_base_dir = undefined;
       }
     }
-    const skip_dirs: string[] = [];
+    // AG-INC-034: when a verified 0.4.x legacy browser holds slot 0, stop with a clear message
+    // instead of silently opening a second window, unless the caller explicitly passed useNewSlot: true.
+    const legacy = this.inspectLegacyBrowser(this.slot_base_dir ?? this.profileDir);
+    if (legacy && !opts.useNewSlot) {
+      throw new LegacyBrowserHoldingProfileError(legacy);
+    }
+    const skip_dirs: string[] = legacy && opts.useNewSlot ? [path.resolve(legacy.profileDir)] : [];
     for (;;) {
       await this.select_profile_slot(skip_dirs);
       try {
@@ -813,10 +1030,13 @@ export class BrowserManager {
 
     const isFirefox = isFirefoxBinary(bin.path);
     const protocol: BrowserProtocol = isFirefox ? "bidi" : "cdp";
-    // AG-INC-024 (0.5.0): Chromium-family uses --remote-debugging-pipe by default (no TCP port opened).
-    // Firefox uses WebDriver BiDi over loopback port; Chromium uses port mode only with explicit --cdp-port / BCM_CDP_PORT.
-    const use_pipe = !isFirefox && this.config.cdpPort === undefined;
-    const transport: BrowserTransportKind = use_pipe ? "pipe" : "websocket";
+    // AG-INC-024 + AG-INC-035: Chromium-family uses --remote-debugging-pipe by default on Linux/macOS
+    // (no TCP port opened). On Windows, Chromium falls back to loopback port mode (config.port).
+    const { use_pipe, transport } = resolve_browser_transport({
+      is_firefox: isFirefox,
+      cdp_port: this.config.cdpPort,
+      platform: this.platform,
+    });
 
     let port = 0;
     if (!use_pipe) {
@@ -869,7 +1089,7 @@ export class BrowserManager {
 
     const logPath = path.join(this.profileDir, "browser-companion-browser.log");
     const browser_key = browserKeyFromBinary(bin.path) ?? (isFirefox ? "firefox" : "custom");
-    const use_bidi_holder = isFirefox && process.platform !== "win32";
+    const use_bidi_holder = isFirefox && this.platform !== "win32";
     const use_holder = use_pipe || use_bidi_holder;
     let launchedPid: number;
     let marker: InstanceMarker;
@@ -878,6 +1098,7 @@ export class BrowserManager {
     let holder_start_time: string | undefined;
     let holder_socket_path: string | undefined;
     let holder_token_path: string | undefined;
+    let direct_log_offset = 0;
 
     if (use_holder) {
       const holder_paths = pipe_holder_paths(this.companionId, browser_key, protocol);
@@ -909,16 +1130,41 @@ export class BrowserManager {
         cleanup_stale_holder_files({ socket_path: holder_paths.socket_path, token_path: holder_paths.token_path });
       }
       ensure_and_verify_holder_dir(holder_paths.dir);
-      const ready = await spawn_pipe_holder({
-        protocol,
-        browser_key,
-        browser_bin: bin.path,
-        args,
-        log_path: logPath,
-        socket_dir: holder_paths.dir,
-        companion_id: this.companionId,
-        ...(use_bidi_holder ? { bidi_port: port, env: firefoxIsolatedEnv(this.profileDir) as Record<string, string> } : {}),
-      });
+      const log_offset_before = this.getFileSize(logPath);
+      let ready: Awaited<ReturnType<typeof spawn_pipe_holder>>;
+      try {
+        ready = await spawn_pipe_holder({
+          protocol,
+          browser_key,
+          browser_bin: bin.path,
+          args,
+          log_path: logPath,
+          socket_dir: holder_paths.dir,
+          companion_id: this.companionId,
+          ...(use_bidi_holder ? { bidi_port: port, env: firefoxIsolatedEnv(this.profileDir) as Record<string, string> } : {}),
+        });
+      } catch (err) {
+        // AG-INC-030: inspect ONLY bytes appended by THIS launch (plus holder's reason & slot lock check).
+        const new_log = this.readBrowserLogSince(logPath, log_offset_before);
+        const holder_reason = err instanceof PipeHolderStartupError ? err.reason : undefined;
+        const holder_log = err instanceof PipeHolderStartupError ? (err.log_tail ?? "") : "";
+        const combined_new_log = new_log || holder_log;
+        if (
+          (this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS) > 0 &&
+          (
+            holder_reason === "profile_in_use" ||
+            is_profile_in_use_error(combined_new_log) ||
+            inspect_profile_slot(this.profileDir, { companion_id: this.companionId }).held
+          )
+        ) {
+          return "retry-next-slot";
+        }
+        const base_msg = err instanceof Error ? err.message : String(err);
+        if (combined_new_log && !base_msg.includes(combined_new_log.slice(0, 40))) {
+          throw new Error(`${base_msg} | browser log: ${combined_new_log}`);
+        }
+        throw err;
+      }
       launchedPid = ready.browser_pid;
       holder_pid = ready.holder_pid;
       holder_start_time = ready.holder_start_time;
@@ -944,6 +1190,7 @@ export class BrowserManager {
       };
       this.writeMarker(marker);
     } else {
+      direct_log_offset = this.getFileSize(logPath);
       const logFd = fs.openSync(logPath, "a", 0o600);
       const child = spawn(bin.path, args, {
         detached: true,
@@ -1026,14 +1273,14 @@ export class BrowserManager {
           holder_start_time,
           companion_id: this.companionId,
         });
-        const exit_log = this.readBrowserLogTail();
+        const exit_log = this.readBrowserLogSince(logPath, use_holder ? 0 : direct_log_offset);
         if (
           (this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS) > 0 &&
           (is_profile_in_use_error(exit_log) || inspect_profile_slot(this.profileDir, { own_pids: [launchedPid], companion_id: this.companionId }).held)
         ) {
           return "retry-next-slot";
         }
-        throw new Error(`Browser exited during startup. See ${logPath}`);
+        throw new Error(`Browser exited during startup. See ${logPath}${exit_log ? ` | ${exit_log}` : ""}`);
       }
 
       if (use_pipe) {
@@ -1054,6 +1301,7 @@ export class BrowserManager {
             browser: ver?.product || "Chromium",
           };
           this.handle = h;
+          this.verified_connection = { client: pipe_client, marker };
           await record_starters(h);
           return { ...h, reused: false };
         } catch {
@@ -1132,6 +1380,29 @@ export class BrowserManager {
       if (!cleared) {
         throw new FirefoxProfileHeld(`Companion Firefox profile ${this.profileDir} lock is held by a live process. Not starting a second Firefox.`);
       }
+    }
+  }
+
+  private getFileSize(filePath: string): number {
+    try { return fs.statSync(filePath).size; } catch { return 0; }
+  }
+
+  private readBrowserLogSince(filePath: string, offset: number): string {
+    try {
+      const st = fs.statSync(filePath);
+      if (st.size <= offset) return "";
+      const toRead = Math.min(st.size - offset, 8192);
+      const readStart = st.size - toRead;
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(toRead);
+        fs.readSync(fd, buf, 0, toRead, readStart);
+        return buf.toString("utf8").trim().split(/\n/).slice(-8).join(" | ").slice(-600);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return "";
     }
   }
 
@@ -1275,10 +1546,12 @@ export class BrowserManager {
   disconnect(): void {
     this.handle?.client.close();
     this.handle = undefined;
+    this.verified_connection = undefined;
   }
 
   async status(): Promise<Record<string, unknown>> {
     const running = await this.findRunning();
+    const legacyBrowser = !running ? this.inspectLegacyBrowser() : null;
     let detected: string | undefined;
     let detectError: string | undefined;
     try { detected = findBrowserBinary(this.config.browserBin).path; } catch (e) { detectError = (e as Error).message; }
@@ -1286,9 +1559,14 @@ export class BrowserManager {
       ? (running.protocol ?? (isFirefoxBinary(running.browserBin) ? "bidi" : "cdp"))
       : (detected ? (isFirefoxBinary(detected) ? "bidi" : "cdp") : undefined);
     const transport: BrowserTransportKind = running?.transport
-      ?? (protocol === "bidi" ? "websocket" : (this.config.cdpPort !== undefined ? "websocket" : "pipe"));
+      ?? resolve_browser_transport({
+        is_firefox: protocol === "bidi",
+        cdp_port: this.config.cdpPort,
+        platform: this.platform,
+      }).transport;
     return {
       running: !!running,
+      ...(legacyBrowser ? { legacyBrowser } : {}),
       companionId: this.companionId,
       transport,
       cdpHost: transport === "pipe" ? null : LOOPBACK,

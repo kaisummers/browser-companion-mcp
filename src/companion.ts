@@ -552,12 +552,45 @@ export class Companion {
     };
   }
 
-  async launch(opts: { headless?: boolean; browser?: string; restoreSession?: boolean } = {}): Promise<Record<string, unknown>> {
+  /**
+   * AG-INC-032: single function that starts the primary browser and moves/syncs state stores
+   * (ownership + owned-browsers), used by EVERY path that launches the primary browser.
+   */
+  private async launchPrimaryBrowser(
+    opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {},
+  ): Promise<{ handle: BrowserHandle & { reused: boolean }; browserKey: BrowserKey }> {
+    const h = await this.browser.launch(opts);
+    // AG-INC-022 + AG-INC-032: keep tab-ownership and owned-browsers state inside the chosen profile slot,
+    // carrying any live entries (including secondary-browser tabs) into the new slot's store.
+    this.syncStateStoresToProfileDir(this.browser.profileDir);
+    const marker = this.browser.readMarker();
+    if (marker?.browserBin) {
+      this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
+    }
+    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+    this.ensureClientEventHooks(h, primaryKey);
+    const primaryPid = h.pid ?? marker?.pid;
+    if (typeof primaryPid === "number" && primaryPid > 0) {
+      this.ownedBrowsers.record({
+        browser: primaryKey,
+        pid: primaryPid,
+        profileDir: this.browser.profileDir,
+        port: h.port,
+        protocol: h.protocol ?? h.client.protocol ?? "cdp",
+        companionId: this.companion_id,
+        processStartTime: marker?.processStartTime ?? get_process_start_time(primaryPid) ?? undefined,
+        startedAt: marker?.startedAt ?? new Date().toISOString(),
+      });
+    }
+    return { handle: h, browserKey: primaryKey };
+  }
+
+  async launch(opts: { headless?: boolean; browser?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<Record<string, unknown>> {
     const requested = opts.browser?.trim().toLowerCase();
     const knownKey = requested && (BROWSER_KEYS as readonly string[]).includes(requested) ? (requested as BrowserKey) : undefined;
     const primaryBefore = this.tryPrimaryBrowserKey();
     if (knownKey && knownKey !== primaryBefore) {
-      const { manager, handle } = await this.ensureBrowserForOpenTab(knownKey);
+      const { manager, handle } = await this.ensureBrowserForOpenTab(knownKey, { useNewSlot: opts.useNewSlot });
       const marker = manager.readMarker();
       const pid = handle.pid ?? marker?.pid;
       const protocol = handle.protocol ?? marker?.protocol ?? (knownKey === "firefox" ? "bidi" : "cdp");
@@ -588,29 +621,14 @@ export class Companion {
         profileDir: manager.profileDir,
       };
     }
-    const h = await this.browser.launch({ headless: opts.headless, browserBin: knownKey ? undefined : opts.browser, restoreSession: opts.restoreSession });
-    // AG-INC-022: keep tab-ownership and owned-browsers state inside the chosen profile slot.
-    this.syncStateStoresToProfileDir(this.browser.profileDir);
+    const { handle: h, browserKey: primaryKey } = await this.launchPrimaryBrowser({
+      headless: opts.headless,
+      browserBin: knownKey ? undefined : opts.browser,
+      restoreSession: opts.restoreSession,
+      useNewSlot: opts.useNewSlot,
+    });
     const marker = this.browser.readMarker();
-    if (marker?.browserBin) {
-      this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
-    }
-    const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
-    this.ensureClientEventHooks(h, primaryKey);
-    const primaryPid = h.pid ?? marker?.pid;
     const primary_transport = h.transport ?? h.client.transport ?? marker?.transport ?? "websocket";
-    if (typeof primaryPid === "number" && primaryPid > 0) {
-      this.ownedBrowsers.record({
-        browser: primaryKey,
-        pid: primaryPid,
-        profileDir: this.browser.profileDir,
-        port: h.port,
-        protocol: h.protocol ?? h.client.protocol ?? "cdp",
-        companionId: this.companion_id,
-        processStartTime: marker?.processStartTime ?? get_process_start_time(primaryPid) ?? undefined,
-        startedAt: marker?.startedAt ?? new Date().toISOString(),
-      });
-    }
     return {
       launched: !h.reused,
       reused: h.reused,
@@ -924,12 +942,27 @@ export class Companion {
     return { browser: key, ...r };
   }
 
-  async stop(opts: { browser?: string; force?: boolean } = {}): Promise<Record<string, unknown>> {
+  async stop(opts: { browser?: string; force?: boolean; legacy?: boolean } = {}): Promise<Record<string, unknown>> {
+    const force = Boolean(opts.force);
+    // AG-INC-034: one-off verified legacy stop for a 0.4.x browser holding the profile (never attaches).
+    if (opts.legacy) {
+      this.discoverExistingSecondaryManagers();
+      const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
+      if (opts.browser) {
+        const key = normalizeBrowserKey(opts.browser);
+        const mgr = key === primaryKey ? this.browser : this.secondaryManagers.get(key);
+        if (!mgr) {
+          return { stopped: false, legacy: true, browser: key, message: `No profile manager found for legacy browser "${key}".` };
+        }
+        return { browser: key, ...(await mgr.stopLegacyBrowser({ force })) };
+      }
+      return await this.browser.stopLegacyBrowser({ force });
+    }
+
     await this.clearAllSignals();
 
     this.discoverExistingSecondaryManagers();
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
-    const force = Boolean(opts.force);
 
     if (opts.browser) {
       const key = normalizeBrowserKey(opts.browser);
@@ -1029,7 +1062,19 @@ export class Companion {
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
-          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true }).catch(() => undefined);
+          const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
+          if (frameUrl && frameUrl !== "about:blank") {
+            this.ownership.update(tid, { url: frameUrl });
+          }
+          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true })
+            .then((privacy) => {
+              if (!privacy.locked) {
+                const owned = this.ownership.get(tid);
+                return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
         }
       } else if (method === "Target.detachedFromTarget" && typeof params?.sessionId === "string") {
         const detachedSid = params.sessionId as string;
@@ -1720,8 +1765,13 @@ export class Companion {
    */
   private async ensureBrowserForOpenTab(
     requestedBrowser?: string,
+    opts: { useNewSlot?: boolean } = {},
   ): Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }> {
     if (!requestedBrowser) {
+      if (opts.useNewSlot) {
+        const { handle, browserKey } = await this.launchPrimaryBrowser({ useNewSlot: true });
+        return { manager: this.browser, handle, browserKey };
+      }
       const h = await this.conn();
       const browserKey = this.tryPrimaryBrowserKey() ?? "custom";
       return { manager: this.browser, handle: h, browserKey };
@@ -1742,18 +1792,15 @@ export class Companion {
     const task = (async (): Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }> => {
       const primaryKey = this.tryPrimaryBrowserKey();
       if (key === primaryKey) {
-        const h = await this.browser.launch();
-        const marker = this.browser.readMarker();
-        if (marker?.browserBin) this.primaryKeyCache = browserKeyFromBinary(marker.browserBin);
-        this.ensureClientEventHooks(h, key);
-        return { manager: this.browser, handle: h, browserKey: key };
+        const { handle, browserKey } = await this.launchPrimaryBrowser({ useNewSlot: opts.useNewSlot });
+        return { manager: this.browser, handle, browserKey };
       }
       const info = this.detectBrowsersFn().find((b) => b.browser === key);
       if (!info?.installed || !info.executablePath) {
         throw new Error('Browser "' + key + '" is not installed on this machine. Run list_browsers to see installed browsers.');
       }
       const mgr = this.getOrCreateSecondaryManager(key, info.executablePath);
-      const h = await mgr.launch();
+      const h = await mgr.launch({ useNewSlot: opts.useNewSlot });
       this.ensureClientEventHooks(h, key);
       return { manager: mgr, handle: h, browserKey: key };
     })();
@@ -1783,9 +1830,11 @@ export class Companion {
     width?: number;
     height?: number;
     windowState?: string;
+    /** AG-INC-034: bypass verified 0.4.x legacy browser stop and launch on the next free profile slot. */
+    useNewSlot?: boolean;
   }): Promise<Record<string, unknown>> {
     const url = opts.url === undefined || opts.url === "" ? "about:blank" : validateUrl(opts.url, this.config.allowUnsafeUrls);
-    const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser);
+    const { manager, handle: h, browserKey } = await this.ensureBrowserForOpenTab(opts.browser, { useNewSlot: opts.useNewSlot });
     const tack = Boolean(this.config.tack) || opts.tack === true;
     const owner = this.callingAgentLabel(opts.agentName);
     let joinTargetId: string | undefined;
@@ -1864,34 +1913,91 @@ export class Companion {
     this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
 
     // Attach and enable Runtime/Network/BiDi observation BEFORE navigating to the target URL.
-    const sessionId = await this.session(h, browserKey, targetId);
-    if (url !== "about:blank") {
-      await h.client.send("Page.navigate", { url }, sessionId);
-    }
-
-    // Clean up any initial empty starter about:blank window now that our real tab/window exists.
-    await this.cleanupStarterWindows(manager, h, targetId);
-
-    await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
-    if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
-      await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
-    }
-    if (wantForeground) {
-      await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
-      await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
-    }
-
-    if (behind) await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env });
-
-    // Check privacy stand-off immediately after load before returning.
-    const privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+    let sessionId: string | undefined;
+    let navWarning: string | undefined;
+    let navTimedOut = false;
+    let didStarterCleanup = false;
+    let didReminimize = false;
+    let didReleaseBehind = false;
+    let didPrivacyAndLabel = false;
+    let privacy: PrivacyState = { locked: false };
     let labeledTitle: string | undefined;
-    if (!privacy.locked) {
-      labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
+
+    try {
+      sessionId = await this.session(h, browserKey, targetId);
+      if (url !== "about:blank") {
+        try {
+          // AG-INC-031: bound Page.navigate at ~5s and catch ONLY that timeout so slow sites
+          // don't trip CDP_UNREACHABLE or skip clean-up. Closed connections still throw.
+          const navRes = await h.client.send<{ errorText?: string }>("Page.navigate", { url }, sessionId, 5_000);
+          if (navRes?.errorText && navRes.errorText !== "net::ERR_ABORTED") {
+            navWarning = `Navigation warning: ${navRes.errorText}`;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isNavTimeout = /(?:CDP|BiDi)\s+Page\.navigate\s+timed out/i.test(msg);
+          if (isNavTimeout && !h.client.isClosed) {
+            navTimedOut = true;
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      // Clean up any initial empty starter about:blank window now that our real tab/window exists.
+      didStarterCleanup = true;
+      await this.cleanupStarterWindows(manager, h, targetId).catch(() => undefined);
+
+      await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
+
+      if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
+        didReminimize = true;
+        await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
+      }
+      if (wantForeground) {
+        await h.client.send("Target.activateTarget", { targetId }).catch(() => undefined);
+        await h.client.send("Page.bringToFront", {}, sessionId).catch(() => undefined);
+      }
+
+      if (behind) {
+        didReleaseBehind = true;
+        await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env }).catch(() => undefined);
+      }
+
+      // Check privacy stand-off immediately after load before returning.
+      didPrivacyAndLabel = true;
+      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+      if (!privacy.locked) {
+        labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
+      }
+    } finally {
+      // AG-INC-031: mandatory clean-up always runs; each step catches its own errors so
+      // clean-up can never mask an original connection error.
+      if (!didStarterCleanup) {
+        await this.cleanupStarterWindows(manager, h, targetId).catch(() => undefined);
+      }
+      if (!didReminimize && opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
+        await this.reminimizeBackgroundWindow(h, targetId, cdpWindowId, beforeIdsForWindow).catch(() => undefined);
+      }
+      if (!didReleaseBehind && behind) {
+        await this.keep_windows_behind_os_fn(h.pid, 0, { platform: this.platform, env: this.env }).catch(() => undefined);
+      }
+      if (!didPrivacyAndLabel && sessionId && !h.client.isClosed) {
+        try {
+          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+          if (!privacy.locked) {
+            labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
+          }
+        } catch { /* ignore */ }
+      }
     }
+
     const info = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
-    const finalUrl = info?.url ?? url;
-    if (info) this.ownership.update(targetId, { url: finalUrl });
+    const liveUrl = info?.url;
+    // AG-INC-031: if the page has not committed yet (still about:blank), preserve the requested URL in ownership.
+    const uncommitted = url !== "about:blank" && (!liveUrl || liveUrl === "about:blank");
+    const finalUrl = uncommitted ? url : (liveUrl ?? url);
+    if (info && !uncommitted) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
@@ -1940,6 +2046,8 @@ export class Companion {
       tabGroup,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+      ...(navWarning ? { warning: navWarning } : {}),
+      ...(navTimedOut ? { loadPending: true } : {}),
     };
   }
 

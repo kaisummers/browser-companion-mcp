@@ -393,3 +393,8 @@ export async function choose_profile_slot(base_dir: string, max_slots: number, o
   }
   throw new ProfileSlotsExhaustedError(profile_slots_exhausted_message(base, max_slots, holds));
 }
+
+/** Browser log / error text that means the profile is locked by another running browser. */
+export function is_profile_in_use_error(text: string): boolean {
+  return /already running|profile (is )?(in use|locked)|cannot lock|lock file|ProcessSingleton|SingletonLock|another instance/i.test(text ?? "");
+}

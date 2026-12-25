@@ -2,6 +2,31 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.5.0-beta.1] - unreleased
+
+### Release
+- Linux beta `0.5.0-beta.1`, published on npm under the `beta` tag. Linux testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on the current stable release, so the bare `npx -y browser-companion-mcp` is unchanged.
+- Windows and macOS are not yet supported: the beta is expected to launch there, but it is untested and was not run in CI. Windows and macOS CI runs are deferred until after `0.5.0-beta.1` is released. Findings from those runs will be fixed in `0.5.0-beta.2`; plain `0.5.0` goes to `latest` only once Windows and macOS CI passes.
+
+### Fixed (rc.4 ultrareview)
+- **AG-INC-028:** the pipe holder no longer merges its own environment over the Firefox environment, so `SNAP_NAME` and `SNAP_INSTANCE_NAME` stay removed.
+- **AG-INC-029:** a slow Firefox start no longer leaves Firefox running without its holder. The holder stops Firefox's process group if it is signalled during startup, skips the graceful wait when no control channel is open, caps each connection attempt at the remaining deadline, and reports the browser PID right after spawn so the parent can stop exactly that process.
+- **AG-INC-031:** `open_tab` no longer blocks on slow sites or reports the browser unreachable. `Page.navigate` is bounded at 5 seconds and only that timeout is ignored; the requested URL stays in ownership until the page commits; navigation errors are reported as a warning; cleanup always runs; label and privacy rules are applied again when the slow page loads.
+- **AG-INC-035:** on Windows, Chromium-family browsers no longer try the Unix-socket holder and fall back to port mode. `browser_status` reports the transport actually in use.
+- **AG-INC-032:** every path that starts the primary browser now moves tab-ownership state to the chosen profile slot, and live owned tabs (including tabs in a secondary browser) are carried into the new slot's file. The `companionId` check on loaded entries is kept.
+- **AG-INC-030:** a Firefox profile locked by another Firefox falls back to the next slot again. Only log output written by the current launch is considered, so an old "already running" line cannot cause a false fallback.
+- **AG-INC-033:** the HTTP auth-token minimum length and HTTP session limits are checked only in HTTP mode, so stdio and relay start even when leftover HTTP settings are invalid. No minimum length was added for the relay token.
+- **AG-INC-036:** process start times on macOS and Windows no longer depend on timezone or language. A start time that cannot be read keeps the record but never allows stopping or signalling the process.
+- **AG-INC-037:** the process start-time check runs once when a browser is attached and is cached for that live connection, cleared on disconnect. Helper processes are started asynchronously, and a process is always re-verified before it is stopped.
+
+### Upgrade from 0.4.x (AG-INC-034)
+- Records without a `companionId` stay **not mine** and are never adopted.
+- `browser_status` reports a verified 0.4.x browser still open on the profile as `legacyBrowser`. `launch_browser` and `open_tab` stop with a message naming `stop_browser({ legacy: true })` and `useNewSlot: true`, and do not fall back automatically.
+- `stop_browser({ legacy: true })` stops only that verified old browser (alive, exact profile argument, start time consistent with `startedAt`) and never attaches to it. `useNewSlot: true` on `launch_browser` or `open_tab` opens a fresh browser on the next free slot. An unverifiable or non-legacy holder still uses the normal slot fallback.
+
+### Security
+- **Windows known gap:** on Windows, Chromium-family browsers use port mode, so a local debugging port on `127.0.0.1` is open and reachable by other programs running as the same user.
+
 ## [0.5.0] - unreleased
 
 ### 0.5.0-rc.3

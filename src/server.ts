@@ -5,7 +5,7 @@ import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.5.0";
+export const VERSION = "0.5.0-beta.1";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
@@ -94,8 +94,9 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       browser: z.string().optional().describe("Path or name of the browser binary to use (overrides auto-detection)."),
       agentName: z.string().max(200).optional().describe("Optional cursor brand label override for this session (e.g. Grok, Cursor)."),
       restoreSession: z.boolean().optional().describe("Opt-in: restore previous browser session instead of starting fresh (default false)."),
+      useNewSlot: z.boolean().optional().describe("Explicitly open a fresh browser on the next free profile slot when a verified 0.4.x legacy browser is still holding the base profile."),
     },
-  }, async ({ headless, browser, restoreSession }) => run(companion, async () => json(await companion.launch({ headless, browser, restoreSession })), { browser }));
+  }, async ({ headless, browser, restoreSession, useNewSlot }) => run(companion, async () => json(await companion.launch({ headless, browser, restoreSession, useNewSlot })), { browser }));
 
   server.registerTool("stop_browser", {
     title: "Stop companion browser",
@@ -103,9 +104,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: {
       browser: z.string().optional().describe('Optional canonical browser key (e.g. "firefox") to stop only that browser. Omit to stop all companion browsers.'),
       force: z.boolean().optional().describe("When true and process recovery is enabled, terminate a verified stale companion-owned browser PID from persisted state even if it is not attached to the current daemon."),
+      legacy: z.boolean().optional().describe("One-off verified stop for a browser left open by an older 0.4.x companion on this profile (verifies PID liveness, exact profile argument, and start time; never attaches)."),
     },
     annotations: { destructiveHint: true },
-  }, async ({ browser, force }) => run(companion, async () => json(await companion.stop({ browser, force })), { browser }));
+  }, async ({ browser, force, legacy }) => run(companion, async () => json(await companion.stop({ browser, force, legacy })), { browser }));
 
   // ---------- tabs ----------
   server.registerTool("open_tab", {
@@ -124,8 +126,9 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       height: z.number().int().min(100).max(16384).optional().describe("Optional window height in pixels (with width)."),
       windowState: z.enum(["normal", "maximized", "minimized", "fullscreen"]).optional().describe("Optional window state: maximized, fullscreen (edge-to-edge), minimized or normal."),
       tack: z.boolean().optional().describe("Opt-in (--tack): allow a plain tab in an already open window. Off by default: open_tab opens a new window unless windowTargetId names a window owned by the calling agent."),
+      useNewSlot: z.boolean().optional().describe("Explicitly open a fresh browser on the next free profile slot when a verified 0.4.x legacy browser is still holding the base profile."),
     },
-  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState })), { browser }));
+  }, async ({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState, useNewSlot }) => run(companion, async () => json(await companion.openTab({ url, tag, focus, newWindow, focusMode, browser, agentName, windowTargetId, tack, width, height, windowState, useNewSlot })), { browser }));
 
   server.registerTool("list_owned_tabs", {
     title: "List owned tabs",

@@ -122,7 +122,7 @@ function read_frame(sock: net.Socket, timeout_ms = 4000): Promise<Record<string,
   });
 }
 
-test("0.5.0-rc.3 live Firefox E2E: holder refuses client session.end and session.new, stays healthy, and still locks out outside session.new", { skip: !firefox_bin && "Firefox not installed", timeout: 90_000 }, async () => {
+test("0.5.0-rc.3 live Firefox E2E: holder refuses client session.end and session.new, stays healthy, and still locks out outside session.new", { skip: (process.platform === "win32" && "Unix-socket holder is not used on Windows") || (!firefox_bin && "Firefox not installed"), timeout: 90_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-ff-session-own-"));
   const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: firefox_bin!, port: 0 }, {}));
   let holder_pid: number | undefined;
@@ -183,7 +183,7 @@ test("0.5.0-rc.3 live Firefox E2E: holder refuses client session.end and session
   }
 });
 
-test("0.5.0-rc.3 session-loss kill path: holder terminates its browser when the BiDi WebSocket closes while the browser stays alive", { timeout: 30_000 }, async () => {
+test("0.5.0-rc.3 session-loss kill path: holder terminates its browser when the BiDi WebSocket closes while the browser stays alive", { skip: process.platform === "win32" && "Unix-socket holder is not used on Windows", timeout: 30_000 }, async () => {
   const dir = fs.mkdtempSync("/tmp/bcm-loss-");
   const fake = path.join(dir, "fake-firefox.mjs");
   const port = await new Promise<number>((resolve, reject) => {

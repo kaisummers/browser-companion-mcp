@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserProtocol } from "./cdp.js";
 import type { BrowserKey } from "./config.js";
-import { get_process_start_time, verify_process_start_time } from "./companion-identity.js";
+import { check_process_start_time, get_process_start_time, verify_process_start_time } from "./companion-identity.js";
 
 export const OWNED_BROWSERS_FILE = "owned-browsers.json";
 
@@ -238,9 +238,28 @@ export class OwnedBrowserStore {
     return this._filePath;
   }
 
-  /** Re-target this store to a newly chosen profile slot directory (AG-INC-022). */
+  /**
+   * Re-target this store to a newly chosen profile slot directory (AG-INC-022 + AG-INC-032),
+   * carrying any verified live records (such as secondary browsers) into the new file.
+   */
   setFilePath(nextPath: string): void {
+    const resolved = path.resolve(nextPath);
+    if (resolved === path.resolve(this._filePath)) return;
+    const prev_verified = this.listVerified();
     this._filePath = nextPath;
+    if (prev_verified.length > 0) {
+      const next_all = this.readAll();
+      let changed = false;
+      for (const rec of prev_verified) {
+        if (!next_all[rec.browser]) {
+          next_all[rec.browser] = rec;
+          changed = true;
+        }
+      }
+      if (changed) {
+        try { this.writeAll(next_all); } catch { /* ignore */ }
+      }
+    }
   }
 
   private readAll(): Record<string, OwnedBrowserRecord> {
@@ -305,6 +324,17 @@ export class OwnedBrowserStore {
       // Missing or foreign companionId -> NOT MINE; leave untouched.
       return null;
     }
+    if (this.isAlive(rec.pid) && rec.processStartTime) {
+      const st = check_process_start_time(rec.pid, rec.processStartTime, {
+        get_start_time: this.getStartTime,
+        platform: this.platform,
+      });
+      if (st === "unreadable") {
+        // AG-INC-036: "couldn't read" is NOT "different" — keep the record on disk,
+        // but return null so callers never stop or signal an unverified process.
+        return null;
+      }
+    }
     const ok = verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, {
       isAlive: this.isAlive,
       getCmdline: this.getCmdline,
@@ -327,6 +357,16 @@ export class OwnedBrowserStore {
     for (const [key, rec] of Object.entries(all)) {
       if (this.companionId && rec.companionId !== this.companionId) {
         continue;
+      }
+      if (this.isAlive(rec.pid) && rec.processStartTime) {
+        const st = check_process_start_time(rec.pid, rec.processStartTime, {
+          get_start_time: this.getStartTime,
+          platform: this.platform,
+        });
+        if (st === "unreadable") {
+          // AG-INC-036: keep record on disk when start time is unreadable.
+          continue;
+        }
       }
       const ok = verifyPidMatchesCompanionProfile(rec.pid, rec.profileDir, {
         isAlive: this.isAlive,

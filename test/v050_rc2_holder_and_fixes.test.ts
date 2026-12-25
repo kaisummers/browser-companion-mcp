@@ -37,7 +37,7 @@ function pid_alive(pid: number): boolean {
 // Bug 1: Holder directory keyed by companionId + browserKey (no collision between two browsers)
 // =================================================================================================
 
-test("0.5.0-rc.2 Bug 1 (unit): pipe_holder_paths separates browsers under <companionId>/<browserKey> and enforces 0700 on both", () => {
+test("0.5.0-rc.2 Bug 1 (unit): pipe_holder_paths separates browsers under <companionId>/<browserKey> and enforces 0700 on both", { skip: process.platform === "win32" && "Unix-socket holder is not used on Windows" }, () => {
   const runtime = fs.mkdtempSync("/tmp/bcm-t-");
   fs.chmodSync(runtime, 0o700);
   try {
@@ -64,7 +64,7 @@ test("0.5.0-rc.2 Bug 1 (unit): pipe_holder_paths separates browsers under <compa
   }
 });
 
-test("0.5.0-rc.3 small item: hashed fallback holder directory refuses mode 0755", () => {
+test("0.5.0-rc.3 small item: hashed fallback holder directory refuses mode 0755", { skip: process.platform === "win32" && "Unix-socket holder is not used on Windows" }, () => {
   const long_runtime = fs.mkdtempSync("/tmp/bcm-long-runtime-directory-name-");
   fs.chmodSync(long_runtime, 0o700);
   const cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -81,7 +81,7 @@ test("0.5.0-rc.3 small item: hashed fallback holder directory refuses mode 0755"
   }
 });
 
-test("0.5.0-rc.2 Bug 1 (live Chrome E2E): one companionId launches TWO Chromium browser keys simultaneously with distinct 0600 sockets/tokens", { skip: !has_chrome && "Chrome not installed", timeout: 60_000 }, async () => {
+test("0.5.0-rc.2 Bug 1 (live Chrome E2E): one companionId launches TWO Chromium browser keys simultaneously with distinct 0600 sockets/tokens", { skip: (process.platform === "win32" && "Unix-socket holder is not used on Windows") || (!has_chrome && "Chrome not installed"), timeout: 60_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-two-chromium-"));
   const shared_cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const bin_dir = path.join(dir, "bin");
@@ -154,7 +154,7 @@ test("0.5.0-rc.2 Bug 2 (deterministic unit): delayed reply for Client 1 id:1 is 
 // Option A: Firefox BiDi detached holder (persistence, single-session lockout, origin refusal)
 // =================================================================================================
 
-test("0.5.0-rc.2 Option A (live Firefox BiDi E2E): detached BiDi holder survives restart, locks out other local BiDi clients even when disconnected, refuses web Origin, and cleans up with zero orphans", { skip: !firefox_bin && "Firefox not installed", timeout: 90_000 }, async () => {
+test("0.5.0-rc.2 Option A (live Firefox BiDi E2E): detached BiDi holder survives restart, locks out other local BiDi clients even when disconnected, refuses web Origin, and cleans up with zero orphans", { skip: (process.platform === "win32" && "Unix-socket holder is not used on Windows") || (!firefox_bin && "Firefox not installed"), timeout: 90_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-ff-holder-e2e-"));
   const srv = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });

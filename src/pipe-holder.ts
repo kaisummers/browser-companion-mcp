@@ -8,6 +8,7 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { get_process_start_time, verify_process_start_time } from "./companion-identity.js";
 import { LOOPBACK } from "./config.js";
+import { is_profile_in_use_error } from "./profile-slots.js";
 
 /**
  * AG-INC-024 (0.5.0-rc.2): Minimal detached browser control holder for BOTH Chromium CDP
@@ -36,6 +37,25 @@ export const HOLDER_AUTH_TIMEOUT_MS = 2_000;
 export const HOLDER_MAX_AUTH_BYTES = 4_096;
 /** Conservative POSIX sun_path limit (104 bytes on macOS, 108 on Linux). */
 export const MAX_UNIX_SOCKET_PATH_BYTES = 104;
+/**
+ * AG-INC-029: single source of truth for holder vs parent startup deadlines.
+ * The holder's BiDi claim finishes well inside the parent's timeout so normal cleanup runs cleanly,
+ * and if the parent still times out, the parent stops the exact spawned browser process group.
+ */
+export const HOLDER_BIDI_CLAIM_TIMEOUT_MS = 16_000;
+export const HOLDER_PARENT_STARTUP_MARGIN_MS = 6_000;
+export const HOLDER_PARENT_STARTUP_TIMEOUT_MS = HOLDER_BIDI_CLAIM_TIMEOUT_MS + HOLDER_PARENT_STARTUP_MARGIN_MS;
+
+export class PipeHolderStartupError extends Error {
+  readonly reason?: string;
+  readonly log_tail?: string;
+  constructor(message: string, opts: { reason?: string; log_tail?: string } = {}) {
+    super(message);
+    this.name = "PipeHolderStartupError";
+    this.reason = opts.reason;
+    this.log_tail = opts.log_tail;
+  }
+}
 
 export interface PipeHolderPaths {
   dir: string;
@@ -53,7 +73,17 @@ export interface PipeHolderLaunchSpec {
   companion_id: string;
   /** Required when protocol === "bidi": loopback port Firefox binds for WebDriver BiDi. */
   bidi_port?: number;
+  /** Optional override for BiDi claim deadline (defaults to HOLDER_BIDI_CLAIM_TIMEOUT_MS). */
+  startup_timeout_ms?: number;
   env?: Record<string, string>;
+}
+
+export interface PipeHolderSpawnedEvent {
+  event: "spawned";
+  holder_pid: number;
+  holder_start_time?: string;
+  browser_pid: number;
+  browser_start_time?: string;
 }
 
 export interface PipeHolderReady {
@@ -392,7 +422,30 @@ export function pipe_holder_entry_path(): string {
  * JSON ready line on stdout. Once ready, closes stdio pipes and unrefs the holder so it survives
  * companion exit.
  */
-export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms = 20_000): Promise<PipeHolderReady> {
+async function stop_process_group_exact(pid: number, expected_start_time?: string): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0 || !pid_alive(pid)) return;
+  if (expected_start_time && !verify_process_start_time(pid, expected_start_time)) return;
+  try { process.kill(-pid, "SIGTERM"); } catch { /* ignore */ }
+  try { process.kill(pid, "SIGTERM"); } catch { /* ignore */ }
+  const deadline = Date.now() + 1_000;
+  while (Date.now() < deadline && pid_alive(pid)) {
+    await sleep(50);
+  }
+  if (pid_alive(pid)) {
+    if (expected_start_time && !verify_process_start_time(pid, expected_start_time)) return;
+    try { process.kill(-pid, "SIGKILL"); } catch { /* ignore */ }
+    try { process.kill(pid, "SIGKILL"); } catch { /* ignore */ }
+    const kill_deadline = Date.now() + 500;
+    while (Date.now() < kill_deadline && pid_alive(pid)) {
+      await sleep(30);
+    }
+  }
+}
+
+export async function spawn_pipe_holder(
+  spec: PipeHolderLaunchSpec,
+  timeout_ms = (spec.startup_timeout_ms ?? HOLDER_BIDI_CLAIM_TIMEOUT_MS) + HOLDER_PARENT_STARTUP_MARGIN_MS,
+): Promise<PipeHolderReady> {
   const entry = pipe_holder_entry_path();
   const child = spawn(
     process.execPath,
@@ -408,21 +461,37 @@ export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms =
     let settled = false;
     let out_buf = "";
     let err_buf = "";
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
-      reject(new Error(`Timed out waiting for pipe holder startup${err_buf ? `: ${err_buf.trim()}` : ""}`));
-    }, timeout_ms);
+    let spawned_browser_pid: number | undefined;
+    let spawned_browser_start_time: string | undefined;
 
-    const finish_err = (msg: string) => {
+    const cleanup_failed_startup = async () => {
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      if (child.pid && pid_alive(child.pid)) {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        const h_deadline = Date.now() + 1_000;
+        while (Date.now() < h_deadline && pid_alive(child.pid)) {
+          await sleep(50);
+        }
+        if (pid_alive(child.pid)) {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        }
+      }
+      if (spawned_browser_pid) {
+        await stop_process_group_exact(spawned_browser_pid, spawned_browser_start_time);
+      }
+    };
+
+    const fail_with = (err: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { child.stdout?.destroy(); } catch { /* ignore */ }
-      try { child.stderr?.destroy(); } catch { /* ignore */ }
-      reject(new Error(msg));
+      void cleanup_failed_startup().finally(() => reject(err));
     };
+
+    const timer = setTimeout(() => {
+      fail_with(new PipeHolderStartupError(`Timed out waiting for pipe holder startup${err_buf ? `: ${err_buf.trim()}` : ""}`));
+    }, timeout_ms);
 
     child.stderr?.on("data", (c: Buffer) => {
       if (err_buf.length < 4096) err_buf += c.toString("utf8");
@@ -431,38 +500,51 @@ export async function spawn_pipe_holder(spec: PipeHolderLaunchSpec, timeout_ms =
     child.stdout?.on("data", (c: Buffer) => {
       if (settled) return;
       out_buf += c.toString("utf8");
-      const nl = out_buf.indexOf("\n");
-      if (nl < 0) return;
-      const line = out_buf.slice(0, nl).trim();
-      settled = true;
-      clearTimeout(timer);
-      try { child.stdout?.destroy(); } catch { /* ignore */ }
-      try { child.stderr?.destroy(); } catch { /* ignore */ }
-      try {
-        const parsed = JSON.parse(line) as PipeHolderReady | { ok: false; error?: string };
-        if (parsed && parsed.ok === true && typeof parsed.browser_pid === "number" && typeof parsed.holder_pid === "number") {
+      for (;;) {
+        const nl = out_buf.indexOf("\n");
+        if (nl < 0) return;
+        const line = out_buf.slice(0, nl).trim();
+        out_buf = out_buf.slice(nl + 1);
+        if (!line) continue;
+        let parsed: PipeHolderReady | PipeHolderSpawnedEvent | { ok: false; error?: string; reason?: string; log_tail?: string };
+        try {
+          parsed = JSON.parse(line) as PipeHolderReady | PipeHolderSpawnedEvent | { ok: false; error?: string; reason?: string; log_tail?: string };
+        } catch (err) {
+          fail_with(new PipeHolderStartupError(`Failed to parse pipe holder startup response: ${(err as Error).message}`));
+          return;
+        }
+        if ("event" in parsed && parsed.event === "spawned") {
+          if (typeof parsed.browser_pid === "number" && parsed.browser_pid > 0) {
+            spawned_browser_pid = parsed.browser_pid;
+            spawned_browser_start_time = parsed.browser_start_time;
+          }
+          continue;
+        }
+        if ("ok" in parsed && parsed.ok === true && typeof parsed.browser_pid === "number" && typeof parsed.holder_pid === "number") {
+          settled = true;
+          clearTimeout(timer);
+          try { child.stdout?.destroy(); } catch { /* ignore */ }
+          try { child.stderr?.destroy(); } catch { /* ignore */ }
           child.unref();
           resolve(parsed);
-        } else {
-          const err_msg = (parsed as { error?: string })?.error || "Pipe holder returned an invalid startup response.";
-          try { child.kill("SIGTERM"); } catch { /* ignore */ }
-          reject(new Error(err_msg));
+          return;
         }
-      } catch (err) {
-        try { child.kill("SIGTERM"); } catch { /* ignore */ }
-        reject(new Error(`Failed to parse pipe holder startup response: ${(err as Error).message}`));
+        const err_obj = parsed as { error?: string; reason?: string; log_tail?: string };
+        const err_msg = err_obj?.error || "Pipe holder returned an invalid startup response.";
+        fail_with(new PipeHolderStartupError(err_msg, { reason: err_obj?.reason, log_tail: err_obj?.log_tail }));
+        return;
       }
     });
 
-    child.once("error", (err) => finish_err(`Failed to spawn pipe holder: ${err.message}`));
+    child.once("error", (err) => fail_with(new PipeHolderStartupError(`Failed to spawn pipe holder: ${err.message}`)));
     child.once("exit", (code, sig) => {
-      finish_err(`Pipe holder exited during startup (code=${code}, signal=${sig})${err_buf ? `: ${err_buf.trim()}` : ""}`);
+      fail_with(new PipeHolderStartupError(`Pipe holder exited during startup (code=${code}, signal=${sig})${err_buf ? `: ${err_buf.trim()}` : ""}`));
     });
 
     try {
       child.stdin?.end(JSON.stringify(spec) + "\n", "utf8");
     } catch (err) {
-      finish_err(`Failed to send launch spec to pipe holder: ${(err as Error).message}`);
+      fail_with(new PipeHolderStartupError(`Failed to send launch spec to pipe holder: ${(err as Error).message}`));
     }
   });
 }
@@ -534,23 +616,31 @@ async function claim_firefox_bidi_session(
     if (!pid_alive(browser_pid)) {
       throw new Error("Firefox exited before its WebDriver BiDi endpoint became ready.");
     }
+    const connect_remaining = deadline_ms - Date.now();
+    if (connect_remaining <= 0) break;
     let ws: WebSocket | undefined;
     try {
       ws = await new Promise<WebSocket>((resolve, reject) => {
         const sock = new WebSocket(ws_url);
-        const t = setTimeout(() => { try { sock.close(); } catch {} reject(new Error("connect timeout")); }, 1500);
+        const t = setTimeout(() => { try { sock.close(); } catch {} reject(new Error("connect timeout")); }, Math.min(1500, connect_remaining));
         sock.addEventListener("open", () => { clearTimeout(t); resolve(sock); });
         sock.addEventListener("error", () => { clearTimeout(t); reject(new Error("connect error")); });
       });
     } catch {
-      await sleep(120);
+      const wait_ms = Math.min(120, Math.max(0, deadline_ms - Date.now()));
+      if (wait_ms > 0) await sleep(wait_ms);
       continue;
     }
 
     // Connected to Firefox BiDi! Immediately claim the single allowed session with session.new.
+    const claim_remaining = deadline_ms - Date.now();
+    if (claim_remaining <= 0) {
+      try { ws.close(); } catch { /* ignore */ }
+      break;
+    }
     try {
       const reply = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("session.new timed out")), 5000);
+        const t = setTimeout(() => reject(new Error("session.new timed out")), Math.min(5000, claim_remaining));
         const on_msg = (ev: MessageEvent) => {
           let parsed: Record<string, unknown>;
           try { parsed = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
@@ -595,7 +685,8 @@ async function claim_firefox_bidi_session(
       if (err instanceof Error && err.message.startsWith("Refusing to keep Firefox running")) {
         throw err;
       }
-      await sleep(150);
+      const wait_ms = Math.min(150, Math.max(0, deadline_ms - Date.now()));
+      if (wait_ms > 0) await sleep(wait_ms);
     }
   }
   throw new Error(`Timed out waiting for Firefox WebDriver BiDi endpoint on 127.0.0.1:${port}`);
@@ -604,10 +695,34 @@ async function claim_firefox_bidi_session(
 async function run_holder_daemon(): Promise<void> {
   process.on("SIGPIPE", () => { /* ignore broken stdio/socket pipe */ });
 
-  const fail_startup = (err: unknown) => {
+  const read_log_since = (log_path: string, offset: number, max_bytes = 8192): string => {
+    try {
+      const st = fs.statSync(log_path);
+      if (st.size <= offset) return "";
+      const to_read = Math.min(st.size - offset, max_bytes);
+      const read_start = st.size - to_read;
+      const fd = fs.openSync(log_path, "r");
+      try {
+        const buf = Buffer.alloc(to_read);
+        fs.readSync(fd, buf, 0, to_read, read_start);
+        return buf.toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return "";
+    }
+  };
+
+  const fail_startup = (err: unknown, extra?: { reason?: string; log_tail?: string }) => {
     const message = err instanceof Error ? err.message : String(err);
     try {
-      process.stdout.write(JSON.stringify({ ok: false, error: message }) + "\n");
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        error: message,
+        ...(extra?.reason ? { reason: extra.reason } : {}),
+        ...(extra?.log_tail ? { log_tail: extra.log_tail } : {}),
+      }) + "\n");
     } catch { /* ignore */ }
     process.exit(1);
   };
@@ -693,25 +808,31 @@ async function run_holder_daemon(): Promise<void> {
 
   const kill_browser_process = async (pid: number): Promise<void> => {
     if (!pid_alive(pid)) return;
+    let sent_graceful = false;
     if (protocol === "cdp" && to_browser && !to_browser.destroyed) {
       try {
         to_browser.write(JSON.stringify({ id: 2_147_483_000, method: "Browser.close", params: {} }) + "\0", "utf8");
+        sent_graceful = true;
       } catch { /* ignore */ }
     } else if (protocol === "bidi" && bidi_ws && bidi_ws.readyState === WebSocket.OPEN) {
       try {
         bidi_ws.send(JSON.stringify({ id: 2_147_483_000, method: "browser.close", params: {} }));
+        sent_graceful = true;
       } catch { /* ignore */ }
     }
-    const deadline = Date.now() + 3_000;
-    while (Date.now() < deadline && pid_alive(pid)) {
-      await sleep(80);
+    // AG-INC-029: skip the 3s graceful wait when no control channel is open.
+    if (sent_graceful) {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && pid_alive(pid)) {
+        await sleep(80);
+      }
     }
     if (pid_alive(pid)) {
       try { process.kill(-pid, "SIGTERM"); } catch { /* ignore */ }
       try { process.kill(pid, "SIGTERM"); } catch { /* ignore */ }
-      const term_deadline = Date.now() + 2_500;
+      const term_deadline = Date.now() + (sent_graceful ? 2_500 : 1_000);
       while (Date.now() < term_deadline && pid_alive(pid)) {
-        await sleep(80);
+        await sleep(50);
       }
     }
     if (pid_alive(pid)) {
@@ -884,13 +1005,16 @@ async function run_holder_daemon(): Promise<void> {
   }
 
   let log_fd: number | undefined;
+  let log_offset_before = 0;
   try {
     fs.mkdirSync(path.dirname(spec.log_path), { recursive: true, mode: 0o700 });
+    try { log_offset_before = fs.statSync(spec.log_path).size; } catch { log_offset_before = 0; }
     log_fd = fs.openSync(spec.log_path, "a", 0o600);
     browser_proc = spawn(spec.browser_bin, spec.args, {
       detached: true,
       stdio: protocol === "cdp" ? ["ignore", log_fd, log_fd, "pipe", "pipe"] : ["ignore", log_fd, log_fd],
-      env: spec.env ? { ...process.env, ...spec.env } : process.env,
+      // AG-INC-028: spec.env is already a complete environment; do NOT merge process.env back over it.
+      env: spec.env ?? process.env,
     });
     fs.closeSync(log_fd);
     log_fd = undefined;
@@ -911,6 +1035,39 @@ async function run_holder_daemon(): Promise<void> {
     return;
   }
 
+  const spawned_pid = browser_proc.pid;
+  const spawned_start_time = get_process_start_time(spawned_pid) ?? undefined;
+  const holder_start_time = get_process_start_time(process.pid) ?? undefined;
+
+  // AG-INC-029: register startup-phase SIGTERM/SIGINT handler right after spawn() so terminating
+  // the holder during startup always cleans up the browser process group and never orphans it.
+  let startup_aborting = false;
+  const on_startup_signal = () => {
+    if (startup_aborting) return;
+    startup_aborting = true;
+    void (async () => {
+      await kill_browser_process(spawned_pid);
+      try { server.close(); } catch { /* ignore */ }
+      cleanup_files();
+      process.exit(1);
+    })();
+  };
+  process.on("SIGTERM", on_startup_signal);
+  process.on("SIGINT", on_startup_signal);
+
+  // AG-INC-029: emit early spawned event with browser PID + start time before claim starts so the
+  // parent can clean up this exact process group if startup fails or times out.
+  try {
+    const spawned_event: PipeHolderSpawnedEvent = {
+      event: "spawned",
+      holder_pid: process.pid,
+      holder_start_time,
+      browser_pid: spawned_pid,
+      browser_start_time: spawned_start_time,
+    };
+    process.stdout.write(JSON.stringify(spawned_event) + "\n");
+  } catch { /* ignore */ }
+
   if (protocol === "cdp") {
     to_browser = browser_proc.stdio[3] as Writable;
     from_browser = browser_proc.stdio[4] as Readable;
@@ -922,14 +1079,15 @@ async function run_holder_daemon(): Promise<void> {
     to_browser.on("error", () => { /* handled by browser exit */ });
   } else {
     if (!spec.bidi_port || spec.bidi_port <= 0) {
-      await kill_browser_process(browser_proc.pid);
+      await kill_browser_process(spawned_pid);
       try { server.close(); } catch { /* ignore */ }
       cleanup_files();
       fail_startup(new Error("BiDi holder requires a valid bidi_port."));
       return;
     }
+    const claim_timeout_ms = spec.startup_timeout_ms ?? HOLDER_BIDI_CLAIM_TIMEOUT_MS;
     try {
-      const claimed = await claim_firefox_bidi_session(spec.bidi_port, browser_proc.pid, Date.now() + 18_000);
+      const claimed = await claim_firefox_bidi_session(spec.bidi_port, spawned_pid, Date.now() + claim_timeout_ms);
       bidi_ws = claimed.ws;
       bidi_session_id = claimed.session_id;
       browser_label = claimed.browser_label;
@@ -944,10 +1102,13 @@ async function run_holder_daemon(): Promise<void> {
       bidi_ws.addEventListener("close", () => { void terminate_browser_and_exit(0); });
       bidi_ws.addEventListener("error", () => { void terminate_browser_and_exit(0); });
     } catch (err) {
-      await kill_browser_process(browser_proc.pid);
+      await kill_browser_process(spawned_pid);
       try { server.close(); } catch { /* ignore */ }
       cleanup_files();
-      fail_startup(err);
+      // AG-INC-030: inspect ONLY the bytes appended to the browser log by THIS launch.
+      const new_log = read_log_since(spec.log_path, log_offset_before).trim();
+      const reason = new_log && is_profile_in_use_error(new_log) ? "profile_in_use" : undefined;
+      fail_startup(err, { reason, ...(new_log ? { log_tail: new_log } : {}) });
       return;
     }
   }
@@ -956,6 +1117,9 @@ async function run_holder_daemon(): Promise<void> {
     void terminate_browser_and_exit(0);
   });
 
+  // Replace startup-phase signal handlers with normal runtime handlers once startup succeeds.
+  process.off("SIGTERM", on_startup_signal);
+  process.off("SIGINT", on_startup_signal);
   process.on("SIGTERM", () => { void terminate_browser_and_exit(0); });
   process.on("SIGINT", () => { void terminate_browser_and_exit(0); });
 

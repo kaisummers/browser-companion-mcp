@@ -37,6 +37,28 @@ npm run build
 
 Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
 
+## 0.5.0-beta.1 (Linux beta)
+
+`0.5.0-beta.1` is a **Linux beta**, published on npm under the **`beta`** tag. Linux testers should run:
+
+```bash
+npx -y browser-companion-mcp@beta
+```
+
+The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on the current stable release. **Windows and macOS are not yet supported** for this beta: it is expected to launch there, but it is untested, and Windows and macOS were not run in CI. Windows and macOS CI runs are deferred until after `0.5.0-beta.1` is released. Any problems those runs find will be fixed in `0.5.0-beta.2`. Plain `0.5.0` goes to npm `latest` only once Windows and macOS CI passes.
+
+### Upgrading from 0.4.x
+
+- A browser record or marker written by 0.4.x has no `companionId`, so 0.5.0 treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
+- If a browser started by 0.4.x is still open on the profile after the upgrade, `browser_status` reports it as `legacyBrowser`, and `launch_browser` and `open_tab` stop with a clear message instead of opening a second browser. The message names both choices:
+  - `stop_browser({ legacy: true })` closes only that old browser, and only when it is verified: the process is alive, its command line has the exact profile argument, and its start time matches the record's `startedAt` within a small tolerance. If anything cannot be read or is unclear, the stop is refused. It never attaches to the old browser.
+  - `useNewSlot: true` on `launch_browser` or `open_tab` leaves the old browser alone and opens a fresh browser on the next free profile slot.
+- If the old browser cannot be verified, or the profile is held by anything else, the normal numbered slot fallback is used.
+
+### Windows: local debugging port (known gap)
+
+On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap for Windows, which is not yet supported.
+
 ## Getting started (0.5.0)
 
 Each block below is one copy-paste command chain.
@@ -393,6 +415,7 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   and filesystem roots are refused.
 - **Private pipe / loopback only.** Chromium-family browsers default to `--remote-debugging-pipe` (inherited stdio fds 3/4 — no TCP port at all). Firefox WebDriver BiDi and opt-in `--cdp-port` listen on `127.0.0.1` only. The server refuses to start if
   `BROWSER_COMPANION_HOST` names a non-loopback host and refuses CDP WebSocket URLs that are not loopback.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. Windows is not yet supported in `0.5.0-beta.1`.
 - **Attach only to our own instance.** Whoever launches the companion writes a marker
   (`browser-companion-instance.json`: pid, port, profile) in the profile dir. Before attaching, the server
   checks the marker, that the pid is alive, and (on Linux/macOS) that the process command line uses the
