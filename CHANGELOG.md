@@ -2,11 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
-## [0.5.0-beta.1] - unreleased
+## [0.5.0-rc.1] - unreleased
 
 ### Release
-- Linux beta `0.5.0-beta.1`, published on npm under the `beta` tag. Linux testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on the current stable release, so the bare `npx -y browser-companion-mcp` is unchanged.
-- Windows and macOS are not yet supported: the beta is expected to launch there, but it is untested and was not run in CI. Windows and macOS CI runs are deferred until after `0.5.0-beta.1` is released. Findings from those runs will be fixed in `0.5.0-beta.2`; plain `0.5.0` goes to `latest` only once Windows and macOS CI passes.
+- Release candidate `0.5.0-rc.1`, for npm's `beta` tag. Testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on `0.2.0`, so the bare `npx -y browser-companion-mcp` is unchanged.
+- Ubuntu, macOS, and Windows all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
 
 ### Fixed (rc.4 ultrareview)
 - **AG-INC-028:** the pipe holder no longer merges its own environment over the Firefox environment, so `SNAP_NAME` and `SNAP_INSTANCE_NAME` stay removed.

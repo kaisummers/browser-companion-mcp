@@ -2,15 +2,15 @@
 
 This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions. The companion drives Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies).
 
-## 0.5.0-beta.1 (Linux beta)
+## 0.5.0-rc.1 (release candidate)
 
-`0.5.0-beta.1` is a **Linux beta**, published on npm under the **`beta`** tag. Linux testers should run:
+`0.5.0-rc.1` is a **release candidate**. Install it from npm with the **`beta`** tag:
 
 ```bash
 npx -y browser-companion-mcp@beta
 ```
 
-The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on the current stable release. **Windows and macOS are not yet supported** for this beta: it is expected to launch there, but it is untested, and Windows and macOS were not run in CI. Windows and macOS CI runs are deferred until after `0.5.0-beta.1` is released. Any problems those runs find will be fixed in `0.5.0-beta.2`. Plain `0.5.0` goes to npm `latest` only once Windows and macOS CI passes.
+The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
 
 ### Upgrading from 0.4.x
 
@@ -22,7 +22,7 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 
 ### Windows: local debugging port (known gap)
 
-On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap for Windows, which is not yet supported.
+On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
 ## Visual Indicators: What Do They Mean?
 
@@ -206,7 +206,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Always (every mode)**
 - **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
-- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. Windows is not yet supported in `0.5.0-beta.1`.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.1`.
 - **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.

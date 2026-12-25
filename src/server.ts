@@ -5,7 +5,7 @@ import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.5.0-beta.1";
+export const VERSION = "0.5.0-rc.1";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
