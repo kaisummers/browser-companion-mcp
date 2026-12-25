@@ -4,3 +4,5 @@ dist/
 bcm-ci-profile-*/
 bcm-ci-report.json
 bcm-ci-screenshots/
+bcm-prerelease-*/
+bcm-prerelease-report.json
