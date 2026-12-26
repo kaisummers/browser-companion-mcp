@@ -7,7 +7,7 @@
  *   length-prefixed JSON framing and verifies extension identity via pinned allowed_origins.
  * - Deterministic extension ID derivation from MV3 manifest "key" (Chromium SHA-256 a-p algorithm).
  * - Strict 0700 directory / 0600 file permissions on manifests and Unix sockets; rejects
- *   world-writable host binaries on POSIX.
+ *   group- or world-writable host binaries on POSIX.
  * - Authenticated host<->MCP local IPC over 0600 Unix domain socket (POSIX) or Windows named pipe
  *   with a per-session 256-bit CSPRNG token verified in constant time.
  */
@@ -28,6 +28,7 @@ import {
 
 export const NATIVE_HOST_NAME = "com.kaisummers.browser_companion_mcp";
 export const MAX_NATIVE_MESSAGE_BYTES = 1024 * 1024; // Chrome native messaging 1 MiB host limit
+export const MAX_IPC_LINE_BYTES = 1024 * 1024; // Low: cap newline-delimited IPC line/frame size at 1 MiB
 export const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
 
 export type NativeHostBrowser = "chrome" | "brave" | "edge" | "chromium";
@@ -208,8 +209,8 @@ export function install_native_host_manifest(input: {
   const effective_platform = input.platform ?? process.platform;
   if (effective_platform !== "win32" && fs.existsSync(input.host_path)) {
     const stat = fs.statSync(input.host_path);
-    if ((stat.mode & 0o002) !== 0) {
-      throw new Error(`Refusing world-writable Native Messaging host binary: ${input.host_path}`);
+    if ((stat.mode & 0o022) !== 0) {
+      throw new Error(`Refusing group- or world-writable Native Messaging host binary: ${input.host_path}`);
     }
   }
 
@@ -261,6 +262,7 @@ export class NativeIpcServer {
   private readonly token_path: string;
   private readonly token: string;
   private server: net.Server | null = null;
+  private readonly sockets = new Set<net.Socket>();
 
   constructor(private readonly runtime_dir: string, session_id: string) {
     fs.mkdirSync(runtime_dir, { recursive: true, mode: 0o700 });
@@ -285,26 +287,48 @@ export class NativeIpcServer {
       fs.unlinkSync(this.socket_path);
     }
     const server = net.createServer((socket) => {
+      this.sockets.add(socket);
+      socket.on("close", () => this.sockets.delete(socket));
+      // Close rejected connections promptly even if the peer keeps its write side open.
+      const reject_and_close = (error: string) => {
+        // Half-close after flushing the error so the peer can read it; stop() destroys any socket left open.
+        socket.end(JSON.stringify({ ok: false, error }) + "\n");
+      };
       let authenticated = false;
       let buf = "";
+      // Low: best-effort peer check. Node has no native getsockopt(SO_PEERCRED) binding, so the peer UID
+      // cannot be read portably; instead require the 0700 runtime dir and 0600 socket to be owned by our UID.
+      if (!local_ipc_permissions_ok(this.runtime_dir, this.socket_path)) {
+        reject_and_close("ipc_permissions_insecure");
+        return;
+      }
       socket.on("data", (chunk) => {
         buf += chunk.toString("utf8");
+        // Low: reject oversized lines/frames (including an unterminated line growing past the cap).
+        if (Buffer.byteLength(buf, "utf8") > MAX_IPC_LINE_BYTES && !buf.includes("\n")) {
+          reject_and_close("ipc_message_too_large");
+          return;
+        }
         let idx: number;
         while ((idx = buf.indexOf("\n")) !== -1) {
           const line = buf.slice(0, idx).trim();
           buf = buf.slice(idx + 1);
+          if (Buffer.byteLength(line, "utf8") > MAX_IPC_LINE_BYTES) {
+            reject_and_close("ipc_message_too_large");
+            return;
+          }
           if (!line) continue;
           let parsed: Record<string, unknown>;
           try {
             parsed = JSON.parse(line) as Record<string, unknown>;
           } catch {
-            socket.end(JSON.stringify({ ok: false, error: "invalid_json" }) + "\n");
+            reject_and_close("invalid_json");
             return;
           }
           if (!authenticated) {
             const candidate = typeof parsed.token === "string" ? parsed.token : "";
             if (parsed.type !== "auth" || !constant_time_equal(candidate, this.token)) {
-              socket.end(JSON.stringify({ ok: false, error: "unauthorized_ipc_token" }) + "\n");
+              reject_and_close("unauthorized_ipc_token");
               return;
             }
             authenticated = true;
@@ -332,6 +356,8 @@ export class NativeIpcServer {
     if (this.server) {
       const srv = this.server;
       this.server = null;
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
     try { if (process.platform !== "win32" && fs.existsSync(this.socket_path)) fs.unlinkSync(this.socket_path); } catch { /* ignore */ }
@@ -422,6 +448,59 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     return this.call_extension("cdp_command", { tab_id, method, params: params ?? {} });
   }
 
+  /** H1: Ask the extension to run a named, fixed operation (never an agent expression). */
+  run_named_operation(tab_id: number, operation: string): Promise<unknown> {
+    return this.call_extension("named_operation", { tab_id, operation });
+  }
+
+  /** H5: Push configured deny-sites to the extension SW. */
+  configure_deny_sites(deny_sites: ReadonlyArray<string>): void {
+    this.send_message({ type: "configure", deny_sites: [...deny_sites] });
+  }
+
+  /**
+   * H5: Handle one authenticated MCP -> native-host IPC request. Every user-tab action is routed through
+   * UserBrowserSessionManager.execute_on_granted_tab / run_named_read_on_granted_tab.
+   */
+  async handle_mcp_ipc_request(msg: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const op = typeof msg.op === "string" ? msg.op : "";
+    try {
+      if (op === "request_user_browser_session") {
+        const result = await this.manager.request_user_browser_session({
+          reason: typeof msg.reason === "string" ? msg.reason : undefined,
+          scope: msg.scope === "selected_tabs" ? "selected_tabs" : "active_tab",
+          ttl_seconds: typeof msg.ttl_seconds === "number" ? msg.ttl_seconds : undefined,
+          browser: msg.browser === "firefox" ? "firefox" : "chromium",
+          agent_id: typeof msg.agent_id === "string" ? msg.agent_id : undefined,
+        });
+        return { ok: true, result };
+      }
+      if (op === "end_user_browser_session") {
+        const result = await this.manager.end_user_browser_session(typeof msg.grant_id === "string" ? msg.grant_id : undefined);
+        return { ok: true, result };
+      }
+      if (op === "get_status") {
+        return { ok: true, result: this.manager.get_status(), deny_sites: this.manager.get_deny_sites() };
+      }
+      if (op === "user_tab_action") {
+        const tab_id = Number(msg.tab_id);
+        if (typeof msg.operation === "string") {
+          const extra = msg.extra_args && typeof msg.extra_args === "object" ? (msg.extra_args as Record<string, unknown>) : undefined;
+          const result = await this.manager.run_named_read_on_granted_tab(tab_id, msg.operation, extra);
+          return { ok: true, result };
+        }
+        const method = typeof msg.method === "string" ? msg.method : "";
+        const params = msg.params && typeof msg.params === "object" ? (msg.params as Record<string, unknown>) : undefined;
+        const result = await this.manager.execute_on_granted_tab(tab_id, `mcp:${method}`, method, params);
+        return { ok: true, result };
+      }
+      return { ok: false, error: "unknown_ipc_op" };
+    } catch (err) {
+      const e = err as Error & { code?: string; reason?: string };
+      return { ok: false, error: e.code ?? e.message, message: e.message, privacy_reason: e.reason };
+    }
+  }
+
   async get_tab_url(tab_id: number): Promise<string | undefined> {
     const res = (await this.call_extension("get_tab_url", { tab_id })) as { url?: string } | undefined;
     return typeof res?.url === "string" ? res.url : undefined;
@@ -449,6 +528,11 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
   private async handle_incoming(msg: NativeIncomingMessage): Promise<void> {
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
 
+    if (msg.type === "host_hello") {
+      this.configure_deny_sites(this.manager.get_deny_sites());
+      return;
+    }
+
     if (msg.type === "ping") {
       this.send_message({ type: "pong", status: this.manager.get_status() });
       return;
@@ -468,7 +552,7 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     }
 
     if (msg.type === "approve_session") {
-      const res = this.manager.approve_challenge_from_extension({
+      const res = await this.manager.approve_challenge_from_extension({
         request_id: String(msg.request_id ?? ""),
         confirmation_code: String(msg.confirmation_code ?? ""),
         tab_ids: Array.isArray(msg.tab_ids) ? msg.tab_ids : undefined,
@@ -509,5 +593,147 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
       const affected = this.manager.handle_tab_revoked(msg.tab_id);
       this.send_message({ type: "tab_revoked_ack", tab_id: msg.tab_id, affected_grants: affected });
     }
+  }
+}
+
+/**
+ * Low: SO_PEERCRED UID check substitute. Node exposes no getsockopt binding for SO_PEERCRED, so this is a
+ * best-effort check that the IPC runtime dir is 0700 and the socket 0600 and both are owned by the current
+ * UID. Combined with the per-session 256-bit token this keeps other local users out. Windows named pipes
+ * rely on the default per-user pipe ACL.
+ */
+export function local_ipc_permissions_ok(runtime_dir: string, socket_path: string): boolean {
+  if (process.platform === "win32") return true;
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  try {
+    const dir_stat = fs.statSync(runtime_dir);
+    if ((dir_stat.mode & 0o077) !== 0) return false;
+    if (uid !== undefined && dir_stat.uid !== uid) return false;
+    if (fs.existsSync(socket_path)) {
+      const sock_stat = fs.statSync(socket_path);
+      if ((sock_stat.mode & 0o077) !== 0) return false;
+      if (uid !== undefined && sock_stat.uid !== uid) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Shared runtime dir for the MCP server <-> --native-host IPC (override with BCM_USER_SESSION_IPC_DIR). */
+export function default_user_session_ipc_dir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.BCM_USER_SESSION_IPC_DIR) return path.resolve(env.BCM_USER_SESSION_IPC_DIR);
+  return path.join(os.homedir(), ".local", "share", "browser-companion-mcp", "user-session-ipc");
+}
+
+export function user_session_ipc_id(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.BCM_INSTANCE || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+}
+
+const DENY_SITES_FILE_PREFIX = "ubs-";
+
+/** H5: MCP server publishes its configured deny-sites (0600 file) so the --native-host process can load them. */
+export function write_deny_sites_for_native_host(runtime_dir: string, session_id: string, deny_sites: ReadonlyArray<string>): string {
+  fs.mkdirSync(runtime_dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") fs.chmodSync(runtime_dir, 0o700);
+  const safe_id = session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+  const file = path.join(runtime_dir, `${DENY_SITES_FILE_PREFIX}${safe_id}.deny-sites.json`);
+  fs.writeFileSync(file, JSON.stringify({ deny_sites: [...deny_sites] }) + "\n", { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") fs.chmodSync(file, 0o600);
+  return file;
+}
+
+export function read_deny_sites_for_native_host(runtime_dir: string, session_id: string): string[] {
+  const safe_id = session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+  const file = path.join(runtime_dir, `${DENY_SITES_FILE_PREFIX}${safe_id}.deny-sites.json`);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { deny_sites?: unknown };
+    return Array.isArray(parsed.deny_sites) ? parsed.deny_sites.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface NativeIpcClientOptions {
+  runtime_dir: string;
+  session_id: string;
+  timeout_ms?: number;
+}
+
+/**
+ * H5: MCP-side client for the authenticated NativeIpcServer hosted by the --native-host process.
+ * Reads the 256-bit token from the 0600 token file, authenticates, sends one request, returns the reply.
+ */
+export class NativeIpcClient {
+  private readonly socket_path: string;
+  private readonly token_path: string;
+  private readonly timeout_ms: number;
+
+  constructor(options: NativeIpcClientOptions) {
+    this.socket_path = resolve_native_ipc_endpoint(options.runtime_dir, options.session_id);
+    const safe_id = options.session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+    this.token_path = path.join(options.runtime_dir, `ubs-${safe_id}.token`);
+    this.timeout_ms = options.timeout_ms ?? 20_000;
+  }
+
+  request(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      let token: string;
+      try {
+        token = fs.readFileSync(this.token_path, "utf8").trim();
+      } catch {
+        reject(new Error("native_host_unavailable"));
+        return;
+      }
+      const socket = net.createConnection(this.socket_path);
+      let buf = "";
+      let authenticated = false;
+      let settled = false;
+      const finish = (err: Error | null, value?: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (err) reject(err);
+        else resolve(value ?? {});
+      };
+      const timer = setTimeout(() => finish(new Error("native_host_ipc_timeout")), this.timeout_ms);
+      socket.on("connect", () => {
+        socket.write(JSON.stringify({ type: "auth", token }) + "\n");
+      });
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (Buffer.byteLength(buf, "utf8") > MAX_IPC_LINE_BYTES * 2) {
+          finish(new Error("ipc_message_too_large"));
+          return;
+        }
+        let idx: number;
+        while ((idx = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            finish(new Error("invalid_ipc_json"));
+            return;
+          }
+          if (!authenticated) {
+            if (parsed.ok !== true || parsed.type !== "auth_ok") {
+              finish(new Error(String(parsed.error ?? "unauthorized_ipc_token")));
+              return;
+            }
+            authenticated = true;
+            socket.write(JSON.stringify(message) + "\n");
+            continue;
+          }
+          finish(null, parsed);
+          return;
+        }
+      });
+      socket.on("error", () => finish(new Error("native_host_unavailable")));
+      socket.on("close", () => finish(new Error("native_host_ipc_closed")));
+    });
   }
 }

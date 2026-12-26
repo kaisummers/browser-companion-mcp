@@ -430,6 +430,19 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   }, async ({ reason, scope, ttl_seconds, browser }) =>
     run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser }))));
 
+  server.registerTool("user_browser_tab_action", {
+    title: "Act on a granted user-browser tab",
+    description:
+      "Run a named, fixed read operation (read_page_summary, read_visible_text, read_safe_elements) or an allowlisted CDP method on a tab the user granted in the opt-in User Session Bridge. Arbitrary JavaScript evaluation is not available on user tabs. Every action passes the grant, origin-lock, privacy-lock, and deny-sites checks.",
+    inputSchema: {
+      tab_id: z.number().int().min(1),
+      operation: z.enum(["read_page_summary", "read_visible_text", "read_safe_elements"]).optional(),
+      method: z.string().max(80).optional(),
+      params: z.record(z.unknown()).optional(),
+    },
+  }, async ({ tab_id, operation, method, params }) =>
+    run(companion, async () => json(await companion.user_browser_tab_action({ tab_id, operation, method, params }))));
+
   server.registerTool("end_user_browser_session", {
     title: "End active user-browser session",
     description: "Immediately revoke an active user-browser session grant (or all grants), detach chrome.debugger from granted tabs, and destroy the session token.",

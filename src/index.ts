@@ -6,9 +6,13 @@ import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
-import { UserBrowserSessionManager } from "./user_browser_session.js";
+import { UserBrowserSessionManager, parse_deny_sites_list, resolve_configured_deny_sites } from "./user_browser_session.js";
 import {
   NativeMessagingHost,
+  NativeIpcServer,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  read_deny_sites_for_native_host,
   install_native_host_manifest,
   type NativeHostBrowser,
 } from "./native_messaging_host.js";
@@ -100,11 +104,21 @@ try {
     process.exit(0);
   }
   if (subcmd === "--native-host") {
-    const manager = new UserBrowserSessionManager();
+    // H5: load configured --deny-sites (argv/env) unioned with the list published by the MCP server.
+    const ipc_runtime_dir = default_user_session_ipc_dir();
+    const ipc_session_id = user_session_ipc_id();
+    const deny_sites = parse_deny_sites_list([
+      ...resolve_configured_deny_sites(process.argv.slice(2)),
+      ...read_deny_sites_for_native_host(ipc_runtime_dir, ipc_session_id),
+    ]);
+    const manager = new UserBrowserSessionManager({ deny_sites });
     const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
     host.start();
+    host.configure_deny_sites(deny_sites);
+    const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
+    await ipc_server.start((msg) => host.handle_mcp_ipc_request(msg));
     const shutdown = () => {
-      void host.close().finally(() => process.exit(0));
+      void ipc_server.stop().finally(() => host.close().finally(() => process.exit(0)));
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);

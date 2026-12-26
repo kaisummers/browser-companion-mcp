@@ -1,6 +1,7 @@
 /**
  * AG-CR-131: Popup consent UI for Browser Companion User Session Bridge.
  * M1: Real extension popup only + ~600ms button-enable delay to prevent clickjacking / accidental clicks.
+ * The user must type the 6-digit code shown by the AI; the popup never auto-sends a stored code.
  */
 
 const ACCEPT_BUTTON_ENABLE_DELAY_MS = 600;
@@ -25,7 +26,8 @@ function render_tab_picker(tabs) {
     cb.value = String(tab.id);
     cb.checked = Boolean(tab.active);
     const span = document.createElement("span");
-    span.textContent = tab.title.slice(0, 48);
+    // M1: Show the punycode/ASCII-safe origin (URL.origin) next to the title.
+    span.textContent = (tab.origin || "(blocked origin)") + " — " + tab.title.slice(0, 32);
     label.appendChild(cb);
     label.appendChild(span);
     container.appendChild(label);
@@ -63,7 +65,8 @@ async function init_popup() {
     monogram_el.textContent = monogram_for_agent(req.agent_id);
     document.getElementById("req-agent").textContent = req.agent_id;
     document.getElementById("req-reason").textContent = req.reason || "No reason provided.";
-    document.getElementById("req-code").textContent = req.confirmation_code;
+    // M1: Display the bound, punycode-safe origin; the stored code is never shown or auto-sent.
+    document.getElementById("req-origin").textContent = req.bound_origin || "(no grantable origin)";
     render_tab_picker(state.tabs || []);
 
     const scope_radios = document.querySelectorAll('input[name="scope"]');
@@ -84,6 +87,14 @@ async function init_popup() {
 
     accept_btn.onclick = async () => {
       if (accept_btn.disabled) return;
+      // M1: Require the human to type the 6-digit code shown by the AI.
+      const entered_code = String(document.getElementById("code-input").value || "").trim();
+      if (!/^\d{6}$/.test(entered_code)) {
+        const err_el = document.getElementById("pending-error");
+        err_el.textContent = "Type the 6-digit code shown by your AI.";
+        err_el.classList.remove("hidden");
+        return;
+      }
       const scope = document.querySelector('input[name="scope"]:checked').value;
       const ttl_seconds = Number(document.getElementById("ttl-select").value || 900);
       let tab_ids = [];
@@ -96,7 +107,7 @@ async function init_popup() {
       const res = await chrome.runtime.sendMessage({
         action: "user_accept_session",
         request_id: req.request_id,
-        confirmation_code: req.confirmation_code,
+        confirmation_code: entered_code,
         tab_ids,
         ttl_seconds,
       });

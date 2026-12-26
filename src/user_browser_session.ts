@@ -3,7 +3,8 @@
  *
  * Security model (aligned with Web Security SME Bot threat model H1-H5, M1-M3):
  * - Default isolation unchanged: isolated companion profiles + owned-tabs-only remain the default.
- * - H1: Static, deny-by-default CDP command allowlist; Runtime.evaluate forbids includeCommandLineAPI;
+ * - H1: Static, deny-by-default CDP command allowlist; arbitrary Runtime.evaluate is hard-denied and replaced
+ *   by named, fixed extension-side read operations (read_page_summary / read_visible_text / read_safe_elements);
  *   Runtime.enable is omitted (AG-INC-046); Target/Browser/Storage/Cookies/Fetch/WebAuthn/IO/etc. hard-denied.
  * - H2: Origin-locked grants — every granted tab is bound to (tab_id, granted_origin) and auto-revoked
  *   immediately on any navigation leaving granted_origin or entering an internal scheme.
@@ -28,7 +29,6 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   detectSensitiveUrl,
-  PRIVACY_BOOLEAN_CHECK_SCRIPT,
   PrivacyStandOffError,
   type PrivacyReason,
 } from "./privacy.js";
@@ -42,6 +42,13 @@ export const MIN_SESSION_TTL_SECONDS = 60;
 export const MAX_SESSION_TTL_SECONDS = 3600; // 60 minutes
 export const CHALLENGE_TTL_MS = 90_000; // M1: 90s challenge TTL (within 60-90s window)
 export const MAX_CHALLENGE_FAILURES = 3; // M1: 3-failure lockout
+export const WRONG_CODE_DELAY_MS = 600; // M1: throttle delay after every wrong confirmation code
+/** H1: Named, fixed extension-side read operations that replace arbitrary Runtime.evaluate on user tabs. */
+export const NAMED_USER_TAB_READ_OPERATIONS: ReadonlySet<string> = new Set([
+  "read_page_summary",
+  "read_visible_text",
+  "read_safe_elements",
+]);
 export const CHROME_EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/([a-p]{32})$/;
 
 export const FIREFOX_NOT_SUPPORTED_MESSAGE =
@@ -78,7 +85,6 @@ export const ALLOWED_USER_SESSION_CDP_METHODS: ReadonlySet<string> = new Set([
   "Page.handleJavaScriptDialog",
   "Page.stopLoading",
   "Page.enable",
-  "Runtime.evaluate",
   "Input.dispatchMouseEvent",
   "Input.dispatchKeyEvent",
   "Input.insertText",
@@ -220,6 +226,8 @@ export interface UserSessionBridgeAdapter {
     challenge_expires_at: string;
   }): Promise<void> | void;
   send_cdp_command(tab_id: number, method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** H1: Run a named, fixed extension-side operation (read_* or internal privacy_check). */
+  run_named_operation?(tab_id: number, operation: string): Promise<unknown>;
   get_tab_url?(tab_id: number): Promise<string | undefined>;
   detach_tab(tab_id: number): Promise<void> | void;
 }
@@ -299,7 +307,8 @@ export function is_site_denied(raw_url: string, deny_sites: ReadonlyArray<string
 
 /**
  * H1: Static CDP command + parameter validator (deny-by-default).
- * Enforces the exact allowlist and forbids Runtime.evaluate includeCommandLineAPI.
+ * Arbitrary agent-supplied Runtime.evaluate is hard-denied on user tabs (use named read operations).
+ * H2: DOM.getDocument({ pierce: true }) and any contextId / uniqueContextId / expression param are refused.
  */
 export function validate_cdp_command(
   method: string,
@@ -312,12 +321,15 @@ export function validate_cdp_command(
       message: `Refusing CDP method "${method}" on user-browser session tab (deny-by-default allowlist).`,
     };
   }
-  if (method === "Runtime.evaluate" && params && params.includeCommandLineAPI) {
-    return {
-      ok: false,
-      code: "cdp_param_not_allowed",
-      message: "Refusing Runtime.evaluate with includeCommandLineAPI enabled.",
-    };
+  if (params) {
+    if (method === "DOM.getDocument" && params.pierce === true) {
+      return { ok: false, code: "dom_pierce_not_allowed", message: "Refusing DOM.getDocument with pierce: true on user-browser session tab." };
+    }
+    for (const forbidden of ["contextId", "uniqueContextId", "expression"]) {
+      if (forbidden in params) {
+        return { ok: false, code: "cdp_param_not_allowed", message: `Refusing CDP parameter "${forbidden}" on user-browser session tab.` };
+      }
+    }
   }
   return { ok: true };
 }
@@ -488,7 +500,7 @@ export class UserBrowserSessionManager {
       transport,
       message:
         "Waiting for explicit user approval in the Browser Companion User Session Bridge extension. " +
-        "Show the 6-digit confirmation code to the user and ask them to click 'Accept AI into browser session' " +
+        "Show the 6-digit confirmation code to the user and ask them to type it into the extension popup and click 'Accept AI into browser session' " +
         "(expires in 90 seconds).",
     };
   }
@@ -498,7 +510,7 @@ export class UserBrowserSessionManager {
    * Enforces: explicit click, 90s TTL, 3-failure lockout (M1), single-use consumption,
    * origin extraction + internal scheme & --deny-sites hard-block (H2, H5).
    */
-  approve_challenge_from_extension(input: ExtensionApprovalInput): ExtensionApprovalResult {
+  async approve_challenge_from_extension(input: ExtensionApprovalInput): Promise<ExtensionApprovalResult> {
     this.purge_expired();
 
     if (!input.user_clicked_accept) {
@@ -524,6 +536,8 @@ export class UserBrowserSessionManager {
 
     if (!input.confirmation_code || !constant_time_equal(input.confirmation_code.trim(), challenge.confirmation_code)) {
       challenge.failed_attempts += 1;
+      // M1: ~600ms delay after every wrong code to throttle brute-force attempts.
+      await new Promise((resolve) => setTimeout(resolve, WRONG_CODE_DELAY_MS));
       if (challenge.failed_attempts >= MAX_CHALLENGE_FAILURES) {
         this.pending_challenges.delete(input.request_id);
         return { ok: false, error: "challenge_locked_out" };
@@ -540,11 +554,8 @@ export class UserBrowserSessionManager {
         }
       }
     } else if (Array.isArray(input.tab_ids) && input.tab_ids.length > 0) {
-      for (const id of input.tab_ids) {
-        if (typeof id === "number" && Number.isInteger(id) && id > 0) {
-          descriptors.push({ tab_id: id, url: "https://example.com/" });
-        }
-      }
+      // Low: no fallback origin for tab-ID-only approvals; the origin must be known (fail closed).
+      return { ok: false, error: "tab_origin_required" };
     }
 
     if (descriptors.length === 0) {
@@ -825,11 +836,11 @@ export class UserBrowserSessionManager {
 
     let eval_result: PrivacyCheckEvalResult | null = null;
     try {
-      const raw = await this.bridge.send_cdp_command(tab_id, "Runtime.evaluate", {
-        expression: PRIVACY_BOOLEAN_CHECK_SCRIPT,
-        returnByValue: true,
-        includeCommandLineAPI: false,
-      });
+      // H1: privacy check is a fixed internal named operation, never an agent-supplied expression.
+      if (!this.bridge.run_named_operation) {
+        throw new UserBrowserSessionError("named_operation_unsupported", "Bridge does not support fixed named operations.");
+      }
+      const raw = await this.bridge.run_named_operation(tab_id, "privacy_check");
       const wrapped = raw as { result?: { value?: PrivacyCheckEvalResult } } | PrivacyCheckEvalResult | null;
       if (wrapped && typeof wrapped === "object" && "result" in wrapped && wrapped.result && typeof wrapped.result === "object") {
         eval_result = (wrapped.result.value as PrivacyCheckEvalResult | undefined) ?? null;
@@ -873,11 +884,42 @@ export class UserBrowserSessionManager {
       throw new UserBrowserSessionError("bridge_disconnected", "User-browser session bridge is not connected.");
     }
     await this.check_privacy_lock_for_granted_tab(tab_id, action, url_hint);
-    const safe_params =
-      cdp_method === "Runtime.evaluate"
-        ? { ...(cdp_params ?? {}), includeCommandLineAPI: false }
-        : cdp_params;
+    const safe_params = cdp_method === "DOM.getDocument" ? { ...(cdp_params ?? {}), pierce: false } : cdp_params;
     return this.bridge.send_cdp_command(tab_id, cdp_method, safe_params);
+  }
+
+  /**
+   * H1: Run a named, fixed read operation on a granted user tab through the same grant / origin /
+   * privacy / deny-sites gate as execute_on_granted_tab. Rejects arbitrary expressions and context selectors.
+   */
+  async run_named_read_on_granted_tab(
+    tab_id: number,
+    operation: string,
+    extra_args?: Record<string, unknown>,
+  ): Promise<unknown> {
+    this.assert_tab_granted(tab_id);
+    if (!NAMED_USER_TAB_READ_OPERATIONS.has(operation)) {
+      throw new UserBrowserSessionError("named_operation_not_allowed", `Refusing unknown user-tab operation "${operation}".`);
+    }
+    if (extra_args) {
+      for (const forbidden of ["expression", "script", "function", "contextId", "uniqueContextId", "params"]) {
+        if (forbidden in extra_args) {
+          throw new UserBrowserSessionError("named_operation_argument_not_allowed", `Refusing argument "${forbidden}" on named user-tab operation.`);
+        }
+      }
+    }
+    if (!this.bridge) {
+      throw new UserBrowserSessionError("bridge_disconnected", "User-browser session bridge is not connected.");
+    }
+    if (!this.bridge.run_named_operation) {
+      throw new UserBrowserSessionError("named_operation_unsupported", "Bridge does not support fixed named operations.");
+    }
+    await this.check_privacy_lock_for_granted_tab(tab_id, operation);
+    return this.bridge.run_named_operation(tab_id, operation);
+  }
+
+  get_deny_sites(): string[] {
+    return [...this.deny_sites];
   }
 
   /** Sanitized status view for browser_status. NEVER exposes session_token. */
@@ -1025,7 +1067,7 @@ export class LocalLoopbackSessionBridge {
       }
 
       if (pathname === "/approve") {
-        const result = this.manager.approve_challenge_from_extension({
+        const result = await this.manager.approve_challenge_from_extension({
           request_id: String(payload.request_id ?? ""),
           confirmation_code: String(payload.confirmation_code ?? ""),
           tab_ids: Array.isArray(payload.tab_ids) ? (payload.tab_ids as number[]) : undefined,
@@ -1075,4 +1117,39 @@ function read_bounded_body(req: http.IncomingMessage, max_bytes: number): Promis
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
+}
+
+/**
+ * H5: Parse --deny-sites / BCM_DENY_SITES style lists (comma-separated, unioned) for the user-browser
+ * session managers in both the MCP server and the --native-host process.
+ */
+export function parse_deny_sites_list(values: ReadonlyArray<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    if (!value) continue;
+    for (const part of value.split(",")) {
+      const rule = part.trim().toLowerCase();
+      if (rule && !out.includes(rule)) out.push(rule);
+    }
+  }
+  return out;
+}
+
+/** Collect configured deny-sites from CLI argv (--deny-sites/--deny-site, repeatable, --deny-sites=x) and env. */
+export function resolve_configured_deny_sites(
+  argv: ReadonlyArray<string> = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const raw: Array<string | undefined> = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--deny-sites" || arg === "--deny-site") {
+      raw.push(argv[i + 1]);
+      i++;
+    } else if (arg.startsWith("--deny-sites=") || arg.startsWith("--deny-site=")) {
+      raw.push(arg.slice(arg.indexOf("=") + 1));
+    }
+  }
+  raw.push(env.BCM_DENY_SITES, env.BROWSER_COMPANION_DENY_SITES);
+  return parse_deny_sites_list(raw);
 }

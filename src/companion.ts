@@ -68,10 +68,18 @@ import {
 } from "./privacy.js";
 import {
   UserBrowserSessionManager,
+  UserBrowserSessionError,
   type EndUserBrowserSessionResult,
   type RequestUserBrowserSessionInput,
   type RequestUserBrowserSessionResult,
 } from "./user_browser_session.js";
+import {
+  NativeIpcClient,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  write_deny_sites_for_native_host,
+} from "./native_messaging_host.js";
+import { resolve_configured_deny_sites } from "./user_browser_session.js";
 import { jsString, withHelpers } from "./page-helpers.js";
 import {
   consoleArgsText,
@@ -283,6 +291,7 @@ export class Companion {
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
   readonly user_browser_session: UserBrowserSessionManager;
+  private readonly user_session_ipc: NativeIpcClient;
   private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
@@ -329,7 +338,18 @@ export class Companion {
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
-    this.user_browser_session = new UserBrowserSessionManager();
+    // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
+    const deny_sites = resolve_configured_deny_sites(process.argv.slice(2), this.env);
+    this.user_browser_session = new UserBrowserSessionManager({ deny_sites });
+    this.user_session_ipc = new NativeIpcClient({
+      runtime_dir: default_user_session_ipc_dir(this.env),
+      session_id: user_session_ipc_id(this.env),
+    });
+    try {
+      write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
+    } catch {
+      // Publishing deny-sites is best effort; the native host also reads env/argv.
+    }
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -520,14 +540,64 @@ export class Companion {
         configName: this.config.agentName,
         fallback: DEFAULT_AGENT_LABEL,
       });
-    return this.user_browser_session.request_user_browser_session({
-      ...input,
-      agent_id: active_agent,
-    });
+    if ((input.browser ?? "chromium") === "firefox") {
+      return this.user_browser_session.request_user_browser_session({ ...input, agent_id: active_agent });
+    }
+    // H5: forward to the --native-host process over the authenticated local IPC so the request reaches the extension.
+    try {
+      const reply = await this.user_session_ipc.request({
+        op: "request_user_browser_session",
+        ...input,
+        agent_id: active_agent,
+      });
+      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      throw new Error(String(reply.error ?? "native_host_request_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    // H5: fail closed — without the native host the request can never reach the extension.
+    return {
+      ok: false,
+      supported: true,
+      browser: "chromium",
+      status: "unsupported",
+      message:
+        "User Session Bridge native host is not running. Install it with `browser-companion-mcp install-native-host --extension-id <id>` and enable the User Session Bridge extension.",
+    };
+  }
+
+  /**
+   * AG-CR-131: Run a user-tab action (named read operation or allowlisted CDP method) on a granted tab.
+   * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
+   */
+  async user_browser_tab_action(input: {
+    tab_id: number;
+    operation?: string;
+    method?: string;
+    params?: Record<string, unknown>;
+    extra_args?: Record<string, unknown>;
+  }): Promise<unknown> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      if (reply.ok === true) return reply.result;
+      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    if (input.operation !== undefined) {
+      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+    }
+    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
   }
 
   /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
   async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
+    } catch {
+      // Native host not running: end the local manager state.
+    }
     return this.user_browser_session.end_user_browser_session(grant_id);
   }
 

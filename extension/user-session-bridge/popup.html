@@ -69,8 +69,10 @@
   <div id="pending-view" class="card hidden">
     <p style="margin:0;"><strong><span id="req-agent">Agent</span></strong> wants to join your browser session.</p>
     <p id="req-reason" class="muted"></p>
-    <div class="muted" style="margin-top:8px;">Confirm this 6-digit code matches what your AI showed you:</div>
-    <div id="req-code" class="code-box">------</div>
+    <div class="muted" style="margin-top:8px;">Requested site (origin):</div>
+    <div id="req-origin" class="code-box" style="font-size:14px;letter-spacing:0;word-break:break-all;"></div>
+    <label for="code-input" class="muted" style="display:block;margin-top:8px;">Type the 6-digit code your AI showed you:</label>
+    <input id="code-input" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" style="width:100%;padding:8px;margin-top:4px;border:1px solid #cbd5e1;border-radius:6px;font:700 20px/1.2 ui-monospace, Menlo, monospace;letter-spacing:4px;text-align:center;" />
 
     <div style="margin-top:8px;">
       <label class="row">
