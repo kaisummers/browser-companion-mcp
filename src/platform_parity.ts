@@ -118,7 +118,10 @@ export interface argv_command {
 }
 
 /** Absolute path to a Windows System32 tool, so PATH cannot redirect taskkill/powershell. */
-export function windows_system_binary(name: "taskkill.exe" | "powershell.exe", env: NodeJS.ProcessEnv = process.env): string {
+export function windows_system_binary(
+  name: "taskkill.exe" | "powershell.exe" | "netstat.exe",
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir;
   const base = root && /^[A-Za-z]:[\\/]/.test(root) && !root.includes("..") ? root : "C:\\Windows";
   return path.win32.join(base, "System32", name === "powershell.exe" ? "WindowsPowerShell\\v1.0\\powershell.exe" : name);
@@ -170,6 +173,163 @@ export async function terminate_process_for_platform(
   try { process.kill(pid, sig); return true; } catch { return false; }
 }
 
+const MAX_PROCESS_TREE_DEPTH = 64;
+
+/** Build the absolute-path System32 netstat command that lists TCP listeners with owning PIDs. */
+export function build_windows_netstat_command(env: NodeJS.ProcessEnv = process.env): argv_command {
+  return { file: windows_system_binary("netstat.exe", env), args: ["-ano", "-p", "tcp"], shell: false, windows_hide: true };
+}
+
+/**
+ * Build the absolute-path System32 PowerShell command that prints "<pid> <parent_pid>" for every process.
+ * The script is fixed text; no PID or caller input is interpolated.
+ */
+export function build_windows_process_parents_command(env: NodeJS.ProcessEnv = process.env): argv_command {
+  return {
+    file: windows_system_binary("powershell.exe", env),
+    args: [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }",
+    ],
+    shell: false,
+    windows_hide: true,
+  };
+}
+
+function split_netstat_endpoint(endpoint: string): { host: string; port: number } | undefined {
+  const idx = endpoint.lastIndexOf(":");
+  if (idx <= 0) return undefined;
+  const host = endpoint.slice(0, idx).toLowerCase();
+  const port_text = endpoint.slice(idx + 1);
+  if (!/^[0-9]{1,5}$/.test(port_text)) return undefined;
+  return { host, port: Number(port_text) };
+}
+
+const LISTENER_LOCAL_HOSTS = new Set(["127.0.0.1", "[::1]", "0.0.0.0", "[::]"]);
+
+/**
+ * Parse "netstat -ano -p tcp" output and return the PIDs listening on loopback (or wildcard) <port>.
+ * A listening row is recognised by a foreign endpoint of 0.0.0.0:0 or [::]:0, which is language-independent.
+ * Returns undefined (caller fails closed) when the output has no recognisable TCP rows, or when a
+ * matching listening row has no valid PID.
+ */
+export function parse_netstat_listener_pids(output: unknown, port: number): number[] | undefined {
+  if (typeof output !== "string" || !is_valid_port(port)) return undefined;
+  let tcp_rows = 0;
+  const pids = new Set<number>();
+  for (const line of output.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length === 0 || cols[0]!.toUpperCase() !== "TCP") continue;
+    if (cols.length < 4) return undefined;
+    const local = split_netstat_endpoint(cols[1]!);
+    const foreign = split_netstat_endpoint(cols[2]!);
+    if (!local || !foreign) return undefined;
+    tcp_rows++;
+    const listening = (foreign.host === "0.0.0.0" || foreign.host === "[::]") && foreign.port === 0;
+    if (!listening || local.port !== port || !LISTENER_LOCAL_HOSTS.has(local.host)) continue;
+    const pid = Number(cols[cols.length - 1]);
+    if (!/^[0-9]+$/.test(cols[cols.length - 1]!) || !is_valid_pid(pid)) return undefined;
+    pids.add(pid);
+  }
+  if (tcp_rows === 0) return undefined;
+  return [...pids];
+}
+
+/** Parse "<pid> <parent_pid>" lines. Returns undefined when nothing usable was printed. */
+export function parse_process_parents(output: unknown): Map<number, number> | undefined {
+  if (typeof output !== "string") return undefined;
+  const parents = new Map<number, number>();
+  for (const line of output.split(/\r?\n/)) {
+    const m = /^\s*([0-9]{1,10})\s+([0-9]{1,10})\s*$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const parent = Number(m[2]);
+    if (!is_valid_pid(pid) || !Number.isInteger(parent) || parent < 0 || parent > 0x7fffffff) continue;
+    parents.set(pid, parent);
+  }
+  return parents.size > 0 ? parents : undefined;
+}
+
+/** True when pid is root_pid or a descendant of it, walking parent links with cycle and depth limits. */
+export function is_pid_in_process_tree(pid: number, root_pid: number, parents: Map<number, number>): boolean {
+  if (!is_valid_pid(pid) || !is_valid_pid(root_pid)) return false;
+  const seen = new Set<number>();
+  let current = pid;
+  for (let depth = 0; depth < MAX_PROCESS_TREE_DEPTH; depth++) {
+    if (current === root_pid) return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const parent = parents.get(current);
+    if (parent === undefined || !is_valid_pid(parent)) return false;
+    current = parent;
+  }
+  return false;
+}
+
+export type capture_exec_fn = (
+  file: string,
+  args: string[],
+  options: { shell: false; windowsHide: boolean; timeout: number },
+) => Promise<string>;
+
+const default_capture_exec: capture_exec_fn = (file, args, options) =>
+  new Promise((resolve, reject) => {
+    execFile(file, args, { ...options, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) =>
+      err ? reject(err) : resolve(String(stdout)),
+    );
+  });
+
+/**
+ * Verify the TCP listener on loopback <port> is owned by launched_pid or one of its descendants.
+ * Fails closed (false) on invalid input, command failure, unparseable output, no listener, or any
+ * listening PID outside the launched process tree.
+ */
+export async function verify_windows_listener_owner(
+  port: number,
+  launched_pid: number,
+  opts: { exec_capture?: capture_exec_fn; env?: NodeJS.ProcessEnv } = {},
+): Promise<boolean> {
+  if (!is_valid_port(port) || !is_valid_pid(launched_pid)) return false;
+  const run = opts.exec_capture ?? default_capture_exec;
+  let listener_pids: number[] | undefined;
+  try {
+    const cmd = build_windows_netstat_command(opts.env);
+    listener_pids = parse_netstat_listener_pids(
+      await run(cmd.file, cmd.args, { shell: false, windowsHide: true, timeout: 8000 }),
+      port,
+    );
+  } catch {
+    return false;
+  }
+  if (!listener_pids || listener_pids.length === 0) return false;
+  if (listener_pids.every((pid) => pid === launched_pid)) return true;
+  let parents: Map<number, number> | undefined;
+  try {
+    const cmd = build_windows_process_parents_command(opts.env);
+    parents = parse_process_parents(await run(cmd.file, cmd.args, { shell: false, windowsHide: true, timeout: 8000 }));
+  } catch {
+    return false;
+  }
+  if (!parents) return false;
+  return listener_pids.every((pid) => is_pid_in_process_tree(pid, launched_pid, parents!));
+}
+
+/**
+ * True when /json/version's webSocketDebuggerUrl is a loopback ws URL on <port> whose path is exactly
+ * the browser_path read from DevToolsActivePort, with no credentials, query, or fragment.
+ */
+export function version_matches_browser_path(web_socket_debugger_url: unknown, info: devtools_active_port): boolean {
+  if (typeof web_socket_debugger_url !== "string") return false;
+  let u: URL;
+  try { u = assert_loopback_cdp_url(web_socket_debugger_url); } catch { return false; }
+  if (u.protocol !== "ws:" && u.protocol !== "wss:") return false;
+  if (u.search || u.hash) return false;
+  const port = u.port === "" ? (u.protocol === "wss:" ? 443 : 80) : Number(u.port);
+  return port === info.port && u.pathname === info.browser_path;
+}
+
 const MACOS_PID_FOCUS_LINES = [
   "on run argv",
   "set target_pid to item 1 of argv as integer",
@@ -186,8 +346,11 @@ export function build_macos_focus_command(pid: number): argv_command {
   const args: string[] = [];
   for (const line of MACOS_PID_FOCUS_LINES) args.push("-e", line);
   args.push("--", String(pid));
-  return { file: "osascript", args, shell: false, windows_hide: true };
+  return { file: MACOS_OSASCRIPT, args, shell: false, windows_hide: true };
 }
+
+/** Absolute macOS osascript path, so PATH cannot redirect focus commands. */
+export const MACOS_OSASCRIPT = "/usr/bin/osascript";
 
 const MACOS_APP_NAMES = new Set(["Brave Browser", "Google Chrome", "Chromium", "Microsoft Edge", "Firefox", "Vivaldi", "Opera"]);
 
@@ -197,7 +360,7 @@ export function build_macos_app_focus_command(app_name: string): argv_command {
   const args: string[] = [];
   for (const line of ["on run argv", "tell application (item 1 of argv) to activate", "end run"]) args.push("-e", line);
   args.push("--", app_name);
-  return { file: "osascript", args, shell: false, windows_hide: true };
+  return { file: MACOS_OSASCRIPT, args, shell: false, windows_hide: true };
 }
 
 /** Validate a discovered browser executable path for the platform. */
@@ -205,6 +368,9 @@ export function is_safe_browser_path(p: string, platform: NodeJS.Platform): bool
   if (typeof p !== "string" || p.length === 0 || p.length > 1024) return false;
   if (/[\0\r\n"]/.test(p)) return false;
   if (platform === "win32") {
+    // UNC and device paths (\\\\server\\\\share, //server/share, \\\\?\\\\UNC\\\\...) can make Windows
+    // authenticate to a remote SMB host and leak NTLM credentials, so a leading double separator is refused.
+    if (p.startsWith("\\\\") || p.startsWith("//") || p.startsWith("\\\\/") || p.startsWith("/\\\\")) return false;
     if (!path.win32.isAbsolute(p) || p.startsWith("\\\\.\\")) return false;
     if (!/\.exe$/i.test(p)) return false;
     return !p.split(/[\\/]/).includes("..");

@@ -7,6 +7,8 @@ import {
   assert_loopback_cdp_url,
   build_macos_app_focus_command,
   build_macos_focus_command,
+  build_windows_netstat_command,
+  build_windows_process_parents_command,
   build_windows_teardown_command,
   describe_transport,
   devtools_ws_url,
@@ -15,6 +17,10 @@ import {
   is_safe_browser_path,
   is_valid_pid,
   parse_devtools_active_port,
+  parse_netstat_listener_pids,
+  parse_process_parents,
+  verify_windows_listener_owner,
+  version_matches_browser_path,
   read_devtools_active_port,
   terminate_process_for_platform,
   use_windows_ephemeral_port,
@@ -22,7 +28,7 @@ import {
 } from "../src/platform_parity.js";
 import { candidateBinaries, resolveBrowserBinary } from "../src/discovery.js";
 import { resolve_browser_transport } from "../src/browser.js";
-import { defaultProfileDir } from "../src/config.js";
+import { assertDedicatedProfileDir, defaultProfileDir } from "../src/config.js";
 import { raiseBrowserWindowOs } from "../src/window-focus.js";
 
 const UUID = "3f2a9c1e-7b44-4d0e-9a51-0c6e8f1d2b77";
@@ -184,7 +190,7 @@ test("AG-CR-109: Windows teardown command is taskkill argv with shell false and 
 
 test("AG-CR-109: macOS focus passes PID and app name as osascript argv, never interpolated", async () => {
   const pid_cmd = build_macos_focus_command(777);
-  assert.equal(pid_cmd.file, "osascript");
+  assert.equal(pid_cmd.file, "/usr/bin/osascript");
   assert.equal(pid_cmd.shell, false);
   assert.deepEqual(pid_cmd.args.slice(-2), ["--", "777"]);
   assert.ok(pid_cmd.args.slice(0, -2).every((a) => !a.includes("777")), "PID is not in the script source");
@@ -245,5 +251,189 @@ test("AG-CR-109: launch args never allow remote origins or non-loopback debuggin
     for (const m of src.matchAll(/--remote-debugging-address=([^`"\s]*)/g)) {
       assert.equal(m[1], "${LOOPBACK}", f + " must bind CDP to loopback");
     }
+  }
+});
+
+const NETSTAT_HEADER = [
+  "",
+  "Active Connections",
+  "",
+  "  Proto  Local Address          Foreign Address        State           PID",
+].join("\r\n");
+
+function netstat_rows(...rows: string[]): string {
+  return NETSTAT_HEADER + "\r\n" + rows.join("\r\n") + "\r\n";
+}
+
+test("AG-CR-109: Windows DevTools listener owned by the launched PID passes", async () => {
+  const calls: string[] = [];
+  const ok = await verify_windows_listener_owner(45123, 4000, {
+    env: { SystemRoot: "C:\\Windows" },
+    exec_capture: async (file, args, options) => {
+      calls.push(file);
+      assert.equal(options.shell, false);
+      if (file.toLowerCase().endsWith("netstat.exe")) {
+        assert.deepEqual(args, ["-ano", "-p", "tcp"]);
+        return netstat_rows(
+          "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900",
+          "  TCP    127.0.0.1:45123        0.0.0.0:0              LISTENING       4000",
+          "  TCP    127.0.0.1:45123        127.0.0.1:51000        ESTABLISHED     7777",
+        );
+      }
+      throw new Error("parent lookup should not be needed when the listener is the launched PID");
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /^C:\\Windows\\System32\\netstat\.exe$/i);
+});
+
+test("AG-CR-109: Windows DevTools listener owned by a descendant PID passes, including [::1]", async () => {
+  const files: string[] = [];
+  const ok = await verify_windows_listener_owner(45123, 4000, {
+    env: { SystemRoot: "C:\\Windows" },
+    exec_capture: async (file) => {
+      files.push(file);
+      if (file.toLowerCase().endsWith("netstat.exe")) {
+        return netstat_rows("  TCP    [::1]:45123            [::]:0                 ABHÖREN         4100");
+      }
+      return "4000 800\r\n4100 4050\r\n4050 4000\r\n7777 1\r\n";
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(files.length, 2);
+  assert.match(files[1]!, /\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
+  const parents_cmd = build_windows_process_parents_command({ SystemRoot: "C:\\Windows" });
+  assert.equal(parents_cmd.shell, false);
+  assert.equal(parents_cmd.args.includes("-Command"), true);
+  assert.equal(parents_cmd.args.join(" ").includes("4000"), false);
+});
+
+test("AG-CR-109: Windows DevTools listener owned by an unrelated PID fails closed", async () => {
+  const ok = await verify_windows_listener_owner(45123, 4000, {
+    exec_capture: async (file) => {
+      if (file.toLowerCase().endsWith("netstat.exe")) {
+        return netstat_rows("  TCP    127.0.0.1:45123        0.0.0.0:0              LISTENING       9999");
+      }
+      return "4000 800\r\n4100 4000\r\n9999 800\r\n";
+    },
+  });
+  assert.equal(ok, false);
+
+  const mixed = await verify_windows_listener_owner(45123, 4000, {
+    exec_capture: async (file) => {
+      if (file.toLowerCase().endsWith("netstat.exe")) {
+        return netstat_rows(
+          "  TCP    127.0.0.1:45123        0.0.0.0:0              LISTENING       4000",
+          "  TCP    [::1]:45123            [::]:0                 LISTENING       9999",
+        );
+      }
+      return "4000 800\r\n9999 800\r\n";
+    },
+  });
+  assert.equal(mixed, false);
+});
+
+test("AG-CR-109: missing or unparseable netstat output fails closed", async () => {
+  assert.equal(parse_netstat_listener_pids("", 45123), undefined);
+  assert.equal(parse_netstat_listener_pids("not netstat output", 45123), undefined);
+  assert.equal(parse_netstat_listener_pids(undefined, 45123), undefined);
+  assert.deepEqual(parse_netstat_listener_pids(netstat_rows("  TCP    127.0.0.1:9            0.0.0.0:0              LISTENING       1"), 45123), []);
+
+  for (const output of ["", "garbage", netstat_rows("  TCP    127.0.0.1:45123        0.0.0.0:0              LISTENING")]) {
+    const ok = await verify_windows_listener_owner(45123, 4000, { exec_capture: async () => output });
+    assert.equal(ok, false, JSON.stringify(output));
+  }
+  const threw = await verify_windows_listener_owner(45123, 4000, {
+    exec_capture: async () => { throw new Error("netstat missing"); },
+  });
+  assert.equal(threw, false);
+  const no_parents = await verify_windows_listener_owner(45123, 4000, {
+    exec_capture: async (file) => file.toLowerCase().endsWith("netstat.exe")
+      ? netstat_rows("  TCP    127.0.0.1:45123        0.0.0.0:0              LISTENING       4100")
+      : "",
+  });
+  assert.equal(no_parents, false);
+  assert.equal(parse_process_parents(""), undefined);
+  assert.equal(await verify_windows_listener_owner(0, 4000, { exec_capture: async () => "" }), false);
+  assert.equal(await verify_windows_listener_owner(45123, -1, { exec_capture: async () => "" }), false);
+  assert.match(build_windows_netstat_command({ SystemRoot: "D:\\Windows" }).file, /^D:\\Windows\\System32\\netstat\.exe$/i);
+});
+
+test("AG-CR-109: mismatched /json/version browser id fails closed and ws URL is exact", () => {
+  const info = parse_devtools_active_port(`45123\n/devtools/browser/${UUID}\n`);
+  assert.equal(devtools_ws_url(info), `ws://127.0.0.1:45123/devtools/browser/${UUID}`);
+  assert.equal(version_matches_browser_path(`ws://127.0.0.1:45123/devtools/browser/${UUID}`, info), true);
+  assert.equal(version_matches_browser_path(`ws://localhost:45123/devtools/browser/${UUID}`, info), true);
+  assert.equal(version_matches_browser_path(`ws://[::1]:45123/devtools/browser/${UUID}`, info), true);
+  for (const bad of [
+    "ws://127.0.0.1:45123/devtools/browser/00000000-0000-0000-0000-000000000000",
+    `ws://127.0.0.1:45124/devtools/browser/${UUID}`,
+    `ws://127.0.0.1:45123/devtools/browser/${UUID}/extra`,
+    `ws://127.0.0.1:45123/devtools/browser/${UUID}?x=1`,
+    `ws://10.0.0.5:45123/devtools/browser/${UUID}`,
+    `http://127.0.0.1:45123/devtools/browser/${UUID}`,
+    `ws://127.0.0.1:45123/devtools/page/${UUID}`,
+    undefined,
+  ]) {
+    assert.equal(version_matches_browser_path(bad, info), false, String(bad));
+  }
+  const browser_src = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "src", "browser.ts"), "utf8");
+  assert.match(browser_src, /verify_windows_listener_owner\(verified_devtools\.port, m\.pid\)/);
+  assert.match(browser_src, /version_matches_browser_path\(v\.webSocketDebuggerUrl, verified_devtools\)/);
+  assert.match(browser_src, /ws_url = devtools_ws_url\(verified_devtools\)/);
+  assert.match(browser_src, /CdpClient\.connect\(ws_url\)/);
+});
+
+test("AG-CR-109: UNC and device browser paths are rejected", () => {
+  const bs = String.fromCharCode(92);
+  const bad = [
+    bs + bs + "server" + bs + bs + "share" + bs + bs + "chrome.exe",
+    "//server/share/chrome.exe",
+    bs + bs + "?" + bs + bs + "UNC" + bs + bs + "server" + bs + bs + "share" + bs + bs + "chrome.exe",
+    bs + bs + "." + bs + bs + "C:" + bs + bs + "chrome.exe",
+    bs + bs + "/server/share/chrome.exe",
+    "/" + bs + bs + "server" + bs + bs + "share" + bs + bs + "chrome.exe",
+  ];
+  for (const pth of bad) assert.equal(is_safe_browser_path(pth, "win32"), false, JSON.stringify(pth));
+  assert.equal(is_safe_browser_path("C:" + bs + bs + "Program Files" + bs + bs + "BraveSoftware" + bs + bs + "Brave-Browser" + bs + bs + "Application" + bs + bs + "brave.exe", "win32"), true);
+});
+
+test("AG-CR-109: Vivaldi and Opera personal profiles are refused", () => {
+  const home = os.homedir();
+  const cases: Array<[string, NodeJS.Platform]> = [
+    [path.join(home, ".config", "vivaldi"), "linux"],
+    [path.join(home, ".config", "vivaldi", "Default"), "linux"],
+    [path.join(home, ".config", "opera"), "linux"],
+    [path.join(home, ".config", "opera", "Default"), "linux"],
+    [path.join(home, "Library", "Application Support", "Vivaldi"), "darwin"],
+    [path.join(home, "Library", "Application Support", "com.operasoftware.Opera"), "darwin"],
+  ];
+  cases.push(
+    [path.join(home, "AppData", "Local", "Vivaldi", "User Data"), "win32"],
+    [path.join(home, "AppData", "Local", "Vivaldi", "User Data", "Default"), "win32"],
+    [path.join(home, "AppData", "Roaming", "Opera Software", "Opera Stable"), "win32"],
+  );
+  for (const [dir, platform] of cases) {
+    assert.throws(() => assertDedicatedProfileDir(dir, { LOCALAPPDATA: path.join(home, "AppData", "Local"), APPDATA: path.join(home, "AppData", "Roaming") }, platform), /personal browser profile/, dir);
+  }
+});
+
+test("AG-CR-109: PowerShell and osascript are invoked by absolute system paths", async () => {
+  assert.equal(windows_system_binary("powershell.exe", { SystemRoot: "C:\\Windows" }), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(build_macos_focus_command(42).file, "/usr/bin/osascript");
+  assert.equal(build_macos_app_focus_command("Firefox").file, "/usr/bin/osascript");
+  const seen: string[] = [];
+  const exec = async (file: string) => { seen.push(file); return { stdout: "", stderr: "" }; };
+  await raiseBrowserWindowOs({ pid: 4242, browserKey: "brave", platform: "darwin", exec });
+  await raiseBrowserWindowOs({ pid: 5151, browserKey: "chrome", platform: "win32", exec });
+  assert.equal(seen[0], "/usr/bin/osascript");
+  assert.equal(seen[1], windows_system_binary("powershell.exe"));
+  assert.equal(path.win32.isAbsolute(seen[1]!), true);
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "src");
+  for (const f of ["companion-identity.ts", "owned-state.ts", "window-focus.ts", "platform_parity.ts"]) {
+    const src = fs.readFileSync(path.join(root, f), "utf8");
+    assert.equal(/(?:execFileSync|execFile|exec)\(\s*["']powershell\.exe["']/.test(src), false, f + " must not invoke bare powershell.exe");
+    assert.equal(/file:\s*"osascript"/.test(src), false, f + " must not invoke bare osascript");
   }
 });

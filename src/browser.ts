@@ -29,8 +29,11 @@ import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 import {
   describe_transport,
+  devtools_ws_url,
   read_devtools_active_port,
   remove_stale_devtools_active_port,
+  verify_windows_listener_owner,
+  version_matches_browser_path,
   terminate_process_for_platform,
   use_windows_ephemeral_port,
 } from "./platform_parity.js";
@@ -966,9 +969,35 @@ export class BrowserManager {
         port: m.port,
       });
     }
+    let ws_url = v.webSocketDebuggerUrl;
+    if (this.platform === "win32") {
+      // AG-CR-109: a loopback port can be answered by any local process. Bind the endpoint to the
+      // browser recorded in this profile's DevToolsActivePort and to the launched process tree.
+      const refuse = (message: string): never => {
+        throw new BrowserConnectionError({ code: "CDP_UNREACHABLE", message, browser: browserKey, port: m.port });
+      };
+      let discovered: ReturnType<typeof read_devtools_active_port>;
+      try {
+        discovered = read_devtools_active_port(m.profileDir);
+      } catch (err) {
+        refuse(`Refusing Windows CDP endpoint on port ${m.port}: ${(err as Error).message}`);
+      }
+      if (!discovered) refuse(`Refusing Windows CDP endpoint on port ${m.port}: DevToolsActivePort is missing`);
+      const verified_devtools = discovered!;
+      if (verified_devtools.port !== m.port) {
+        refuse(`Refusing Windows CDP endpoint on port ${m.port}: DevToolsActivePort names port ${verified_devtools.port}`);
+      }
+      if (!(await verify_windows_listener_owner(verified_devtools.port, m.pid))) {
+        refuse(`Refusing Windows CDP endpoint on port ${m.port}: listener is not owned by the launched browser (PID ${m.pid})`);
+      }
+      if (!version_matches_browser_path(v.webSocketDebuggerUrl, verified_devtools)) {
+        refuse(`Refusing Windows CDP endpoint on port ${m.port}: /json/version browser id does not match DevToolsActivePort`);
+      }
+      ws_url = devtools_ws_url(verified_devtools);
+    }
     let client: CdpClient;
     try {
-      client = await CdpClient.connect(v.webSocketDebuggerUrl);
+      client = await CdpClient.connect(ws_url);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new BrowserConnectionError({
@@ -1487,7 +1516,14 @@ export class BrowserManager {
             `Firefox started but did not open the dedicated companion profile ${this.profileDir}. Refusing to continue so the user's personal Firefox profile is not used.`,
           );
         }
-        const h = await this.attach(marker, true);
+        let h: BrowserHandle;
+        try {
+          h = await this.attach(marker, true);
+        } catch (err) {
+          // A refused Windows endpoint must not leave the just-launched browser running.
+          if (this.platform === "win32") await this.terminateLaunchedBrowser(launchedPid, protocol === "bidi");
+          throw err;
+        }
         await record_starters(h);
         return { ...h, reused: false };
       }
