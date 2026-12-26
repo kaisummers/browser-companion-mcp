@@ -225,6 +225,7 @@
       <nav aria-label="Documentation sections">
         <ul>
           <li><a href="#tldr">Easy Mode</a></li>
+          <li><a href="#multi-tab">Multi-tab</a></li>
           <li><a href="#getting-started">Getting Started</a></li>
           <li><a href="#background-stack">Background Stacking</a></li>
           <li><a href="#set-window-stack">set_window_stack</a></li>
@@ -273,17 +274,29 @@
         tab ownership, automatic privacy stand-off on logins, and true bottom-of-stack background windows.
       </p>
       <div class="code-wrap">
-        <pre><code>npx -y browser-companion-mcp</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp" aria-label="Copy quick start command">Copy</button>
+        <pre><code>npx -y browser-companion-mcp@beta</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta" aria-label="Copy quick start command">Copy</button>
       </div>
       <p style="margin-bottom:0">
         On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v4 once to enable bottom-of-stack
         background windows, arbitrary window stack depth, and priority window raising:
       </p>
       <div class="code-wrap" style="margin-bottom:0">
-        <pre><code>npx browser-companion-mcp install-gnome-helper</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
+        <pre><code>npx browser-companion-mcp@beta install-gnome-helper</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp@beta install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
       </div>
+    </section>
+
+    <section id="multi-tab">
+      <h2>Multi-tab workflow (Chromium)</h2>
+      <p>To put several tabs in <strong>one</strong> bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):</p>
+      <ol>
+        <li>Launch with the Tab Groups helper enabled. It is on by default; pass <code>--tab-groups</code> to override <code>BROWSER_COMPANION_TAB_GROUPS=0</code>. Do not use <code>--no-tab-groups</code> if you need multiple tabs in one window and want them shown in the same tab group.</li>
+        <li>Open the first tab with <code>open_tab</code> and keep its returned <code>targetId</code>.</li>
+        <li>Open each later tab with <code>open_tab</code> using <code>newWindow: false</code>, <code>windowTargetId: "&lt;first tab's targetId&gt;"</code>, and the same <code>tag</code> as the first tab.</li>
+        <li>Check each later result: <code>windowCreated</code> is <code>false</code>, <code>confirmedWindowId</code> matches the first tab's <code>confirmedWindowId</code>, and <code>tabGroup.groupId</code> matches the first tab's <code>tabGroup.groupId</code> (<code>tabGroup.grouped</code> is <code>true</code>).</li>
+        <li><strong>Using the same <code>tag</code> alone does not mean the tabs share a window.</strong> A <code>tag</code> only labels the tab group and selects tabs for <code>close_tabs_by_tag</code>. Without <code>windowTargetId</code>, <code>open_tab</code> opens a new window, and <code>newWindow: false</code> on its own is treated the same way (unless <code>--tack</code> is set). <code>windowTargetId</code> must name a tab in a window that the calling agent opened.</li>
+      </ol>
     </section>
 
     <section id="background-stack">
@@ -409,7 +422,7 @@
         </tbody>
       </table>
       <p>
-        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp install-gnome-helper</code>
+        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp@beta install-gnome-helper</code>
         followed by a one-time desktop log out and log back in (no reboot needed), because GNOME Shell on Wayland
         loads extension updates when the Wayland session starts.
       </p>
@@ -421,17 +434,17 @@
       <h3>Install from source</h3>
       <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
       <h3>Local mode over stdio</h3>
-      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
+      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp@beta</code>.</p>
       <h3>Local mode over HTTP (loopback, bearer token)</h3>
-      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp@beta --http --http-port 3847</code></pre></div>
       <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
       <h3>Relay mode with end-to-end encryption</h3>
-      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
       <h3>GNOME Shell helper v4 on GNOME Wayland</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta install-gnome-helper</code></pre></div>
       <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
       <h3>See every option</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp --help</code></pre></div>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta --help</code></pre></div>
       <div>
       <table>
         <thead><tr><th>Option</th><th>Environment variable</th><th>Default</th></tr></thead>

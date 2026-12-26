@@ -102,6 +102,16 @@ Then log out of the desktop and log back in once (no reboot). GNOME Shell on Way
 npx -y browser-companion-mcp@beta --help
 ```
 
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
+
 ## MCP client configuration
 
 ```json
