@@ -320,6 +320,15 @@ companion daemon or single `--relay --e2ee --e2ee-peer-pubkey <client-pubkey>` s
 4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
 5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes. Pass `browser` to stop only one browser. On an attached browser that holds the user's personal tabs, `stop_browser` closes only companion-owned tabs and leaves the browser and personal tabs open.
 
+### Per-Tab Network Mocking & Blocking (`AG-CR-116`)
+
+Use `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` when an automated test needs deterministic API responses or blocked assets without leaving the local machine:
+
+- **Quick example (fulfill JSON):** `add_network_mock({ targetId, url_pattern: "/api/items", status: 200, content_type: "application/json", body: "{\"items\":[]}" })`
+- **Quick example (block asset):** `add_network_mock({ targetId, url_pattern: "*/logo.png*", action: "block" })`
+- **Cross-browser:** Uses CDP `Fetch` interception on Chromium-family browsers and WebDriver BiDi `network.addIntercept` / `network.provideResponse` / `network.failRequest` on Firefox.
+- **Safety:** Owned tabs only; refuses tool calls and passes requests through untouched while the privacy lock is active or on sensitive auth/MFA/CAPTCHA URLs; enforces size/header/scheme limits (100 rules/tab, 1 MiB body, 64 headers, `http(s)` only); clears automatically when the tab closes or `clear_network_mocks` is called.
+
 ## 5. Stale-Browser Connection Failure & Safe Recovery Contract
 
 When a companion daemon restarts while an older companion-launched browser process is still running (for example, a Firefox instance holding an open WebDriver BiDi session), any tool call that fails to reach CDP or WebDriver BiDi returns an MCP tool error (`isError: true`) with a structured JSON text payload:

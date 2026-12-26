@@ -1,5 +1,6 @@
 import net from "node:net";
 import { LOOPBACK, assertLoopbackWsUrl } from "./config.js";
+import { http_status_phrase } from "./network_mock.js";
 import type { PipeHolderControlReply } from "./pipe-holder.js";
 import type { BrowserProtocol, ProtocolClient } from "./cdp.js";
 
@@ -378,6 +379,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
   private listeners = new Set<(method: string, params: any, sessionId?: string) => void>();
   private browserClosed = false;
   private readonly holderBacked: boolean;
+  private fetch_intercepts = new Map<string, string>();
 
   private constructor(
     readonly raw: BidiClient,
@@ -483,6 +485,11 @@ export class BidiProtocolAdapter implements ProtocolClient {
     } else if (method === "browsingContext.load") {
       this.emit("Page.loadEventFired", {}, context);
     } else if (method === "browsingContext.contextDestroyed") {
+      const intercept = context ? this.fetch_intercepts.get(context) : undefined;
+      if (context && intercept) {
+        this.fetch_intercepts.delete(context);
+        this.raw.sendBestEffort("network.removeIntercept", { intercept });
+      }
       this.emit("Target.targetDestroyed", { targetId: context });
     } else if (method === "log.entryAdded") {
       // Map BiDi log entries onto the CDP console / exception events used by the companion.
@@ -494,11 +501,18 @@ export class BidiProtocolAdapter implements ProtocolClient {
         this.emit("Runtime.consoleAPICalled", { type: params?.method ?? (params?.type === "javascript" ? "error" : level), args: [{ value: text }], timestamp: params?.timestamp }, context);
       }
     } else if (method === "network.beforeRequestSent") {
+      const req_id = String(params?.request?.request ?? "");
       this.emit("Network.requestWillBeSent", {
-        requestId: String(params?.request?.request ?? ""),
+        requestId: req_id,
         type: undefined,
         request: { url: params?.request?.url, method: params?.request?.method },
       }, context);
+      if (params?.isBlocked) {
+        this.emit("Fetch.requestPaused", {
+          requestId: req_id,
+          request: { url: params?.request?.url, method: params?.request?.method },
+        }, context);
+      }
     } else if (method === "network.responseCompleted") {
       this.emit("Network.responseReceived", {
         requestId: String(params?.request?.request ?? ""),
@@ -913,6 +927,69 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Emulation.setTouchEmulationEnabled":
       case "Emulation.setEmitTouchEventsForMouse": {
         return { unsupported: true } as T;
+      }
+
+      case "Fetch.enable": {
+        const context = sessionId ?? "";
+        if (!context) return {} as T;
+        if (!this.fetch_intercepts.has(context)) {
+          const res = await this.raw.send<{ intercept?: string }>(
+            "network.addIntercept",
+            { phases: ["beforeRequestSent"], contexts: [context] },
+            timeoutMs,
+          );
+          if (res?.intercept) this.fetch_intercepts.set(context, res.intercept);
+        }
+        return {} as T;
+      }
+
+      case "Fetch.disable": {
+        const context = sessionId ?? "";
+        const intercept = this.fetch_intercepts.get(context);
+        if (intercept) {
+          this.fetch_intercepts.delete(context);
+          try {
+            await this.raw.send("network.removeIntercept", { intercept }, timeoutMs);
+          } catch { /* intercept or context already gone */ }
+        }
+        return {} as T;
+      }
+
+      case "Fetch.fulfillRequest": {
+        const request = String(params.requestId ?? "");
+        const status_code = typeof params.responseCode === "number" ? params.responseCode : 200;
+        const reason_phrase =
+          typeof params.responsePhrase === "string" && params.responsePhrase
+            ? params.responsePhrase
+            : http_status_phrase(status_code);
+        const raw_headers = Array.isArray(params.responseHeaders)
+          ? (params.responseHeaders as Array<{ name: string; value: string }>)
+          : [];
+        const bidi_headers = raw_headers.map((h) => ({
+          name: String(h.name),
+          value: { type: "string", value: String(h.value) },
+        }));
+        const payload: Record<string, unknown> = {
+          request,
+          statusCode: status_code,
+          reasonPhrase: reason_phrase,
+          headers: bidi_headers,
+        };
+        if (typeof params.body === "string" && params.body.length > 0) {
+          payload.body = { type: "base64", value: params.body };
+        }
+        await this.raw.send("network.provideResponse", payload, timeoutMs);
+        return {} as T;
+      }
+
+      case "Fetch.failRequest": {
+        await this.raw.send("network.failRequest", { request: String(params.requestId ?? "") }, timeoutMs);
+        return {} as T;
+      }
+
+      case "Fetch.continueRequest": {
+        await this.raw.send("network.continueRequest", { request: String(params.requestId ?? "") }, timeoutMs);
+        return {} as T;
       }
 
       default:

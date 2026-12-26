@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased]
+
+### Added
+- **AG-CR-116:** per-tab network request mocking and blocking via `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` (`src/network_mock.ts`). Supports fulfilling matching `http://` / `https://` requests with local status, headers, `content_type`, UTF-8 or base64 body, and optional delay, or blocking requests on both Chromium (CDP `Fetch`) and Firefox (WebDriver BiDi `network.addIntercept` / `network.provideResponse` / `network.failRequest`). Strictly scoped to owned tabs, honours the privacy lock (refusing tool calls and passing requests through untouched on locked/sensitive pages), enforces rule/header/body/scheme validation limits, and clears automatically when the tab closes.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Fixed

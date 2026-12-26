@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
+import { VALID_BLOCK_REASONS } from "./network_mock.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
 export const VERSION = "0.5.0-rc.2";
@@ -370,6 +371,51 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: { targetId, level: z.string().optional(), contains: z.string().optional(), limit: z.number().int().min(1).max(500).optional(), clear: z.boolean().optional() },
     annotations: { readOnlyHint: true },
   }, async ({ targetId, level, contains, limit, clear }) => run(companion, async () => json(await companion.getConsoleLogs(targetId, { level, contains, limit, clear }))));
+
+  server.registerTool("add_network_mock", {
+    title: "Add network mock or block rule for owned tab",
+    description: "Intercept matching http(s) requests on an owned tab and either fulfill them with a local test response (status, headers, content_type, body) or block them. Rules are scoped to the owned tab, honour the privacy lock, never affect other tabs, and clear automatically when the tab closes.",
+    inputSchema: {
+      targetId,
+      url_pattern: z.string().min(1).max(2048).describe("URL pattern to match (http/https glob with * or ?, exact URL, /path, or substring)."),
+      method: z.string().min(2).max(16).optional().describe("Optional HTTP method filter (e.g. GET, POST)."),
+      action: z.enum(["fulfill", "block"]).optional().describe("Whether to fulfill with test data (default) or block the request."),
+      status: z.number().int().min(100).max(599).optional().describe("HTTP status code for fulfill (default 200)."),
+      headers: z.record(z.string(), z.string()).optional().describe("Optional response headers for fulfill (max 64 headers, no CR/LF)."),
+      content_type: z.string().min(1).max(256).optional().describe("Optional Content-Type header shortcut (e.g. application/json)."),
+      body: z.string().optional().describe("Optional response body text (or base64 when body_base64 is true; max 1 MiB)."),
+      body_base64: z.boolean().optional().describe("Set true if body is base64-encoded binary data."),
+      delay_ms: z.number().int().min(0).max(30000).optional().describe("Optional simulated latency in ms (0-30000)."),
+      error_reason: z.enum(VALID_BLOCK_REASONS).optional().describe("Optional failure reason when action is block (default BlockedByClient)."),
+    },
+  }, async (a) => run(companion, async () => json(await companion.add_network_mock(a.targetId, {
+    url_pattern: a.url_pattern,
+    method: a.method,
+    action: a.action,
+    status: a.status,
+    headers: a.headers,
+    content_type: a.content_type,
+    body: a.body,
+    body_base64: a.body_base64,
+    delay_ms: a.delay_ms,
+    error_reason: a.error_reason,
+  }))));
+
+  server.registerTool("list_network_mocks", {
+    title: "List network mock rules on owned tab",
+    description: "List active network mock and block rules registered on an owned tab, including hit counts.",
+    inputSchema: { targetId },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId }) => run(companion, async () => json(await companion.list_network_mocks(targetId))));
+
+  server.registerTool("clear_network_mocks", {
+    title: "Clear network mock rules on owned tab",
+    description: "Remove a single network mock rule by rule_id, or clear all network mock rules on an owned tab and disable interception.",
+    inputSchema: {
+      targetId,
+      rule_id: z.string().min(1).optional().describe("Optional rule_id to remove; omit to clear all rules on the tab."),
+    },
+  }, async ({ targetId, rule_id }) => run(companion, async () => json(await companion.clear_network_mocks(targetId, rule_id))));
 
   server.registerTool("get_network_logs", {
     title: "Read network logs of an owned tab",

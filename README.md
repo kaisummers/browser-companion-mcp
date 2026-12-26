@@ -296,6 +296,9 @@ The server exposes 34 MCP tools:
 | `wait_for_user` | Wait until the URL changes (or contains `urlContains`) after handing over |
 | `fill_form` | Fill fields (`selector`/ref or `label`; `value`/`checked`) without submitting; per-field `set` / `rejected` / `not found` with read-back |
 | `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
+| `add_network_mock` | Answer matching `http(s)` requests on an owned tab with local test data (`url_pattern`, `method`, `action` `"fulfill"`/`"block"`, `status`, `headers`, `content_type`, `body`, `body_base64`, `delay_ms`, `error_reason`). Scoped to the owned tab, honours the privacy lock, and clears on tab close |
+| `list_network_mocks` | List active network mock/block rules and hit counts for an owned tab |
+| `clear_network_mocks` | Remove one network mock rule by `rule_id`, or clear all rules for an owned tab and disable interception |
 | `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
 | `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
 | `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |

@@ -247,6 +247,7 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `fill_form` fills fields by selector/ref or label and reads back each value. It never submits the form.
 - `click`, `type_text`, `press_key` and `navigate_tab` include `pageStatus`. `navigate_tab` / `close_tab` warn about possible unsaved edits unless `force: true`.
 - `get_console_logs` and `get_network_logs` read logs of owned tabs only; nothing is returned while privacy-locked, and tokens are redacted.
+- `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` let an agent answer matching `http://` / `https://` requests on an owned tab with local test responses (status, headers, body) or block them (for example blocking an image or stubbing an API). Works on Chromium (CDP Fetch) and Firefox (WebDriver BiDi network intercepts). Rules are strictly per-tab, never touch unowned tabs, honour the privacy lock, keep everything local on the machine, and clear automatically when the tab closes.
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.

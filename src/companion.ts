@@ -79,6 +79,12 @@ import {
   type RecordingState,
   type TabObservation,
 } from "./observe.js";
+import {
+  http_status_phrase,
+  NetworkMockRegistry,
+  summarize_mock_rule,
+  type NetworkMockInput,
+} from "./network_mock.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -297,6 +303,7 @@ export class Companion {
   private extWorkerSessions = new Map<BrowserKey, { targetId: string; sessionId: string }>();
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
+  private network_mocks = new NetworkMockRegistry();
   private privacyCheckedUrl = new Map<string, string>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
@@ -996,6 +1003,7 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
+    this.network_mocks.clear_all();
     this.launchingBrowsers.clear();
 
     const stoppedAny = instances.some((i) => i.stopped);
@@ -1034,6 +1042,10 @@ export class Companion {
     }
     this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
+      if (method === "Fetch.requestPaused") {
+        void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
+        return;
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
@@ -1042,6 +1054,7 @@ export class Companion {
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
+        this.network_mocks.clear_tab(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -2562,11 +2575,17 @@ export class Companion {
       this.ensureClientEventHooks(h, key);
       for (const id of groupIds) {
         this.ownership.assertOwned(id, "close");
+        const sid = this.sessions.get(id);
+        if (this.network_mocks.has_rules(id) || this.network_mocks.is_enabled(id)) {
+          this.network_mocks.clear_tab(id);
+          if (sid) {
+            try { await h.client.send("Fetch.disable", {}, sid); } catch { /* ignore */ }
+          }
+        }
         try {
           await h.client.send("Target.closeTarget", { targetId: id });
           closed.push(id);
         } catch { /* already gone */ }
-        const sid = this.sessions.get(id);
         if (sid) this.sessionToTarget.delete(key + ":" + sid);
         this.sessions.delete(id);
         this.workingTabs.delete(id);
@@ -4136,6 +4155,143 @@ export class Companion {
     const total = entries.length;
     if (p.clear) o.network = [];
     return { targetId: id, total, returned: out.length, entries: out, note: "Headers, cookies and bodies are never captured." };
+  }
+
+  // ---------- AG-CR-116: per-tab network request mocking & blocking ----------
+
+  private async handle_fetch_request_paused(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    params: any,
+    sessionId?: string,
+  ): Promise<void> {
+    const request_id = typeof params?.requestId === "string" ? params.requestId : "";
+    if (!request_id) return;
+    const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+    const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
+    const req_method = typeof params?.request?.method === "string" ? params.request.method : undefined;
+
+    const continue_req = async (): Promise<void> => {
+      try {
+        await h.client.send("Fetch.continueRequest", { requestId: request_id }, sessionId);
+      } catch { /* tab navigated or closed */ }
+    };
+
+    // Security: never intercept unowned tabs, privacy-locked tabs, or sensitive auth/MFA/captcha URLs.
+    if (!tid || !this.ownership.isOwned(tid)) {
+      await continue_req();
+      return;
+    }
+    if (this.privacyLocks.get(tid)?.locked || detectSensitiveUrl(req_url)) {
+      await continue_req();
+      return;
+    }
+    const checked_url = this.privacyCheckedUrl.get(tid);
+    if (checked_url && detectSensitiveUrl(checked_url)) {
+      await continue_req();
+      return;
+    }
+
+    const rule = this.network_mocks.match_request(tid, req_url, req_method);
+    if (!rule) {
+      await continue_req();
+      return;
+    }
+
+    if (rule.delay_ms > 0) {
+      await sleep(rule.delay_ms);
+      if (!this.ownership.isOwned(tid) || this.privacyLocks.get(tid)?.locked) {
+        await continue_req();
+        return;
+      }
+    }
+
+    try {
+      if (rule.action === "block") {
+        await h.client.send(
+          "Fetch.failRequest",
+          { requestId: request_id, errorReason: rule.error_reason },
+          sessionId,
+        );
+      } else {
+        await h.client.send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: request_id,
+            responseCode: rule.status,
+            responsePhrase: http_status_phrase(rule.status),
+            responseHeaders: rule.response_headers,
+            ...(rule.body_base64 ? { body: rule.body_base64 } : {}),
+          },
+          sessionId,
+        );
+      }
+    } catch { /* tab navigated or closed mid-request */ }
+  }
+
+  async add_network_mock(
+    targetId: string | undefined,
+    input: NetworkMockInput,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "add a network mock rule on");
+    const rule = this.network_mocks.add_rule(id, input);
+    if (!this.network_mocks.is_enabled(id)) {
+      try {
+        await h.client.send(
+          "Fetch.enable",
+          { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+          sessionId,
+        );
+        this.network_mocks.set_enabled(id, true);
+      } catch (err) {
+        this.network_mocks.remove_rule(id, rule.rule_id);
+        throw err;
+      }
+    }
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      added: true,
+      rule: summarize_mock_rule(rule),
+      active_rules: listed.rules.length,
+    };
+  }
+
+  async list_network_mocks(targetId: string | undefined): Promise<Record<string, unknown>> {
+    const { targetId: id } = await this.requireInteractiveOwned(targetId, "list network mock rules on");
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      enabled: listed.enabled,
+      count: listed.rules.length,
+      rules: listed.rules,
+    };
+  }
+
+  async clear_network_mocks(
+    targetId: string | undefined,
+    rule_id?: string,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "clear network mock rules on");
+    if (rule_id !== undefined) {
+      const res = this.network_mocks.remove_rule(id, rule_id);
+      if (res.remaining === 0) {
+        try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+      }
+      return {
+        target_id: id,
+        rule_id,
+        removed: res.removed,
+        remaining: res.remaining,
+      };
+    }
+    const res = this.network_mocks.clear_tab(id);
+    try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+    return {
+      target_id: id,
+      cleared: res.cleared,
+      remaining: 0,
+    };
   }
 
   // ---------- AG-CR-025: dialogs, uploads, downloads ----------
