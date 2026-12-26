@@ -32,6 +32,29 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import {
+  MAX_SCRIPT_STEPS,
+  PERSON_ENTERS_NOTE,
+  RUN_SCRIPT_SCHEMA_VERSION,
+  build_sensitive_target_check_script,
+  default_script_dir,
+  default_script_filename,
+  is_sensitive_field_hint,
+  list_run_scripts,
+  load_run_script,
+  make_person_enters_fill_step,
+  make_person_enters_press_key_step,
+  make_person_enters_type_step,
+  sanitize_script_url,
+  save_run_script,
+  validate_run_script,
+  type ActiveScriptRecording,
+  type ReplayScriptResult,
+  type ReplayStepResult,
+  type RunScript,
+  type RunScriptFormField,
+  type RunScriptStep,
+} from "./run_script.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -297,6 +320,8 @@ export class Companion {
   private extWorkerSessions = new Map<BrowserKey, { targetId: string; sessionId: string }>();
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
+  private script_recordings = new Map<string, ActiveScriptRecording>();
+  private script_suppress_depth = new Map<string, number>();
   private privacyCheckedUrl = new Map<string, string>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
@@ -995,6 +1020,8 @@ export class Companion {
     this.extWorkerSessions.clear();
     this.workingTabs.clear();
     this.privacyLocks.clear();
+    this.script_recordings.clear();
+    this.script_suppress_depth.clear();
     this.privacyCheckedUrl.clear();
     this.launchingBrowsers.clear();
 
@@ -1041,6 +1068,8 @@ export class Companion {
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         this.observations.delete(params.targetId);
+        this.script_recordings.delete(params.targetId);
+        this.script_suppress_depth.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
@@ -2527,6 +2556,11 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
     const rawTitle = info ? await this.fillMissingTitle(h, browserKey, info, privacy.locked) : "";
+    this.append_script_step(id, (n) => ({
+      step: n,
+      action: "navigate_tab",
+      url: sanitize_script_url(safe) ?? safe,
+    }));
     return {
       targetId: id,
       url: info?.url ?? safe,
@@ -2908,6 +2942,11 @@ export class Companion {
     await this.cursorMove(h, activeSid, pt.x, pt.y, true, ctx);
     const finalSid = this.sessions.get(id) ?? activeSid;
     await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
+    this.append_script_step(id, (n) => ({
+      step: n,
+      action: "move_mouse",
+      ...(p.selector ? { selector: p.selector } : { x: p.x ?? pt.x, y: p.y ?? pt.y }),
+    }));
     return { targetId: id, ...pt };
   }
 
@@ -2956,6 +2995,13 @@ export class Companion {
       await this.cursorPress(h, finalSid, pt.x, pt.y, false, ctx);
       return { targetId: id, ...pt, button, clickCount };
     });
+    this.append_script_step(id, (n) => ({
+      step: n,
+      action: "click",
+      ...(p.selector ? { selector: p.selector } : { x: p.x ?? Number(res.x), y: p.y ?? Number(res.y) }),
+      ...(res.button && res.button !== "left" ? { button: res.button as "left" | "right" | "middle" } : {}),
+      ...(typeof res.clickCount === "number" && res.clickCount !== 1 ? { click_count: res.clickCount } : {}),
+    }));
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
@@ -3005,6 +3051,15 @@ export class Companion {
           await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p.toX, y: p.toY, button: "left", buttons: 0, clickCount: 1 }, sessionId);
           await this.cursorPress(h, sessionId, p.toX, p.toY, false, ctx);
         }
+        this.append_script_step(id, (n) => ({
+          step: n,
+          action: "drag",
+          from_x: p.fromX,
+          from_y: p.fromY,
+          to_x: p.toX,
+          to_y: p.toY,
+          ...(p.steps !== undefined ? { steps: p.steps } : {}),
+        }));
         return { targetId: id, fromX: p.fromX, fromY: p.fromY, toX: p.toX, toY: p.toY, steps, durationMs, mode };
       } finally {
         if (!this.workingTabs.has(id) && !this.privacyLocks.get(id)?.locked) {
@@ -3043,12 +3098,28 @@ export class Companion {
           method = "script";
         }
       }
+      this.append_script_step(id, (n) => ({
+        step: n,
+        action: "scroll",
+        ...(p.selector ? { selector: p.selector } : p.x !== undefined && p.y !== undefined ? { x: p.x, y: p.y } : {}),
+        ...(p.deltaX !== undefined ? { delta_x: p.deltaX } : {}),
+        ...(p.deltaY !== undefined ? { delta_y: p.deltaY } : {}),
+      }));
       return { targetId: id, at: pt, deltaX, deltaY, scroll, method };
     });
   }
 
   async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "type text into");
+    let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
+    try {
+      owned = await this.requireInteractiveOwned(targetId, "type text into");
+    } catch (err) {
+      if (err instanceof PrivacyStandOffError) {
+        this.append_script_step(err.targetId, (n) => make_person_enters_type_step(n, p.selector, err.reason));
+      }
+      throw err;
+    }
+    const { h, targetId: id, sessionId, browserKey } = owned;
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
@@ -3105,11 +3176,35 @@ export class Companion {
       await this.borderPulse(h, sessionId, 450);
       return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
     });
+    if (this.is_recording_script(id)) {
+      const sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id, p.selector);
+      if (sens.sensitive) {
+        this.append_script_step(id, (n) => make_person_enters_type_step(n, p.selector, sens.reason));
+      } else {
+        this.append_script_step(id, (n) => ({
+          step: n,
+          action: "type_text",
+          ...(p.selector ? { selector: p.selector } : {}),
+          text: p.text,
+          ...(p.clear ? { clear: true } : {}),
+          ...(p.submit ? { submit: true } : {}),
+        }));
+      }
+    }
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
   async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "send key to");
+    let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
+    try {
+      owned = await this.requireInteractiveOwned(targetId, "send key to");
+    } catch (err) {
+      if (err instanceof PrivacyStandOffError) {
+        this.append_script_step(err.targetId, (n) => make_person_enters_press_key_step(n, err.reason));
+      }
+      throw err;
+    }
+    const { h, targetId: id, sessionId, browserKey } = owned;
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
@@ -3119,6 +3214,19 @@ export class Companion {
       await this.pressKeyOn(h, sessionId, key, modifiers);
       return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
+    if (this.is_recording_script(id)) {
+      const sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id);
+      if (sens.sensitive) {
+        this.append_script_step(id, (n) => make_person_enters_press_key_step(n, sens.reason));
+      } else {
+        this.append_script_step(id, (n) => ({
+          step: n,
+          action: "press_key",
+          key: String(res.key),
+          ...(Array.isArray(res.modifiers) && res.modifiers.length ? { modifiers: res.modifiers as string[] } : {}),
+        }));
+      }
+    }
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
@@ -3770,6 +3878,16 @@ export class Companion {
         const met = conds.filter((c) => results[c]);
         const unmet = conds.filter((c) => !results[c]);
         void lastMutation;
+        if (allMet && (p.selector || p.text || p.urlContains)) {
+          this.append_script_step(id, (n) => ({
+            step: n,
+            action: "wait_for",
+            ...(p.selector ? { selector: p.selector } : {}),
+            ...(p.text ? { text: p.text } : {}),
+            ...(p.urlContains ? { url_contains: p.urlContains } : {}),
+            ...(p.timeoutMs !== undefined ? { timeout_ms: p.timeoutMs } : {}),
+          }));
+        }
         return {
           targetId: id,
           met: allMet,
@@ -3848,15 +3966,67 @@ export class Companion {
     targetId: string | undefined,
     fields: Array<{ selector?: string; label?: string; value?: string | boolean; checked?: boolean }>,
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "fill a form in");
+    let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
+    try {
+      owned = await this.requireInteractiveOwned(targetId, "fill a form in");
+    } catch (err) {
+      if (err instanceof PrivacyStandOffError && Array.isArray(fields) && fields.length > 0) {
+        this.append_script_step(err.targetId, (n) => make_person_enters_fill_step(n, fields, err.reason));
+      }
+      throw err;
+    }
+    const { h, targetId: id, sessionId } = owned;
     if (!Array.isArray(fields) || fields.length === 0) throw new Error("fill_form needs at least one field.");
     if (fields.length > 50) throw new Error("fill_form accepts at most 50 fields per call.");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const results: Record<string, unknown>[] = [];
-      for (const f of fields) {
-        results.push(await this.fillOneField(h, id, f));
+      this.push_script_suppress(id);
+      try {
+        for (const f of fields) {
+          results.push(await this.fillOneField(h, id, f));
+        }
+      } finally {
+        this.pop_script_suppress(id);
       }
       const privacy = await this.reconcilePrivacy(h, id, this.sessions.get(id) ?? sessionId, { forceDomCheck: true });
+      if (this.is_recording_script(id)) {
+        let any_person_enters = false;
+        let first_reason: string | undefined;
+        const script_fields: RunScriptFormField[] = fields.map((f, idx) => {
+          const r = results[idx] ?? {};
+          const is_sens =
+            privacy.locked ||
+            Boolean(this.privacyLocks.get(id)?.locked) ||
+            r.sensitive === true ||
+            is_sensitive_field_hint(f.selector, f.label);
+          if (is_sens) {
+            any_person_enters = true;
+            const reason = privacy.reason ?? this.privacyLocks.get(id)?.reason ?? "sensitive-field";
+            first_reason ??= reason;
+            return {
+              ...(f.selector ? { selector: f.selector } : {}),
+              ...(f.label ? { label: f.label } : {}),
+              person_enters: true as const,
+              note: PERSON_ENTERS_NOTE,
+              reason,
+            };
+          }
+          return {
+            ...(f.selector ? { selector: f.selector } : {}),
+            ...(f.label ? { label: f.label } : {}),
+            ...(f.value !== undefined ? { value: f.value } : {}),
+            ...(f.checked !== undefined ? { checked: f.checked } : {}),
+          };
+        });
+        this.append_script_step(id, (n) => ({
+          step: n,
+          action: "fill_form",
+          fields: script_fields,
+          ...(any_person_enters
+            ? { person_enters: true as const, note: PERSON_ENTERS_NOTE, ...(first_reason ? { reason: first_reason } : {}) }
+            : {}),
+        }));
+      }
       return {
         targetId: id,
         submitted: false,
@@ -4342,6 +4512,374 @@ export class Companion {
     const rec = this.obs(id).recording;
     if (!rec) return { targetId: id, recording: false };
     return { targetId: id, recording: true, paused: rec.paused, dir: rec.dir, frames: rec.frames, discardedFrames: rec.discarded ?? 0, elapsedMs: Date.now() - rec.startedAt, maxMs: rec.maxMs };
+  }
+
+  // ---------- AG-CR-112: replayable JSON run scripts ----------
+
+  private script_dir(): string {
+    return default_script_dir(this.browser.profileDir, this.env);
+  }
+
+  private push_script_suppress(target_id: string): void {
+    this.script_suppress_depth.set(target_id, (this.script_suppress_depth.get(target_id) ?? 0) + 1);
+  }
+
+  private pop_script_suppress(target_id: string): void {
+    const next = (this.script_suppress_depth.get(target_id) ?? 0) - 1;
+    if (next <= 0) this.script_suppress_depth.delete(target_id);
+    else this.script_suppress_depth.set(target_id, next);
+  }
+
+  private is_recording_script(target_id: string): boolean {
+    const rec = this.script_recordings.get(target_id);
+    return Boolean(rec && !rec.replaying && (this.script_suppress_depth.get(target_id) ?? 0) === 0);
+  }
+
+  private append_script_step(target_id: string, build_step: (step_num: number) => RunScriptStep): void {
+    const rec = this.script_recordings.get(target_id);
+    if (!rec || rec.replaying || (this.script_suppress_depth.get(target_id) ?? 0) > 0) return;
+    if (rec.steps.length >= MAX_SCRIPT_STEPS) return;
+    rec.steps.push(build_step(rec.steps.length + 1));
+  }
+
+  private async check_target_sensitivity(
+    h: BrowserHandle,
+    session_id: string,
+    target_id: string,
+    selector?: string,
+  ): Promise<{ sensitive: boolean; reason: string }> {
+    const lock = this.privacyLocks.get(target_id);
+    if (lock?.locked) return { sensitive: true, reason: lock.reason ?? "privacy-lock" };
+    if (is_sensitive_field_hint(selector)) return { sensitive: true, reason: "sensitive-field" };
+    try {
+      const probe = await this.evaluate<{ sensitive?: boolean; reason?: string | null }>(
+        h,
+        session_id,
+        withHelpers(`return ${build_sensitive_target_check_script(selector)};`),
+      );
+      if (probe?.sensitive) return { sensitive: true, reason: probe.reason ?? "sensitive-field" };
+    } catch {
+      /* ignore probe errors on non-DOM pages */
+    }
+    return { sensitive: false, reason: "" };
+  }
+
+  async record_script(
+    target_id: string | undefined,
+    p: { action: "start" | "stop" | "status" | "save" | "list"; name?: string; save_path?: string },
+  ): Promise<Record<string, unknown>> {
+    const dir = this.script_dir();
+    if (p.action === "list") {
+      return { scripts_dir: dir, scripts: list_run_scripts(dir) };
+    }
+
+    const { h, targetId: id } = await this.requireOwned(target_id, "record a script on");
+    const rec = this.script_recordings.get(id);
+
+    if (p.action === "status") {
+      if (!rec) return { target_id: id, recording: false, scripts_dir: dir };
+      const person_enters_steps = rec.steps.filter((s) => "person_enters" in s && s.person_enters === true).length;
+      return {
+        target_id: id,
+        recording: true,
+        ...(rec.name ? { name: rec.name } : {}),
+        started_at: rec.started_at,
+        ...(rec.start_url ? { start_url: rec.start_url } : {}),
+        step_count: rec.steps.length,
+        person_enters_steps,
+        scripts_dir: dir,
+      };
+    }
+
+    if (p.action === "start") {
+      if (rec) {
+        return {
+          target_id: id,
+          recording: true,
+          ...(rec.name ? { name: rec.name } : {}),
+          step_count: rec.steps.length,
+          message: "A script recording is already active on this tab.",
+        };
+      }
+      await this.requireInteractiveOwned(id, "start script recording on");
+      const raw_url = await this.getTargetUrl(h, id).catch(() => undefined);
+      const start_url = sanitize_script_url(raw_url);
+      const active: ActiveScriptRecording = {
+        ...(p.name?.trim() ? { name: p.name.trim() } : {}),
+        started_at: new Date().toISOString(),
+        ...(start_url ? { start_url } : {}),
+        steps: [],
+        replaying: false,
+      };
+      this.script_recordings.set(id, active);
+      return {
+        target_id: id,
+        recording: true,
+        ...(active.name ? { name: active.name } : {}),
+        ...(active.start_url ? { start_url: active.start_url } : {}),
+        scripts_dir: dir,
+      };
+    }
+
+    if (!rec) {
+      return { target_id: id, recording: false, message: "No script recording is active on this tab." };
+    }
+
+    const script: RunScript = {
+      schema_version: RUN_SCRIPT_SCHEMA_VERSION,
+      ...((p.name?.trim() || rec.name) ? { name: p.name?.trim() || rec.name } : {}),
+      recorded_at: rec.started_at,
+      ...(rec.start_url ? { start_url: rec.start_url } : {}),
+      steps: rec.steps.map((s, idx) => ({ ...s, step: idx + 1 })),
+    };
+
+    const file_name = p.save_path?.trim() || default_script_filename(id, script.name);
+    const { saved_to, bytes } = save_run_script(script, file_name, dir);
+    const person_enters_steps = script.steps.filter((s) => "person_enters" in s && s.person_enters === true).length;
+
+    if (p.action === "stop") {
+      this.script_recordings.delete(id);
+    }
+
+    return {
+      target_id: id,
+      recording: p.action === "save",
+      saved_to,
+      bytes,
+      step_count: script.steps.length,
+      person_enters_steps,
+      script,
+    };
+  }
+
+  async replay_script(
+    target_id: string | undefined,
+    p: { script_path?: string; script?: unknown; stop_on_error?: boolean; step_delay_ms?: number },
+  ): Promise<ReplayScriptResult> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(target_id, "replay a script on");
+    const stop_on_error = p.stop_on_error !== false;
+    const step_delay_ms = Math.max(0, Math.min(p.step_delay_ms ?? 0, 5000));
+
+    let loaded_path: string | undefined;
+    let script: RunScript;
+    if (p.script_path) {
+      const loaded = load_run_script(p.script_path, this.script_dir());
+      loaded_path = loaded.script_path;
+      script = loaded.script;
+    } else if (p.script !== undefined) {
+      script = validate_run_script(p.script);
+    } else {
+      throw new Error("replay_script requires script_path or script.");
+    }
+
+    const results: ReplayStepResult[] = [];
+    let completed_steps = 0;
+
+    this.push_script_suppress(id);
+    try {
+      for (let i = 0; i < script.steps.length; i++) {
+        const step = script.steps[i];
+        const step_num = i + 1;
+        const step_selector =
+          "selector" in step && typeof step.selector === "string" ? step.selector : undefined;
+
+        const cur_sid = this.sessions.get(id) ?? sessionId;
+        const privacy = await this.reconcilePrivacy(h, id, cur_sid, { forceDomCheck: true });
+        if (privacy.locked) {
+          const msg = `Stopped at step ${step_num} (${step.action}): privacy lock is active (${privacy.reason ?? "sensitive page"}).`;
+          results.push({ step: step_num, action: step.action, status: "privacy_locked", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+          return {
+            ok: false,
+            status: "privacy_locked",
+            target_id: id,
+            ...(loaded_path ? { script_path: loaded_path } : {}),
+            completed_steps,
+            total_steps: script.steps.length,
+            failed_step: step_num,
+            failed_action: step.action,
+            ...(step_selector ? { failed_selector: step_selector } : {}),
+            message: msg,
+            results,
+          };
+        }
+
+        if ("person_enters" in step && step.person_enters === true) {
+          const msg = `Stopped at step ${step_num} (${step.action}${step_selector ? " " + step_selector : ""}): ${PERSON_ENTERS_NOTE} (never automated or saved).`;
+          results.push({ step: step_num, action: step.action, status: "paused_for_person", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+          return {
+            ok: false,
+            status: "paused_for_person",
+            target_id: id,
+            ...(loaded_path ? { script_path: loaded_path } : {}),
+            completed_steps,
+            total_steps: script.steps.length,
+            failed_step: step_num,
+            failed_action: step.action,
+            ...(step_selector ? { failed_selector: step_selector } : {}),
+            message: msg,
+            results,
+          };
+        }
+
+        try {
+          switch (step.action) {
+            case "navigate_tab":
+              await this.navigateTab(id, step.url, { force: true });
+              break;
+            case "click":
+              await this.click(id, {
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.x !== undefined ? { x: step.x } : {}),
+                ...(step.y !== undefined ? { y: step.y } : {}),
+                ...(step.button ? { button: step.button } : {}),
+                ...(step.click_count !== undefined ? { clickCount: step.click_count } : {}),
+              });
+              break;
+            case "type_text": {
+              const sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id, step.selector);
+              if (sens.sensitive) {
+                const msg = `Stopped at step ${step_num} (type_text${step.selector ? " " + step.selector : ""}): target is sensitive (${sens.reason}); ${PERSON_ENTERS_NOTE}.`;
+                results.push({ step: step_num, action: step.action, status: "paused_for_person", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+                return {
+                  ok: false,
+                  status: "paused_for_person",
+                  target_id: id,
+                  ...(loaded_path ? { script_path: loaded_path } : {}),
+                  completed_steps,
+                  total_steps: script.steps.length,
+                  failed_step: step_num,
+                  failed_action: step.action,
+                  ...(step_selector ? { failed_selector: step_selector } : {}),
+                  message: msg,
+                  results,
+                };
+              }
+              await this.typeText(id, {
+                text: step.text ?? "",
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.clear !== undefined ? { clear: step.clear } : {}),
+                ...(step.submit !== undefined ? { submit: step.submit } : {}),
+              });
+              break;
+            }
+            case "fill_form": {
+              const form_res = await this.fillForm(
+                id,
+                step.fields.map((f) => ({
+                  ...(f.selector ? { selector: f.selector } : {}),
+                  ...(f.label ? { label: f.label } : {}),
+                  ...(f.value !== undefined ? { value: f.value } : {}),
+                  ...(f.checked !== undefined ? { checked: f.checked } : {}),
+                })),
+              );
+              const field_results = Array.isArray(form_res.fields) ? (form_res.fields as Array<Record<string, unknown>>) : [];
+              const bad = field_results.find((fr) => fr.status !== "set");
+              if (bad) {
+                const who = String(bad.selector ?? bad.label ?? "field");
+                throw new Error(`Field "${who}" ${String(bad.status ?? "failed")}${bad.reason ? ": " + String(bad.reason) : ""}`);
+              }
+              break;
+            }
+            case "press_key":
+              await this.pressKey(id, step.key ?? "", step.modifiers ?? []);
+              break;
+            case "scroll":
+              await this.scroll(id, {
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.x !== undefined ? { x: step.x } : {}),
+                ...(step.y !== undefined ? { y: step.y } : {}),
+                ...(step.delta_x !== undefined ? { deltaX: step.delta_x } : {}),
+                ...(step.delta_y !== undefined ? { deltaY: step.delta_y } : {}),
+              });
+              break;
+            case "move_mouse":
+              await this.moveMouse(id, {
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.x !== undefined ? { x: step.x } : {}),
+                ...(step.y !== undefined ? { y: step.y } : {}),
+              });
+              break;
+            case "drag":
+              await this.drag(id, {
+                fromX: step.from_x,
+                fromY: step.from_y,
+                toX: step.to_x,
+                toY: step.to_y,
+                ...(step.steps !== undefined ? { steps: step.steps } : {}),
+              });
+              break;
+            case "wait_for": {
+              const wr = await this.waitFor(id, {
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.text ? { text: step.text } : {}),
+                ...(step.url_contains ? { urlContains: step.url_contains } : {}),
+                ...(step.timeout_ms !== undefined ? { timeoutMs: step.timeout_ms } : {}),
+              });
+              if (!wr.met || wr.timedOut) {
+                throw new Error(`wait_for timed out waiting for ${step.selector ?? step.text ?? step.url_contains ?? "condition"}`);
+              }
+              break;
+            }
+          }
+          completed_steps++;
+          results.push({ step: step_num, action: step.action, status: "ok", ...(step_selector ? { selector: step_selector } : {}) });
+          if (step_delay_ms > 0 && i + 1 < script.steps.length) await sleep(step_delay_ms);
+        } catch (err) {
+          const detail = (err as Error).message ?? String(err);
+          if (err instanceof PrivacyStandOffError) {
+            const msg = `Stopped at step ${step_num} (${step.action}): privacy lock is active (${err.reason}).`;
+            results.push({ step: step_num, action: step.action, status: "privacy_locked", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+            return {
+              ok: false,
+              status: "privacy_locked",
+              target_id: id,
+              ...(loaded_path ? { script_path: loaded_path } : {}),
+              completed_steps,
+              total_steps: script.steps.length,
+              failed_step: step_num,
+              failed_action: step.action,
+              ...(step_selector ? { failed_selector: step_selector } : {}),
+              message: msg,
+              results,
+            };
+          }
+          const msg = `Stopped at step ${step_num} (${step.action}${step_selector ? " " + step_selector : ""}): ${detail}`;
+          results.push({ step: step_num, action: step.action, status: "failed", ...(step_selector ? { selector: step_selector } : {}), detail });
+          if (stop_on_error) {
+            return {
+              ok: false,
+              status: "failed",
+              target_id: id,
+              ...(loaded_path ? { script_path: loaded_path } : {}),
+              completed_steps,
+              total_steps: script.steps.length,
+              failed_step: step_num,
+              failed_action: step.action,
+              ...(step_selector ? { failed_selector: step_selector } : {}),
+              message: msg,
+              results,
+            };
+          }
+        }
+      }
+    } finally {
+      this.pop_script_suppress(id);
+    }
+
+    const failed_any = results.find((r) => r.status !== "ok");
+    return {
+      ok: !failed_any,
+      status: failed_any ? "failed" : "completed",
+      target_id: id,
+      ...(loaded_path ? { script_path: loaded_path } : {}),
+      completed_steps,
+      total_steps: script.steps.length,
+      ...(failed_any ? { failed_step: failed_any.step, failed_action: failed_any.action, ...(failed_any.selector ? { failed_selector: failed_any.selector } : {}) } : {}),
+      message: failed_any
+        ? `Replay finished with failures (${completed_steps}/${script.steps.length} steps succeeded).`
+        : `Replayed ${completed_steps} step(s) successfully.`,
+      results,
+    };
   }
 
   /** AG-CR-026: collect frames (same-origin via the page, cross-origin via the protocol frame tree) and open shadow roots. */

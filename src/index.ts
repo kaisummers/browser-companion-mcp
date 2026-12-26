@@ -75,6 +75,8 @@ Other environment variables:
                                (default: only <profile>/companion-uploads)
   BCM_SCREENSHOT_DIR           Dedicated folder for screenshot_tab savePath
                                (default: <profile>/screenshots; paths outside this folder are refused)
+  BCM_SCRIPT_DIR               Dedicated folder for record_script / replay_script JSON files
+                               (default: <profile>/scripts; paths outside this folder are refused)
 
   -h, --help                   Show this help
 `;

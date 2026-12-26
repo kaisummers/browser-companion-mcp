@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased]
+
+### Added
+- **AG-CR-112 (replayable JSON run scripts):** added `record_script` (`start`, `stop`, `status`, `save`, `list`) and `replay_script` MCP tools backed by `src/run_script.ts`. Actions taken in an owned tab are saved as a plain, readable JSON list of steps with selectors/refs under `<profile>/scripts` (or `BCM_SCRIPT_DIR`, mode `0600`, with `realpath`/`lstat` traversal and symlink refusal). Sensitive input (password, OTP/MFA, payment-card fields, or any input on a privacy-locked page) is never saved and is recorded as `"person enters this"`. `replay_script` runs saved steps without the AI and stops cleanly at the first step that no longer matches, hits a `"person enters this"` step, or encounters a privacy lock, reporting the exact step.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Fixed

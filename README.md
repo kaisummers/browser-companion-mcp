@@ -302,6 +302,8 @@ The server exposes 34 MCP tools:
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
+| `record_script` | Record owned-tab actions as a plain, readable JSON run script (`start`, `stop`, `status`, `save`, `list`); password fields and privacy-locked inputs are never saved and are kept as `"person enters this"`. Confined to `<profile>/scripts` (or `BCM_SCRIPT_DIR`). |
+| `replay_script` | Replay a saved JSON run script on an owned tab without the AI. Stops cleanly at the first step that no longer matches, hits a `"person enters this"` step, or hits a privacy-locked page, reporting the exact step. |
 
 Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.
 
@@ -467,7 +469,7 @@ The same local protections apply in every transport, because they run inside the
 - `stdio` is only reachable by the local MCP client that started the companion.
 - `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>` (`BCM_AUTH_TOKEN`), caps concurrent sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
 - Each profile folder persists a unique `companionId` (UUID v4) and verifies OS process start time on markers and owned-browser records, so one companion never stops or hijacks another companion's browser.
-- `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
+- `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) and `record_script` / `replay_script` JSON files are confined to `<profile>/scripts` (or `BCM_SCRIPT_DIR`, mode `0600`) with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**

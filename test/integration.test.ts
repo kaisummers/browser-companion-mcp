@@ -99,7 +99,7 @@ test("MCP server exposes the expected tools", async () => {
   assert.deepEqual(names, [
     "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
     "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key",
-    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
+    "record_script", "recording", "replay_script", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
     "wait_for_user",
   ]);
 });

@@ -251,5 +251,7 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
+- `record_script` records actions taken in an owned tab as a plain, readable JSON list of steps under `<profile>/scripts` (or `BCM_SCRIPT_DIR`, mode `0600`). Typed text for password/OTP/card fields or any field on a privacy-locked page is never saved and is kept as `"person enters this"`.
+- `replay_script` runs a saved JSON run script on an owned tab without the AI and stops cleanly at the first step that no longer matches, requires a person to enter sensitive text, or hits a privacy lock, telling you which step stopped and why.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
