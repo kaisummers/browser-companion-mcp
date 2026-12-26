@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Browser Companion User Session</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 340px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #0f172a;
+      background: #f8fafc;
+    }
+    .header { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .monogram {
+      width: 32px; height: 32px; border-radius: 8px;
+      display: grid; place-items: center;
+      font-weight: 700; font-size: 13px; color: #fff; background: #1d4ed8;
+      flex-shrink: 0;
+    }
+    h1 { margin: 0; font-size: 14px; }
+    .muted { color: #475569; font-size: 12px; margin: 2px 0 0; }
+    .card {
+      background: #fff; border: 1px solid #cbd5e1; border-radius: 8px;
+      padding: 12px; margin-top: 10px;
+    }
+    .code-box {
+      font: 700 22px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      letter-spacing: 4px; text-align: center;
+      background: #eff6ff; border: 1px solid #93c5fd; border-radius: 6px;
+      padding: 10px; margin: 8px 0; color: #1e3a8a;
+    }
+    label.row { display: flex; align-items: center; gap: 6px; margin: 6px 0; cursor: pointer; }
+    .tab-list { max-height: 110px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; margin-top: 6px; }
+    select { width: 100%; padding: 6px; border: 1px solid #cbd5e1; border-radius: 6px; margin-top: 4px; }
+    .actions { display: flex; gap: 8px; margin-top: 12px; }
+    button {
+      flex: 1; padding: 8px 10px; border-radius: 6px; border: 0;
+      font-weight: 600; font-size: 12px; cursor: pointer;
+    }
+    .btn-accept { background: #16a34a; color: #fff; }
+    .btn-deny { background: #e2e8f0; color: #0f172a; }
+    .btn-revoke { background: #dc2626; color: #fff; width: 100%; margin-top: 10px; }
+    .hidden { display: none; }
+    .status-pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: #dcfce7; color: #166534;
+    }
+    .error { color: #b91c1c; font-size: 12px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div id="agent-monogram" class="monogram">AI</div>
+    <div>
+      <h1 id="header-title">Browser Companion</h1>
+      <p id="header-subtitle" class="muted">User Session Bridge (opt-in)</p>
+    </div>
+  </div>
+
+  <div id="idle-view" class="card">
+    <p style="margin:0;"><strong>No active AI session.</strong></p>
+    <p class="muted">Your personal browser tabs are isolated and inaccessible to AI unless you explicitly accept a request here.</p>
+  </div>
+
+  <div id="pending-view" class="card hidden">
+    <p style="margin:0;"><strong><span id="req-agent">Agent</span></strong> wants to join your browser session.</p>
+    <p id="req-reason" class="muted"></p>
+    <div class="muted" style="margin-top:8px;">Confirm this 6-digit code matches what your AI showed you:</div>
+    <div id="req-code" class="code-box">------</div>
+
+    <div style="margin-top:8px;">
+      <label class="row">
+        <input type="radio" name="scope" value="active_tab" checked />
+        <span>This tab only (recommended)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="scope" value="selected_tabs" />
+        <span>Select specific tab(s)</span>
+      </label>
+      <div id="tab-picker" class="tab-list hidden"></div>
+    </div>
+
+    <div style="margin-top:8px;">
+      <label for="ttl-select" class="muted">Session duration:</label>
+      <select id="ttl-select">
+        <option value="300">5 minutes</option>
+        <option value="900" selected>15 minutes (default)</option>
+        <option value="1800">30 minutes</option>
+        <option value="3600">60 minutes (max)</option>
+      </select>
+    </div>
+
+    <div class="actions">
+      <button id="btn-accept" class="btn-accept" type="button">Accept AI into browser session</button>
+      <button id="btn-deny" class="btn-deny" type="button">Deny</button>
+    </div>
+    <div id="pending-error" class="error hidden"></div>
+  </div>
+
+  <div id="active-view" class="card hidden">
+    <span class="status-pill">Session Active</span>
+    <p style="margin:8px 0 4px;"><strong><span id="active-agent">Agent</span></strong> has temporary access to <strong id="active-tab-count">0</strong> tab(s).</p>
+    <p id="active-expires" class="muted"></p>
+    <p class="muted">Privacy lock remains enforced on login, MFA, CAPTCHA, and payment pages.</p>
+    <button id="btn-revoke" class="btn-revoke" type="button">Revoke / Disconnect</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

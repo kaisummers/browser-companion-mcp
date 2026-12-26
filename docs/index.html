@@ -508,6 +508,18 @@
       </ul>
     </section>
 
+    <section id="user-browser-session">
+      <h2>Opt-in User-Browser Session Mode (Runtime Join)</h2>
+      <p><strong>Isolated companion mode remains the secure default.</strong> At rest, your personal browser tabs are never visible, listed, or controllable.</p>
+      <p>To let an AI join selected tab(s) in your running Chromium-family browser (Chrome, Brave, Edge, Chromium) at runtime without restarting:</p>
+      <ol>
+        <li>Load the opt-in MV3 extension from <code>extension/user-session-bridge/</code> and register the Native Messaging host (zero open TCP ports): <code>browser-companion-mcp install-native-host --extension-id &lt;32-char-id&gt;</code>.</li>
+        <li>Ask the AI to call <code>request_user_browser_session</code>. It displays a <strong>6-digit visual confirmation code</strong> (90s expiry, 3-failure lockout).</li>
+        <li>Click <strong>Accept AI into browser session</strong> in the extension popup (default: <em>This tab only</em>, 15m TTL).</li>
+      </ol>
+      <p>Granted tabs are <strong>origin-locked</strong> (auto-revoked on cross-origin or internal-scheme navigation), restricted to a static deny-by-default CDP allowlist, protected by the full <strong>privacy lock</strong> on login/MFA/CAPTCHA/payment pages, and instantly revocable via <code>end_user_browser_session</code>, the popup <strong>Revoke / Disconnect</strong> button, tab close, or Chrome's debugger infobar. <strong>Firefox:</strong> returns <code>"not supported yet"</code> (use the isolated companion Firefox window instead).</p>
+    </section>
+
     <section id="privacy-security">
       <h2>Privacy and Security in Local Mode and Relay Mode</h2>
       <p>The same local protections apply in every transport, because they run inside the companion on your machine before any data is returned.</p>

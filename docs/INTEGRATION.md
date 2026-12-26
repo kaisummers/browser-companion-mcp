@@ -292,6 +292,19 @@ itself (`--require-auth` or a non-loopback bind without a configured token), the
 stderr, so treat that log output as sensitive. Rotate a token (revoke it at the relay/gateway and store a new one) if it
 may have been exposed.
 
+## Opt-in user-browser session mode (AG-CR-131)
+
+Isolated companion profiles and owned-tabs-only remain the secure default: at rest, no tab in your personal browser is visible, listed, or controllable.
+
+When you explicitly want an AI to join a tab in your running Chromium-family browser (Chrome, Brave, Edge, Chromium) **without restarting** `browser-companion-mcp`:
+
+1. Load the opt-in MV3 extension from `extension/user-session-bridge/` and register the local Native Messaging host (zero open TCP ports, OS-verified extension ID):
+   `browser-companion-mcp install-native-host --extension-id <32-char-extension-id>`
+2. Ask the AI to join your session. It calls `request_user_browser_session`, which issues a single-use challenge and a **6-digit visual confirmation code** (90s TTL, 3-failure lockout).
+3. In the extension popup, verify the 6-digit code, keep **"This tab only"** (default, 15m TTL) or select specific tab(s), and click **Accept AI into browser session** (or **Deny**).
+4. **Hard guardrails:** Every granted tab is **origin-locked** (navigating to another origin or internal scheme like `chrome://` or `file://` immediately auto-revokes and detaches `chrome.debugger`), restricted to a static deny-by-default CDP allowlist (no cookies/storage/Target/Browser/WebAuthn/Fetch/file-input/Runtime.enable), protected by the **privacy lock** on login/MFA/payment/CAPTCHA pages, and instantly revocable via `end_user_browser_session`, the popup **Revoke / Disconnect** button, closing the tab, or dismissing Chrome's debugger infobar.
+5. **Firefox:** returns `"not supported yet"` — Firefox does not allow an extension to attach a debugger to an existing personal tab without restarting Firefox; use the isolated companion Firefox window instead.
+
 ## Privacy and security in local mode and relay mode
 
 The same local protections apply in every transport, because they run inside the companion process on your machine before any data is returned.

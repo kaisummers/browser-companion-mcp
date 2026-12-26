@@ -6,11 +6,19 @@ import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
+import { UserBrowserSessionManager } from "./user_browser_session.js";
+import {
+  NativeMessagingHost,
+  install_native_host_manifest,
+  type NativeHostBrowser,
+} from "./native_messaging_host.js";
 
 const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local browsers (Chromium-family via CDP, Firefox via WebDriver BiDi)
 
 Usage: browser-companion-mcp [options]
        browser-companion-mcp install-gnome-helper | uninstall-gnome-helper
+       browser-companion-mcp install-native-host --extension-id <id> [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp --native-host
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
@@ -89,6 +97,51 @@ try {
   if (subcmd === "uninstall-gnome-helper") {
     const res = await uninstallGnomeHelper();
     process.stdout.write(res.message);
+    process.exit(0);
+  }
+  if (subcmd === "--native-host") {
+    const manager = new UserBrowserSessionManager();
+    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
+    host.start();
+    const shutdown = () => {
+      void host.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.stdin.resume();
+    // Stay alive while Chromium keeps stdin open.
+    await new Promise(() => {});
+  }
+  if (subcmd === "install-native-host") {
+    const argv_rest = process.argv.slice(3);
+    const extension_ids: string[] = [];
+    let browser_arg = "all";
+    for (let i = 0; i < argv_rest.length; i++) {
+      if (argv_rest[i] === "--extension-id" && argv_rest[i + 1]) {
+        extension_ids.push(argv_rest[++i]);
+      } else if (argv_rest[i] === "--browser" && argv_rest[i + 1]) {
+        browser_arg = argv_rest[++i].toLowerCase();
+      }
+    }
+    const valid_browsers: NativeHostBrowser[] =
+      browser_arg === "all"
+        ? ["chrome", "brave", "edge", "chromium"]
+        : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
+            b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
+          ));
+    const host_path = path.resolve(process.argv[1] || "browser-companion-mcp");
+    const res = install_native_host_manifest({
+      host_path,
+      extension_ids,
+      browsers: valid_browsers.length > 0 ? valid_browsers : ["chrome", "brave", "edge", "chromium"],
+    });
+    process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
+    for (const file_path of res.written) {
+      process.stdout.write(`  - ${file_path}\n`);
+    }
+    for (const hint of res.windows_registry_hints) {
+      process.stdout.write(`  [Windows registry] ${hint}\n`);
+    }
     process.exit(0);
   }
   const args = parseArgs(process.argv.slice(2));

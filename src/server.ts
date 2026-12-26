@@ -417,6 +417,28 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
   }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
 
+  server.registerTool("request_user_browser_session", {
+    title: "Request opt-in access to the user's running browser",
+    description:
+      "Ask the user at runtime to grant temporary access to selected tab(s) in their personal Chromium browser via the opt-in User Session Bridge extension (no restart required). Issues a 6-digit visual confirmation code and waits for the user to click 'Accept AI into browser session'. Isolated companion mode remains the default; Firefox returns 'not supported yet'.",
+    inputSchema: {
+      reason: z.string().max(240).optional(),
+      scope: z.enum(["active_tab", "selected_tabs"]).optional(),
+      ttl_seconds: z.number().int().min(60).max(3600).optional(),
+      browser: z.enum(["chromium", "firefox"]).optional(),
+    },
+  }, async ({ reason, scope, ttl_seconds, browser }) =>
+    run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser }))));
+
+  server.registerTool("end_user_browser_session", {
+    title: "End active user-browser session",
+    description: "Immediately revoke an active user-browser session grant (or all grants), detach chrome.debugger from granted tabs, and destroy the session token.",
+    inputSchema: {
+      grant_id: z.string().min(1).optional(),
+    },
+  }, async ({ grant_id }) =>
+    run(companion, async () => json(await companion.end_user_browser_session(grant_id))));
+
   return { server, companion };
 }
 

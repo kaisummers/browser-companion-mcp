@@ -66,6 +66,12 @@ import {
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
+import {
+  UserBrowserSessionManager,
+  type EndUserBrowserSessionResult,
+  type RequestUserBrowserSessionInput,
+  type RequestUserBrowserSessionResult,
+} from "./user_browser_session.js";
 import { jsString, withHelpers } from "./page-helpers.js";
 import {
   consoleArgsText,
@@ -276,6 +282,7 @@ export class Companion {
   readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  readonly user_browser_session: UserBrowserSessionManager;
   private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
@@ -322,6 +329,7 @@ export class Companion {
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
+    this.user_browser_session = new UserBrowserSessionManager();
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -460,6 +468,7 @@ export class Companion {
   disconnectAll(): void {
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
+    void this.user_browser_session.end_user_browser_session().catch(() => {});
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
       mgr.disconnect();
@@ -493,7 +502,33 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
+      user_browser_session: this.user_browser_session.get_status(),
     };
+  }
+
+  /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
+  async request_user_browser_session(
+    input: RequestUserBrowserSessionInput = {},
+  ): Promise<RequestUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
+    return this.user_browser_session.request_user_browser_session({
+      ...input,
+      agent_id: active_agent,
+    });
+  }
+
+  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    return this.user_browser_session.end_user_browser_session(grant_id);
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
