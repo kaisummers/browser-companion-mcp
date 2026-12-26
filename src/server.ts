@@ -169,11 +169,16 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: { targetId },
   }, async ({ targetId }) => run(companion, async () => json(await companion.focusTab(targetId))));
 
+  const read_after = z
+    .enum(["off", "full", "diff"])
+    .optional()
+    .describe('Optional post-action compact page read-out: "full" (all visible interactive refs), "diff" (only what changed), or "off". Overrides --read-after / BCM_READ_AFTER.');
+
   server.registerTool("navigate_tab", {
     title: "Navigate owned tab",
     description: "Navigate an owned tab to an http(s) URL. Refuses tabs not owned by this companion.",
-    inputSchema: { targetId, url: z.string().describe("http(s) URL."), force: z.boolean().optional().describe("Proceed even if the tab has possible unsaved form edits.") },
-  }, async ({ targetId, url, force }) => run(companion, async () => json(await companion.navigateTab(targetId, url, { force }))));
+    inputSchema: { targetId, url: z.string().describe("http(s) URL."), force: z.boolean().optional().describe("Proceed even if the tab has possible unsaved form edits."), read_after },
+  }, async ({ targetId, url, force, read_after }) => run(companion, async () => json(await companion.navigateTab(targetId, url, { force, read_after }))));
 
   server.registerTool("close_tab", {
     title: "Close owned tab",
@@ -209,6 +214,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   // ---------- input ----------
   const point = {
+    ref: z.string().optional().describe('Short element ref from extract_page or a prior page_readout (e.g. "e1"). Fails closed if the page changed.'),
     selector: z.string().optional().describe("CSS selector of the element (e.g. from extract_page). Resolved to its bounding-box centre."),
     x: z.number().optional().describe("Viewport x coordinate in CSS pixels."),
     y: z.number().optional().describe("Viewport y coordinate in CSS pixels."),
@@ -216,24 +222,27 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("click", {
     title: "Click in owned tab",
-    description: "Click by CSS selector or viewport (x, y) using CDP mouse events dispatched only inside the owned tab. Never moves the OS pointer.",
-    inputSchema: { targetId, ...point, button: z.enum(["left", "right", "middle"]).optional(), clickCount: z.number().int().min(1).max(3).optional() },
-  }, async ({ targetId, selector, x, y, button, clickCount }) => run(companion, async () => json(await companion.click(targetId, { selector, x, y, button, clickCount }))));
+    description: "Click by short ref (e.g. e1), CSS selector, or viewport (x, y) using virtual mouse events dispatched only inside the owned tab. Never moves the OS pointer.",
+    inputSchema: { targetId, ...point, button: z.enum(["left", "right", "middle"]).optional(), clickCount: z.number().int().min(1).max(3).optional(), read_after },
+  }, async ({ targetId, ref, selector, x, y, button, clickCount, read_after }) => run(companion, async () => json(await companion.click(targetId, { ref, selector, x, y, button, clickCount, read_after }))));
 
   server.registerTool("drag", {
     title: "Drag/swipe in owned tab",
-    description: "Smoothly press, move, and release the virtual mouse from (fromX, fromY) to (toX, toY) inside an owned tab with the visible colored bot cursor.",
+    description: "Smoothly press, move, and release the virtual mouse from (from_ref or fromX/fromY) to (to_ref or toX/toY) inside an owned tab with the visible colored bot cursor.",
     inputSchema: {
       targetId,
-      fromX: z.number().min(0).describe("Start viewport X in CSS pixels."),
-      fromY: z.number().min(0).describe("Start viewport Y in CSS pixels."),
-      toX: z.number().min(0).describe("End viewport X in CSS pixels."),
-      toY: z.number().min(0).describe("End viewport Y in CSS pixels."),
+      from_ref: z.string().optional().describe('Start element ref from extract_page (e.g. "e1").'),
+      to_ref: z.string().optional().describe('End element ref from extract_page (e.g. "e2").'),
+      fromX: z.number().min(0).optional().describe("Start viewport X in CSS pixels."),
+      fromY: z.number().min(0).optional().describe("Start viewport Y in CSS pixels."),
+      toX: z.number().min(0).optional().describe("End viewport X in CSS pixels."),
+      toY: z.number().min(0).optional().describe("End viewport Y in CSS pixels."),
       steps: z.number().int().min(2).max(60).optional().describe("Intermediate mouse move steps (default 16)."),
       durationMs: z.number().int().min(0).max(5000).optional().describe("Total drag duration in ms (default 400)."),
       mode: z.enum(["mouse", "touch"]).optional().describe('Input mode: "mouse" (default, CDP mouse events with buttons:1) or "touch" (CDP touch swipe events).'),
+      read_after,
     },
-  }, async ({ targetId, fromX, fromY, toX, toY, steps, durationMs, mode }) => run(companion, async () => json(await companion.drag(targetId, { fromX, fromY, toX, toY, steps, durationMs, mode }))));
+  }, async ({ targetId, from_ref, to_ref, fromX, fromY, toX, toY, steps, durationMs, mode, read_after }) => run(companion, async () => json(await companion.drag(targetId, { from_ref, to_ref, fromX, fromY, toX, toY, steps, durationMs, mode, read_after }))));
 
   server.registerTool("hide_cursor", {
     title: "Hide bot cursor overlay",
@@ -252,33 +261,35 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("move_mouse", {
     title: "Move virtual mouse in owned tab",
-    description: "Dispatch a mouse-move (hover) inside the owned tab by selector or (x, y).",
-    inputSchema: { targetId, ...point },
-  }, async ({ targetId, selector, x, y }) => run(companion, async () => json(await companion.moveMouse(targetId, { selector, x, y }))));
+    description: "Dispatch a mouse-move (hover) inside the owned tab by ref, selector, or (x, y).",
+    inputSchema: { targetId, ...point, read_after },
+  }, async ({ targetId, ref, selector, x, y, read_after }) => run(companion, async () => json(await companion.moveMouse(targetId, { ref, selector, x, y, read_after }))));
 
   server.registerTool("scroll", {
     title: "Scroll owned tab",
     description: "Scroll the owned tab with a CDP mouse-wheel event. Positive deltaY scrolls down. Defaults to 600px down at the viewport centre.",
-    inputSchema: { targetId, ...point, deltaX: z.number().optional(), deltaY: z.number().optional() },
-  }, async ({ targetId, selector, x, y, deltaX, deltaY }) => run(companion, async () => json(await companion.scroll(targetId, { selector, x, y, deltaX, deltaY }))));
+    inputSchema: { targetId, ...point, deltaX: z.number().optional(), deltaY: z.number().optional(), read_after },
+  }, async ({ targetId, ref, selector, x, y, deltaX, deltaY, read_after }) => run(companion, async () => json(await companion.scroll(targetId, { ref, selector, x, y, deltaX, deltaY, read_after }))));
 
   server.registerTool("type_text", {
     title: "Type text in owned tab",
-    description: "Type text with CDP key events into the focused element, optionally clicking a selector first, clearing it, and pressing Enter afterwards.",
+    description: "Type text with key events into the focused element, optionally clicking a ref or selector first, clearing it, and pressing Enter afterwards.",
     inputSchema: {
       targetId,
       text: z.string().max(10_000),
+      ref: z.string().optional().describe('Optional short element ref from extract_page (e.g. "e1") to click before typing.'),
       selector: z.string().optional().describe("Optional field selector to click before typing."),
       clear: z.boolean().optional().describe("Select existing content and delete it before typing."),
       submit: z.boolean().optional().describe("Press Enter after typing."),
+      read_after,
     },
-  }, async ({ targetId, text, selector, clear, submit }) => run(companion, async () => json(await companion.typeText(targetId, { text, selector, clear, submit }))));
+  }, async ({ targetId, text, ref, selector, clear, submit, read_after }) => run(companion, async () => json(await companion.typeText(targetId, { text, ref, selector, clear, submit, read_after }))));
 
   server.registerTool("press_key", {
     title: "Press key in owned tab",
     description: "Press a key (e.g. Enter, Tab, Escape, ArrowDown, or a single character) with optional modifiers (ctrl, alt, shift, meta) in the owned tab.",
-    inputSchema: { targetId, key: z.string().min(1), modifiers: z.array(z.string()).optional() },
-  }, async ({ targetId, key, modifiers }) => run(companion, async () => json(await companion.pressKey(targetId, key, modifiers ?? []))));
+    inputSchema: { targetId, key: z.string().min(1), modifiers: z.array(z.string()).optional(), read_after },
+  }, async ({ targetId, key, modifiers, read_after }) => run(companion, async () => json(await companion.pressKey(targetId, key, modifiers ?? [], { read_after }))));
 
   // ---------- extraction ----------
   server.registerTool("evaluate_page", {
@@ -303,17 +314,18 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
-    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file.",
+    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport, full page, or a single element by ref) and return it as MCP image content. Optionally save to a file.",
     inputSchema: {
       targetId,
+      ref: z.string().optional().describe('Optional short element ref from extract_page (e.g. "e1") to capture just that element.'),
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
       savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, format, fullPage, savePath, quality }) => run(companion, async () => {
-    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
+  }, async ({ targetId, ref, format, fullPage, savePath, quality }) => run(companion, async () => {
+    const s = await companion.screenshot(targetId, { ref, format, fullPage, savePath, quality });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
 
@@ -321,11 +333,12 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   // ---------- AG-CR-020..027 ----------
   server.registerTool("wait_for", {
     title: "Wait for a page condition",
-    description: "Wait until conditions hold in an owned tab: a selector is visible/enabled/hidden/gone (refs from extract_page, including shadow= and frame=/xframe= refs), text appears or disappears, the URL contains a string or changes, and/or the page settles (loaded, no DOM changes for quietMs). Returns which conditions were met or unmet on timeout. Page-content conditions are not checked while the privacy lock is on.",
+    description: "Wait until conditions hold in an owned tab: an element ref or selector is visible/enabled/hidden/gone, text appears or disappears, the URL contains a string or changes, and/or the page settles (loaded, no DOM changes for quietMs). Returns which conditions were met or unmet on timeout. Page-content conditions are not checked while the privacy lock is on.",
     inputSchema: {
       targetId,
+      ref: z.string().optional().describe('Short element ref from extract_page (e.g. "e1").'),
       selector: z.string().optional(),
-      state: z.enum(["visible", "enabled", "hidden", "gone"]).optional().describe("Selector state to wait for (default visible)."),
+      state: z.enum(["visible", "enabled", "hidden", "gone"]).optional().describe("Element state to wait for (default visible)."),
       text: z.string().optional().describe("Visible text to wait for."),
       textGone: z.boolean().optional().describe("Wait for the text to disappear instead."),
       urlContains: z.string().optional(),
@@ -333,6 +346,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       settled: z.boolean().optional().describe("Wait until document is complete and the DOM has been quiet."),
       quietMs: z.number().int().min(100).max(5000).optional(),
       timeoutMs: z.number().int().min(100).max(120000).optional().describe("Default 15000."),
+      read_after,
     },
     annotations: { readOnlyHint: true },
   }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, a))));
@@ -352,17 +366,19 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("fill_form", {
     title: "Fill form fields without submitting",
-    description: "Set text fields, native dropdowns, checkboxes, radio buttons and common custom pickers by selector/ref or visible label, then read back the value the page holds. Each field reports set, rejected or not found. Never submits the form and never returns password or card values.",
+    description: "Set text fields, native dropdowns, checkboxes, radio buttons and common custom pickers by short ref (e.g. e1), selector, or visible label, then read back the value the page holds. Each field reports set, rejected or not found. Never submits the form and never returns password or card values.",
     inputSchema: {
       targetId,
       fields: z.array(z.object({
+        ref: z.string().optional().describe('Short element ref from extract_page (e.g. "e1").'),
         selector: z.string().optional(),
-        label: z.string().optional().describe("Visible label, placeholder or name (used when selector is omitted)."),
+        label: z.string().optional().describe("Visible label, placeholder or name (used when ref/selector is omitted)."),
         value: z.union([z.string(), z.boolean()]).optional(),
         checked: z.boolean().optional().describe("For checkboxes/radios."),
       })).min(1).max(50),
+      read_after,
     },
-  }, async ({ targetId, fields }) => run(companion, async () => json(await companion.fillForm(targetId, fields))));
+  }, async ({ targetId, fields, read_after }) => run(companion, async () => json(await companion.fillForm(targetId, fields, { read_after }))));
 
   server.registerTool("get_console_logs", {
     title: "Read console logs of an owned tab",

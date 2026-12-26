@@ -249,7 +249,9 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `get_console_logs` and `get_network_logs` read logs of owned tabs only; nothing is returned while privacy-locked, and tokens are redacted.
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
-- Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
+- Short refs from `extract_page` (`e1`, `e2`, ...): accepted by `click`, `move_mouse`, `type_text`, `fill_form`, `drag` (`from_ref`/`to_ref`), `scroll`, `wait_for`, and `screenshot_tab`. Stale refs after navigation or DOM changes fail closed with `"page changed, read it again"`.
+- Post-action read-out: pass `read_after: "full" | "diff" | "off"` per action or start with `--read-after <off|full|diff>` (`BCM_READ_AFTER`) to receive a compact, size-capped page read-out (or diff) with fresh refs after each action. Never includes password, OTP, or payment-card values; omitted when privacy lock is active.
+- Frame/shadow selectors from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

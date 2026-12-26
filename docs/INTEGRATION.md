@@ -122,6 +122,7 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--instance <name>` | `BCM_INSTANCE` | none | Named instance with its own profile folder and automatic port |
 | `--tack` | `BCM_TACK=1` | off | Allow `open_tab` to add a tab to a window that is already open |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off | Allow stop to act on a Firefox on a companion profile this companion did not launch |
+| `--read-after <off\|full\|diff>` | `BCM_READ_AFTER` | `off` | Return a compact, size-capped post-action page read-out (`full`) or diff (`diff`) with fresh element refs after actions |
 | `--restore-session` | `BROWSER_COMPANION_RESTORE_SESSION=1` | `false` | Opt-in: restore the previous companion browser session instead of starting fresh |
 | `--no-restore-session` | – | `false` | Explicitly start fresh (overrides `--restore-session` / `BROWSER_COMPANION_RESTORE_SESSION=1`) |
 

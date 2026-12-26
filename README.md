@@ -170,6 +170,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--cdp-port <n>` (`0` = auto) | `BCM_CDP_PORT` | unset — Chromium-family uses `--remote-debugging-pipe` (zero TCP port) by default; set to opt into TCP CDP |
 | `--max-profile-slots <n>` | `BCM_MAX_PROFILE_SLOTS` | `5` (numbered fallback slots `<profile>-001`..`<profile>-<n>` when the profile is held; `0` disables fallback; range `0`-`99`) |
 | `--instance <name>` | `BCM_INSTANCE` (`BROWSER_COMPANION_INSTANCE`) | none (named instance with its own profile folder and automatic port) |
+| `--read-after <off\|full\|diff>` | `BCM_READ_AFTER` | `off` (return a compact page read-out or diff after actions) |
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
 | `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
@@ -288,8 +289,8 @@ The server exposes 34 MCP tools:
 | `type_text` | Type text (`selector` to focus first, `clear`, `submit`) |
 | `press_key` | Press a key with optional `modifiers` |
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
-| `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements (selectors + boxes) |
-| `screenshot_tab` | PNG/WebP screenshot (viewport or `fullPage`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`) |
+| `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements with short refs (`e1`, `e2`, ...), selectors, and boxes |
+| `screenshot_tab` | PNG/WebP screenshot (viewport, `fullPage`, or single element by `ref`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`) |
 
 | `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
 | `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
@@ -303,7 +304,7 @@ The server exposes 34 MCP tools:
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
 
-Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.
+Element references (`AG-CR-108`): `extract_page` assigns every visible interactive element, link, and form field a short ref (`e1`, `e2`, ...) tied to the page's current generation and DOM version. `click`, `move_mouse`, `type_text`, `fill_form`, `drag` (`from_ref`/`to_ref`), `scroll`, `wait_for`, and `screenshot_tab` all accept `ref` alongside `selector` and `x`/`y`. If the page navigates or mutates, a stale ref fails closed with `"page changed, read it again"` instead of clicking the wrong element. Actions also accept `read_after: "full" | "diff" | "off"` (or startup `--read-after` / `BCM_READ_AFTER`) to return a size-capped compact read-out (roles, names, states, fresh refs — never password/card values) or only what changed. `extract_page` also returns `frames` and `shadowHosts` (`shadow=`, `frame=`, `xframe=` selectors).
 
 `click`, `type_text`, `press_key` and `navigate_tab` return a `pageStatus` object. `navigate_tab` and `close_tab` accept `force: true` to proceed past the unsaved-edits warning.
 

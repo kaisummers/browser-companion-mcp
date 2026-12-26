@@ -33,6 +33,7 @@ Browser & CDP Options:
                                numbered profile slot (see --max-profile-slots)
   --max-profile-slots <n>      Fallback profile slots <profile>-001..-<n> used when the profile is held by a
                                running browser or companion (0-99, 0 = off; env BCM_MAX_PROFILE_SLOTS, default 5)
+  --read-after <off|full|diff> Return a compact page read-out (or diff) after actions (env BCM_READ_AFTER, default off)
   --headless                   Launch headless (env BROWSER_COMPANION_HEADLESS=1)
   --headed                     Force a visible window, overriding --headless / BROWSER_COMPANION_HEADLESS=1
   --tack                       Allow open_tab to add a tab to a window that is already open (env BCM_TACK=1, default off:

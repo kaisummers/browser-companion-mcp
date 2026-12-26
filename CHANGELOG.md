@@ -36,6 +36,12 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### Element Refs & Post-Action Read-Outs (AG-CR-108)
+- **Short element refs (`e1`, `e2`, ...):** `extract_page` assigns short refs to interactive elements, links, form fields, and embedded shadow/frame controls, bound to a per-tab page generation and DOM mutation counter.
+- **Refs in every action tool:** `click`, `move_mouse`, `type_text`, `fill_form`, `drag` (`from_ref`/`to_ref`), `scroll`, `wait_for`, and `screenshot_tab` (single-element clip on both Chromium CDP and Firefox WebDriver BiDi) all accept `ref` alongside `selector` and `x`/`y`.
+- **Stale-ref fail-closed guard:** refs invalidated by navigation, DOM changes, or detached nodes fail closed with `"page changed, read it again"` instead of acting on the wrong element.
+- **Compact post-action page read-out:** optional per-call `read_after: "full" | "diff" | "off"` and startup `--read-after` / `BCM_READ_AFTER` return a size-capped compact read-out (roles, names, states, fresh refs) or diff after actions. Password, OTP, and payment-card values are never included, and privacy-locked tabs clear refs and omit read-outs.
+
 ### 0.5.0-rc.3
 - **Firefox BiDi holder owns the session:** client `session.end` and `session.new` are refused with a BiDi error and never forwarded. If the holder's BiDi session ends or its WebSocket to Firefox closes unexpectedly, the holder terminates Firefox and removes `bidi.sock` and `bidi.token`.
 - **Default browser on a fresh install:** when no browser is named, an OS default of Firefox no longer wins over an installed Chromium browser. Preference is Brave, then Chrome, then Chromium, then Edge, then Firefox. An explicit Firefox choice is still honoured.

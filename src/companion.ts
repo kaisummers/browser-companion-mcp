@@ -32,6 +32,22 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import {
+  ElementRefStore,
+  type ElementRefEntry,
+  type InPageRefResolveResult,
+  type PageReadoutResult,
+  type PostActionReadoutMode,
+  SensitiveElementRefError,
+  StaleElementRefError,
+  build_compact_extract_script,
+  build_readout_diff,
+  build_ref_bind_script,
+  build_ref_resolve_script,
+  generate_snapshot_token,
+  infer_element_role,
+  is_sensitive_field_meta,
+} from "./element_refs.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -996,6 +1012,7 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
+    this.ref_store.clear_all();
     this.launchingBrowsers.clear();
 
     const stoppedAny = instances.some((i) => i.stopped);
@@ -1242,6 +1259,7 @@ export class Companion {
       lockedAt: new Date().toISOString(),
     };
     this.privacyLocks.set(targetId, state);
+    this.ref_store.clear_tab(targetId);
     {
       // AG-CR-024: entries captured on the sensitive page are never kept.
       const o = this.observations.get(targetId);
@@ -2497,9 +2515,10 @@ export class Companion {
       ...(caveat ? { caveat } : {}),
     };
   }
-  async navigateTab(targetId: string | undefined, url: string, opts: { force?: boolean } = {}): Promise<Record<string, unknown>> {
+  async navigateTab(targetId: string | undefined, url: string, opts: { force?: boolean; read_after?: PostActionReadoutMode } = {}): Promise<Record<string, unknown>> {
     const safe = validateUrl(url, this.config.allowUnsafeUrls);
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "navigate");
+    this.ref_store.clear_tab(id);
     await this.enableObservers(h, browserKey, id, sessionId);
     const warn = await this.guardUnsaved(h, id, sessionId, "navigate_tab", opts.force);
     if (warn) return warn;
@@ -2527,6 +2546,7 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
     const rawTitle = info ? await this.fillMissingTitle(h, browserKey, info, privacy.locked) : "";
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(opts.read_after));
     return {
       targetId: id,
       url: info?.url ?? safe,
@@ -2535,6 +2555,7 @@ export class Companion {
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
+      ...(page_readout ? { page_readout } : {}),
     };
   }
 
@@ -2572,6 +2593,7 @@ export class Companion {
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
+        this.ref_store.clear_tab(id);
       }
     }
     this.ownership.remove(ids);
@@ -2893,42 +2915,210 @@ export class Companion {
     return { x: loc.x, y: loc.y };
   }
 
-  private async point(h: BrowserHandle, sessionId: string, p: { x?: number; y?: number; selector?: string }): Promise<{ x: number; y: number }> {
-    if (p.selector) return this.resolveSelector(h, sessionId, p.selector);
-    if (typeof p.x === "number" && typeof p.y === "number" && p.x >= 0 && p.y >= 0) return { x: p.x, y: p.y };
-    throw new Error("Provide either selector or non-negative x and y coordinates");
+  private effective_read_after(override?: PostActionReadoutMode): PostActionReadoutMode {
+    return override ?? this.config.read_after ?? "off";
   }
 
-  async moveMouse(targetId: string | undefined, p: { x?: number; y?: number; selector?: string }): Promise<Record<string, unknown>> {
+  private async resolve_element_ref(
+    h: BrowserHandle,
+    target_id: string,
+    session_id: string,
+    ref_raw: string,
+    opts: { scroll?: boolean; need_point?: boolean; need_box?: boolean; allow_dom_change?: boolean } = {},
+  ): Promise<{
+    ref: string;
+    selector: string;
+    frame_id?: string;
+    x?: number;
+    y?: number;
+    visible?: boolean;
+    disabled?: boolean;
+    box?: { x: number; y: number; width: number; height: number; doc_x: number; doc_y: number };
+  }> {
+    if (this.privacyLocks.get(target_id)?.locked) {
+      this.ref_store.clear_tab(target_id);
+      throw new PrivacyStandOffError(target_id, this.privacyLocks.get(target_id)?.reason ?? "password-field", "resolve element ref");
+    }
+    const { snapshot, entry } = this.ref_store.get_ref(target_id, ref_raw);
+    const current_url = (await this.getTargetUrl(h, target_id)) ?? "";
+    if (current_url && snapshot.url && !urlsMatch(current_url, snapshot.url)) {
+      this.ref_store.clear_tab(target_id);
+      throw new StaleElementRefError(entry.ref, "page navigated");
+    }
+    if (entry.frame_id || entry.selector.startsWith("xframe=")) {
+      const loc = await this.locateRef(h, session_id, entry.selector, {
+        scroll: opts.scroll !== false,
+        point: opts.need_point !== false,
+      });
+      if (!loc.found) {
+        throw new StaleElementRefError(entry.ref, "element no longer present in frame");
+      }
+      return {
+        ref: entry.ref,
+        selector: entry.selector,
+        frame_id: loc.frameId ?? entry.frame_id,
+        x: loc.x,
+        y: loc.y,
+        visible: loc.visible,
+        disabled: loc.disabled,
+      };
+    }
+    const res = await this.evaluate<InPageRefResolveResult>(
+      h,
+      session_id,
+      build_ref_resolve_script({
+        token: snapshot.token,
+        expected_dom_version: snapshot.dom_version,
+        ref: entry.ref,
+        selector: entry.selector,
+        scroll: opts.scroll,
+        need_point: opts.need_point,
+        need_box: opts.need_box,
+        allow_dom_change: opts.allow_dom_change,
+      }),
+    );
+    if (res?.sensitive) {
+      throw new SensitiveElementRefError(entry.ref);
+    }
+    if (!res?.ok) {
+      if (!opts.allow_dom_change) {
+        throw new StaleElementRefError(entry.ref, res?.reason ?? "element changed");
+      }
+      return {
+        ref: entry.ref,
+        selector: entry.selector,
+        visible: false,
+        disabled: false,
+      };
+    }
+    if (opts.need_point !== false && (typeof res.x !== "number" || typeof res.y !== "number")) {
+      throw new Error(`Element ref ${entry.ref} has zero size or is not interactable`);
+    }
+    return {
+      ref: entry.ref,
+      selector: entry.selector,
+      x: res.x,
+      y: res.y,
+      visible: res.visible,
+      disabled: res.disabled,
+      box: res.box,
+    };
+  }
+
+  private async capture_post_action_readout(
+    h: BrowserHandle,
+    target_id: string,
+    session_id: string,
+    mode: PostActionReadoutMode,
+  ): Promise<PageReadoutResult | undefined> {
+    if (mode === "off") return undefined;
+    if (this.obs(target_id).dialog) return undefined;
+    const privacy = await this.reconcilePrivacy(h, target_id, session_id, { forceDomCheck: true }).catch(() => ({
+      locked: Boolean(this.privacyLocks.get(target_id)?.locked),
+      reason: this.privacyLocks.get(target_id)?.reason,
+    }));
+    if (privacy.locked) {
+      this.ref_store.clear_tab(target_id);
+      return {
+        mode,
+        locked: true,
+        ...(privacy.reason ? { reason: privacy.reason } : {}),
+        text: "[privacy lock active: page read-out omitted]",
+      };
+    }
+    const prev = this.ref_store.get_snapshot(target_id);
+    const token = generate_snapshot_token();
+    const raw = await this.evaluate<{
+      url: string;
+      title: string;
+      dom_version: number;
+      items: Array<{
+        ref: string;
+        selector: string;
+        tag: string;
+        type?: string;
+        role?: string;
+        name: string;
+        states: string[];
+        value?: string;
+      }>;
+    }>(h, session_id, build_compact_extract_script(token, 120)).catch(() => null);
+    if (!raw) return undefined;
+    const clean_title = typeof raw.title === "string"
+      ? stripCompanionPrefix(raw.title, this.stripLabels(this.tabLabel(target_id)))
+      : "";
+    const entries: ElementRefEntry[] = (raw.items ?? []).map((item) => ({
+      ref: item.ref,
+      selector: item.selector,
+      role: infer_element_role(item.tag, item.type, item.role),
+      name: item.name ?? "",
+      tag: item.tag,
+      type: item.type,
+      states: Array.isArray(item.states) ? item.states : [],
+      ...(item.value !== undefined ? { value: item.value } : {}),
+    }));
+    const next = this.ref_store.record_snapshot({
+      target_id,
+      token,
+      url: raw.url ?? "",
+      title: clean_title,
+      dom_version: typeof raw.dom_version === "number" ? raw.dom_version : 1,
+      entries,
+    });
+    if (mode === "diff") {
+      return build_readout_diff({ prev, next });
+    }
+    return next.readout;
+  }
+
+  private async point(
+    h: BrowserHandle,
+    target_id: string,
+    sessionId: string,
+    p: { x?: number; y?: number; selector?: string; ref?: string },
+  ): Promise<{ x: number; y: number; resolved_selector?: string }> {
+    if (p.ref) {
+      const r = await this.resolve_element_ref(h, target_id, sessionId, p.ref, { scroll: true, need_point: true });
+      return { x: r.x!, y: r.y!, resolved_selector: r.selector };
+    }
+    if (p.selector) {
+      const pt = await this.resolveSelector(h, sessionId, p.selector);
+      return { ...pt, resolved_selector: p.selector };
+    }
+    if (typeof p.x === "number" && typeof p.y === "number" && p.x >= 0 && p.y >= 0) return { x: p.x, y: p.y };
+    throw new Error("Provide ref, selector, or non-negative x and y coordinates");
+  }
+
+  async moveMouse(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; ref?: string; read_after?: PostActionReadoutMode }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "move mouse in");
     const ctx = { browserKey, targetId: id };
     await this.borderPulse(h, sessionId, 450, ctx);
     const activeSid = this.sessions.get(id) ?? sessionId;
-    const pt = await this.point(h, activeSid, p);
+    const pt = await this.point(h, id, activeSid, p);
     await this.cursorMove(h, activeSid, pt.x, pt.y, true, ctx);
     const finalSid = this.sessions.get(id) ?? activeSid;
     await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, finalSid);
-    return { targetId: id, ...pt };
+    const page_readout = await this.capture_post_action_readout(h, id, finalSid, this.effective_read_after(p.read_after));
+    return { targetId: id, x: pt.x, y: pt.y, ...(p.ref ? { ref: p.ref } : {}), ...(page_readout ? { page_readout } : {}) };
   }
 
-  async click(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; button?: "left" | "right" | "middle"; clickCount?: number }): Promise<Record<string, unknown>> {
+  async click(targetId: string | undefined, p: { x?: number; y?: number; selector?: string; ref?: string; button?: "left" | "right" | "middle"; clickCount?: number; read_after?: PostActionReadoutMode }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "click in");
     const ctx = { browserKey, targetId: id };
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
-    await this.borderPulse(h, sessionId, 450, ctx);
+      await this.borderPulse(h, sessionId, 450, ctx);
       const activeSid = this.sessions.get(id) ?? sessionId;
-      const pt = await this.point(h, activeSid, p);
+      const pt = await this.point(h, id, activeSid, p);
+      const eff_sel = pt.resolved_selector ?? p.selector;
       const button = p.button ?? "left";
       const clickCount = p.clickCount ?? 1;
       await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
       const finalSid = this.sessions.get(id) ?? activeSid;
-      // Firefox does not deliver synthetic pointer clicks into cross-site frames, so activate
-      // those elements with a scripted click inside their frame instead.
       // Firefox does not deliver synthetic clicks into cross-site frames; Chromium does not deliver them
       // into cross-site frames of hidden (later / background) tabs. Activate the element inside its frame.
-      const xm = p.selector && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      const xm = eff_sel && button === "left" ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(eff_sel) : null;
       if (xm) {
         await this.cursorMove(h, activeSid, pt.x, pt.y, false, ctx);
         const ok = await this.evalInFrame<boolean>(h, this.sessions.get(id) ?? sessionId, xm[1], withHelpers(`
@@ -2954,34 +3144,44 @@ export class Companion {
         await untilDialog(h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button, clickCount }, finalSid, 30_000));
       }
       await this.cursorPress(h, finalSid, pt.x, pt.y, false, ctx);
-      return { targetId: id, ...pt, button, clickCount };
+      return { targetId: id, x: pt.x, y: pt.y, ...(p.ref ? { ref: p.ref } : {}), button, clickCount };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const pageStatus = await this.buildPageStatus(h, browserKey, id, sessionId, before);
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(p.read_after));
+    return { ...res, pageStatus, ...(page_readout ? { page_readout } : {}) };
   }
 
   async drag(
     targetId: string | undefined,
-    p: { fromX: number; fromY: number; toX: number; toY: number; steps?: number; durationMs?: number; mode?: "mouse" | "touch" },
+    p: {
+      fromX?: number; fromY?: number; toX?: number; toY?: number;
+      from_ref?: string; to_ref?: string;
+      steps?: number; durationMs?: number; mode?: "mouse" | "touch";
+      read_after?: PostActionReadoutMode;
+    },
   ): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "drag in");
     const ctx = { browserKey, targetId: id };
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
+      const from_pt = await this.point(h, id, sessionId, { ref: p.from_ref, x: p.fromX, y: p.fromY });
+      const to_pt = await this.point(h, id, sessionId, { ref: p.to_ref, x: p.toX, y: p.toY });
+      const from_x = from_pt.x, from_y = from_pt.y, to_x = to_pt.x, to_y = to_pt.y;
       const steps = Math.max(2, Math.min(p.steps ?? 14, 60));
       const durationMs = Math.max(40, Math.min(p.durationMs ?? 280, 3000));
       const mode = p.mode ?? "mouse";
       const stepDelay = Math.max(8, Math.round(durationMs / steps));
       await this.borderHold(h, sessionId, true);
       try {
-        await this.cursorMove(h, sessionId, p.fromX, p.fromY, false, ctx);
+        await this.cursorMove(h, sessionId, from_x, from_y, false, ctx);
         if (mode === "touch") {
-          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true, ctx);
+          await this.cursorPress(h, sessionId, from_x, from_y, true, ctx);
           await h.client.send("Input.dispatchTouchEvent", {
             type: "touchStart",
-            touchPoints: [{ x: Math.round(p.fromX), y: Math.round(p.fromY), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
+            touchPoints: [{ x: Math.round(from_x), y: Math.round(from_y), radiusX: 4, radiusY: 4, force: 1, id: 1 }],
           }, sessionId);
           for (let i = 1; i <= steps; i++) {
-            const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
-            const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
+            const x = from_x + ((to_x - from_x) * i) / steps;
+            const y = from_y + ((to_y - from_y) * i) / steps;
             await this.cursorMove(h, sessionId, x, y, false, ctx);
             await h.client.send("Input.dispatchTouchEvent", {
               type: "touchMove",
@@ -2990,22 +3190,33 @@ export class Companion {
             await sleep(stepDelay);
           }
           await h.client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }, sessionId);
-          await this.cursorPress(h, sessionId, p.toX, p.toY, false, ctx);
+          await this.cursorPress(h, sessionId, to_x, to_y, false, ctx);
         } else {
-          await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.fromX, y: p.fromY }, sessionId);
-          await this.cursorPress(h, sessionId, p.fromX, p.fromY, true, ctx);
-          await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: p.fromX, y: p.fromY, button: "left", buttons: 1, clickCount: 1 }, sessionId);
+          await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from_x, y: from_y }, sessionId);
+          await this.cursorPress(h, sessionId, from_x, from_y, true, ctx);
+          await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: from_x, y: from_y, button: "left", buttons: 1, clickCount: 1 }, sessionId);
           for (let i = 1; i <= steps; i++) {
-            const x = p.fromX + ((p.toX - p.fromX) * i) / steps;
-            const y = p.fromY + ((p.toY - p.fromY) * i) / steps;
+            const x = from_x + ((to_x - from_x) * i) / steps;
+            const y = from_y + ((to_y - from_y) * i) / steps;
             await this.cursorMove(h, sessionId, x, y, false, ctx);
             await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 }, sessionId);
             await sleep(stepDelay);
           }
-          await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p.toX, y: p.toY, button: "left", buttons: 0, clickCount: 1 }, sessionId);
-          await this.cursorPress(h, sessionId, p.toX, p.toY, false, ctx);
+          await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: to_x, y: to_y, button: "left", buttons: 0, clickCount: 1 }, sessionId);
+          await this.cursorPress(h, sessionId, to_x, to_y, false, ctx);
         }
-        return { targetId: id, fromX: p.fromX, fromY: p.fromY, toX: p.toX, toY: p.toY, steps, durationMs, mode };
+        return {
+          targetId: id,
+          fromX: from_x,
+          fromY: from_y,
+          toX: to_x,
+          toY: to_y,
+          ...(p.from_ref ? { from_ref: p.from_ref } : {}),
+          ...(p.to_ref ? { to_ref: p.to_ref } : {}),
+          steps,
+          durationMs,
+          mode,
+        };
       } finally {
         if (!this.workingTabs.has(id) && !this.privacyLocks.get(id)?.locked) {
           await this.borderHold(h, sessionId, false);
@@ -3013,14 +3224,19 @@ export class Companion {
         }
       }
     });
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(p.read_after));
+    return { ...res, ...(page_readout ? { page_readout } : {}) };
   }
 
-  async scroll(targetId: string | undefined, p: { deltaX?: number; deltaY?: number; x?: number; y?: number; selector?: string }): Promise<Record<string, unknown>> {
+  async scroll(targetId: string | undefined, p: { deltaX?: number; deltaY?: number; x?: number; y?: number; selector?: string; ref?: string; read_after?: PostActionReadoutMode }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "scroll");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       let pt = { x: p.x ?? 400, y: p.y ?? 300 };
-      if (p.selector) pt = await this.resolveSelector(h, sessionId, p.selector);
+      if (p.ref) {
+        const r = await this.resolve_element_ref(h, id, sessionId, p.ref, { scroll: true, need_point: true });
+        pt = { x: r.x!, y: r.y! };
+      } else if (p.selector) pt = await this.resolveSelector(h, sessionId, p.selector);
       else if (p.x === undefined && p.y === undefined) {
         const vp = await this.evaluate<{ w: number; h: number }>(h, sessionId, "({ w: innerWidth, h: innerHeight })");
         pt = { x: Math.round(vp.w / 2), y: Math.round(vp.h / 2) };
@@ -3043,17 +3259,24 @@ export class Companion {
           method = "script";
         }
       }
-      return { targetId: id, at: pt, deltaX, deltaY, scroll, method };
+      return { targetId: id, at: pt, ...(p.ref ? { ref: p.ref } : {}), deltaX, deltaY, scroll, method };
     });
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(p.read_after));
+    return { ...res, ...(page_readout ? { page_readout } : {}) };
   }
 
-  async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
+  async typeText(targetId: string | undefined, p: { text: string; selector?: string; ref?: string; clear?: boolean; submit?: boolean; read_after?: PostActionReadoutMode }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "type text into");
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
-      const txm = p.selector && !this.isBidi(h) ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
+      let resolved_ref: { x?: number; y?: number; selector: string } | undefined;
+      if (p.ref) {
+        resolved_ref = await this.resolve_element_ref(h, id, sessionId, p.ref, { scroll: true, need_point: true });
+      }
+      const eff_sel = resolved_ref?.selector ?? p.selector;
+      const txm = eff_sel && !this.isBidi(h) ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(eff_sel) : null;
       const tFrame = txm && (await this.isOopif(h, sessionId, txm[1])) ? txm : null;
       if (tFrame) {
         // AG-CR-026: in Chromium, key events sent to the tab session never reach a cross-site frame of a
@@ -3082,8 +3305,13 @@ export class Companion {
         if (p.submit) await this.pressKeyOn(h, fsid, "Enter");
         return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
       }
-      if (p.selector) {
-        const pt = await this.point(h, sessionId, { selector: p.selector });
+      if (resolved_ref && typeof resolved_ref.x === "number" && typeof resolved_ref.y === "number") {
+        await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: resolved_ref.x, y: resolved_ref.y }, sessionId);
+        await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: resolved_ref.x, y: resolved_ref.y, button: "left", clickCount: 1 }, sessionId);
+        await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: resolved_ref.x, y: resolved_ref.y, button: "left", clickCount: 1 }, sessionId);
+        await sleep(30);
+      } else if (p.selector) {
+        const pt = await this.point(h, id, sessionId, { selector: p.selector });
         await h.client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, sessionId);
         await h.client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
         await h.client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
@@ -3103,12 +3331,14 @@ export class Companion {
       }
       if (p.submit) await this.pressKeyOn(h, sessionId, "Enter");
       await this.borderPulse(h, sessionId, 450);
-      return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+      return { targetId: id, ...(p.ref ? { ref: p.ref } : {}), typedChars: Array.from(p.text).length, submitted: !!p.submit };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const pageStatus = await this.buildPageStatus(h, browserKey, id, sessionId, before);
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(p.read_after));
+    return { ...res, pageStatus, ...(page_readout ? { page_readout } : {}) };
   }
 
-  async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
+  async pressKey(targetId: string | undefined, key: string, modifiers: string[] = [], opts: { read_after?: PostActionReadoutMode } = {}): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "send key to");
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
@@ -3119,7 +3349,9 @@ export class Companion {
       await this.pressKeyOn(h, sessionId, key, modifiers);
       return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const pageStatus = await this.buildPageStatus(h, browserKey, id, sessionId, before);
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(opts.read_after));
+    return { ...res, pageStatus, ...(page_readout ? { page_readout } : {}) };
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
@@ -3167,16 +3399,136 @@ export class Companion {
       const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
       if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.stripLabels(this.tabLabel(id)));
       const embedded = await this.extractEmbedded(h, sessionId, maxText, maxEls).catch(() => ({ frames: [], shadowHosts: [] }));
-      return { targetId: id, ...data, frames: embedded.frames, shadowHosts: embedded.shadowHosts };
+
+      // AG-CR-108: assign short refs (e1, e2, ...) consistently across interactive, links, formFields, and embedded elements.
+      const entries: ElementRefEntry[] = [];
+      const by_selector = new Map<string, ElementRefEntry>();
+      const register_item = (item: Record<string, unknown>, fallback_tag: string, frame_id?: string): void => {
+        const raw_sel = typeof item.selector === "string" && item.selector
+          ? item.selector
+          : typeof item.ref === "string" && item.ref
+            ? item.ref
+            : "";
+        if (!raw_sel) return;
+        const existing = by_selector.get(raw_sel);
+        const has_legacy_embedded_ref = typeof item.ref === "string" && /^(shadow|frame|xframe)=/.test(item.ref);
+        if (existing) {
+          if (has_legacy_embedded_ref) item.element_ref = existing.ref;
+          else item.ref = existing.ref;
+          if (!item.selector) item.selector = raw_sel;
+          if (item.required && !existing.states.includes("required")) existing.states.push("required");
+          if (item.checked && !existing.states.includes("checked")) existing.states.push("checked");
+          if (item.disabled && !existing.states.includes("disabled")) existing.states.push("disabled");
+          const sensitive = is_sensitive_field_meta({
+            tag: String(item.tag ?? existing.tag),
+            type: typeof item.type === "string" ? item.type : existing.type,
+            name: typeof item.name === "string" ? item.name : undefined,
+            id: typeof item.id === "string" ? item.id : undefined,
+            label: typeof item.label === "string" ? item.label : existing.name,
+            placeholder: typeof item.placeholder === "string" ? item.placeholder : undefined,
+          });
+          if (!sensitive && typeof item.value === "string" && item.value && existing.value === undefined) {
+            existing.value = item.value;
+          }
+          return;
+        }
+        const ref = "e" + (entries.length + 1);
+        const tag = String(item.tag ?? fallback_tag);
+        const type = typeof item.type === "string" ? item.type : undefined;
+        const explicit_role = typeof item.role === "string" ? item.role : undefined;
+        const name = String(item.label || item.text || item.placeholder || item.name || "").trim();
+        const states: string[] = [];
+        if (item.disabled) states.push("disabled");
+        if (item.required) states.push("required");
+        if (item.checked) states.push("checked");
+        const sensitive = is_sensitive_field_meta({
+          tag,
+          type,
+          name: typeof item.name === "string" ? item.name : undefined,
+          id: typeof item.id === "string" ? item.id : undefined,
+          label: name,
+          placeholder: typeof item.placeholder === "string" ? item.placeholder : undefined,
+        });
+        const value = !sensitive && typeof item.value === "string" && item.value !== "" && item.value !== "[password set]"
+          ? item.value
+          : undefined;
+        const entry: ElementRefEntry = {
+          ref,
+          selector: raw_sel,
+          ...(frame_id ? { frame_id } : {}),
+          role: infer_element_role(tag, type, explicit_role),
+          name,
+          tag,
+          type,
+          states,
+          ...(value !== undefined ? { value } : {}),
+        };
+        entries.push(entry);
+        by_selector.set(raw_sel, entry);
+        if (has_legacy_embedded_ref) item.element_ref = ref;
+        else item.ref = ref;
+        if (!item.selector) item.selector = raw_sel;
+      };
+
+      const interactive_list = Array.isArray(data.interactive) ? (data.interactive as Record<string, unknown>[]) : [];
+      const form_fields_list = Array.isArray(data.formFields) ? (data.formFields as Record<string, unknown>[]) : [];
+      const links_list = Array.isArray(data.links) ? (data.links as Record<string, unknown>[]) : [];
+      for (const item of interactive_list) register_item(item, "element");
+      for (const item of form_fields_list) register_item(item, "input");
+      for (const item of links_list) register_item(item, "a");
+
+      for (const sh of embedded.shadowHosts) {
+        if (Array.isArray(sh.interactive)) for (const item of sh.interactive as Record<string, unknown>[]) register_item(item, "element");
+        if (Array.isArray(sh.formFields)) for (const item of sh.formFields as Record<string, unknown>[]) register_item(item, "input");
+      }
+      for (const fr of embedded.frames) {
+        const fid = fr.sameOrigin === false && typeof fr.frameId === "string" ? fr.frameId : undefined;
+        if (Array.isArray(fr.interactive)) for (const item of fr.interactive as Record<string, unknown>[]) register_item(item, "element", fid);
+        if (Array.isArray(fr.formFields)) for (const item of fr.formFields as Record<string, unknown>[]) register_item(item, "input", fid);
+      }
+
+      const token = generate_snapshot_token();
+      const bind_res = await this.evaluate<{ dom_version: number; bound: number }>(
+        h,
+        sessionId,
+        build_ref_bind_script(token, entries.map((e) => ({ ref: e.ref, selector: e.selector }))),
+      ).catch(() => ({ dom_version: 1, bound: 0 }));
+
+      const snapshot = this.ref_store.record_snapshot({
+        target_id: id,
+        token,
+        url: typeof data.url === "string" ? data.url : "",
+        title: typeof data.title === "string" ? data.title : "",
+        dom_version: typeof bind_res?.dom_version === "number" ? bind_res.dom_version : 1,
+        entries,
+      });
+
+      return {
+        targetId: id,
+        ref_generation: snapshot.generation,
+        ...data,
+        frames: embedded.frames,
+        shadowHosts: embedded.shadowHosts,
+      };
     });
   }
 
-  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; ref?: string }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
+      let clip_meta: { x: number; y: number; width: number; height: number } | undefined;
+      if (opts.ref) {
+        const resolved = await this.resolve_element_ref(h, id, sessionId, opts.ref, { scroll: true, need_point: false, need_box: true });
+        if (!resolved.box || resolved.box.width <= 0 || resolved.box.height <= 0) {
+          throw new Error(`Element ref ${opts.ref} has zero size or is not visible for screenshot`);
+        }
+        clip_meta = { x: resolved.box.doc_x, y: resolved.box.doc_y, width: resolved.box.width, height: resolved.box.height };
+        params.clip = { ...clip_meta, scale: 1 };
+        params.captureBeyondViewport = true;
+      }
       let data: string;
       let minimizedWinId: number | undefined;
       if ((h.protocol ?? h.client.protocol) !== "bidi") {
@@ -3210,7 +3562,15 @@ export class Companion {
         fs.writeFileSync(savedTo, Buffer.from(data, "base64"), { mode: 0o600 });
       }
       return {
-        meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
+        meta: {
+          targetId: id,
+          format,
+          fullPage: !!opts.fullPage,
+          bytes: Buffer.byteLength(data, "base64"),
+          ...(opts.ref ? { ref: opts.ref } : {}),
+          ...(clip_meta ? { clip: clip_meta } : {}),
+          ...(savedTo ? { savedTo } : {}),
+        },
         base64: data,
         mimeType: format === "webp" ? "image/webp" : "image/png",
       };
@@ -3223,6 +3583,7 @@ export class Companion {
   // ============================================================================================
 
   private observations = new Map<string, TabObservation>();
+  private readonly ref_store = new ElementRefStore();
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -3695,11 +4056,13 @@ export class Companion {
   async waitFor(
     targetId: string | undefined,
     p: {
+      ref?: string;
       selector?: string; state?: "visible" | "enabled" | "hidden" | "gone";
       text?: string; textGone?: boolean;
       urlContains?: string; urlChanged?: boolean;
       settled?: boolean; quietMs?: number;
       timeoutMs?: number;
+      read_after?: PostActionReadoutMode;
     },
   ): Promise<Record<string, unknown>> {
     const ctx0 = await this.requireOwned(targetId, "wait in");
@@ -3709,17 +4072,56 @@ export class Companion {
     const timeoutMs = Math.max(100, Math.min(p.timeoutMs ?? 15_000, 120_000));
     const quietMs = Math.max(100, Math.min(p.quietMs ?? 500, 5000));
     const conds: string[] = [];
+    if (p.ref) conds.push("ref");
     if (p.selector) conds.push("selector");
     if (p.text !== undefined) conds.push("text");
     if (p.urlContains !== undefined) conds.push("urlContains");
     if (p.urlChanged) conds.push("urlChanged");
     if (p.settled) conds.push("settled");
-    if (conds.length === 0) throw new Error("wait_for needs at least one condition: selector, text, urlContains, urlChanged or settled.");
+    if (conds.length === 0) throw new Error("wait_for needs at least one condition: ref, selector, text, urlContains, urlChanged or settled.");
+    const ref_binding = p.ref ? this.ref_store.get_ref(id, p.ref) : undefined;
     const startUrl = (await this.getTargetUrl(h, id)) ?? "";
+    if (ref_binding && startUrl && ref_binding.snapshot.url && !urlsMatch(startUrl, ref_binding.snapshot.url)) {
+      this.ref_store.clear_tab(id);
+      throw new StaleElementRefError(ref_binding.entry.ref, "page navigated");
+    }
     const started = Date.now();
     const results: Record<string, boolean> = {};
     let lastMutation = Date.now();
     let privacyLockedOnce = false;
+
+    const check_ref = async (): Promise<boolean> => {
+      const state = p.state ?? "visible";
+      const { snapshot, entry } = ref_binding!;
+      const cur_sid = this.sessions.get(id) ?? sessionId;
+      if (entry.frame_id || entry.selector.startsWith("xframe=")) {
+        const loc = await this.locateRef(h, cur_sid, entry.selector, { scroll: false, point: false });
+        if (state === "gone") return !loc.found;
+        if (state === "hidden") return !loc.found || !loc.visible;
+        if (!loc.found) return false;
+        if (state === "enabled") return Boolean(loc.visible) && !loc.disabled;
+        return Boolean(loc.visible);
+      }
+      const res = await this.evaluate<InPageRefResolveResult>(
+        h,
+        cur_sid,
+        build_ref_resolve_script({
+          token: snapshot.token,
+          expected_dom_version: snapshot.dom_version,
+          ref: entry.ref,
+          selector: entry.selector,
+          scroll: false,
+          need_point: false,
+          allow_dom_change: true,
+        }),
+      );
+      if (res?.sensitive) throw new SensitiveElementRefError(entry.ref);
+      if (!res?.ok) return state === "gone" || state === "hidden";
+      if (state === "gone") return false;
+      if (state === "hidden") return !res.visible;
+      if (state === "enabled") return Boolean(res.visible) && !res.disabled;
+      return Boolean(res.visible);
+    };
 
     const checkSelector = async (): Promise<boolean> => {
       const loc = await this.locateRef(h, this.sessions.get(id) ?? sessionId, p.selector!, { scroll: false, point: false });
@@ -3743,11 +4145,12 @@ export class Companion {
       if (p.urlChanged) results.urlChanged = url !== startUrl;
       if (locked) {
         // Content conditions are never evaluated while locked; report them as not checked.
-        for (const c of ["selector", "text", "settled"]) if (conds.includes(c)) results[c] = false;
+        for (const c of ["ref", "selector", "text", "settled"]) if (conds.includes(c)) results[c] = false;
       } else if (o.dialog) {
         return { targetId: id, met: false, dialogOpen: o.dialog, waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
       } else {
         try {
+          if (p.ref) results.ref = await check_ref();
           if (p.selector) results.selector = await checkSelector();
           if (p.text !== undefined || p.settled) {
             const r = await this.evaluate<{ hasText: boolean; sinceMutation: number; ready: string }>(h, sessionId, `(() => {
@@ -3778,10 +4181,15 @@ export class Companion {
           conditionsUnmet: unmet,
           waitedMs: elapsed,
           ...(locked || privacyLockedOnce ? { privacyLocked: locked } : {}),
-          ...(locked && unmet.some((c) => ["selector", "text", "settled"].includes(c))
-            ? { note: "Privacy lock is on: page-content conditions (selector, text, settled) are not checked and reveal nothing while locked." }
+          ...(locked && unmet.some((c) => ["ref", "selector", "text", "settled"].includes(c))
+            ? { note: "Privacy lock is on: page-content conditions (ref, selector, text, settled) are not checked and reveal nothing while locked." }
             : {}),
           ...(p.urlChanged || p.urlContains !== undefined ? { url } : {}),
+          ...((() => { return {}; })()),
+          ...((await (async () => {
+            const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(p.read_after));
+            return page_readout ? { page_readout } : {};
+          })())),
         };
       }
       await sleep(150);
@@ -3846,12 +4254,13 @@ export class Companion {
 
   async fillForm(
     targetId: string | undefined,
-    fields: Array<{ selector?: string; label?: string; value?: string | boolean; checked?: boolean }>,
+    fields: Array<{ ref?: string; selector?: string; label?: string; value?: string | boolean; checked?: boolean }>,
+    opts: { read_after?: PostActionReadoutMode } = {},
   ): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "fill a form in");
     if (!Array.isArray(fields) || fields.length === 0) throw new Error("fill_form needs at least one field.");
     if (fields.length > 50) throw new Error("fill_form accepts at most 50 fields per call.");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       const results: Record<string, unknown>[] = [];
       for (const f of fields) {
         results.push(await this.fillOneField(h, id, f));
@@ -3865,22 +4274,33 @@ export class Companion {
         ...(privacy.locked ? { privacyLocked: true, privacyReason: privacy.reason } : {}),
       };
     });
+    const page_readout = await this.capture_post_action_readout(h, id, this.sessions.get(id) ?? sessionId, this.effective_read_after(opts.read_after));
+    return { ...res, ...(page_readout ? { page_readout } : {}) };
   }
 
   private async fillOneField(
     h: BrowserHandle,
     id: string,
-    f: { selector?: string; label?: string; value?: string | boolean; checked?: boolean },
+    f: { ref?: string; selector?: string; label?: string; value?: string | boolean; checked?: boolean },
   ): Promise<Record<string, unknown>> {
     const sid = () => this.sessions.get(id) ?? "";
-    const who = { ...(f.selector ? { selector: f.selector } : {}), ...(f.label ? { label: f.label } : {}) };
-    if (!f.selector && !f.label) return { ...who, status: "not found", reason: "Provide selector or label." };
+    const who = {
+      ...(f.ref ? { ref: f.ref } : {}),
+      ...(f.selector ? { selector: f.selector } : {}),
+      ...(f.label ? { label: f.label } : {}),
+    };
+    if (!f.ref && !f.selector && !f.label) return { ...who, status: "not found", reason: "Provide ref, selector, or label." };
     if (this.privacyLocks.get(id)?.locked) return { ...who, status: "rejected", reason: "Privacy lock is on." };
+    let effective_selector = f.selector;
+    if (f.ref) {
+      const resolved = await this.resolve_element_ref(h, id, sid(), f.ref, { scroll: false, need_point: false });
+      effective_selector = resolved.selector;
+    }
     const wanted = f.value;
     const wantChecked = f.checked ?? (typeof wanted === "boolean" ? wanted : undefined);
     // Step 1: inspect the field and perform script-safe sets (select, checkbox, radio, contenteditable) — never submits.
     const inspectExpr = withHelpers(`
-  const wantSel = ${jsString(f.selector ?? "")};
+  const wantSel = ${jsString(effective_selector ?? "")};
   const wantLabel = ${jsString((f.label ?? "").trim().toLowerCase())};
   const norm = (s) => String(s || "").trim().replace(/\\s+/g, " ").toLowerCase();
   let found = null;

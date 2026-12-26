@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
+import { type PostActionReadoutMode, parse_read_after_mode } from "./element_refs.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -60,6 +61,8 @@ export interface CompanionConfig {
   cdpPort?: number;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
+  /** AG-CR-108: default post-action page read-out mode ("off" | "full" | "diff"). */
+  read_after?: PostActionReadoutMode;
 }
 
 export interface CliOverrides {
@@ -81,6 +84,7 @@ export interface CliOverrides {
   max_profile_slots?: number;
   cdpPort?: number;
   companionId?: string;
+  read_after?: PostActionReadoutMode;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -237,6 +241,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
+      case "--read-after": out.read_after = parse_read_after_mode(val()); break;
       case "--tack": out.tack = true; break;
       case "--instance": out.instance = validateInstanceName(val()); break;
       case "--max-profile-slots": out.max_profile_slots = parse_max_profile_slots(val()); break;
@@ -340,6 +345,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
         : DEFAULT_MAX_PROFILE_SLOTS),
     control_unopened_windows:
       overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
+    read_after: overrides.read_after ?? parse_read_after_mode(env.BCM_READ_AFTER ?? env.BROWSER_COMPANION_READ_AFTER),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)

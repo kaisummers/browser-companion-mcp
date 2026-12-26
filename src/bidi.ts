@@ -814,9 +814,16 @@ export class BidiProtocolAdapter implements ProtocolClient {
         if (format === "webp" && typeof params.quality === "number") {
           formatObj.quality = Math.max(0, Math.min(1, params.quality / 100));
         }
+        const bidi_params: Record<string, unknown> = { context, origin, format: formatObj };
+        if (params.clip && typeof params.clip === "object") {
+          const c = params.clip as { x?: number; y?: number; width?: number; height?: number };
+          if (typeof c.x === "number" && typeof c.y === "number" && typeof c.width === "number" && typeof c.height === "number" && c.width > 0 && c.height > 0) {
+            bidi_params.clip = { type: "box", x: c.x, y: c.y, width: c.width, height: c.height };
+          }
+        }
         const res = await this.raw.send<{ data: string }>(
           "browsingContext.captureScreenshot",
-          { context, origin, format: formatObj },
+          bidi_params,
           timeoutMs,
         );
         return { data: res.data } as T;
