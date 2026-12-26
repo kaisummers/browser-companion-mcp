@@ -173,6 +173,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--headless` | `BROWSER_COMPANION_HEADLESS=1` | headed |
 | `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
+| `--allow-sites <csv>` | `BCM_ALLOW_SITES` (`BROWSER_COMPANION_ALLOW_SITES`) | unset (all `http://`/`https://` sites allowed; repeatable; supports `*.domain`; fixed at startup) |
+| `--deny-sites <csv>` | `BCM_DENY_SITES` (`BROWSER_COMPANION_DENY_SITES`, `BCM_BLOCK_SITES`) | unset (no sites denied; repeatable; supports `*.domain`; deny overrides allow; fixed at startup) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
 | `--agent-name <name>` | `BCM_AGENT_NAME` | auto-detected calling-agent brand (cursor badge; tab titles/groups unless `--label` is explicit) |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
@@ -266,7 +268,7 @@ The server exposes 34 MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
+| `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts, and active `site_rules` |
 | `list_browsers` | Installed supported browsers with protocol (`cdp` or `bidi`), allowlist status, running state, loopback debug port and owned tab counts |
 | `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`) |
 | `stop_browser` | Gracefully close companion browsers (only if verified to use the companion profile); no orphans. Optional `browser` stops one browser; optional `force: true` also terminates a verified stale companion-owned PID left over from a previous daemon (Snap Firefox via its systemd user scope when direct signals are denied). On an attached browser that holds personal tabs, only companion-owned tabs are closed |
@@ -337,6 +339,20 @@ exec my-assistant-app "$@"
 The MCP server later attaches to that already-running companion instance (same profile dir), so the
 assistant and the launcher share one dedicated window.
 
+
+## Per-site allow and deny lists (`AG-CR-110`)
+
+Start the companion with `--allow-sites` and/or `--deny-sites` (or `BCM_ALLOW_SITES` / `BCM_DENY_SITES`) to restrict which domains an AI agent may visit:
+
+```bash
+browser-companion-mcp --allow-sites "example.com,*.docs.example.org" --deny-sites "bank.example.com"
+```
+
+- **Fixed at startup:** rules are parsed and frozen when the companion starts. No MCP tool can add, edit, or clear them. `browser_status` reports the active rules under `site_rules: { allow, deny, active }`.
+- **Wildcard & precedence:** `example.com` matches only the apex domain; `*.example.com` matches subdomains (`a.example.com`, `a.b.example.com`). Deny always takes precedence over allow.
+- **Fail closed:** when rules are active, malformed URLs and non-`http(s)` schemes (other than `about:blank`) are blocked.
+- **Enforced everywhere:** `open_tab`, `navigate_tab`, link clicks (including blocked popups), and HTTP/JS redirects are stopped before reaching blocked hosts on both Chromium (CDP) and Firefox (WebDriver BiDi). Blocked tabs display a plain, script-free **"Blocked by your site rules"** page and the tool returns the reason.
+- **Subframes (v1):** subframes pointing outside the rules are reported in `pageStatus.site_rule_subframes` rather than blocked (`PH-SITE-RULES-SUBFRAMES`).
 
 ## Multi-browser mode (opt-in)
 

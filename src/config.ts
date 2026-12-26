@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
+import { type SiteRules, create_site_rules, parse_site_rule_list } from "./site_rules.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -60,6 +61,8 @@ export interface CompanionConfig {
   cdpPort?: number;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
+  /** AG-CR-110: startup-fixed, immutable per-site allow and deny lists. */
+  readonly site_rules?: SiteRules;
 }
 
 export interface CliOverrides {
@@ -81,6 +84,8 @@ export interface CliOverrides {
   max_profile_slots?: number;
   cdpPort?: number;
   companionId?: string;
+  allow_sites?: string[];
+  deny_sites?: string[];
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -232,6 +237,20 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
+      case "--allow-sites":
+      case "--allow-site": {
+        const parsed = parse_site_rule_list(val(), flag, { allow_empty: false });
+        out.allow_sites = [...(out.allow_sites ?? []), ...parsed];
+        break;
+      }
+      case "--deny-sites":
+      case "--deny-site":
+      case "--block-sites":
+      case "--block-site": {
+        const parsed = parse_site_rule_list(val(), flag, { allow_empty: false });
+        out.deny_sites = [...(out.deny_sites ?? []), ...parsed];
+        break;
+      }
       case "--label": out.label = validateLabel(val()); break;
       case "--agent-name": out.agentName = val(); break;
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
@@ -309,6 +328,10 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const allowedBrowsers =
     overrides.allowedBrowsers ??
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
+  const site_rules = create_site_rules({
+    allow: overrides.allow_sites ?? env.BCM_ALLOW_SITES ?? env.BROWSER_COMPANION_ALLOW_SITES,
+    deny: overrides.deny_sites ?? env.BCM_DENY_SITES ?? env.BROWSER_COMPANION_DENY_SITES ?? env.BCM_BLOCK_SITES,
+  });
   return {
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
     profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? (instance ? instanceProfileDir(instance, env) : defaultProfileDir(env))),
@@ -324,6 +347,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     companionId: overrides.companionId,
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
+    site_rules,
     label,
     labelExplicit: (overrides.label ?? env.BROWSER_COMPANION_LABEL) !== undefined,
     agentName: (overrides.agentName ?? env.BCM_AGENT_NAME)?.trim() || undefined,

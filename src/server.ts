@@ -9,7 +9,13 @@ export const VERSION = "0.5.0-rc.2";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
-const json = (v: unknown): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(v, null, 2) }] });
+const json = (v: unknown): ToolResult => {
+  const is_blocked = Boolean(v && typeof v === "object" && (v as { site_rule_blocked?: boolean }).site_rule_blocked === true);
+  return {
+    ...(is_blocked ? { isError: true } : {}),
+    content: [{ type: "text", text: JSON.stringify(v, null, 2) }],
+  };
+};
 
 async function run(
   companion: Companion,

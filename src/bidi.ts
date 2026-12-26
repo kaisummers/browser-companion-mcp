@@ -378,6 +378,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
   private listeners = new Set<(method: string, params: any, sessionId?: string) => void>();
   private browserClosed = false;
   private readonly holderBacked: boolean;
+  private readonly child_to_root = new Map<string, string>();
+  private readonly fetch_intercepts = new Map<string, string>();
 
   private constructor(
     readonly raw: BidiClient,
@@ -466,11 +468,38 @@ export class BidiProtocolAdapter implements ProtocolClient {
     }
   }
 
+  private root_context_of(context: string): string {
+    let cur = context;
+    for (let depth = 0; depth < 16; depth++) {
+      const parent = this.child_to_root.get(cur);
+      if (!parent) break;
+      cur = parent;
+    }
+    return cur;
+  }
+
   private handleBidiEvent(method: string, params: any): void {
     // AG-CR-024: BiDi log entries carry their browsing context in source.context.
     const context = typeof params?.context === "string" ? params.context
       : typeof params?.source?.context === "string" ? params.source.context : undefined;
     if (!context) return;
+
+    if (method === "browsingContext.contextCreated") {
+      if (typeof params?.parent === "string" && params.parent) {
+        this.child_to_root.set(context, params.parent);
+      } else {
+        this.emit("Target.targetCreated", {
+          targetInfo: {
+            targetId: context,
+            type: "page",
+            url: typeof params?.url === "string" ? params.url : "",
+            title: "",
+            ...(typeof params?.originalOpener === "string" && params.originalOpener ? { openerId: params.originalOpener } : {}),
+          },
+        });
+      }
+      return;
+    }
 
     if (method === "browsingContext.navigationStarted" || method === "browsingContext.fragmentNavigated") {
       const url = typeof params?.url === "string" ? params.url : "";
@@ -483,6 +512,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
     } else if (method === "browsingContext.load") {
       this.emit("Page.loadEventFired", {}, context);
     } else if (method === "browsingContext.contextDestroyed") {
+      this.child_to_root.delete(context);
+      this.fetch_intercepts.delete(context);
       this.emit("Target.targetDestroyed", { targetId: context });
     } else if (method === "log.entryAdded") {
       // Map BiDi log entries onto the CDP console / exception events used by the companion.
@@ -494,11 +525,23 @@ export class BidiProtocolAdapter implements ProtocolClient {
         this.emit("Runtime.consoleAPICalled", { type: params?.method ?? (params?.type === "javascript" ? "error" : level), args: [{ value: text }], timestamp: params?.timestamp }, context);
       }
     } else if (method === "network.beforeRequestSent") {
+      const root_ctx = this.root_context_of(context);
+      if (params?.isBlocked === true) {
+        this.emit("Fetch.requestPaused", {
+          requestId: String(params?.request?.request ?? ""),
+          request: {
+            url: String(params?.request?.url ?? ""),
+            method: String(params?.request?.method ?? "GET"),
+          },
+          frameId: context,
+          resourceType: params?.navigation ? "Document" : "Other",
+        }, root_ctx);
+      }
       this.emit("Network.requestWillBeSent", {
         requestId: String(params?.request?.request ?? ""),
         type: undefined,
         request: { url: params?.request?.url, method: params?.request?.method },
-      }, context);
+      }, root_ctx);
     } else if (method === "network.responseCompleted") {
       this.emit("Network.responseReceived", {
         requestId: String(params?.request?.request ?? ""),
@@ -830,7 +873,53 @@ export class BidiProtocolAdapter implements ProtocolClient {
 
       case "Runtime.enable":
       case "Network.enable":
-      case "DOM.enable": {
+      case "DOM.enable":
+      case "Page.stopLoading": {
+        return {} as T;
+      }
+
+      case "Fetch.enable": {
+        const key = sessionId ?? "*";
+        if (!this.fetch_intercepts.has(key)) {
+          const intercept_params: Record<string, unknown> = { phases: ["beforeRequestSent"] };
+          if (sessionId) intercept_params.contexts = [sessionId];
+          const res = await this.raw.send<{ intercept?: string }>("network.addIntercept", intercept_params, timeoutMs);
+          if (typeof res?.intercept === "string") {
+            this.fetch_intercepts.set(key, res.intercept);
+          }
+        }
+        return {} as T;
+      }
+
+      case "Fetch.continueRequest": {
+        await this.raw.send("network.continueRequest", { request: String(params.requestId ?? "") }, timeoutMs);
+        return {} as T;
+      }
+
+      case "Fetch.fulfillRequest": {
+        const request = String(params.requestId ?? "");
+        const raw_headers = Array.isArray(params.responseHeaders) ? (params.responseHeaders as Array<{ name: string; value: string }>) : [];
+        const headers = raw_headers.map((hdr) => ({
+          name: hdr.name,
+          value: { type: "string", value: hdr.value },
+        }));
+        const body_b64 = typeof params.body === "string" ? params.body : "";
+        try {
+          await this.raw.send("network.provideResponse", {
+            request,
+            statusCode: Number(params.responseCode ?? 403),
+            reasonPhrase: "Forbidden",
+            headers,
+            ...(body_b64 ? { body: { type: "base64", value: body_b64 } } : {}),
+          }, timeoutMs);
+        } catch {
+          await this.raw.send("network.failRequest", { request }, timeoutMs).catch(() => undefined);
+        }
+        return {} as T;
+      }
+
+      case "Fetch.failRequest": {
+        await this.raw.send("network.failRequest", { request: String(params.requestId ?? "") }, timeoutMs);
         return {} as T;
       }
 

@@ -34,6 +34,16 @@ import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
 import { validateUrl } from "./urls.js";
 import {
+  EMPTY_SITE_RULES,
+  type SiteRuleDecision,
+  type SiteRules,
+  type SubframeRuleReport,
+  build_blocked_page_data_url,
+  build_blocked_page_html,
+  evaluate_site_url,
+  format_site_rules_status,
+} from "./site_rules.js";
+import {
   applyCompanionPrefix,
   formatGroupTitle,
   privacyPadlockStartScript,
@@ -303,6 +313,12 @@ export class Companion {
   private tabAgentNames = new Map<string, string>();
   /** Every companion label ever applied to a tab title in this process (so brand changes never stack prefixes). */
   private appliedTitleLabels = new Set<string>();
+  /** AG-CR-110: startup-fixed, immutable site rules. */
+  private readonly site_rules: SiteRules;
+  private readonly site_rule_blocks = new Map<string, { decision: SiteRuleDecision; seq: number }>();
+  private readonly blocked_subframes = new Map<string, SubframeRuleReport[]>();
+  private readonly blocked_page_urls = new Set<string>();
+  private site_rule_block_counter = 0;
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
@@ -322,6 +338,7 @@ export class Companion {
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
+    this.site_rules = config.site_rules ?? EMPTY_SITE_RULES;
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -493,6 +510,7 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
+      site_rules: format_site_rules_status(this.site_rules),
     };
   }
 
@@ -1015,6 +1033,142 @@ export class Companion {
       instances,
     };
   }
+  private record_site_rule_block(target_id: string, decision: SiteRuleDecision): number {
+    const seq = ++this.site_rule_block_counter;
+    this.site_rule_blocks.set(target_id, { decision, seq });
+    return seq;
+  }
+
+  private record_blocked_subframe(target_id: string, report: SubframeRuleReport): void {
+    const list = this.blocked_subframes.get(target_id) ?? [];
+    if (list.some((item) => item.frame_id === report.frame_id && item.url === report.url)) return;
+    list.push(report);
+    if (list.length > 50) list.splice(0, list.length - 50);
+    this.blocked_subframes.set(target_id, list);
+  }
+
+  private build_site_rule_block_fields(decision: SiteRuleDecision): Record<string, unknown> {
+    return {
+      blocked: true,
+      site_rule_blocked: true,
+      blocked_url: decision.url,
+      ...(decision.host ? { blocked_host: decision.host } : {}),
+      ...(decision.matched_rule ? { matched_rule: decision.matched_rule } : {}),
+      reason: decision.reason,
+      message: decision.reason,
+    };
+  }
+
+  private async enable_site_rule_interception(h: BrowserHandle, session_id: string): Promise<void> {
+    if (!this.site_rules.active) return;
+    await h.client
+      .send("Fetch.enable", { patterns: [{ requestStage: "Request", resourceType: "Document" }] }, session_id)
+      .catch(() => undefined);
+  }
+
+  private async render_blocked_page(
+    h: BrowserHandle,
+    target_id: string,
+    session_id: string,
+    decision: SiteRuleDecision,
+  ): Promise<string> {
+    this.record_site_rule_block(target_id, decision);
+    const data_url = build_blocked_page_data_url(decision);
+    this.blocked_page_urls.add(data_url);
+    if (this.blocked_page_urls.size > 200) {
+      const oldest = this.blocked_page_urls.values().next().value;
+      if (oldest) this.blocked_page_urls.delete(oldest);
+    }
+    await h.client.send("Page.stopLoading", {}, session_id).catch(() => undefined);
+    await h.client.send("Page.navigate", { url: data_url }, session_id, 5_000).catch(() => undefined);
+    return data_url;
+  }
+
+  private async handle_fetch_request_paused(
+    h: BrowserHandle,
+    browser_key: BrowserKey,
+    params: any,
+    session_id?: string,
+  ): Promise<void> {
+    const request_id = typeof params?.requestId === "string" ? params.requestId : "";
+    if (!request_id) return;
+    const continue_req = async () => {
+      await h.client.send("Fetch.continueRequest", { requestId: request_id }, session_id).catch(() => undefined);
+    };
+    const tid = session_id ? this.sessionToTarget.get(browser_key + ":" + session_id) : undefined;
+    const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
+    const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "Document";
+    if (!tid || resource_type !== "Document") {
+      await continue_req();
+      return;
+    }
+    const frame_id = typeof params?.frameId === "string" ? params.frameId : tid;
+    if (frame_id !== tid) {
+      // AG-CR-110 v1 (PH-SITE-RULES-SUBFRAMES): report disallowed subframes without blocking them.
+      const sub_decision = evaluate_site_url(req_url, this.site_rules);
+      if (!sub_decision.allowed) {
+        this.record_blocked_subframe(tid, {
+          url: sub_decision.url,
+          ...(sub_decision.host ? { host: sub_decision.host } : {}),
+          frame_id,
+          ...(sub_decision.matched_rule ? { matched_rule: sub_decision.matched_rule } : {}),
+          reason: sub_decision.reason,
+        });
+      }
+      await continue_req();
+      return;
+    }
+    if (this.blocked_page_urls.has(req_url)) {
+      await continue_req();
+      return;
+    }
+    const decision = evaluate_site_url(req_url, this.site_rules);
+    if (decision.allowed) {
+      await continue_req();
+      return;
+    }
+    this.record_site_rule_block(tid, decision);
+    const html = build_blocked_page_html(decision);
+    await h.client
+      .send(
+        "Fetch.fulfillRequest",
+        {
+          requestId: request_id,
+          responseCode: 403,
+          responseHeaders: [
+            { name: "Content-Type", value: "text/html; charset=utf-8" },
+            { name: "Cache-Control", value: "no-store" },
+          ],
+          body: Buffer.from(html, "utf8").toString("base64"),
+        },
+        session_id,
+      )
+      .catch(() => undefined);
+  }
+
+  private async handle_popup_target_created(
+    h: BrowserHandle,
+    browser_key: BrowserKey,
+    params: any,
+  ): Promise<void> {
+    const info = params?.targetInfo;
+    if (!info || info.type !== "page") return;
+    const opener_id = typeof info.openerId === "string" ? info.openerId : undefined;
+    const popup_id = typeof info.targetId === "string" ? info.targetId : undefined;
+    if (!opener_id || !popup_id || !this.ownership.isOwned(opener_id)) return;
+    const popup_url = typeof info.url === "string" ? info.url : "";
+    try {
+      const popup_sid = await this.session(h, browser_key, popup_id);
+      if (popup_url && popup_url !== "about:blank" && !this.blocked_page_urls.has(popup_url)) {
+        const decision = evaluate_site_url(popup_url, this.site_rules);
+        if (!decision.allowed) {
+          this.record_site_rule_block(opener_id, decision);
+          await this.render_blocked_page(h, popup_id, popup_sid, decision);
+        }
+      }
+    } catch { /* popup may have closed immediately */ }
+  }
+
   private async conn(): Promise<BrowserHandle> {
     const h = await this.browser.connect();
     this.ensureClientEventHooks(h, this.tryPrimaryBrowserKey() ?? "custom");
@@ -1034,6 +1188,13 @@ export class Companion {
     }
     this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
+      if (method === "Fetch.requestPaused" && this.site_rules.active) {
+        void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
+        return;
+      }
+      if (method === "Target.targetCreated" && this.site_rules.active) {
+        void this.handle_popup_target_created(h, browserKey, params);
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
@@ -1042,6 +1203,8 @@ export class Companion {
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
+        this.site_rule_blocks.delete(params.targetId);
+        this.blocked_subframes.delete(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -1063,6 +1226,26 @@ export class Companion {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
+          if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+            this.blocked_subframes.delete(tid);
+          }
+          if (
+            this.site_rules.active &&
+            method === "Page.frameNavigated" &&
+            !params?.frame?.parentId &&
+            frameUrl &&
+            frameUrl !== "about:blank" &&
+            !this.blocked_page_urls.has(frameUrl)
+          ) {
+            const decision = evaluate_site_url(frameUrl, this.site_rules);
+            if (!decision.allowed) {
+              const existing_block = this.site_rule_blocks.get(tid);
+              if (!existing_block || existing_block.decision.url !== decision.url) {
+                void this.render_blocked_page(h, tid, sessionId, decision);
+                return;
+              }
+            }
+          }
           if (frameUrl && frameUrl !== "about:blank") {
             this.ownership.update(tid, { url: frameUrl });
           }
@@ -1923,9 +2106,19 @@ export class Companion {
     let privacy: PrivacyState = { locked: false };
     let labeledTitle: string | undefined;
 
+    let open_block_seq_before = this.site_rule_blocks.get(targetId)?.seq ?? 0;
+    let preflight_blocked = false;
     try {
       sessionId = await this.session(h, browserKey, targetId);
-      if (url !== "about:blank") {
+      open_block_seq_before = this.site_rule_blocks.get(targetId)?.seq ?? 0;
+      if (url !== "about:blank" && this.site_rules.active) {
+        const decision = evaluate_site_url(url, this.site_rules);
+        if (!decision.allowed) {
+          preflight_blocked = true;
+          await this.render_blocked_page(h, targetId, sessionId, decision);
+        }
+      }
+      if (url !== "about:blank" && !preflight_blocked) {
         try {
           // AG-INC-031: bound Page.navigate at ~5s and catch ONLY that timeout so slow sites
           // don't trip CDP_UNREACHABLE or skip clean-up. Closed connections still throw.
@@ -1948,7 +2141,11 @@ export class Companion {
       didStarterCleanup = true;
       await this.cleanupStarterWindows(manager, h, targetId).catch(() => undefined);
 
-      await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
+      if (!preflight_blocked) {
+        await this.waitForLoad(h, browserKey, targetId, 15_000, url).catch(() => undefined);
+      } else {
+        await sleep(150);
+      }
 
       if (opts.newWindow && !wantForeground && cdpWindowId !== undefined) {
         didReminimize = true;
@@ -2048,6 +2245,10 @@ export class Companion {
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       ...(navWarning ? { warning: navWarning } : {}),
       ...(navTimedOut ? { loadPending: true } : {}),
+      ...(() => {
+        const blk = this.site_rule_blocks.get(targetId);
+        return blk && blk.seq > open_block_seq_before ? this.build_site_rule_block_fields(blk.decision) : {};
+      })(),
     };
   }
 
@@ -2195,6 +2396,7 @@ export class Companion {
     // network events arriving during observer setup are never dropped by handleObservationEvent.
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+    await this.enable_site_rule_interception(h, sessionId);
     this.obs(targetId).enabled = false;
     await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
     return sessionId;
@@ -2504,12 +2706,30 @@ export class Companion {
     const warn = await this.guardUnsaved(h, id, sessionId, "navigate_tab", opts.force);
     if (warn) return warn;
     const before = this.privacyLocks.get(id)?.locked ? undefined : await this.pageSnapshot(h, id, sessionId);
+    const block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
+    if (this.site_rules.active) {
+      const decision = evaluate_site_url(safe, this.site_rules);
+      if (!decision.allowed) {
+        await this.render_blocked_page(h, id, sessionId, decision);
+        await sleep(150);
+        const blocked_fields = this.build_site_rule_block_fields(decision);
+        return {
+          targetId: id,
+          url: decision.url,
+          title: "Blocked by your site rules",
+          labeledTitle: "Blocked by your site rules",
+          privacyLocked: false,
+          ...blocked_fields,
+          pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
+        };
+      }
+    }
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
-      if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
+      if (r.errorText && r.errorText !== "net::ERR_ABORTED") throw new Error("Navigation failed: " + r.errorText);
       await this.waitForLoad(h, browserKey, id, 20_000, safe).catch(() => undefined);
     };
 
@@ -2527,6 +2747,9 @@ export class Companion {
     const info = (await this.liveTargets(h)).find((t) => t.targetId === id);
     this.ownership.update(id, { url: info?.url ?? safe });
     const rawTitle = info ? await this.fillMissingTitle(h, browserKey, info, privacy.locked) : "";
+    const nav_block = this.site_rule_blocks.get(id);
+    const nav_blocked_fields =
+      nav_block && nav_block.seq > block_seq_before ? this.build_site_rule_block_fields(nav_block.decision) : {};
     return {
       targetId: id,
       url: info?.url ?? safe,
@@ -2534,6 +2757,7 @@ export class Companion {
       labeledTitle: rawTitle,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+      ...nav_blocked_fields,
       pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
     };
   }
@@ -2915,6 +3139,7 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "click in");
     const ctx = { browserKey, targetId: id };
     await this.enableObservers(h, browserKey, id, sessionId);
+    const click_block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
     await this.borderPulse(h, sessionId, 450, ctx);
@@ -2956,7 +3181,13 @@ export class Companion {
       await this.cursorPress(h, finalSid, pt.x, pt.y, false, ctx);
       return { targetId: id, ...pt, button, clickCount };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const pageStatus = await this.buildPageStatus(h, browserKey, id, sessionId, before);
+    const click_block = this.site_rule_blocks.get(id);
+    const click_blocked_fields =
+      click_block && click_block.seq > click_block_seq_before
+        ? this.build_site_rule_block_fields(click_block.decision)
+        : {};
+    return { ...res, ...click_blocked_fields, pageStatus };
   }
 
   async drag(
@@ -3672,6 +3903,12 @@ export class Companion {
       const contentChanged = before.textHash !== after.textHash || before.fieldHash !== after.fieldHash;
       status.contentChanged = contentChanged;
       status.changed = Boolean(status.urlChanged) || Boolean(status.titleChanged) || contentChanged;
+    }
+    if (this.site_rules.active) {
+      const subframes = this.blocked_subframes.get(targetId);
+      if (subframes && subframes.length > 0) {
+        status.site_rule_subframes = [...subframes];
+      }
     }
     void browserKey;
     return status;

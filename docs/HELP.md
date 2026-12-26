@@ -253,3 +253,8 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+
+## Per-site allow and deny lists
+
+Use `--allow-sites <domains>` (`BCM_ALLOW_SITES`) and `--deny-sites <domains>` (`BCM_DENY_SITES`) at startup to restrict navigation by domain (supports `*.domain`, deny overrides allow, immutable at runtime). Blocked navigations render a plain **"Blocked by your site rules"** page and `browser_status` reports the active `site_rules`.

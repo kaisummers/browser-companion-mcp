@@ -36,6 +36,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### Per-site Allow & Deny Lists (AG-CR-110)
+- **Startup-fixed site rules (`--allow-sites` / `--deny-sites`, `BCM_ALLOW_SITES` / `BCM_DENY_SITES`):** restrict navigation by domain with optional leading `*.` subdomain wildcards, IDN/punycode normalization, and IP/localhost support. Rules are frozen at startup with no MCP mutation tool; deny always takes precedence over allow; malformed URLs and non-`http(s)` schemes (other than `about:blank`) fail closed when rules are active.
+- **Navigation, click, and redirect enforcement (Chromium CDP & Firefox BiDi):** `open_tab`, `navigate_tab`, link clicks (including popups), and HTTP/JS redirects to disallowed hosts are stopped before reaching blocked servers, display a plain script-free **"Blocked by your site rules"** page, and return a clear refusal (`site_rule_blocked: true`, `reason`, `isError: true` over MCP).
+- **Status & subframe reporting:** `browser_status` reports `site_rules: { allow, deny, active }`. Disallowed subframes are reported in `pageStatus.site_rule_subframes` without being blocked in v1 (`PH-SITE-RULES-SUBFRAMES`).
+
 ### 0.5.0-rc.3
 - **Firefox BiDi holder owns the session:** client `session.end` and `session.new` are refused with a BiDi error and never forwarded. If the holder's BiDi session ends or its WebSocket to Firefox closes unexpectedly, the holder terminates Firefox and removes `bidi.sock` and `bidi.token`.
 - **Default browser on a fresh install:** when no browser is named, an OS default of Firefox no longer wins over an installed Chromium browser. Preference is Brave, then Chrome, then Chromium, then Edge, then Firefox. An explicit Firefox choice is still honoured.

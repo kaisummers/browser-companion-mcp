@@ -38,6 +38,10 @@ Browser & CDP Options:
   --tack                       Allow open_tab to add a tab to a window that is already open (env BCM_TACK=1, default off:
                                every open_tab that does not name an owned window opens a new window)
   --allow-unsafe-urls          Allow file:, chrome:, javascript: etc. (env BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1)
+  --allow-sites <domains>      Only allow navigation to these comma-separated domains (supports *.domain;
+                               repeatable; fixed at startup; env BCM_ALLOW_SITES)
+  --deny-sites <domains>       Block navigation to these comma-separated domains (supports *.domain;
+                               repeatable; deny overrides allow; fixed at startup; env BCM_DENY_SITES)
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"
