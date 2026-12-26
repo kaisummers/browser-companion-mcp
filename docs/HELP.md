@@ -250,6 +250,8 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
-- `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
+- `set_viewport` emulates phone sizes and `reset: true` restores normal.
+- `set_emulation` overrides per-tab `location` (`{ latitude, longitude, accuracy? }`), IANA `timezone`, BCP-47 `language`, `color_scheme` (`dark` / `light` / `no-preference` / `system`), `reduced_motion` (`reduce` / `no-preference` / `system`), and `offline` (`true` / `false`) on one owned tab, with `null` or `reset: true` to restore defaults. Chromium supports all six; Firefox WebDriver BiDi supports `location`, `timezone`, `language`, and `offline` and reports `color_scheme` and `reduced_motion` in `unsupported`. Refuses unowned and privacy-locked tabs.
+- `recording` saves PNG frames locally and pauses while privacy-locked.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

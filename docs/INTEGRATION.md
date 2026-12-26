@@ -367,4 +367,31 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundl
 - Background windows & stack depth (helper v4): PID-only matching, click/focus unpins background windows, and `KeepBehind` disarms after 1 window. `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
+### Per-Tab Emulation (`set_emulation`)
+
+Use `set_emulation` to test locale, geo, dark mode, reduced motion, or offline behaviour on a single owned tab without affecting other tabs:
+
+```json
+{
+  "targetId": "<owned-tab-id>",
+  "location": { "latitude": 51.5074, "longitude": -0.1278, "accuracy": 15 },
+  "timezone": "Europe/London",
+  "language": "en-GB",
+  "color_scheme": "dark",
+  "reduced_motion": "reduce",
+  "offline": false
+}
+```
+
+Pass `null` (or `"system"` for media features) to clear a single override, or `{ "reset": true }` to restore every setting on that tab.
+
+| Setting | Chromium (CDP) | Firefox (WebDriver BiDi) |
+| --- | --- | --- |
+| `location` | Supported | Supported |
+| `timezone` | Supported | Supported |
+| `language` | Supported | Supported |
+| `color_scheme` | Supported | Reported in `unsupported` |
+| `reduced_motion` | Supported | Reported in `unsupported` |
+| `offline` | Supported | Supported |
+
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

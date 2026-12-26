@@ -4,6 +4,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0-rc.2] - unreleased
 
+### Added
+- **AG-CR-115:** added `set_emulation` MCP tool for per-tab `location`, IANA `timezone`, BCP-47 `language`, `color_scheme`, `reduced_motion`, and `offline` emulation with per-setting clear and `reset: true`. Enforces tab ownership and privacy stand-off, isolates overrides to one owned tab, and cleanly reports Firefox WebDriver BiDi unsupported media features (`color_scheme`, `reduced_motion`) in `unsupported`.
+
 ### Fixed
 - `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
 

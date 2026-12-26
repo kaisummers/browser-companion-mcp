@@ -301,6 +301,7 @@ The server exposes 34 MCP tools:
 | `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
+| `set_emulation` | Per-tab emulation overrides: `location`, `timezone`, `language`, `color_scheme`, `reduced_motion`, `offline`, or `reset: true` (Firefox reports unsupported media settings cleanly) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
 
 Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.

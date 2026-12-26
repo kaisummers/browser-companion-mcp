@@ -4,6 +4,8 @@
  * privacy-locked, and logs are sanitised (no headers, cookies, bodies, or tokens in URLs).
  */
 
+import type { EmulationState } from "./emulation.js";
+
 export interface ConsoleEntry {
   at: string;
   level: string;
@@ -60,6 +62,7 @@ export interface TabObservation {
   downloads: DownloadInfo[];
   recording?: RecordingState;
   viewport?: Record<string, unknown>;
+  emulation?: EmulationState;
   enabled: boolean;
   /** AG-CR-024: entries held until a privacy check confirms no private field was showing. */
   pendConsole: ConsoleEntry[];

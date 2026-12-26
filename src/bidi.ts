@@ -915,6 +915,86 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return { unsupported: true } as T;
       }
 
+      case "Emulation.setGeolocationOverride": {
+        const context = sessionId ?? "";
+        const coordinates = {
+          latitude: Number(params.latitude),
+          longitude: Number(params.longitude),
+          ...(typeof params.accuracy === "number" ? { accuracy: params.accuracy } : {}),
+        };
+        try {
+          await this.raw.send("emulation.setGeolocationOverride", { contexts: [context], coordinates }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Geolocation emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.clearGeolocationOverride": {
+        const context = sessionId ?? "";
+        try {
+          await this.raw.send("emulation.setGeolocationOverride", { contexts: [context], coordinates: null }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Geolocation emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setTimezoneOverride": {
+        const context = sessionId ?? "";
+        const timezone = typeof params.timezoneId === "string" && params.timezoneId.length > 0 ? params.timezoneId : null;
+        try {
+          await this.raw.send("emulation.setTimezoneOverride", { contexts: [context], timezone }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Time zone emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setLocaleOverride": {
+        const context = sessionId ?? "";
+        const locale = typeof params.locale === "string" && params.locale.length > 0 ? params.locale : null;
+        try {
+          await this.raw.send("emulation.setLocaleOverride", { contexts: [context], locale }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Language/locale emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setEmulatedMedia": {
+        return {
+          unsupported: true,
+          reason: "Emulated media features (color_scheme and reduced_motion) are not supported by Firefox WebDriver BiDi.",
+        } as T;
+      }
+
+      case "Network.emulateNetworkConditions": {
+        const context = sessionId ?? "";
+        const networkConditions = params.offline ? { type: "offline" } : null;
+        try {
+          await this.raw.send("emulation.setNetworkConditions", { contexts: [context], networkConditions }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Offline network emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
       default:
         throw new BidiError(method, "unsupported operation", `Unsupported protocol method for WebDriver BiDi: ${method}`);
     }

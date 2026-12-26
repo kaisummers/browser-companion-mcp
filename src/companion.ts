@@ -32,6 +32,7 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import { apply_emulation, type EmulationInput, type EmulationResult } from "./emulation.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -2572,6 +2573,8 @@ export class Companion {
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
+        const tab_obs = this.observations.get(id);
+        if (tab_obs) tab_obs.emulation = undefined;
       }
     }
     this.ownership.remove(ids);
@@ -4265,6 +4268,32 @@ export class Companion {
     o.viewport = { width, height, deviceScaleFactor: dsf, mobile, touch: touchApplied, ...(p.orientation ? { orientation: p.orientation } : {}) };
     const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio, touchPoints: navigator.maxTouchPoints })").catch(() => undefined);
     return { targetId: id, requested: o.viewport, viewport: vp, ...(this.isBidi(h) && touch ? { note: "Touch emulation is not applied on Firefox." } : {}) };
+  }
+
+  /** AG-CR-115: Per-tab emulation overrides (location, timezone, language, color_scheme, reduced_motion, offline). */
+  async set_emulation(
+    targetId: string | undefined,
+    input: EmulationInput,
+  ): Promise<EmulationResult> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change emulation settings on");
+    const tab_obs = this.obs(id);
+    if (!tab_obs.emulation) tab_obs.emulation = {};
+    const transport = {
+      is_bidi: this.isBidi(h),
+      send: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, sessionId),
+      send_browser: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression: string): Promise<string | undefined> => {
+        const val = await this.evaluate(h, sessionId, expression);
+        return typeof val === "string" ? val : undefined;
+      },
+    };
+    const result = await apply_emulation(id, transport, tab_obs.emulation, input);
+    if (Object.keys(result.active).length === 0 && !tab_obs.emulation.original_user_agent) {
+      tab_obs.emulation = undefined;
+    }
+    return result;
   }
 
   async recording(
