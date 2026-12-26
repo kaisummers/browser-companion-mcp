@@ -4,6 +4,16 @@
 
 This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
 
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
+
 ## 0.5.0-rc.2 (release candidate)
 
 `0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
@@ -30,7 +40,7 @@ On Windows the Unix-socket holder is not available, so Chromium-family browsers 
 
 ### Option A: Zero-install via `npx`
 ```bash
-npx -y browser-companion-mcp
+npx -y browser-companion-mcp@beta
 ```
 
 ### Option B: Single-approval local install + companion launch
@@ -39,7 +49,7 @@ When integrating with a local assistant or harness that asks the user to approve
 ```bash
 APP="$HOME/.local/share/browser-companion-mcp/app" && \
 mkdir -p "$APP" && \
-npm --prefix "$APP" install --omit=dev browser-companion-mcp && \
+npm --prefix "$APP" install --omit=dev browser-companion-mcp@beta && \
 "$APP/node_modules/.bin/browser-companion-launch" --label "Agent" --group-color blue
 ```
 
@@ -62,7 +72,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"],
+      "args": ["-y", "browser-companion-mcp@beta"],
       "env": {
         "BROWSER_COMPANION_LABEL": "Agent",
         "BROWSER_COMPANION_GROUP_COLOR": "blue"
@@ -78,7 +88,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"],
+      "args": ["-y", "browser-companion-mcp@beta"],
       "env": {
         "BROWSER_COMPANION_LABEL": "Claude",
         "BROWSER_COMPANION_GROUP_COLOR": "orange"
@@ -362,8 +372,8 @@ When a companion daemon restarts while an older companion-launched browser proce
 
 On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`).
 
-- Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
-- Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
+- Install: `npx browser-companion-mcp@beta install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
+- Uninstall: `npx browser-companion-mcp@beta uninstall-gnome-helper`.
 - Background windows & stack depth (helper v4): PID-only matching, click/focus unpins background windows, and `KeepBehind` disarms after 1 window. `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 

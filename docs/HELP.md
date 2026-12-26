@@ -166,14 +166,14 @@ On GNOME Wayland, background windows opened by `open_tab` (`focusMode: "backgrou
 To enable bottom-of-stack placement, arbitrary stack depth, and automatic cross-browser priority window raising (Firefox, Brave, and Chrome), install or upgrade to the bundled scoped GNOME Shell helper (v3) once:
 
 ```bash
-npx browser-companion-mcp install-gnome-helper
+npx browser-companion-mcp@beta install-gnome-helper
 ```
 
 - **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
 - **No reboot or computer restart is required.**
 - **GNOME Shell helper v4:** Matches windows by browser PID / process group only (never title alone), unpins a background window immediately when you click or focus it, and disarms `KeepBehind` after catching the single companion-requested window.
 - **Fallback when helper v3+/v4 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
-- To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
+- To remove it later: `npx browser-companion-mcp@beta uninstall-gnome-helper`.
 
 ## Profile slots: automatic fallback when a profile is in use (0.5.0)
 

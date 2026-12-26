@@ -35,7 +35,7 @@ npm install
 npm run build
 ```
 
-Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
+Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`). That installs npm `latest` (`0.2.0`). For the `0.5.0-rc.2` release candidate, use `browser-companion-mcp@beta` instead (see below).
 
 ## 0.5.0-rc.2 (release candidate)
 
@@ -74,7 +74,7 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"]
+      "args": ["-y", "browser-companion-mcp@beta"]
     }
   }
 }
@@ -82,24 +82,24 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
 
 **Local mode over HTTP (loopback, bearer token required)**
 ```bash
-export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp@beta --http --http-port 3847
 ```
 The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`.
 
 **Relay mode with end-to-end encryption (remote clients)** — store the relay token in your keyring once, then:
 ```bash
-export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
+export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 **GNOME Shell helper v4 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
-npx -y browser-companion-mcp install-gnome-helper
+npx -y browser-companion-mcp@beta install-gnome-helper
 ```
 Then log out of the desktop and log back in once (no reboot). GNOME Shell on Wayland loads new extensions when the session starts.
 
 **See every option**
 ```bash
-npx -y browser-companion-mcp --help
+npx -y browser-companion-mcp@beta --help
 ```
 
 ## MCP client configuration
@@ -371,13 +371,13 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
    Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
-   npx browser-companion-mcp install-gnome-helper
+   npx browser-companion-mcp@beta install-gnome-helper
    ```
    - **One-time desktop log out & log back in required:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
    - **No reboot or computer restart is required.**
    - Remove anytime with:
      ```bash
-     npx browser-companion-mcp uninstall-gnome-helper
+     npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
