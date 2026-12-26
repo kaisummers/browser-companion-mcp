@@ -174,7 +174,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--headed` | – | headed (explicitly forces a visible window, overriding `--headless` / `BROWSER_COMPANION_HEADLESS=1`) |
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
 | `--allow-sites <csv>` | `BCM_ALLOW_SITES` (`BROWSER_COMPANION_ALLOW_SITES`) | unset (all `http://`/`https://` sites allowed; repeatable; supports `*.domain`; fixed at startup) |
-| `--deny-sites <csv>` | `BCM_DENY_SITES` (`BROWSER_COMPANION_DENY_SITES`, `BCM_BLOCK_SITES`) | unset (no sites denied; repeatable; supports `*.domain`; deny overrides allow; fixed at startup) |
+| `--deny-sites <csv>` | `BCM_DENY_SITES` (`BROWSER_COMPANION_DENY_SITES`, `BCM_BLOCK_SITES`) | unset (no sites denied; repeatable; supports `*.domain`; deny overrides allow; unioned with the deny env vars; fixed at startup) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
 | `--agent-name <name>` | `BCM_AGENT_NAME` | auto-detected calling-agent brand (cursor badge; tab titles/groups unless `--label` is explicit) |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
@@ -352,7 +352,12 @@ browser-companion-mcp --allow-sites "example.com,*.docs.example.org" --deny-site
 - **Wildcard & precedence:** `example.com` matches only the apex domain; `*.example.com` matches subdomains (`a.example.com`, `a.b.example.com`). Deny always takes precedence over allow.
 - **Fail closed:** when rules are active, malformed URLs and non-`http(s)` schemes (other than `about:blank`) are blocked.
 - **Enforced everywhere:** `open_tab`, `navigate_tab`, link clicks (including blocked popups), and HTTP/JS redirects are stopped before reaching blocked hosts on both Chromium (CDP) and Firefox (WebDriver BiDi). Blocked tabs display a plain, script-free **"Blocked by your site rules"** page and the tool returns the reason.
-- **Subframes (v1):** subframes pointing outside the rules are reported in `pageStatus.site_rule_subframes` rather than blocked (`PH-SITE-RULES-SUBFRAMES`).
+- **Blocked page origin:** a blocked navigation is failed with `BlockedByClient`, so the denied origin never commits. The tab then shows the plain blocked page on an opaque `data:` origin, and page reads cannot see the denied site's cookies, storage, or same-origin resources.
+- **Subframes:** subframe documents outside the rules are blocked before they load and are still listed in `pageStatus.site_rule_subframes`. `extract_page`, element refs, and frame scripts refuse disallowed subframes.
+- **Deny rules cover every resource type:** `fetch`, XHR, images, scripts, stylesheets, and beacons to a denied host are blocked with `BlockedByClient`. Allow rules apply to navigations only (top-level and subframe documents), so an allowed page can still load its own CDN assets unless a deny rule names that host.
+- **IP canonicalization:** IPv4-mapped IPv6 literals such as `[::ffff:127.0.0.1]` and `[::ffff:7f00:1]` are treated as the matching IPv4 address.
+- **Deny lists combine:** `--deny-sites` is unioned with `BCM_DENY_SITES`, `BROWSER_COMPANION_DENY_SITES`, and `BCM_BLOCK_SITES`; none overrides another. Wildcards over a bare top-level domain (`*.com`, `*.co.uk`) are rejected at startup.
+- **Popups and action results:** popups opened by owned tabs are paused until site-rule interception is installed, and are checked even when no opener is reported. `evaluate_page`, `press_key`, `type_text`, and `fill_form` return `site_rule_blocked: true` when the action triggers a blocked navigation.
 
 ## Multi-browser mode (opt-in)
 

@@ -10,7 +10,8 @@ import { createServer } from "../src/server.js";
 import { detectInstalledBrowsers } from "../src/discovery.js";
 import {
   EMPTY_SITE_RULES,
-  PH_SITE_RULES_SUBFRAMES,
+  is_denied_subresource,
+  normalize_hostname,
   build_blocked_page_data_url,
   build_blocked_page_html,
   create_site_rules,
@@ -78,6 +79,41 @@ async function start_test_site_server(): Promise<TestSiteServer> {
       res.end(`<!doctype html><html><head><title>With Subframe</title></head><body>
         <h1>Main Allowed</h1>
         <iframe src="http://127.0.0.1:${server_port}/subframe"></iframe>
+      </body></html>`);
+      return;
+    }
+    if (pathname === "/secret") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Set-Cookie": "denied_secret=leaked; Path=/" });
+      res.end("<!doctype html><html><head><title>Denied Secret</title></head><body>DENIED_SECRET_BODY<script>try{localStorage.setItem('denied_secret','leaked')}catch{}</script></body></html>");
+      return;
+    }
+    if (pathname === "/asset") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("denied asset");
+      return;
+    }
+    if (pathname === "/actions") {
+      const denied = `http://127.0.0.1:${server_port}`;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Actions</title></head><body>
+        <h1>Actions</h1>
+        <a id="enter-link" href="${denied}/enter-link">Enter link</a>
+        <form id="f" action="${denied}/form-submit" method="get"><input id="q" name="q"></form>
+        <img src="${denied}/asset-img" alt="">
+        <script>
+          fetch("${denied}/asset-fetch").catch(() => {});
+          try { navigator.sendBeacon("${denied}/asset-beacon", "x"); } catch {}
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (pathname === "/popup") {
+      const denied = `http://127.0.0.1:${server_port}`;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Popup</title></head><body>
+        <button id="pop-denied" onclick="window.open('${denied}/popup-denied')">denied</button>
+        <button id="pop-js" onclick="window.open('javascript:document.title=1')">js</button>
+        <button id="pop-blob" onclick="window.open(URL.createObjectURL(new Blob(['<p>blob</p>'], { type: 'text/html' })))">blob</button>
       </body></html>`);
       return;
     }
@@ -230,7 +266,8 @@ test("AG-CR-110 unit: CLI flags, env vars, deep immutability, and no MCP mutatio
   assert(cfg.site_rules);
   assert.equal(cfg.site_rules.active, true);
   assert.deepEqual([...cfg.site_rules.allow], ["example.com", "*.example.org", "localhost"]);
-  assert.deepEqual([...cfg.site_rules.deny], ["bank.example.org", "evil.example"]);
+  // L1: CLI deny flags are unioned with env deny lists instead of overriding them.
+  assert.deepEqual([...cfg.site_rules.deny], ["bank.example.org", "evil.example", "also-ignored.example"]);
 
   // Frozen at startup: cannot be mutated in memory.
   assert.equal(Object.isFrozen(cfg.site_rules), true);
@@ -277,8 +314,7 @@ test("AG-CR-110 unit: blocked page HTML escapes dynamic fields and forbids scrip
   assert.ok(build_blocked_page_data_url(decision).startsWith("data:text/html;charset=utf-8,"));
 });
 
-test("AG-CR-110 unit: subframes are reported (not blocked) in v1 (PH-SITE-RULES-SUBFRAMES)", () => {
-  assert.equal(PH_SITE_RULES_SUBFRAMES, "PH-SITE-RULES-SUBFRAMES");
+test("AG-CR-110 unit: disallowed subframes are identified for blocking and reporting", () => {
   const rules = create_site_rules({ allow: ["allowed.example"], deny: ["tracker.example"] });
   const reports = evaluate_subframe_urls(
     [
@@ -294,6 +330,55 @@ test("AG-CR-110 unit: subframes are reported (not blocked) in v1 (PH-SITE-RULES-
   assert.equal(reports[0].matched_rule, "tracker.example");
   assert.equal(reports[1].frame_id, "f3");
   assert.match(reports[1].reason, /allow list/i);
+});
+
+
+test("AG-CR-110 security H4: IPv4-mapped IPv6 literals canonicalize to dotted-quad IPv4", () => {
+  assert.equal(normalize_hostname("[::ffff:7f00:1]"), "127.0.0.1");
+  assert.equal(normalize_hostname("[::ffff:127.0.0.1]"), "127.0.0.1");
+  assert.equal(normalize_hostname("[::ffff:a00:1]"), "10.0.0.1");
+  assert.equal(normalize_hostname("[::1]"), "[::1]");
+  const rules = create_site_rules({ deny: ["127.0.0.1", "10.0.0.1"] });
+  for (const url of [
+    "http://[::ffff:7f00:1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[0:0:0:0:0:ffff:127.0.0.1]/x",
+    "http://[::ffff:a00:1]/",
+    "http://[::ffff:10.0.0.1]/",
+  ]) {
+    assert.equal(evaluate_site_url(url, rules).allowed, false, `expected deny for ${url}`);
+  }
+  assert.equal(evaluate_site_url("http://[::ffff:808:808]/", rules).allowed, true);
+  assert.deepEqual([...create_site_rules({ deny: ["[::ffff:127.0.0.1]"] }).deny], ["127.0.0.1"]);
+});
+
+test("AG-CR-110 security H3: deny rules cover subresources while allow rules scope navigations", () => {
+  const deny_only = create_site_rules({ deny: ["127.0.0.1", "*.tracker.example"] });
+  assert.equal(is_denied_subresource("http://127.0.0.1/pixel.png", deny_only), true);
+  assert.equal(is_denied_subresource("http://[::ffff:7f00:1]/api", deny_only), true);
+  assert.equal(is_denied_subresource("https://a.tracker.example/beacon", deny_only), true);
+  assert.equal(is_denied_subresource("https://cdn.example/app.js", deny_only), false);
+  assert.equal(is_denied_subresource("data:image/png;base64,AAAA", deny_only), false);
+  const allow_only = create_site_rules({ allow: ["localhost"] });
+  assert.equal(is_denied_subresource("https://cdn.example/app.js", allow_only), false);
+  assert.equal(evaluate_site_url("https://cdn.example/", allow_only).allowed, false);
+  const both = create_site_rules({ allow: ["localhost"], deny: ["cdn.example"] });
+  assert.equal(is_denied_subresource("https://cdn.example/app.js", both), true);
+  assert.equal(is_denied_subresource("https://cdn.example/app.js", EMPTY_SITE_RULES), false);
+});
+
+test("AG-CR-110 security L1: deny CLI flags union with env deny lists and bare-TLD wildcards are rejected", () => {
+  const cfg = loadConfig(parseArgs(["--deny-sites", "cli.example"]), {
+    BCM_DENY_SITES: "bcm.example",
+    BROWSER_COMPANION_DENY_SITES: "long.example",
+    BCM_BLOCK_SITES: "block.example",
+  });
+  assert.deepEqual([...(cfg.site_rules?.deny ?? [])], ["cli.example", "bcm.example", "long.example", "block.example"]);
+  for (const broad of ["*.com", "*.org", "*.net", "*.uk", "*.co.uk", "*.com.au"]) {
+    assert.throws(() => normalize_site_pattern(broad), /too broad/i, `expected rejection for ${broad}`);
+  }
+  assert.equal(normalize_site_pattern("*.example.com"), "*.example.com");
+  assert.equal(normalize_site_pattern("*.example.co.uk"), "*.example.co.uk");
 });
 
 // ---------------------------------------------------------------------------
@@ -380,6 +465,88 @@ async function run_live_site_rule_suite(opts: { browser_bin: string; prefix: str
     const ps = sub_nav.pageStatus as Record<string, unknown> | undefined;
     const reported = (ps?.site_rule_subframes as Array<{ host?: string }> | undefined) ?? [];
     assert.ok(reported.some((entry) => entry.host === "127.0.0.1"), "disallowed subframe should be reported in pageStatus.site_rule_subframes");
+    // H2: the disallowed subframe document is blocked before it reaches the server, and cannot be read.
+    assert.equal(srv.hits.get("/subframe") ?? 0, 0, "disallowed subframe document must not load");
+    const sub_page = await companion.extractPage(tid);
+    const sub_frames = (sub_page.frames as Array<Record<string, unknown>> | undefined) ?? [];
+    assert.ok(sub_frames.length > 0, "subframe entry should be listed");
+    for (const frame of sub_frames) {
+      // A blocked frame is either refused by site rules or left empty (about:blank); it never carries denied content.
+      assert.doesNotMatch(String(frame.text ?? ""), /Subframe content/);
+      if (frame.text) assert.fail("disallowed subframe content must not be extracted");
+      if (frame.unavailable !== undefined) assert.match(String(frame.unavailable), /site rules/i);
+    }
+
+    // H1: blocked tab sits on an opaque data: origin, not the denied origin.
+    await companion.navigateTab(tid, `http://127.0.0.1:${srv.port}/secret`);
+    const origin_probe = await companion.evaluatePage(
+      tid,
+      "({ href: location.href, protocol: location.protocol, origin: location.origin, cookie: (() => { try { return document.cookie; } catch (e) { return 'threw'; } })(), storage: (() => { try { return localStorage.getItem('denied_secret'); } catch (e) { return 'threw'; } })() })",
+    );
+    const probe = origin_probe.value as Record<string, unknown>;
+    assert.equal(probe.protocol, "data:", `blocked tab must be on data: origin, got ${String(probe.href)}`);
+    assert.equal(probe.origin, "null");
+    assert.doesNotMatch(String(probe.cookie ?? ""), /denied_secret/);
+    assert.notEqual(probe.storage, "leaked");
+    assert.equal(srv.hits.get("/secret") ?? 0, 0);
+    const blocked_extract = await companion.extractPage(tid);
+    assert.doesNotMatch(String(blocked_extract.text ?? ""), /DENIED_SECRET_BODY/);
+    // Repeated blocked navigation to the same URL is still reported.
+    const repeat = await companion.navigateTab(tid, `http://127.0.0.1:${srv.port}/secret`);
+    assert.equal(repeat.site_rule_blocked, true);
+
+    // H4: IPv4-mapped IPv6 forms of a denied IPv4 address are denied too.
+    for (const mapped of [`http://[::ffff:7f00:1]:${srv.port}/mapped-hex`, `http://[::ffff:127.0.0.1]:${srv.port}/mapped-dotted`]) {
+      const mapped_nav = await companion.navigateTab(tid, mapped);
+      assert.equal(mapped_nav.site_rule_blocked, true, `expected block for ${mapped}`);
+    }
+    assert.equal(srv.hits.get("/mapped-hex") ?? 0, 0);
+    assert.equal(srv.hits.get("/mapped-dotted") ?? 0, 0);
+
+    // H3: subresources from an allowed page to a denied host are blocked.
+    const actions_nav = await companion.navigateTab(tid, `http://localhost:${srv.port}/actions`);
+    assert.equal(actions_nav.site_rule_blocked, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    for (const asset of ["/asset-img", "/asset-fetch", "/asset-beacon"]) {
+      assert.equal(srv.hits.get(asset) ?? 0, 0, `${asset} to denied host must be blocked`);
+    }
+
+    // M2: evaluate_page navigation to a denied URL is reported as blocked.
+    const eval_block = await companion.evaluatePage(tid, `location.href = "http://127.0.0.1:${srv.port}/eval-nav"`);
+    assert.equal(eval_block.site_rule_blocked, true, "evaluate_page blocked navigation should be reported");
+    assert.equal(srv.hits.get("/eval-nav") ?? 0, 0);
+
+    // M2: pressing Enter on a link to a denied URL is reported as blocked.
+    await companion.navigateTab(tid, `http://localhost:${srv.port}/actions`);
+    await companion.evaluatePage(tid, "document.getElementById('enter-link').focus()");
+    const key_block = await companion.pressKey(tid, "Enter");
+    assert.equal(key_block.site_rule_blocked, true, "press_key blocked navigation should be reported");
+    assert.equal(srv.hits.get("/enter-link") ?? 0, 0);
+
+    // M2: type_text with submit into a form posting to a denied URL is reported as blocked.
+    await companion.navigateTab(tid, `http://localhost:${srv.port}/actions`);
+    const type_block = await companion.typeText(tid, { selector: "#q", text: "hello", submit: true });
+    assert.equal(type_block.site_rule_blocked, true, "type_text submit blocked navigation should be reported");
+    assert.equal(srv.hits.get("/form-submit") ?? 0, 0);
+
+    // M1: popups to denied or non-http URLs are intercepted.
+    await companion.navigateTab(tid, `http://localhost:${srv.port}/popup`);
+    await companion.click(tid, { selector: "#pop-denied" });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(srv.hits.get("/popup-denied") ?? 0, 0, "popup to denied URL must not reach denied server");
+    await companion.click(tid, { selector: "#pop-js" }).catch(() => undefined);
+    await companion.click(tid, { selector: "#pop-blob" }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const internals = companion as unknown as {
+      conn(): Promise<unknown>;
+      liveTargets(h: unknown): Promise<Array<{ targetId: string; type: string; url: string }>>;
+    };
+    const live = await internals.liveTargets(await internals.conn());
+    const popup_targets = live.filter((t) => t.type === "page" && t.targetId !== tid);
+    for (const popup of popup_targets) {
+      assert.doesNotMatch(popup.url, /^(javascript|blob):/i, `popup must not stay on ${popup.url}`);
+      assert.doesNotMatch(popup.url, /^http:\/\/127\.0\.0\.1:/, `popup must not stay on denied origin ${popup.url}`);
+    }
   } finally {
     await companion.stop({ force: true }).catch(() => undefined);
     await srv.close();

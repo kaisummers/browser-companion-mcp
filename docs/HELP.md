@@ -257,4 +257,4 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 
 ## Per-site allow and deny lists
 
-Use `--allow-sites <domains>` (`BCM_ALLOW_SITES`) and `--deny-sites <domains>` (`BCM_DENY_SITES`) at startup to restrict navigation by domain (supports `*.domain`, deny overrides allow, immutable at runtime). Blocked navigations render a plain **"Blocked by your site rules"** page and `browser_status` reports the active `site_rules`.
+Use `--allow-sites <domains>` (`BCM_ALLOW_SITES`) and `--deny-sites <domains>` (`BCM_DENY_SITES`) at startup to restrict navigation by domain (supports `*.domain`, deny overrides allow, immutable at runtime). Blocked navigations render a plain **"Blocked by your site rules"** page on an opaque `data:` origin, and `browser_status` reports the active `site_rules`. Disallowed subframes are blocked, and deny rules also block subresources to denied hosts. `--deny-sites` is combined with `BCM_DENY_SITES` rather than replacing it.

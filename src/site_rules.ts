@@ -7,8 +7,6 @@
  * closed.
  */
 
-export const PH_SITE_RULES_SUBFRAMES = "PH-SITE-RULES-SUBFRAMES";
-
 export interface SiteRules {
   readonly allow: readonly string[];
   readonly deny: readonly string[];
@@ -48,7 +46,30 @@ function is_ipv6_literal(value: string): boolean {
   if (value.startsWith("[") && value.endsWith("]")) {
     return value.slice(1, -1).includes(":");
   }
-  return value.includes(":") && /^[0-9a-f:]+$/i.test(value);
+  // Unbracketed literals never contain dots unless they are IPv4-mapped with a dotted quad.
+  return value.includes(":") && (/^[0-9a-f:]+$/i.test(value) || /^[0-9a-f:]*:[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/i.test(value));
+}
+
+/**
+ * Canonicalize an IPv4-mapped IPv6 literal ("[::ffff:7f00:1]" or "[::ffff:127.0.0.1]") to dotted-quad
+ * IPv4 so a deny rule for "127.0.0.1" cannot be bypassed through the mapped form. Other hosts pass through.
+ */
+function canonicalize_mapped_ipv4(host: string): string {
+  const m = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(host);
+  if (!m) return host;
+  const high = parseInt(m[1], 16);
+  const low = parseInt(m[2], 16);
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+}
+
+// Multi-label public suffixes that act as a bare TLD for wildcard purposes.
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "net.uk",
+  "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.in", "co.za", "com.cn",
+]);
+
+function is_bare_tld_wildcard_suffix(normalized_suffix: string): boolean {
+  return !normalized_suffix.includes(".") || MULTI_LABEL_PUBLIC_SUFFIXES.has(normalized_suffix);
 }
 
 /**
@@ -61,7 +82,7 @@ export function normalize_hostname(raw_host: string): string | undefined {
   const candidate = trimmed.includes(":") && !trimmed.startsWith("[") ? `[${trimmed}]` : trimmed;
   try {
     const parsed = new URL(`http://${candidate}`);
-    const host = strip_trailing_dots(parsed.hostname.toLowerCase());
+    const host = canonicalize_mapped_ipv4(strip_trailing_dots(parsed.hostname.toLowerCase()));
     return host || undefined;
   } catch {
     return undefined;
@@ -110,6 +131,9 @@ export function normalize_site_pattern(raw: string, source_name = "site rule"): 
   const normalized = normalize_hostname(cleaned_part);
   if (!normalized) {
     throw new Error(`Invalid ${source_name} "${raw}": invalid domain or IP address`);
+  }
+  if (wildcard && is_bare_tld_wildcard_suffix(normalized)) {
+    throw new Error(`Invalid ${source_name} "${raw}": wildcards over a bare top-level domain are too broad (e.g. *.com, *.co.uk)`);
   }
   return wildcard ? `*.${normalized}` : normalized;
 }
@@ -270,8 +294,29 @@ export function evaluate_site_url(raw_url: string, rules: SiteRules | undefined)
 }
 
 /**
- * Evaluate subframe URLs against site rules.
- * In v1 (PH-SITE-RULES-SUBFRAMES), disallowed subframes are reported rather than blocked.
+ * Decide whether a non-Document request (fetch, XHR, image, script, stylesheet, beacon, ...) must be blocked.
+ * Deny rules apply to every resource type. Allow rules scope navigations (top-level and subframe documents)
+ * only, so an allowed page can still load its own CDN assets unless a deny rule names that host.
+ * Non-http(s) subresources (data:, blob:) are not network hosts and are left alone.
+ */
+export function is_denied_subresource(raw_url: string, rules: SiteRules | undefined): boolean {
+  const effective = rules ?? EMPTY_SITE_RULES;
+  if (!effective.active || effective.deny.length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw_url);
+  } catch {
+    return false;
+  }
+  if (!ALLOWED_RULE_SCHEMES.has(parsed.protocol)) return false;
+  const host = normalize_hostname(parsed.hostname);
+  if (!host) return false;
+  return effective.deny.some((pattern) => match_site_pattern(host, pattern));
+}
+
+/**
+ * Evaluate subframe URLs against site rules. Disallowed subframe documents are blocked at the
+ * network layer and refused by frame reads; this helper lists the disallowed ones for reporting.
  */
 export function evaluate_subframe_urls(
   frames: readonly { url: string; frame_id?: string }[],

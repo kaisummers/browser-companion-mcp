@@ -573,6 +573,11 @@ export class BidiProtocolAdapter implements ProtocolClient {
     timeoutMs = 30_000,
   ): Promise<T> {
     switch (method) {
+      case "Target.setAutoAttach": {
+        // BiDi network intercepts are session-wide; there is no per-target auto-attach to configure.
+        return {} as T;
+      }
+
       case "Target.setDiscoverTargets": {
         await this.raw.send("session.subscribe", { events: BIDI_SUBSCRIBED_EVENTS }, timeoutMs);
         return {} as T;

@@ -42,6 +42,7 @@ import {
   build_blocked_page_html,
   evaluate_site_url,
   format_site_rules_status,
+  is_denied_subresource,
 } from "./site_rules.js";
 import {
   applyCompanionPrefix,
@@ -319,6 +320,10 @@ export class Companion {
   private readonly blocked_subframes = new Map<string, SubframeRuleReport[]>();
   private readonly blocked_page_urls = new Set<string>();
   private site_rule_block_counter = 0;
+  /** M1: popup page targets opened by owned tabs, tracked from auto-attach even when openerId is missing. */
+  private readonly site_rule_popups = new Map<string, string>();
+  /** H2: sessions of out-of-process iframe targets, mapped to the owned tab that embeds them. */
+  private readonly site_rule_frame_sessions = new Map<string, string>();
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
     this.browser = opts.primaryManager ?? new BrowserManager(config);
@@ -1061,9 +1066,99 @@ export class Companion {
 
   private async enable_site_rule_interception(h: BrowserHandle, session_id: string): Promise<void> {
     if (!this.site_rules.active) return;
+    // All resource types: deny rules block subresources too (H3); documents are checked against allow + deny.
     await h.client
-      .send("Fetch.enable", { patterns: [{ requestStage: "Request", resourceType: "Document" }] }, session_id)
+      .send("Fetch.enable", { patterns: [{ requestStage: "Request" }] }, session_id)
       .catch(() => undefined);
+    // M1: pause popups and out-of-process iframes of this tab until interception is installed.
+    // Firefox BiDi has no Target.setAutoAttach; its intercepts are context-wide and never throw here.
+    await h.client
+      .send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, session_id)
+      .catch(() => undefined);
+    if (!this.isBidi(h)) {
+      await h.client
+        .send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+        .catch(() => undefined);
+    }
+  }
+
+  private async fail_site_rule_request(h: BrowserHandle, request_id: string, session_id?: string): Promise<void> {
+    await h.client
+      .send("Fetch.failRequest", { requestId: request_id, errorReason: "BlockedByClient" }, session_id)
+      .catch(() => undefined);
+  }
+
+  /** Resolve the owned tab a paused request belongs to, including popup and OOPIF sessions. */
+  private site_rule_target_for_session(browser_key: BrowserKey, session_id: string | undefined): string | undefined {
+    if (!session_id) return undefined;
+    const key = browser_key + ":" + session_id;
+    return this.sessionToTarget.get(key) ?? this.site_rule_frame_sessions.get(key);
+  }
+
+  private async handle_attached_target(h: BrowserHandle, browser_key: BrowserKey, params: any, parent_session_id?: string): Promise<void> {
+    const child_session = typeof params?.sessionId === "string" ? params.sessionId : "";
+    if (!child_session) return;
+    const info = params?.targetInfo ?? {};
+    const child_target = typeof info.targetId === "string" ? info.targetId : "";
+    const type = typeof info.type === "string" ? info.type : "";
+    try {
+      if (!this.site_rules.active || (type !== "page" && type !== "iframe")) return;
+      const parent_target = parent_session_id ? this.site_rule_target_for_session(browser_key, parent_session_id) : undefined;
+      const opener = typeof info.openerId === "string" ? info.openerId : undefined;
+      const owner = parent_target ?? (opener && this.ownership.isOwned(opener) ? opener : undefined);
+      if (!owner || !child_target) return;
+      const key = browser_key + ":" + child_session;
+      if (type === "iframe") {
+        this.site_rule_frame_sessions.set(key, owner);
+      } else if (!this.ownership.isOwned(child_target)) {
+        this.site_rule_popups.set(child_target, owner);
+        if (!this.sessionToTarget.has(key)) this.sessionToTarget.set(key, child_target);
+      }
+      await h.client.send("Page.enable", {}, child_session).catch(() => undefined);
+      await this.enable_site_rule_interception(h, child_session);
+      const child_url = typeof info.url === "string" ? info.url : "";
+      if (type === "page" && child_url && child_url !== "about:blank" && !this.blocked_page_urls.has(child_url)) {
+        const decision = evaluate_site_url(child_url, this.site_rules);
+        if (!decision.allowed) {
+          this.record_site_rule_block(owner, decision);
+          await this.render_blocked_page(h, child_target, child_session, decision);
+        }
+      }
+    } finally {
+      // Always resume: a paused target must never be left waiting, even when rules do not apply.
+      if (params?.waitingForDebugger) {
+        await h.client.send("Runtime.runIfWaitingForDebugger", {}, child_session).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Return the site-rule decision refusing a child frame, or undefined when the frame may be read or scripted. */
+  private async disallowed_frame_decision(
+    h: BrowserHandle,
+    session_id: string,
+    frame_id: string | undefined,
+  ): Promise<SiteRuleDecision | undefined> {
+    if (!this.site_rules.active || !frame_id || frame_id === session_id) return undefined;
+    const tree = await this.frameTree(h, session_id);
+    const node = tree.find((f) => f.frameId === frame_id);
+    if (!node || node.depth === 0) return undefined;
+    const decision = evaluate_site_url(node.url, this.site_rules);
+    return decision.allowed ? undefined : decision;
+  }
+
+  private async site_rule_block_after(
+    id: string,
+    seq_before: number,
+    result: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!this.site_rules.active) return result;
+    // Navigation triggered by script, keys, or form submission is asynchronous; wait briefly for the block.
+    for (let i = 0; i < 30; i++) {
+      const blk = this.site_rule_blocks.get(id);
+      if (blk && blk.seq > seq_before) return { ...result, ...this.build_site_rule_block_fields(blk.decision) };
+      await sleep(50);
+    }
+    return result;
   }
 
   private async render_blocked_page(
@@ -1092,58 +1187,69 @@ export class Companion {
   ): Promise<void> {
     const request_id = typeof params?.requestId === "string" ? params.requestId : "";
     if (!request_id) return;
+    let settled = false;
     const continue_req = async () => {
+      settled = true;
       await h.client.send("Fetch.continueRequest", { requestId: request_id }, session_id).catch(() => undefined);
     };
-    const tid = session_id ? this.sessionToTarget.get(browser_key + ":" + session_id) : undefined;
-    const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
-    const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "Document";
-    if (!tid || resource_type !== "Document") {
-      await continue_req();
-      return;
-    }
-    const frame_id = typeof params?.frameId === "string" ? params.frameId : tid;
-    if (frame_id !== tid) {
-      // AG-CR-110 v1 (PH-SITE-RULES-SUBFRAMES): report disallowed subframes without blocking them.
-      const sub_decision = evaluate_site_url(req_url, this.site_rules);
-      if (!sub_decision.allowed) {
-        this.record_blocked_subframe(tid, {
-          url: sub_decision.url,
-          ...(sub_decision.host ? { host: sub_decision.host } : {}),
-          frame_id,
-          ...(sub_decision.matched_rule ? { matched_rule: sub_decision.matched_rule } : {}),
-          reason: sub_decision.reason,
-        });
+    const fail_req = async () => {
+      settled = true;
+      await this.fail_site_rule_request(h, request_id, session_id);
+    };
+    try {
+      const tid = this.site_rule_target_for_session(browser_key, session_id);
+      const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
+      const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "Document";
+      if (!tid) {
+        await continue_req();
+        return;
       }
-      await continue_req();
-      return;
+      if (resource_type !== "Document") {
+        // H3: deny rules apply to every resource type (fetch, XHR, img, script, beacon, ...).
+        if (is_denied_subresource(req_url, this.site_rules)) await fail_req();
+        else await continue_req();
+        return;
+      }
+      const frame_id = typeof params?.frameId === "string" ? params.frameId : tid;
+      const is_iframe_session = Boolean(session_id && this.site_rule_frame_sessions.has(browser_key + ":" + session_id));
+      if (frame_id !== tid || is_iframe_session) {
+        // H2: disallowed subframe documents are blocked, and still reported in pageStatus.site_rule_subframes.
+        const sub_decision = evaluate_site_url(req_url, this.site_rules);
+        if (!sub_decision.allowed && !this.blocked_page_urls.has(req_url)) {
+          this.record_blocked_subframe(tid, {
+            url: sub_decision.url,
+            ...(sub_decision.host ? { host: sub_decision.host } : {}),
+            frame_id,
+            ...(sub_decision.matched_rule ? { matched_rule: sub_decision.matched_rule } : {}),
+            reason: sub_decision.reason,
+          });
+          await fail_req();
+          return;
+        }
+        await continue_req();
+        return;
+      }
+      if (this.blocked_page_urls.has(req_url)) {
+        await continue_req();
+        return;
+      }
+      const decision = evaluate_site_url(req_url, this.site_rules);
+      if (decision.allowed) {
+        await continue_req();
+        return;
+      }
+      // H1: fail the navigation so the denied origin never commits, then show the blocked page on an
+      // opaque data: origin. The block is recorded against the popup's opener tab as well.
+      const report_tid = this.site_rule_popups.get(tid) ?? tid;
+      this.record_site_rule_block(report_tid, decision);
+      await fail_req();
+      const render_session = session_id ?? this.sessions.get(tid);
+      if (render_session) await this.render_blocked_page(h, tid, render_session, decision);
+    } catch {
+      // L2: never leave an intercepted request paused.
+    } finally {
+      if (!settled) await continue_req();
     }
-    if (this.blocked_page_urls.has(req_url)) {
-      await continue_req();
-      return;
-    }
-    const decision = evaluate_site_url(req_url, this.site_rules);
-    if (decision.allowed) {
-      await continue_req();
-      return;
-    }
-    this.record_site_rule_block(tid, decision);
-    const html = build_blocked_page_html(decision);
-    await h.client
-      .send(
-        "Fetch.fulfillRequest",
-        {
-          requestId: request_id,
-          responseCode: 403,
-          responseHeaders: [
-            { name: "Content-Type", value: "text/html; charset=utf-8" },
-            { name: "Cache-Control", value: "no-store" },
-          ],
-          body: Buffer.from(html, "utf8").toString("base64"),
-        },
-        session_id,
-      )
-      .catch(() => undefined);
   }
 
   private async handle_popup_target_created(
@@ -1155,14 +1261,20 @@ export class Companion {
     if (!info || info.type !== "page") return;
     const opener_id = typeof info.openerId === "string" ? info.openerId : undefined;
     const popup_id = typeof info.targetId === "string" ? info.targetId : undefined;
-    if (!opener_id || !popup_id || !this.ownership.isOwned(opener_id)) return;
+    if (!popup_id || this.ownership.isOwned(popup_id)) return;
+    // M1: do not rely solely on openerId. A popup already seen through auto-attach is tracked;
+    // otherwise an opener owned by this companion identifies it. Untracked, opener-less targets are left alone.
+    const tracked_owner = this.site_rule_popups.get(popup_id);
+    const owner = tracked_owner ?? (opener_id && this.ownership.isOwned(opener_id) ? opener_id : undefined);
+    if (!owner) return;
+    this.site_rule_popups.set(popup_id, owner);
     const popup_url = typeof info.url === "string" ? info.url : "";
     try {
       const popup_sid = await this.session(h, browser_key, popup_id);
       if (popup_url && popup_url !== "about:blank" && !this.blocked_page_urls.has(popup_url)) {
         const decision = evaluate_site_url(popup_url, this.site_rules);
         if (!decision.allowed) {
-          this.record_site_rule_block(opener_id, decision);
+          this.record_site_rule_block(owner, decision);
           await this.render_blocked_page(h, popup_id, popup_sid, decision);
         }
       }
@@ -1192,6 +1304,9 @@ export class Companion {
         void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
         return;
       }
+      if (method === "Target.attachedToTarget") {
+        void this.handle_attached_target(h, browserKey, params, sessionId);
+      }
       if (method === "Target.targetCreated" && this.site_rules.active) {
         void this.handle_popup_target_created(h, browserKey, params);
       }
@@ -1205,6 +1320,7 @@ export class Companion {
         this.handoverTabs.delete(params.targetId);
         this.site_rule_blocks.delete(params.targetId);
         this.blocked_subframes.delete(params.targetId);
+        this.site_rule_popups.delete(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -1224,7 +1340,7 @@ export class Companion {
         method === "Page.loadEventFired"
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
-        if (tid && sessionId && this.ownership.isOwned(tid)) {
+        if (tid && sessionId && (this.ownership.isOwned(tid) || this.site_rule_popups.has(tid))) {
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
           if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
             this.blocked_subframes.delete(tid);
@@ -1235,15 +1351,16 @@ export class Companion {
             !params?.frame?.parentId &&
             frameUrl &&
             frameUrl !== "about:blank" &&
+            !/^(chrome-error|about:neterror):?/.test(frameUrl) &&
             !this.blocked_page_urls.has(frameUrl)
           ) {
             const decision = evaluate_site_url(frameUrl, this.site_rules);
             if (!decision.allowed) {
-              const existing_block = this.site_rule_blocks.get(tid);
-              if (!existing_block || existing_block.decision.url !== decision.url) {
-                void this.render_blocked_page(h, tid, sessionId, decision);
-                return;
-              }
+              // H1: never suppress a repeated or redirected blocked navigation.
+              const popup_owner = this.site_rule_popups.get(tid);
+              if (popup_owner) this.record_site_rule_block(popup_owner, decision);
+              void this.render_blocked_page(h, tid, sessionId, decision);
+              return;
             }
           }
           if (frameUrl && frameUrl !== "about:blank") {
@@ -2729,14 +2846,28 @@ export class Companion {
 
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
-      if (r.errorText && r.errorText !== "net::ERR_ABORTED") throw new Error("Navigation failed: " + r.errorText);
+      if (r.errorText && r.errorText !== "net::ERR_ABORTED") {
+        // A redirect into a site-rule block is failed with BlockedByClient; that is a block, not a navigation error.
+        const blk = this.site_rule_blocks.get(id);
+        const blocked_by_rules = this.site_rules.active && blk && blk.seq > block_seq_before && /BLOCKED_BY_CLIENT|interrupted/i.test(r.errorText);
+        if (!blocked_by_rules) throw new Error("Navigation failed: " + r.errorText);
+      }
       await this.waitForLoad(h, browserKey, id, 20_000, safe).catch(() => undefined);
     };
 
-    if (!wasLocked && !targetIsSensitive) {
-      await this.withWorkingTitle(h, id, sessionId, doNav);
-    } else {
-      await doNav();
+    const site_rule_blocked_since = () => {
+      const blk = this.site_rule_blocks.get(id);
+      return Boolean(this.site_rules.active && blk && blk.seq > block_seq_before);
+    };
+    try {
+      if (!wasLocked && !targetIsSensitive) {
+        await this.withWorkingTitle(h, id, sessionId, doNav);
+      } else {
+        await doNav();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!(site_rule_blocked_since() && /BLOCKED_BY_CLIENT|interrupted/i.test(msg))) throw err;
     }
 
     const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
@@ -3281,6 +3412,7 @@ export class Companion {
   async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "type text into");
     await this.enableObservers(h, browserKey, id, sessionId);
+    const type_block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
@@ -3336,12 +3468,14 @@ export class Companion {
       await this.borderPulse(h, sessionId, 450);
       return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const typed = { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    return this.site_rule_block_after(id, type_block_seq_before, typed);
   }
 
   async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "send key to");
     await this.enableObservers(h, browserKey, id, sessionId);
+    const key_block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
     const before = await this.pageSnapshot(h, id, sessionId);
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
@@ -3350,7 +3484,8 @@ export class Companion {
       await this.pressKeyOn(h, sessionId, key, modifiers);
       return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
-    return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    const keyed = { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
+    return this.site_rule_block_after(id, key_block_seq_before, keyed);
   }
 
   private async pressKeyOn(h: BrowserHandle, sessionId: string, key: string, modifiers: string[] = []): Promise<void> {
@@ -3384,10 +3519,12 @@ export class Companion {
 
   async evaluatePage(targetId: string | undefined, expression: string): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "evaluate script in");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const eval_block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
+    const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       const value = await this.evaluate<unknown>(h, sessionId, expression);
       return { targetId: id, value };
     });
+    return this.site_rule_block_after(id, eval_block_seq_before, res);
   }
 
   async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
@@ -3727,6 +3864,8 @@ export class Companion {
   private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000): Promise<T> {
     let contextId: number | string | undefined;
     let useBidiFrame = false;
+    const frame_block = await this.disallowed_frame_decision(h, sessionId, frameId);
+    if (frame_block) throw new Error(`Refused by site rules: ${frame_block.reason}`);
     if (frameId && this.isBidi(h)) {
       useBidiFrame = frameId !== sessionId;
     } else if (frameId && await this.isOopif(h, sessionId, frameId)) {
@@ -4088,7 +4227,8 @@ export class Companion {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "fill a form in");
     if (!Array.isArray(fields) || fields.length === 0) throw new Error("fill_form needs at least one field.");
     if (fields.length > 50) throw new Error("fill_form accepts at most 50 fields per call.");
-    return this.withWorkingTitle(h, id, sessionId, async () => {
+    const fill_block_seq_before = this.site_rule_blocks.get(id)?.seq ?? 0;
+    const filled = await this.withWorkingTitle(h, id, sessionId, async () => {
       const results: Record<string, unknown>[] = [];
       for (const f of fields) {
         results.push(await this.fillOneField(h, id, f));
@@ -4102,6 +4242,7 @@ export class Companion {
         ...(privacy.locked ? { privacyLocked: true, privacyReason: privacy.reason } : {}),
       };
     });
+    return this.site_rule_block_after(id, fill_block_seq_before, filled);
   }
 
   private async fillOneField(
@@ -4608,6 +4749,13 @@ export class Companion {
         ref: prefix,
         ...(so ? { selector: so.selector } : {}),
       };
+      const frame_block = this.site_rules.active ? evaluate_site_url(node.url, this.site_rules) : undefined;
+      if (frame_block && !frame_block.allowed) {
+        entry.unavailable = `Refused by site rules: ${frame_block.reason}`.slice(0, 200);
+        entry.site_rule_blocked = true;
+        frames.push(entry);
+        continue;
+      }
       try {
         const data = await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000);
         if (data) {

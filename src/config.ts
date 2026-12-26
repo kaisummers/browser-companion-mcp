@@ -330,7 +330,13 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
   const site_rules = create_site_rules({
     allow: overrides.allow_sites ?? env.BCM_ALLOW_SITES ?? env.BROWSER_COMPANION_ALLOW_SITES,
-    deny: overrides.deny_sites ?? env.BCM_DENY_SITES ?? env.BROWSER_COMPANION_DENY_SITES ?? env.BCM_BLOCK_SITES,
+    // L1: deny lists are unioned, so a CLI flag never silently drops an env deny list (or vice versa).
+    deny: [
+      ...(overrides.deny_sites ?? []),
+      ...(env.BCM_DENY_SITES ? [env.BCM_DENY_SITES] : []),
+      ...(env.BROWSER_COMPANION_DENY_SITES ? [env.BROWSER_COMPANION_DENY_SITES] : []),
+      ...(env.BCM_BLOCK_SITES ? [env.BCM_BLOCK_SITES] : []),
+    ],
   });
   return {
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
