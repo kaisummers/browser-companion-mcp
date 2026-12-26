@@ -27,6 +27,13 @@ import {
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import {
+  describe_transport,
+  read_devtools_active_port,
+  remove_stale_devtools_active_port,
+  terminate_process_for_platform,
+  use_windows_ephemeral_port,
+} from "./platform_parity.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
 import {
   DEFAULT_MAX_PROFILE_SLOTS,
@@ -732,15 +739,13 @@ export class BrowserManager {
       };
     }
     const sig: NodeJS.Signals = opts.force ? "SIGKILL" : "SIGTERM";
-    try { process.kill(-legacy.pid, sig); } catch { /* ignore */ }
-    try { process.kill(legacy.pid, sig); } catch { /* ignore */ }
+    await this.signal_browser_pid(legacy.pid, sig);
     let exited = await this.waitGroupExit(legacy.pid, opts.force ? 2000 : 4000);
     if (!exited && !opts.force) {
       // Re-verify before escalating to SIGKILL
       const still_verified = this.inspectLegacyBrowser(legacy.profileDir);
       if (still_verified && still_verified.pid === legacy.pid) {
-        try { process.kill(-legacy.pid, "SIGKILL"); } catch { /* ignore */ }
-        try { process.kill(legacy.pid, "SIGKILL"); } catch { /* ignore */ }
+        await this.signal_browser_pid(legacy.pid, "SIGKILL");
         exited = await this.waitGroupExit(legacy.pid, 2000);
       }
     }
@@ -1144,14 +1149,31 @@ export class BrowserManager {
     });
 
     let port = 0;
+    // AG-CR-109: on Windows, Chromium picks its own free loopback port (--remote-debugging-port=0) and
+    // publishes it in <user-data-dir>/DevToolsActivePort, which removes the check-then-bind race.
+    let windows_ephemeral = false;
+    let devtools_port_error: string | undefined;
     if (!use_pipe) {
       const requested_port = isFirefox ? this.config.port : (this.config.cdpPort ?? this.config.port);
       port = requested_port;
-      if (isFirefox && port === DEFAULT_PORT) port = 0;
-      if (port === 0) port = await freeLoopbackPort();
-      else if (!(await portFree(port))) {
-        if (requested_port === 9222) port = await freeLoopbackPort();
-        else throw new Error(`Port ${port} on 127.0.0.1 is already in use by another process`);
+      windows_ephemeral = use_windows_ephemeral_port({
+        platform: this.platform,
+        is_firefox: isFirefox,
+        use_pipe,
+        cdp_port: this.config.cdpPort,
+        requested_port,
+        default_port: DEFAULT_PORT,
+      });
+      if (windows_ephemeral) {
+        port = 0;
+        remove_stale_devtools_active_port(this.profileDir);
+      } else {
+        if (isFirefox && port === DEFAULT_PORT) port = 0;
+        if (port === 0) port = await freeLoopbackPort();
+        else if (!(await portFree(port))) {
+          if (requested_port === 9222) port = await freeLoopbackPort();
+          else throw new Error(`Port ${port} on 127.0.0.1 is already in use by another process`);
+        }
       }
     }
 
@@ -1434,6 +1456,26 @@ export class BrowserManager {
         }
       }
 
+      if (windows_ephemeral && port === 0) {
+        // Malformed content throws (fail closed); a missing or half-written file keeps waiting.
+        let discovered: ReturnType<typeof read_devtools_active_port>;
+        try {
+          discovered = read_devtools_active_port(this.profileDir);
+        } catch (err) {
+          // A half-written file is retried until the startup deadline; the launch then fails closed below.
+          devtools_port_error = (err as Error).message;
+          await sleep(150);
+          continue;
+        }
+        if (!discovered) {
+          await sleep(150);
+          continue;
+        }
+        port = discovered.port;
+        marker.port = port;
+        this.writeMarker(marker);
+      }
+
       const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
       if (ready) {
         if (protocol === "bidi" && !firefoxProfileWasUsed(this.profileDir)) {
@@ -1467,6 +1509,7 @@ export class BrowserManager {
     throw new Error(
       `Timed out waiting for the browser ${use_pipe ? "CDP pipe" : protocol === "bidi" ? "WebDriver BiDi" : "CDP"} endpoint` +
       (use_pipe ? "" : " on 127.0.0.1") +
+      (devtools_port_error ? `. DevToolsActivePort rejected: ${devtools_port_error}` : "") +
       (logTail ? `. Browser log: ${logTail}` : ""),
     );
   }
@@ -1538,11 +1581,27 @@ export class BrowserManager {
     }
   }
 
+  /** Signal a verified browser PID (and its tree). Windows uses taskkill /T with a validated PID and shell: false. */
+  private async signal_browser_pid(pid: number, sig: NodeJS.Signals): Promise<void> {
+    if (this.platform === "win32") {
+      await terminate_process_for_platform(pid, { platform: "win32", force: sig === "SIGKILL" });
+      return;
+    }
+    try { process.kill(-pid, sig); } catch { /* ignore */ }
+    try { process.kill(pid, sig); } catch { /* ignore */ }
+  }
+
   /** Stop a browser we just spawned, including children that left the original process group, and any process using this profile. */
   private async terminateLaunchedBrowser(pid: number, firefox: boolean): Promise<void> {
+    const pending_windows_kills: Promise<boolean>[] = [];
     const signal = (sig: NodeJS.Signals) => {
-      try { process.kill(-pid, sig); } catch { /* ignore */ }
-      try { process.kill(pid, sig); } catch { /* ignore */ }
+      if (this.platform === "win32") {
+        // AG-CR-109: negative PIDs are not process groups on Windows; taskkill /T ends the browser tree.
+        pending_windows_kills.push(terminate_process_for_platform(pid, { platform: "win32", force: sig === "SIGKILL" }));
+      } else {
+        try { process.kill(-pid, sig); } catch { /* ignore */ }
+        try { process.kill(pid, sig); } catch { /* ignore */ }
+      }
       if (firefox) {
         for (const other of findProcessesUsingProfile(this.profileDir)) {
           try { process.kill(other, sig); } catch { /* ignore */ }
@@ -1557,6 +1616,7 @@ export class BrowserManager {
       }
     };
     signal("SIGTERM");
+    await Promise.all(pending_windows_kills.splice(0));
     let exited = await this.waitGroupExit(pid, 4000);
     if ((!exited || (firefox && findProcessesUsingProfile(this.profileDir).some((p) => pidAlive(p)))) && process.platform === "linux") {
       const candidatePids = [pid, ...(firefox ? findProcessesUsingProfile(this.profileDir) : [])];
@@ -1580,6 +1640,7 @@ export class BrowserManager {
     }
     if (!exited || (firefox && findProcessesUsingProfile(this.profileDir).some((p) => pidAlive(p)))) {
       signal("SIGKILL");
+      await Promise.all(pending_windows_kills.splice(0));
       await this.waitGroupExit(pid, 2000);
     }
     if (firefox) clearStaleFirefoxProfileLock(this.profileDir);
@@ -1612,13 +1673,11 @@ export class BrowserManager {
     // Wait for BOTH the launcher pid and its process group to exit cleanly so Preferences flushes exit_type="Normal".
     let exited = await this.waitGroupExit(running.pid, 8000);
     if (!exited) {
-      try { process.kill(-running.pid, "SIGTERM"); } catch {}
-      try { process.kill(running.pid, "SIGTERM"); } catch {}
+      await this.signal_browser_pid(running.pid, "SIGTERM");
       exited = await this.waitGroupExit(running.pid, 4000);
     }
     if (!exited) {
-      try { process.kill(-running.pid, "SIGKILL"); } catch {}
-      try { process.kill(running.pid, "SIGKILL"); } catch {}
+      await this.signal_browser_pid(running.pid, "SIGKILL");
       exited = await this.waitGroupExit(running.pid, 2000);
     }
     if (running.holderPid) {
@@ -1692,6 +1751,13 @@ export class BrowserManager {
       ...(legacyBrowser ? { legacyBrowser } : {}),
       companionId: this.companionId,
       transport,
+      transportDiagnostic: describe_transport({
+        platform: this.platform,
+        is_firefox: protocol === "bidi",
+        cdp_port: this.config.cdpPort,
+        use_pipe: transport === "pipe",
+      }).reason,
+      platform: this.platform,
       cdpHost: transport === "pipe" ? null : LOOPBACK,
       port: transport === "pipe" ? 0 : (running?.port ?? this.config.cdpPort ?? this.config.port),
       pid: running?.pid,

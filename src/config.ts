@@ -83,9 +83,21 @@ export interface CliOverrides {
   companionId?: string;
 }
 
-export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  const xdg = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
-  return path.join(xdg, "browser-companion-mcp", "profile");
+export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const legacy_base = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
+  const legacy = path.join(legacy_base, "browser-companion-mcp", "profile");
+  // AG-CR-109: OS-native data roots on Windows (%LOCALAPPDATA%) and macOS (~/Library/Application Support).
+  // An existing legacy ~/.local/share profile keeps being used so upgrades never orphan a profile.
+  let preferred: string | undefined;
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA && path.win32.isAbsolute(env.LOCALAPPDATA) ? env.LOCALAPPDATA : path.win32.join(os.homedir(), "AppData", "Local");
+    preferred = path.win32.join(local, "browser-companion-mcp", "profile");
+  } else if (platform === "darwin") {
+    preferred = path.posix.join(os.homedir(), "Library", "Application Support", "browser-companion-mcp", "profile");
+  }
+  if (!preferred || preferred === legacy) return legacy;
+  if (platform === process.platform && !fs.existsSync(preferred) && fs.existsSync(legacy)) return legacy;
+  return preferred;
 }
 
 function truthy(v: string | undefined): boolean {

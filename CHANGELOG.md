@@ -4,6 +4,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0-rc.2] - unreleased
 
+### Changed (AG-CR-109)
+- **Windows/macOS parity:** Windows Chromium-family launches use `--remote-debugging-port=0` on `127.0.0.1` and read the port from a strictly parsed `DevToolsActivePort` (CRLF or LF). `browser_status` adds `transportDiagnostic` and `platform`. Windows browser trees are stopped with `taskkill /T` from System32 using an argument list and a validated PID. Discovery adds Vivaldi and Opera on Windows and macOS and accepts only absolute executable paths. Default profiles use `%LOCALAPPDATA%` on Windows and `~/Library/Application Support` on macOS, keeping an existing `~/.local/share` profile. macOS `osascript` focus receives the PID or app name as an argument.
+
 ### Fixed
 - `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
 
