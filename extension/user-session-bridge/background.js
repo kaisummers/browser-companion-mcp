@@ -41,9 +41,6 @@ const ALLOWED_CDP_METHODS = new Set([
   "Input.dispatchKeyEvent",
   "Input.insertText",
   "Input.dispatchTouchEvent",
-  "DOM.getDocument",
-  "DOM.describeNode",
-  "DOM.querySelector",
   "Log.enable",
   "Network.enable",
 ]);
@@ -509,12 +506,7 @@ async function handle_cdp_command(msg) {
     reply_rpc(msg.id, false, { error: "cdp_param_not_allowed" });
     return;
   }
-  // H2: Refuse pierced DOM trees (can include cross-origin frame documents).
-  if (msg.method === "DOM.getDocument" && params.pierce === true) {
-    reply_rpc(msg.id, false, { error: "dom_pierce_not_allowed" });
-    return;
-  }
-  if (msg.method === "DOM.getDocument") params.pierce = false;
+  // DOM.* is not allowlisted on user tabs (hidden input value attributes can leak tokens).
 
   const gate = await gate_granted_tab(msg);
   if (!gate.ok) {
@@ -533,7 +525,54 @@ async function handle_cdp_command(msg) {
   }
 }
 
+/**
+ * Internal fixed privacy_check requested by the host manager before user-tab actions.
+ * Returns the boolean-only privacy result; does not run the privacy gate on itself (no recursion),
+ * but still enforces grant, expiry, origin-lock, deny-sites configuration, and deny-sites.
+ */
+async function handle_privacy_check(msg) {
+  for (const forbidden of ["expression", "script", "function", "contextId", "uniqueContextId", "params"]) {
+    if (forbidden in msg) {
+      reply_rpc(msg.id, false, { error: "named_operation_argument_not_allowed" });
+      return;
+    }
+  }
+  const entry = granted_tabs.get(msg.tab_id);
+  if (!entry || !(Date.now() < entry.expires_at)) {
+    if (entry) await revoke_single_tab(msg.tab_id, "expired");
+    reply_rpc(msg.id, false, { error: "session_expired_or_not_granted" });
+    return;
+  }
+  const origin_check = await check_tab_origin(msg.tab_id, entry);
+  if (!origin_check.ok) {
+    reply_rpc(msg.id, false, { error: origin_check.reason });
+    return;
+  }
+  if (!deny_sites_configured) {
+    reply_rpc(msg.id, false, { error: "deny_sites_not_configured" });
+    return;
+  }
+  if (is_site_denied(origin_check.tab.url || "")) {
+    await revoke_single_tab(msg.tab_id, "site_denied_by_policy");
+    reply_rpc(msg.id, false, { error: "site_denied_by_policy" });
+    return;
+  }
+  try {
+    const value = await run_fixed_script(msg.tab_id, PRIVACY_CHECK_SCRIPT);
+    const url_reason = detect_sensitive_url(origin_check.tab.url || "");
+    const result = value && typeof value === "object" ? { ...value } : { reason: "check-failed", crossOriginFrames: [] };
+    if (!result.reason && url_reason) result.reason = url_reason;
+    await finish_with_origin_recheck(msg, entry, result);
+  } catch {
+    reply_rpc(msg.id, false, { error: "privacy_locked", privacy_reason: "check-failed" });
+  }
+}
+
 async function handle_named_operation(msg) {
+  if (msg.operation === "privacy_check") {
+    await handle_privacy_check(msg);
+    return;
+  }
   const script = NAMED_READ_OPERATIONS.get(msg.operation);
   if (!script) {
     reply_rpc(msg.id, false, { error: "named_operation_not_allowed" });
@@ -563,6 +602,15 @@ async function handle_native_message(msg) {
   if (!msg || typeof msg !== "object") return;
   // M3: Always reload persisted grants first (SW may have been restarted).
   await reload_grants_from_session();
+
+  if (msg.type === "approve_session_result") {
+    const resolver = pending_host_approvals.get(msg.request_id);
+    if (resolver) {
+      pending_host_approvals.delete(msg.request_id);
+      resolver({ ok: msg.ok === true, error: msg.error });
+    }
+    return;
+  }
 
   if (msg.type === "configure") {
     deny_sites = Array.isArray(msg.deny_sites) ? msg.deny_sites.map(String) : [];
@@ -623,7 +671,7 @@ async function handle_native_message(msg) {
       reply_rpc(msg.id, false, { error: check.reason });
       return;
     }
-    reply_rpc(msg.id, true, { result: { url: check.tab.url || "" } });
+    reply_rpc(msg.id, true, { result: { url: strip_url_query_and_fragment(check.tab.url || "") } });
     return;
   }
 
@@ -635,6 +683,33 @@ async function handle_native_message(msg) {
   if (msg.type === "named_operation" && typeof msg.id === "string") {
     await handle_named_operation(msg);
   }
+}
+
+/** Report only origin + path for tab URL metadata (query strings and fragments can carry tokens). */
+function strip_url_query_and_fragment(raw_url) {
+  try {
+    const u = new URL(raw_url);
+    return u.origin + u.pathname;
+  } catch {
+    return "";
+  }
+}
+
+const HOST_APPROVAL_TIMEOUT_MS = 15000;
+const pending_host_approvals = new Map();
+
+/** Low: wait for the host's approve_session_result before attaching chrome.debugger. */
+function wait_for_host_approval(request_id) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pending_host_approvals.delete(request_id);
+      resolve({ ok: false, error: "host_approval_timeout" });
+    }, HOST_APPROVAL_TIMEOUT_MS);
+    pending_host_approvals.set(request_id, (result) => {
+      clearTimeout(timer);
+      resolve(result);
+    });
+  });
 }
 
 function challenge_expired(req) {
@@ -829,6 +904,27 @@ chrome.runtime.onMessage.addListener((msg, sender, send_response) => {
         resolved_tabs.push({ tab_id, url: tab.url || "", origin });
       }
 
+      const approved_req = pending_request;
+
+      // Low: ask the host first; attach chrome.debugger only after the host confirms approval.
+      const host_decision = wait_for_host_approval(approved_req.request_id);
+      send_native({
+        type: "approve_session",
+        request_id: approved_req.request_id,
+        confirmation_code: entered_code,
+        tabs: resolved_tabs.map((t) => ({ tab_id: t.tab_id, url: t.url })),
+        bound_tab_id: approved_req.bound_tab_id,
+        bound_origin: approved_req.bound_origin,
+        user_clicked_accept: true,
+      });
+      const decision = await host_decision;
+      if (!decision.ok) {
+        pending_request = null;
+        await persist_session_state();
+        send_response({ ok: false, error: "host_rejected_approval: " + String(decision.error || "unknown") });
+        return;
+      }
+
       const attached = [];
       try {
         for (const item of resolved_tabs) {
@@ -837,13 +933,15 @@ chrome.runtime.onMessage.addListener((msg, sender, send_response) => {
         }
       } catch (err) {
         for (const item of attached) await detach_tab_safely(item.tab_id);
+        send_native({ type: "revoke_session", reason: "debugger_attach_failed" });
+        pending_request = null;
+        await persist_session_state();
         send_response({ ok: false, error: "debugger_attach_failed: " + String(err) });
         return;
       }
 
-      const ttl_seconds = Math.min(3600, Math.max(60, Number(msg.ttl_seconds || pending_request.ttl_seconds || 900)));
+      const ttl_seconds = Math.min(3600, Math.max(60, Number(msg.ttl_seconds || approved_req.ttl_seconds || 900)));
       const expires_at = Date.now() + ttl_seconds * 1000;
-      const approved_req = pending_request;
       pending_request = null;
 
       for (const item of attached) {
@@ -855,16 +953,6 @@ chrome.runtime.onMessage.addListener((msg, sender, send_response) => {
         });
         await chrome.alarms.create(EXPIRY_ALARM_PREFIX + item.tab_id, { when: expires_at });
       }
-
-      send_native({
-        type: "approve_session",
-        request_id: approved_req.request_id,
-        confirmation_code: entered_code,
-        tabs: attached.map((t) => ({ tab_id: t.tab_id, url: t.url })),
-        bound_tab_id: approved_req.bound_tab_id,
-        bound_origin: approved_req.bound_origin,
-        user_clicked_accept: true,
-      });
 
       set_badge("ON", "#16a34a");
       await persist_session_state();

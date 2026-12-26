@@ -1,3 +1,4 @@
+import { PrivacyStandOffError } from "../src/privacy.js";
 /**
  * AG-CR-131 re-audit regression tests (Web Security SME Bot findings on MR !20):
  * H1, H5, M3, M1, H2 and Low polish.
@@ -14,6 +15,7 @@ import {
   UserBrowserSessionError,
   UserBrowserSessionManager,
   resolve_configured_deny_sites,
+  ALLOWED_USER_SESSION_CDP_METHODS,
 } from "../src/user_browser_session.js";
 import {
   MAX_IPC_LINE_BYTES,
@@ -43,6 +45,7 @@ interface HarnessOptions {
   privacy?: Record<string, unknown>;
   frame_tree?: unknown;
   on_send_command?: (tab_id: number, method: string, params: Record<string, unknown>, h: SwHarness) => void;
+  host_approves?: boolean;
 }
 
 interface SwHarness {
@@ -78,7 +81,15 @@ function load_service_worker(opts: HarnessOptions = {}): SwHarness {
       connectNative: () => ({
         onMessage: { addListener: (fn: Listener) => { native_on_message = fn; } },
         onDisconnect: { addListener: () => {} },
-        postMessage: (m: Record<string, unknown>) => native_out.push(structuredClone(m)),
+        postMessage: (m: Record<string, unknown>) => {
+          native_out.push(structuredClone(m));
+          // Simulated host acknowledges approve_session (host approval now precedes debugger attach).
+          if (m.type === "approve_session" && opts.host_approves !== false && Array.isArray(m.tabs) && m.tabs.length > 0) {
+            setTimeout(() => native_on_message?.({ type: "approve_session_result", request_id: m.request_id, ok: true }), 1);
+          } else if (m.type === "approve_session" && opts.host_approves === false) {
+            setTimeout(() => native_on_message?.({ type: "approve_session_result", request_id: m.request_id, ok: false, error: "site_denied_by_policy" }), 1);
+          }
+        },
       }),
       onMessage: ev("runtime.onMessage"),
     },
@@ -133,7 +144,7 @@ function load_service_worker(opts: HarnessOptions = {}): SwHarness {
     },
   };
 
-  const context = vm.createContext({ chrome, console, URL, Date, setTimeout, Map, Set, structuredClone });
+  const context = vm.createContext({ chrome, console, URL, Date, setTimeout, clearTimeout, Map, Set, structuredClone });
   vm.runInContext(BG_SRC, context);
 
   const harness: SwHarness = {
@@ -274,7 +285,7 @@ test("re-audit [H5]: --deny-sites reaches both managers; MCP <-> NativeIpcServer
     assert.deepEqual(read_deny_sites_for_native_host(tmp, "default"), ["bank.example"]);
 
     // Native host side (as --native-host does): manager with deny-sites, IPC server dispatching MCP requests.
-    const deny_sites = [...read_deny_sites_for_native_host(tmp, "default")];
+    const deny_sites = [...(read_deny_sites_for_native_host(tmp, "default") ?? [])];
     const manager = new UserBrowserSessionManager({ deny_sites });
     assert.deepEqual(manager.get_deny_sites(), ["bank.example"]);
     const ext_in = new PassThrough();
@@ -540,14 +551,14 @@ test("re-audit [H2]: pendingUrl revoke, post-command origin mismatch discards re
   const pierce = load_service_worker({ stored: granted_state() });
   await tick();
   await pierce.native_message({ type: "cdp_command", id: "d", tab_id: 10, method: "DOM.getDocument", params: { pierce: true } });
-  assert.equal(pierce.last_rpc()?.error, "dom_pierce_not_allowed");
+  assert.equal(pierce.last_rpc()?.error, "cdp_method_not_allowed");
   assert.equal(pierce.sent_commands.length, 0);
   const manager = new UserBrowserSessionManager();
   const req = await manager.request_user_browser_session({});
   await manager.approve_challenge_from_extension({ request_id: req.request_id!, confirmation_code: req.confirmation_code!, tabs: [{ tab_id: 10, url: "https://example.com/" }], user_clicked_accept: true });
   await assert.rejects(
     () => manager.execute_on_granted_tab(10, "dom", "DOM.getDocument", { pierce: true }),
-    (err: unknown) => err instanceof UserBrowserSessionError && err.code === "dom_pierce_not_allowed",
+    (err: unknown) => err instanceof UserBrowserSessionError && err.code === "cdp_method_not_allowed",
   );
 
   const cross = load_service_worker({
@@ -625,5 +636,233 @@ test("re-audit [Low]: group-writable host binary rejected, IPC line cap, permiss
       await ipc.stop();
       fs.rmSync(ipc_dir, { recursive: true, force: true });
     }
+  }
+});
+
+// ---------------------------------------------------------------- Re-audit round 2
+
+import { spawn } from "node:child_process";
+import { detect_native_host_launch } from "../src/native_messaging_host.js";
+import { derive_chromium_extension_id_from_key as derive_id_r2 } from "../src/native_messaging_host.js";
+
+const PINNED_ID = derive_id_r2((JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8")) as { key: string }).key);
+
+/** Wire the REAL background.js (VM) to the REAL NativeMessagingHost over framed PassThrough streams. */
+function wire_real_extension_to_host(opts: { privacy?: Record<string, unknown>; url?: string } = {}) {
+  const ext_to_host = new PassThrough();
+  const host_to_ext = new PassThrough();
+  const storage: Record<string, unknown> = {};
+  const tabs: Record<number, { id: number; url: string; title: string; active: boolean }> = {
+    10: { id: 10, url: opts.url ?? "https://example.com/app?token=secret#frag", title: "App", active: true },
+  };
+  const attached = new Set<number>();
+  const attach_log: Array<{ tab_id: number; host_approved_before: boolean }> = [];
+  const sent_commands: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const listeners: Record<string, Listener> = {};
+  const ev = (name: string) => ({ addListener: (fn: Listener) => { listeners[name] = fn; } });
+  let port_on_message: Listener | null = null;
+  const host_reader = new NativeMessageFrameReader();
+  const to_extension: Array<Record<string, unknown>> = [];
+  let host_approved = false;
+  host_to_ext.on("data", (chunk: Buffer) => {
+    for (const m of host_reader.push(chunk) as Array<Record<string, unknown>>) {
+      to_extension.push(m);
+      if (m.type === "approve_session_result" && m.ok === true) host_approved = true;
+      port_on_message?.(m);
+    }
+  });
+  const chrome = {
+    runtime: {
+      id: PINNED_ID,
+      connectNative: () => ({
+        onMessage: { addListener: (fn: Listener) => { port_on_message = fn; } },
+        onDisconnect: { addListener: () => {} },
+        postMessage: (m: Record<string, unknown>) => ext_to_host.write(encode_native_message(m)),
+      }),
+      onMessage: ev("runtime.onMessage"),
+    },
+    storage: {
+      session: {
+        get: async (keys: string[]) => {
+          const out: Record<string, unknown> = {};
+          for (const k of keys) if (k in storage) out[k] = structuredClone(storage[k]);
+          return out;
+        },
+        set: async (obj: Record<string, unknown>) => { Object.assign(storage, structuredClone(obj)); },
+      },
+    },
+    tabs: {
+      onUpdated: ev("tabs.onUpdated"),
+      onRemoved: ev("tabs.onRemoved"),
+      onReplaced: ev("tabs.onReplaced"),
+      get: async (id: number) => {
+        if (!tabs[id]) throw new Error("No tab");
+        return { ...tabs[id] };
+      },
+      query: async () => Object.values(tabs).map((t) => ({ ...t })),
+    },
+    debugger: {
+      onDetach: ev("debugger.onDetach"),
+      getTargets: async () => [...attached].map((tabId) => ({ tabId, attached: true })),
+      attach: async ({ tabId }: { tabId: number }) => {
+        attach_log.push({ tab_id: tabId, host_approved_before: host_approved });
+        attached.add(tabId);
+      },
+      detach: async ({ tabId }: { tabId: number }) => { attached.delete(tabId); },
+      sendCommand: async (_t: unknown, method: string, params: Record<string, unknown>) => {
+        sent_commands.push({ method, params });
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("crossOriginFrames")) return { result: { value: opts.privacy ?? { reason: null, crossOriginFrames: [] } } };
+          if (expr.includes("headings")) return { result: { value: { title: "App", origin: "https://example.com", headings: [] } } };
+          return { result: { value: { text: "hello" } } };
+        }
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { url: tabs[10].url } } };
+        return { ok: true };
+      },
+    },
+    alarms: { onAlarm: ev("alarms.onAlarm"), create: async () => {}, clear: async () => true },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {}, openPopup: async () => {} },
+  };
+  vm.runInContext(BG_SRC, vm.createContext({ chrome, console, URL, Date, setTimeout, clearTimeout, Map, Set, structuredClone }));
+  const popup = (msg: Record<string, unknown>) => new Promise<Record<string, unknown> | undefined>((resolve) => {
+    let done = false;
+    listeners["runtime.onMessage"](msg, { id: PINNED_ID }, (res: Record<string, unknown>) => { done = true; resolve(res); });
+    setTimeout(() => { if (!done) resolve(undefined); }, 3000);
+  });
+  return { ext_to_host, host_to_ext, storage, attached, attach_log, sent_commands, to_extension, popup };
+}
+
+async function wait_for(pred: () => boolean, ms = 3000) {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > ms) throw new Error("wait_for timeout");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("re-audit r2 [M]: real background.js wired to real NativeMessagingHost — privacy_check works and named reads succeed end-to-end", async () => {
+  const w = wire_real_extension_to_host();
+  const manager = new UserBrowserSessionManager({ deny_sites: ["bank.example"] });
+  const host = new NativeMessagingHost({ input: w.ext_to_host, output: w.host_to_ext, manager });
+  host.start();
+  host.configure_deny_sites(manager.get_deny_sites());
+  try {
+    await wait_for(() => w.storage.deny_sites_configured === true);
+    const req = await manager.request_user_browser_session({ scope: "active_tab" });
+    await wait_for(() => Boolean(w.storage.pending_request));
+    const accepted = await w.popup({ action: "user_accept_session", request_id: req.request_id, confirmation_code: req.confirmation_code, tab_ids: [10] });
+    assert.equal(accepted?.ok, true, JSON.stringify(accepted));
+    assert.deepEqual(manager.get_status().granted_tab_ids, [10]);
+    // Low: debugger attached only after host approval.
+    assert.equal(w.attach_log.length, 1);
+    assert.equal(w.attach_log[0].host_approved_before, true);
+
+    // Host privacy check calls extension privacy_check; must not be refused as unknown operation.
+    const summary = await manager.run_named_read_on_granted_tab(10, "read_page_summary");
+    assert.equal((summary as { title?: string }).title, "App");
+    const shot = await manager.execute_on_granted_tab(10, "screenshot", "Page.captureScreenshot");
+    assert.deepEqual(shot, { ok: true });
+
+    // Low: get_tab_url strips query and fragment.
+    const url = await manager.get_bridge()!.get_tab_url!(10);
+    assert.equal(url, "https://example.com/app");
+
+    // DOM.* denied end-to-end.
+    for (const method of ["DOM.getDocument", "DOM.describeNode", "DOM.querySelector"]) {
+      await assert.rejects(
+        () => manager.execute_on_granted_tab(10, "dom", method),
+        (err: unknown) => err instanceof UserBrowserSessionError && err.code === "cdp_method_not_allowed",
+      );
+    }
+    assert.equal(w.sent_commands.some((c) => c.method.startsWith("DOM.")), false);
+  } finally {
+    await host.close();
+  }
+});
+
+test("re-audit r2 [M]: real background.js privacy gate blocks sensitive pages reported by privacy_check", async () => {
+  const w = wire_real_extension_to_host({ privacy: { reason: "password-field", crossOriginFrames: [] } });
+  const manager = new UserBrowserSessionManager();
+  const host = new NativeMessagingHost({ input: w.ext_to_host, output: w.host_to_ext, manager });
+  host.start();
+  host.configure_deny_sites([]);
+  try {
+    await wait_for(() => w.storage.deny_sites_configured === true);
+    const req = await manager.request_user_browser_session({});
+    await wait_for(() => Boolean(w.storage.pending_request));
+    const accepted = await w.popup({ action: "user_accept_session", request_id: req.request_id, confirmation_code: req.confirmation_code, tab_ids: [10] });
+    assert.equal(accepted?.ok, true, JSON.stringify(accepted));
+    await assert.rejects(() => manager.run_named_read_on_granted_tab(10, "read_visible_text"), (err: unknown) => err instanceof PrivacyStandOffError);
+  } finally {
+    await host.close();
+  }
+});
+
+test("re-audit r2 [Low]: host rejection prevents chrome.debugger attach", async () => {
+  const h = load_service_worker({ stored: pending_state(60_000), attached: [], host_approves: false });
+  await tick();
+  const res = await h.popup_message({ action: "user_accept_session", request_id: "r1", confirmation_code: "123456", tab_ids: [10] });
+  assert.equal(res?.ok, false);
+  assert.ok(String(res?.error).startsWith("host_rejected_approval"), JSON.stringify(res));
+  assert.equal(h.attached.has(10), false);
+});
+
+test("re-audit r2 [M]: DOM.getDocument / DOM.describeNode / DOM.querySelector are denied on user tabs", async () => {
+  const h = load_service_worker({ stored: granted_state() });
+  await tick();
+  for (const method of ["DOM.getDocument", "DOM.describeNode", "DOM.querySelector"]) {
+    await h.native_message({ type: "cdp_command", id: method, tab_id: 10, method, params: {} });
+    assert.equal(h.last_rpc()?.error, "cdp_method_not_allowed", method);
+  }
+  assert.equal(h.sent_commands.some((c) => c.method.startsWith("DOM.")), false);
+  for (const method of ["DOM.getDocument", "DOM.describeNode", "DOM.querySelector"]) {
+    assert.equal(ALLOWED_USER_SESSION_CDP_METHODS.has(method), false);
+  }
+});
+
+test("re-audit r2 [M]: Chrome native-host argv enters native-host mode only for the pinned extension", async () => {
+  assert.equal(detect_native_host_launch(["--native-host"], PINNED_ID), "native_host");
+  assert.equal(detect_native_host_launch([`chrome-extension://${PINNED_ID}/`], PINNED_ID), "native_host");
+  assert.equal(detect_native_host_launch([`chrome-extension://${PINNED_ID}/`, "--parent-window=12345"], PINNED_ID), "native_host");
+  assert.equal(detect_native_host_launch([`chrome-extension://${"b".repeat(32)}/`], PINNED_ID), "rejected_extension");
+  assert.equal(detect_native_host_launch([`chrome-extension://${PINNED_ID}/`], null), "rejected_extension");
+  assert.equal(detect_native_host_launch(["--stdio"], PINNED_ID), "not_native_host");
+
+  // Process-level: Chrome's exact argv starts the native host (responds to a framed ping).
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-r2-native-"));
+  const cli = path.resolve(process.cwd(), "dist", "src", "index.js");
+  const run = (args: string[]) => new Promise<{ code: number | null; out: Buffer; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [cli, ...args], { env: { ...process.env, BCM_USER_SESSION_IPC_DIR: tmp }, stdio: ["pipe", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => chunks.push(c));
+    child.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
+    child.stdin.write(encode_native_message({ type: "ping" }));
+    setTimeout(() => child.kill("SIGTERM"), 2500);
+    child.on("exit", (code) => resolve({ code, out: Buffer.concat(chunks), stderr }));
+  });
+  try {
+    const ok = await run([`chrome-extension://${PINNED_ID}/`]);
+    const frames = ok.out.length >= 4 ? new NativeMessageFrameReader().push(ok.out) as Array<Record<string, unknown>> : [];
+    assert.ok(frames.some((f) => f.type === "pong"), `expected pong, stderr=${ok.stderr}`);
+    const bad = await run([`chrome-extension://${"b".repeat(32)}/`]);
+    assert.equal(bad.code, 1);
+    assert.ok(bad.stderr.includes("non-pinned"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("re-audit r2 [Low]: missing deny-sites file fails closed (null, not empty list)", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-r2-deny-"));
+  try {
+    assert.equal(read_deny_sites_for_native_host(tmp, "default"), null);
+    write_deny_sites_for_native_host(tmp, "default", []);
+    assert.deepEqual(read_deny_sites_for_native_host(tmp, "default"), []);
+    fs.writeFileSync(path.join(tmp, "ubs-default.deny-sites.json"), "{not json");
+    assert.equal(read_deny_sites_for_native_host(tmp, "default"), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

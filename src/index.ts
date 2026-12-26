@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
@@ -13,6 +15,8 @@ import {
   default_user_session_ipc_dir,
   user_session_ipc_id,
   read_deny_sites_for_native_host,
+  derive_chromium_extension_id_from_key,
+  detect_native_host_launch,
   install_native_host_manifest,
   type NativeHostBrowser,
 } from "./native_messaging_host.js";
@@ -103,18 +107,28 @@ try {
     process.stdout.write(res.message);
     process.exit(0);
   }
-  if (subcmd === "--native-host") {
+  const native_host_launch = detect_native_host_launch(process.argv.slice(2), read_pinned_user_session_extension_id());
+  if (native_host_launch === "rejected_extension") {
+    process.stderr.write("Refusing native-host launch from a non-pinned extension origin.\n");
+    process.exit(1);
+  }
+  if (native_host_launch === "native_host") {
     // H5: load configured --deny-sites (argv/env) unioned with the list published by the MCP server.
     const ipc_runtime_dir = default_user_session_ipc_dir();
     const ipc_session_id = user_session_ipc_id();
+    // Low: fail closed when the MCP-published deny-sites file is missing/unreadable: leave the extension
+    // unconfigured so it refuses every user-tab command, instead of assuming an empty deny list.
+    const published_deny_sites = read_deny_sites_for_native_host(ipc_runtime_dir, ipc_session_id);
+    const deny_sites_available = published_deny_sites !== null;
     const deny_sites = parse_deny_sites_list([
       ...resolve_configured_deny_sites(process.argv.slice(2)),
-      ...read_deny_sites_for_native_host(ipc_runtime_dir, ipc_session_id),
+      ...(published_deny_sites ?? []),
     ]);
     const manager = new UserBrowserSessionManager({ deny_sites });
     const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
     host.start();
-    host.configure_deny_sites(deny_sites);
+    if (deny_sites_available) host.configure_deny_sites(deny_sites);
+    else process.stderr.write("deny_sites_unavailable: published deny-sites file missing or unreadable; user-tab commands stay blocked.\n");
     const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
     await ipc_server.start((msg) => host.handle_mcp_ipc_request(msg));
     const shutdown = () => {
@@ -209,4 +223,15 @@ try {
 } catch (e) {
   process.stderr.write(`browser-companion-mcp: ${(e as Error).message}\n`);
   process.exit(1);
+}
+
+/** Pinned extension ID derived from the bundled user-session-bridge manifest "key". */
+function read_pinned_user_session_extension_id(): string | null {
+  try {
+    const manifest_path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "extension", "user-session-bridge", "manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifest_path, "utf8")) as { key?: string };
+    return manifest.key ? derive_chromium_extension_id_from_key(manifest.key) : null;
+  } catch {
+    return null;
+  }
 }

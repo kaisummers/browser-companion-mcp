@@ -295,7 +295,7 @@ export class NativeIpcServer {
         socket.end(JSON.stringify({ ok: false, error }) + "\n");
       };
       let authenticated = false;
-      let buf = "";
+      let buf: Buffer = Buffer.alloc(0);
       // Low: best-effort peer check. Node has no native getsockopt(SO_PEERCRED) binding, so the peer UID
       // cannot be read portably; instead require the 0700 runtime dir and 0600 socket to be owned by our UID.
       if (!local_ipc_permissions_ok(this.runtime_dir, this.socket_path)) {
@@ -303,16 +303,25 @@ export class NativeIpcServer {
         return;
       }
       socket.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        // Low: reject oversized lines/frames (including an unterminated line growing past the cap).
-        if (Buffer.byteLength(buf, "utf8") > MAX_IPC_LINE_BYTES && !buf.includes("\n")) {
+        const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        // Low: enforce the 1 MiB per-line cap BEFORE buffering, so a sender cannot exhaust memory
+        // with an unterminated line. Bytes up to and including the first newline complete a line.
+        const first_newline = incoming.indexOf(0x0a);
+        const pending_line_bytes = first_newline === -1 ? incoming.length : first_newline;
+        if (buf.length + pending_line_bytes > MAX_IPC_LINE_BYTES) {
           reject_and_close("ipc_message_too_large");
           return;
         }
+        buf = buf.length === 0 ? incoming : Buffer.concat([buf, incoming]);
         let idx: number;
-        while ((idx = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
+        while ((idx = buf.indexOf(0x0a)) !== -1) {
+          const line = buf.subarray(0, idx).toString("utf8").trim();
+          buf = buf.subarray(idx + 1);
+          // Reject if the remaining unterminated tail of this chunk exceeds the cap.
+          if (buf.length > MAX_IPC_LINE_BYTES && buf.indexOf(0x0a) === -1) {
+            reject_and_close("ipc_message_too_large");
+            return;
+          }
           if (Buffer.byteLength(line, "utf8") > MAX_IPC_LINE_BYTES) {
             reject_and_close("ipc_message_too_large");
             return;
@@ -559,7 +568,7 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
         tabs: Array.isArray(msg.tabs) ? msg.tabs : undefined,
         user_clicked_accept: msg.user_clicked_accept === true,
       });
-      this.send_message({ type: "approve_session_result", ...res });
+      this.send_message({ type: "approve_session_result", request_id: String(msg.request_id ?? ""), ...res });
       return;
     }
 
@@ -643,14 +652,19 @@ export function write_deny_sites_for_native_host(runtime_dir: string, session_id
   return file;
 }
 
-export function read_deny_sites_for_native_host(runtime_dir: string, session_id: string): string[] {
+/**
+ * Low: fail closed. Returns null when the published deny-sites file is missing, unreadable, or malformed,
+ * so the native host leaves the extension unconfigured (which refuses all user-tab commands) instead of
+ * silently treating the policy as an empty deny list.
+ */
+export function read_deny_sites_for_native_host(runtime_dir: string, session_id: string): string[] | null {
   const safe_id = session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
   const file = path.join(runtime_dir, `${DENY_SITES_FILE_PREFIX}${safe_id}.deny-sites.json`);
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { deny_sites?: unknown };
-    return Array.isArray(parsed.deny_sites) ? parsed.deny_sites.map(String) : [];
+    return Array.isArray(parsed.deny_sites) ? parsed.deny_sites.map(String) : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -736,4 +750,22 @@ export class NativeIpcClient {
       socket.on("close", () => finish(new Error("native_host_ipc_closed")));
     });
   }
+}
+
+export type NativeHostLaunch = "native_host" | "rejected_extension" | "not_native_host";
+
+/**
+ * Detect Chromium native-host launches. Chrome/Brave/Edge start the host with
+ * `chrome-extension://<id>/` as the first argument (Windows may add `--parent-window=<handle>`),
+ * while manual runs use `--native-host`. Only the pinned extension origin is accepted.
+ */
+export function detect_native_host_launch(args: ReadonlyArray<string>, pinned_extension_id: string | null): NativeHostLaunch {
+  const first = args[0];
+  if (first === "--native-host") return "native_host";
+  if (typeof first !== "string" || !first.startsWith("chrome-extension://")) return "not_native_host";
+  const match = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(first);
+  if (!match || !pinned_extension_id || match[1] !== pinned_extension_id) return "rejected_extension";
+  const rest = args.slice(1);
+  if (rest.some((arg) => !/^--parent-window=\d+$/.test(arg))) return "rejected_extension";
+  return "native_host";
 }

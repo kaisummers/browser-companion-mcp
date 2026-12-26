@@ -89,9 +89,6 @@ export const ALLOWED_USER_SESSION_CDP_METHODS: ReadonlySet<string> = new Set([
   "Input.dispatchKeyEvent",
   "Input.insertText",
   "Input.dispatchTouchEvent",
-  "DOM.getDocument",
-  "DOM.describeNode",
-  "DOM.querySelector",
   "Log.enable",
   "Network.enable",
 ]);
@@ -884,8 +881,7 @@ export class UserBrowserSessionManager {
       throw new UserBrowserSessionError("bridge_disconnected", "User-browser session bridge is not connected.");
     }
     await this.check_privacy_lock_for_granted_tab(tab_id, action, url_hint);
-    const safe_params = cdp_method === "DOM.getDocument" ? { ...(cdp_params ?? {}), pierce: false } : cdp_params;
-    return this.bridge.send_cdp_command(tab_id, cdp_method, safe_params);
+    return this.bridge.send_cdp_command(tab_id, cdp_method, cdp_params);
   }
 
   /**
