@@ -4,6 +4,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0-rc.2] - unreleased
 
+### Added
+- **AG-CR-119:** the bot cursor badge and the hand-over banner show the controlling agent's icon. Until provider brand guidelines are reviewed, the icon is a monogram (initials in a circle, colour derived from the agent name). An optional local PNG for an in-house agent can be given with `--agent-icon` / `BCM_AGENT_ICON`, optionally pinned with `--agent-icon-sha256` / `BCM_AGENT_ICON_SHA256` (PNG only, max 256 KiB, max 512 x 512). Invalid icons fall back to the monogram. The icon is drawn on a canvas in a closed shadow root, never loaded from a URL. `browser_status` reports `agent_icon`.
+
 ### Fixed
 - `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
 

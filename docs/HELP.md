@@ -240,6 +240,20 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
+### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+
+The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
+
+- By default the icon is a **monogram**: the agent's initials in a circle, in a colour derived from its name. `Grok` shows `G`, `My Bot` shows `MB`.
+- Provider logos are **not** bundled yet. Which marks may be used depends on each provider's brand guidelines, and that decision is still open.
+- For an in-house agent you can supply your own icon: `--agent-icon /path/to/icon.png` (or `BCM_AGENT_ICON`). It must be a local PNG file, at most 256 KiB and at most 512 x 512 pixels. Optionally, `--agent-icon-sha256 <hex>` (or `BCM_AGENT_ICON_SHA256`) requires the file to match that SHA-256.
+- The custom icon is used only for the agent named by `--agent-name` / `BCM_AGENT_NAME`, or for the fallback label (`Agent`, or your `--label`) when no agent name is configured. Other agents keep their own monograms.
+- If the file is missing, not a PNG, too large, damaged, a URL, or does not match the hash, the companion ignores it, writes one line to stderr, and uses the monogram.
+- The icon is painted on a canvas inside a closed shadow root of the companion's own overlay. It is never loaded from a URL or placed in the page as an image, so the page makes no request for it. Nothing is fetched over the network.
+- Tab titles and Tab Group names are unchanged. The optional agent icon on the tab favicon is not included yet, because a favicon link sits in the page and the page could read it.
+- `browser_status` reports `agent_icon` (`default`, `custom_icon`: `none`, `loaded` or `rejected`, and the SHA-256 of a loaded icon). It never reports the file path.
+
+
 ### Waiting, forms, status, logs, dialogs, files, frames, phone views and recordings
 
 - `wait_for`: wait for a selector state, text, URL change/contains, or the page settling instead of fixed pauses. On timeout it lists met and unmet conditions. While the privacy lock is on, page-content conditions are not checked.

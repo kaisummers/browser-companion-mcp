@@ -45,6 +45,7 @@ import {
 } from "./labels.js";
 import { ensureBotCursorScript } from "./cursor.js";
 import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand } from "./agent-brand.js";
+import { agent_icon_script, agent_icon_status, load_agent_icon_override, resolve_agent_icon, type agent_icon_override } from "./agent_icon.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
@@ -303,8 +304,14 @@ export class Companion {
   private tabAgentNames = new Map<string, string>();
   /** Every companion label ever applied to a tab title in this process (so brand changes never stack prefixes). */
   private appliedTitleLabels = new Set<string>();
+  /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
+  private readonly agent_icon_override: agent_icon_override;
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
+    this.agent_icon_override = load_agent_icon_override(config.agent_icon, config.agent_icon_sha256);
+    if (this.agent_icon_override.state === "rejected") {
+      process.stderr.write("browser-companion-mcp: --agent-icon ignored, using the monogram: " + this.agent_icon_override.reason + "\n");
+    }
     this.browser = opts.primaryManager ?? new BrowserManager(config);
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
@@ -490,6 +497,7 @@ export class Companion {
       ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
       staleOwnedTabs: anyRunning ? owned.filter((t) => !live.has(t.targetId)).length : 0,
       privacyLockedTabs: lockedCount,
+      agent_icon: agent_icon_status(this.agent_icon_override),
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
@@ -1480,6 +1488,16 @@ export class Companion {
     return this.cursorLabel(targetId);
   }
 
+  /**
+   * AG-CR-119: icon for a resolved agent label. The custom PNG applies only to the configured --agent-name
+   * brand, or, when no agent name is configured, to the fallback label ("Agent" or a custom --label).
+   */
+  private agent_icon_for(label: string) {
+    const configured = resolveAgentBrand(this.config.agentName);
+    const fallback = this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL;
+    return resolve_agent_icon(label, this.agent_icon_override, configured ?? fallback);
+  }
+
   /** Labels whose leading title prefix must be stripped: the current one, the configured one, and any applied earlier. */
   private stripLabels(current: string): string[] {
     return [...new Set([current, this.config.label, ...this.appliedTitleLabels])];
@@ -1509,7 +1527,8 @@ export class Companion {
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1521,7 +1540,8 @@ export class Companion {
     down: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
@@ -3804,6 +3824,8 @@ export class Companion {
     const message = sanitizeText((p.message ?? (p.state === "working" ? "Please wait" : "Your turn")).trim(), 160);
     const label = this.tabLabel(id);
     await this.evaluate(h, sessionId, handoverShowScript(p.state, message, label));
+    // AG-CR-119: the controlling agent icon beside the banner caption (closed shadow root, canvas only).
+    await this.evaluate(h, sessionId, agent_icon_script(this.agent_icon_for(this.cursorLabel(id)), "handover")).catch(() => undefined);
     this.handoverTabs.add(id);
     this.ensureHandoverHeartbeat();
     return { targetId: id, state: p.state, message, advisoryOnly: true };

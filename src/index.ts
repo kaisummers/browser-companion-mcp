@@ -41,6 +41,9 @@ Browser & CDP Options:
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"
+  --agent-icon <png>           Local PNG icon for the configured agent on the cursor badge and hand-over
+                               banner (env BCM_AGENT_ICON); max 256 KiB, max 512 x 512, else a monogram
+  --agent-icon-sha256 <hex>    Require the --agent-icon file to match this SHA-256 (env BCM_AGENT_ICON_SHA256)
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
   --tab-groups                 Enable the Tab Groups helper, overriding BROWSER_COMPANION_TAB_GROUPS=0

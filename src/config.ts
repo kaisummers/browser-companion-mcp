@@ -45,6 +45,10 @@ export interface CompanionConfig {
   control_unopened_windows: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
+  /** AG-CR-119: optional local PNG shown as the icon of the configured in-house agent (--agent-icon / env BCM_AGENT_ICON). */
+  agent_icon?: string;
+  /** AG-CR-119: optional expected SHA-256 of the --agent-icon file (env BCM_AGENT_ICON_SHA256); a mismatch falls back to the monogram. */
+  agent_icon_sha256?: string;
   /**
    * Opt-in (AG-REQ-004): allow open_tab to add a tab to a window that is already open (default false).
    * Off by default: every open_tab that does not name an owned window opens a new browser window.
@@ -76,6 +80,8 @@ export interface CliOverrides {
   processRecoveryEnabled?: boolean;
   control_unopened_windows?: boolean;
   agentName?: string;
+  agent_icon?: string;
+  agent_icon_sha256?: string;
   tack?: boolean;
   instance?: string;
   max_profile_slots?: number;
@@ -234,6 +240,8 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
       case "--label": out.label = validateLabel(val()); break;
       case "--agent-name": out.agentName = val(); break;
+      case "--agent-icon": out.agent_icon = val(); break;
+      case "--agent-icon-sha256": out.agent_icon_sha256 = val(); break;
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
@@ -327,6 +335,8 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     label,
     labelExplicit: (overrides.label ?? env.BROWSER_COMPANION_LABEL) !== undefined,
     agentName: (overrides.agentName ?? env.BCM_AGENT_NAME)?.trim() || undefined,
+    agent_icon: (overrides.agent_icon ?? env.BCM_AGENT_ICON)?.trim() || undefined,
+    agent_icon_sha256: (overrides.agent_icon_sha256 ?? env.BCM_AGENT_ICON_SHA256)?.trim() || undefined,
     groupColor,
     tabGroups,
     restoreSession,
