@@ -417,6 +417,50 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
   }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
 
+  // ---------- AG-CR-113: performance tracing, page audit & throttling ----------
+
+  server.registerTool("performance_trace", {
+    title: "Start, stop, or check a performance trace on an owned tab",
+    description: "Start, stop, or check a local performance trace on an owned Chromium-family tab. Stop returns a short summary (load time, largest paint, long tasks, layout shifts, slowest requests) and can optionally save the sanitised raw trace inside <profile>/traces (or BCM_TRACE_DIR). Honours the privacy lock; says plainly that it is not supported on Firefox yet. No external field data is fetched.",
+    inputSchema: {
+      targetId,
+      action: z.enum(["start", "stop", "status"]),
+      reload: z.boolean().optional().describe("On start: reload the tab after starting the trace."),
+      save_path: z.string().min(1).optional().describe("On stop: relative filename or path strictly inside the companion traces folder."),
+      categories: z.array(z.string().min(1)).max(32).optional().describe("Optional Chromium trace categories (screenshot categories are ignored)."),
+    },
+  }, async ({ targetId, action, reload, save_path, categories }) =>
+    run(companion, async () => json(await companion.performance_trace(targetId, { action, reload, save_path, categories })), { targetId }));
+
+  server.registerTool("audit_page", {
+    title: "Run a local accessibility, best-practices, and SEO audit",
+    description: "Run a local-only page audit (accessibility, best_practices, seo) on an owned Chromium-family tab and return a short list of findings and scores. Honours the privacy lock; says plainly that it is not supported on Firefox yet. No external field data is fetched.",
+    inputSchema: {
+      targetId,
+      categories: z.array(z.enum(["accessibility", "best_practices", "seo"])).min(1).max(3).optional(),
+      max_findings: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, categories, max_findings }) =>
+    run(companion, async () => json(await companion.audit_page(targetId, { categories, max_findings })), { targetId }));
+
+  server.registerTool("set_throttling", {
+    title: "Set network and CPU throttling presets on an owned tab",
+    description: "Apply network (none, slow_3g, fast_3g, 4g, offline, or custom latency_ms/download_kbps/upload_kbps) and/or CPU throttling (none, 4x, 6x, or cpu_rate 1-20) on an owned Chromium-family tab. Pass reset: true to restore normal speed. Honours the privacy lock; says plainly that it is not supported on Firefox yet.",
+    inputSchema: {
+      targetId,
+      network: z.string().optional().describe("Network preset: none, slow_3g, fast_3g, 4g, or offline."),
+      cpu: z.enum(["none", "4x", "6x"]).optional().describe("CPU throttling preset: none (1x), 4x, or 6x."),
+      cpu_rate: z.number().min(1).max(20).optional().describe("CPU slowdown factor (1 = normal, 4 = 4x slower, max 20)."),
+      latency_ms: z.number().min(0).max(60000).optional().describe("Custom additional network latency in milliseconds."),
+      download_kbps: z.number().min(-1).optional().describe("Custom download throughput in kilobits per second (-1 = unlimited)."),
+      upload_kbps: z.number().min(-1).optional().describe("Custom upload throughput in kilobits per second (-1 = unlimited)."),
+      offline: z.boolean().optional().describe("Simulate offline mode."),
+      reset: z.boolean().optional().describe("Reset network and CPU throttling back to normal."),
+    },
+  }, async (a) =>
+    run(companion, async () => json(await companion.set_throttling(a.targetId, a)), { targetId: a.targetId }));
+
   return { server, companion };
 }
 

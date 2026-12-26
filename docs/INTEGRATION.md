@@ -368,3 +368,18 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundl
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+## Performance & Debugging Tools (AG-CR-113)
+
+Three local-only performance and debugging tools are available on owned **Chromium-family** tabs (on Firefox each tool returns a plain message stating that it is not supported yet):
+
+- **`performance_trace`** (`action: "start" | "stop" | "status"`, optional `reload`, `save_path`, `categories`):
+  - `start` begins a Chromium DevTools trace plus in-page `PerformanceObserver` capture on the owned tab.
+  - `stop` returns a compact summary (`load_time_ms`, `dom_content_loaded_ms`, `first_contentful_paint_ms`, `largest_paint_ms`, `long_tasks`, `layout_shifts`, `slowest_requests`, `trace_event_count`).
+  - Passing `save_path` writes the sanitised raw trace JSON strictly inside `<profile>/traces` (or `BCM_TRACE_DIR`, with traversal and symlink escapes refused and `0600` permissions). Screenshot events, cookies, headers, and URL/text tokens are redacted.
+- **`audit_page`** (optional `categories`: `["accessibility", "best_practices", "seo"]`, `max_findings`):
+  - Runs a local DOM + observed console/network audit with zero external requests or field-data fetches, returning per-category scores and a short, redacted list of findings.
+- **`set_throttling`** (optional `network`: `"none" | "slow_3g" | "fast_3g" | "4g" | "offline"`, `cpu`: `"none" | "4x" | "6x"`, `cpu_rate`: `1..20`, custom `latency_ms`/`download_kbps`/`upload_kbps`/`offline`, or `reset: true`):
+  - Applies per-tab network and CPU throttling presets and restores normal speed with `reset: true`.
+
+All three tools enforce tab ownership and the privacy stand-off lock (if privacy lock engages mid-trace, buffered trace data is discarded and `stop` refuses without writing a file).

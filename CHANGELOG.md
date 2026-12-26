@@ -2,6 +2,15 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased]
+
+### Added
+- **AG-CR-113 (Performance & debugging tools, Chromium-family):**
+  - `performance_trace` (`start`, `stop`, `status`): local performance trace returning a short summary (load time, FCP, LCP, long tasks, layout shifts, slowest requests) with optional sanitised raw trace export strictly confined inside `<profile>/traces` (or `BCM_TRACE_DIR`).
+  - `audit_page`: local-only accessibility, best-practices, and SEO audit with scores and a short redacted list of findings (no external field data).
+  - `set_throttling`: per-tab network (`none`, `slow_3g`, `fast_3g`, `4g`, `offline`, or custom) and CPU (`none`, `4x`, `6x`, or `cpu_rate`) throttling presets with `reset: true`.
+  - All three tools enforce owned-tab checks and the privacy stand-off lock (discarding mid-trace captures if privacy lock engages), redact secrets/tokens/headers/cookies, and return a plain unsupported message on Firefox.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Fixed

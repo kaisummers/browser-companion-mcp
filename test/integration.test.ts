@@ -97,9 +97,9 @@ test("MCP server exposes the expected tools", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
-    "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
-    "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key",
-    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
+    "audit_page", "browser_status", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
+    "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "performance_trace", "press_key",
+    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_throttling", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
     "wait_for_user",
   ]);
 });
@@ -455,6 +455,9 @@ test("privacy stand-off locks password, MFA/OTP, Turnstile, and Cloudflare Acces
     ["press_key", { targetId: pwId, key: "Enter" }],
     ["scroll", { targetId: pwId, deltaY: 100 }],
     ["set_tab_working", { targetId: pwId, active: true }],
+    ["performance_trace", { targetId: pwId, action: "start" }],
+    ["audit_page", { targetId: pwId }],
+    ["set_throttling", { targetId: pwId, network: "slow_3g" }],
   ] as [string, Record<string, unknown>][]) {
     const res = await call(tool, args);
     assert.equal(res.isError, true, `${tool} must be hard-blocked during privacy stand-off`);

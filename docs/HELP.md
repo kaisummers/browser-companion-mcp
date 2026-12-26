@@ -251,5 +251,6 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
+- `performance_trace` (`start`, `stop`, `status`), `audit_page` (`accessibility`, `best_practices`, `seo`), and `set_throttling` (`slow_3g`, `fast_3g`, `4g`, `offline`, `4x`/`6x` CPU, or `reset: true`) run locally on owned Chromium-family tabs. All three honour the privacy lock, redact tokens/headers/cookies, fetch no external field data, confine optional raw traces inside `<profile>/traces` (or `BCM_TRACE_DIR`), and say plainly on Firefox that they are not supported yet.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.

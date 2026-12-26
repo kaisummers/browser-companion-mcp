@@ -302,6 +302,9 @@ The server exposes 34 MCP tools:
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
+| `performance_trace` | Local Chromium performance trace (`start`, `stop`, `status`): returns load time, LCP, long tasks, layout shifts, slowest requests; optional sanitised raw trace saved inside `<profile>/traces` (or `BCM_TRACE_DIR`) |
+| `audit_page` | Local-only Chromium page audit (`accessibility`, `best_practices`, `seo`) with scores and findings (no external field data) |
+| `set_throttling` | Per-tab Chromium network (`none`, `slow_3g`, `fast_3g`, `4g`, `offline`) and CPU (`none`, `4x`, `6x` or `cpu_rate`) throttling presets (`reset: true` restores normal) |
 
 Element references: `extract_page` also returns `frames` and `shadowHosts`. Controls inside open shadow roots use `shadow=<host> >> <selector>`, same-site frames `frame=<iframe> >> <selector>`, and cross-site frames `xframe=<frameId> >> <selector>`. These refs work with `click`, `type_text`, `scroll`, `wait_for` and `fill_form`.
 

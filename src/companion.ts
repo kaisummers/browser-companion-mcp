@@ -32,6 +32,17 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import {
+  PerfDebugTracker,
+  PAGE_AUDIT_DOM_SCRIPT,
+  PERF_METRICS_READ_SCRIPT,
+  assert_chromium_only,
+  build_audit_result,
+  resolve_throttling_options,
+  type AuditCategory,
+  type DomAuditSnapshot,
+  type PagePerfSnapshot,
+} from "./perf_debug.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -459,6 +470,7 @@ export class Companion {
 
   disconnectAll(): void {
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
+    this.perf_debug.cleanup_all();
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
@@ -1041,6 +1053,7 @@ export class Companion {
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         this.observations.delete(params.targetId);
+        this.perf_debug.cleanup_tab(params.targetId);
         this.handoverTabs.delete(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
@@ -1246,6 +1259,7 @@ export class Companion {
       // AG-CR-024: entries captured on the sensitive page are never kept.
       const o = this.observations.get(targetId);
       if (o) { o.pendConsole = []; o.pendNetwork = []; }
+      this.perf_debug.mark_privacy_locked(targetId);
     }
     this.workingTabs.delete(targetId);
     const tag = this.ownership.get(targetId)?.tag;
@@ -3223,6 +3237,7 @@ export class Companion {
   // ============================================================================================
 
   private observations = new Map<string, TabObservation>();
+  private readonly perf_debug = new PerfDebugTracker();
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -4393,6 +4408,139 @@ export class Companion {
       }
     }
     return { frames, shadowHosts };
+  }
+
+  // ---------- AG-CR-113: performance tracing, page audit & throttling ----------
+
+  async performance_trace(
+    target_id: string | undefined,
+    p: { action: "start" | "stop" | "status"; reload?: boolean; save_path?: string; categories?: string[] },
+  ): Promise<Record<string, unknown>> {
+    if (p.action === "stop") {
+      const { h, targetId: id, sessionId } = await this.requireOwned(target_id, "stop performance trace on");
+      if (this.observations.get(id)?.crashed) {
+        await this.perf_debug.abort_trace(id);
+        throw new TabCrashedError(id, "stop performance trace on");
+      }
+      const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+      const active = this.perf_debug.get_trace_for_tab(id);
+      if (privacy.locked || active?.privacy_tainted) {
+        await this.perf_debug.abort_trace(id);
+        throw new PrivacyStandOffError(id, privacy.reason ?? "auth-url", "stop performance trace on");
+      }
+      assert_chromium_only(this.isBidi(h), "performance_trace");
+      await this.settleLogs(id);
+      const o = this.obs(id);
+      return await this.perf_debug.stop_trace({
+        target_id: id,
+        session_id: sessionId,
+        profile_dir: this.config.profileDir,
+        network_entries: o.network,
+        save_path: p.save_path,
+        evaluate_snapshot: () => this.evaluate<PagePerfSnapshot>(h, sessionId, PERF_METRICS_READ_SCRIPT),
+      });
+    }
+
+    const action_label = p.action === "start" ? "start performance trace on" : "read performance trace status of";
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(target_id, action_label);
+    assert_chromium_only(this.isBidi(h), "performance_trace");
+
+    if (p.action === "status") {
+      const active = this.perf_debug.get_trace_for_tab(id);
+      if (!active) return { targetId: id, active: false };
+      return {
+        targetId: id,
+        active: true,
+        elapsed_ms: Math.max(0, Date.now() - active.started_at),
+        event_count: active.events.length,
+        categories: active.categories,
+      };
+    }
+
+    await this.enableObservers(h, browserKey, id, sessionId);
+    const o = this.obs(id);
+    return await this.perf_debug.start_trace({
+      target_id: id,
+      browser_key: browserKey,
+      session_id: sessionId,
+      client: h.client,
+      network_start_index: o.network.length,
+      categories: p.categories,
+      reload: p.reload,
+    });
+  }
+
+  async audit_page(
+    target_id: string | undefined,
+    p: { categories?: AuditCategory[]; max_findings?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(target_id, "audit");
+    assert_chromium_only(this.isBidi(h), "audit_page");
+    await this.enableObservers(h, browserKey, id, sessionId);
+    await this.settleLogs(id);
+    const snapshot = await this.evaluate<DomAuditSnapshot>(h, sessionId, PAGE_AUDIT_DOM_SCRIPT);
+    const o = this.obs(id);
+    return build_audit_result({
+      target_id: id,
+      snapshot,
+      console_entries: o.console,
+      network_entries: o.network,
+      categories: p.categories,
+      max_findings: p.max_findings,
+    }) as unknown as Record<string, unknown>;
+  }
+
+  async set_throttling(
+    target_id: string | undefined,
+    p: {
+      network?: string;
+      cpu?: string;
+      cpu_rate?: number;
+      latency_ms?: number;
+      download_kbps?: number;
+      upload_kbps?: number;
+      offline?: boolean;
+      reset?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(target_id, "throttle");
+    assert_chromium_only(this.isBidi(h), "set_throttling");
+    const resolved = resolve_throttling_options(p);
+    await this.enableObservers(h, browserKey, id, sessionId);
+
+    const prev = this.perf_debug.get_throttling(id) ?? {
+      network: { preset: "none" as const, offline: false, latency_ms: 0, download_bps: -1, upload_bps: -1 },
+      cpu_rate: 1,
+    };
+
+    const next_network = resolved.network ?? prev.network;
+    const next_cpu_rate = resolved.cpu_rate ?? prev.cpu_rate;
+
+    if (resolved.network !== undefined) {
+      await h.client.send("Network.enable", {}, sessionId).catch(() => undefined);
+      await h.client.send(
+        "Network.emulateNetworkConditions",
+        {
+          offline: next_network.offline,
+          latency: next_network.latency_ms,
+          downloadThroughput: next_network.download_bps,
+          uploadThroughput: next_network.upload_bps,
+        },
+        sessionId,
+      );
+    }
+
+    if (resolved.cpu_rate !== undefined) {
+      await h.client.send("Emulation.setCPUThrottlingRate", { rate: next_cpu_rate }, sessionId);
+    }
+
+    this.perf_debug.set_throttling_state(id, { network: next_network, cpu_rate: next_cpu_rate });
+    return {
+      targetId: id,
+      network: next_network,
+      cpu_rate: next_cpu_rate,
+      ...(resolved.reset ? { reset: true } : {}),
+    };
   }
 
 }
