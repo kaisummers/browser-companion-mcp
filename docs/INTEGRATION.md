@@ -189,7 +189,7 @@ When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloud
 1. The server **automatically** engages privacy stand-off (`privacyLocked: true`):
    - The active viewport border fades out immediately and the bot cursor hides.
    - The hourglass stops and is replaced by a **padlock** (`🔒` in the tab title and an SVG padlock favicon).
-   - Every content-reading and input tool (`extract_page`, `screenshot_tab`, `evaluate_page`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`) is **hard-blocked at the server layer**.
+   - Every content-reading, export, and input tool (`extract_page`, `screenshot_tab`, `save_pdf`, `evaluate_page`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`) is **hard-blocked at the server layer**.
 2. Do **not** retry blocked read/input tools while locked. Instead, tell the user the tab is locked for their privacy and call:
    ```json
    {
@@ -302,7 +302,7 @@ The same local protections apply in every transport, because they run inside the
 - `stdio` is only reachable by the local MCP client that started the companion.
 - Both Chromium-family browsers (`--remote-debugging-pipe`, zero TCP ports) and Firefox (exclusive single-session WebDriver BiDi) launch via a detached per-browser holder at `$XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock` (`0700`/`0600` Unix socket + 32-byte token) on Linux and macOS so browsers stay open across companion restarts (Windows named-pipe holder is not in 0.5.0).
 - `--http` always requires `Authorization: Bearer <token>` (even on loopback), caps sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
-- Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions started on the same folder apart) + OS process start time for strict ownership, and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
+- Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions started on the same folder apart) + OS process start time for strict ownership, and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) and `save_pdf` `save_path` to `<profile>/pdfs` (or `BCM_PDF_DIR`, `.pdf` only). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**
@@ -318,7 +318,7 @@ companion daemon or single `--relay --e2ee --e2ee-peer-pubkey <client-pubkey>` s
 1. Start the companion with `--allowed-browsers brave,chrome,firefox` (or `--allowed-browsers all` / `BCM_ALLOWED_BROWSERS=all`). Without this flag, only the primary startup browser is permitted.
 2. Call `list_browsers` to discover which browsers are installed, allowed, and currently running.
 3. Call `open_tab({ url: "https://app.example.com", browser: "chrome", tag: "qa-chrome" })` and `open_tab({ url: "https://app.example.com", browser: "brave", tag: "qa-brave" })`. Each secondary browser launches on demand with its own isolated profile directory (`<profileDir>/browsers/<name>`) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).
-4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
+4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `save_pdf`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
 5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes. Pass `browser` to stop only one browser. On an attached browser that holds the user's personal tabs, `stop_browser` closes only companion-owned tabs and leaves the browser and personal tabs open.
 
 ## 5. Stale-Browser Connection Failure & Safe Recovery Contract

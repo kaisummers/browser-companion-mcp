@@ -33,6 +33,17 @@ import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
 import {
+  type ElementBoxResult,
+  type PdfExportOptions,
+  build_bidi_print_params,
+  build_cdp_print_params,
+  build_element_box_script,
+  default_pdf_dir,
+  normalize_pdf_options,
+  resolve_safe_pdf_path,
+  validate_pdf_bytes,
+} from "./pdf_export.js";
+import {
   ElementRefStore,
   type ElementRefEntry,
   type InPageRefResolveResult,
@@ -3513,20 +3524,48 @@ export class Companion {
     });
   }
 
-  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; ref?: string }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; ref?: string; selector?: string }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+    if (opts.ref && opts.selector) {
+      throw new Error("Pass either ref or selector to screenshot_tab, not both.");
+    }
+    if (opts.fullPage && (opts.ref || opts.selector)) {
+      throw new Error("Cannot combine fullPage with ref or selector in screenshot_tab.");
+    }
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
       let clip_meta: { x: number; y: number; width: number; height: number } | undefined;
+      let clip_scale: number | undefined;
       if (opts.ref) {
         const resolved = await this.resolve_element_ref(h, id, sessionId, opts.ref, { scroll: true, need_point: false, need_box: true });
         if (!resolved.box || resolved.box.width <= 0 || resolved.box.height <= 0) {
           throw new Error(`Element ref ${opts.ref} has zero size or is not visible for screenshot`);
         }
+        const raw_dpr = await this.evaluate<number>(h, sessionId, "Number(window.devicePixelRatio || 1)").catch(() => 1);
+        clip_scale = Math.max(1, Math.min(3, Number.isFinite(raw_dpr) ? raw_dpr : 1));
         clip_meta = { x: resolved.box.doc_x, y: resolved.box.doc_y, width: resolved.box.width, height: resolved.box.height };
-        params.clip = { ...clip_meta, scale: 1 };
+        params.clip = { ...clip_meta, scale: clip_scale };
+        params.captureBeyondViewport = true;
+      } else if (opts.selector) {
+        const sel_raw = opts.selector.trim();
+        if (!sel_raw) {
+          throw new Error("Invalid selector for screenshot_tab: must be a non-empty string.");
+        }
+        const box_res = await this.evaluate<ElementBoxResult>(h, sessionId, build_element_box_script(sel_raw));
+        if (box_res?.sensitive) {
+          throw new Error(`Refusing to screenshot sensitive element (${sel_raw}): target is or contains a password, OTP, or payment-card field.`);
+        }
+        if (!box_res?.ok || !box_res.box) {
+          if (box_res?.reason === "not_found") {
+            throw new Error(`Element not found for screenshot: ${sel_raw}`);
+          }
+          throw new Error(`Element ${sel_raw} has zero size or is not visible for screenshot`);
+        }
+        clip_scale = Math.max(1, Math.min(3, Number.isFinite(box_res.dpr) ? Number(box_res.dpr) : 1));
+        clip_meta = { x: box_res.box.doc_x, y: box_res.box.doc_y, width: box_res.box.width, height: box_res.box.height };
+        params.clip = { ...clip_meta, scale: clip_scale };
         params.captureBeyondViewport = true;
       }
       let data: string;
@@ -3568,11 +3607,41 @@ export class Companion {
           fullPage: !!opts.fullPage,
           bytes: Buffer.byteLength(data, "base64"),
           ...(opts.ref ? { ref: opts.ref } : {}),
+          ...(opts.selector ? { selector: opts.selector } : {}),
           ...(clip_meta ? { clip: clip_meta } : {}),
+          ...(clip_scale !== undefined ? { scale: clip_scale } : {}),
           ...(savedTo ? { savedTo } : {}),
         },
         base64: data,
         mimeType: format === "webp" ? "image/webp" : "image/png",
+      };
+    });
+  }
+
+  /** AG-CR-114: save an owned, non-locked tab as a PDF inside the companion PDFs folder. */
+  async save_pdf(targetId: string | undefined, opts: PdfExportOptions = {}): Promise<Record<string, unknown>> {
+    const normalized = normalize_pdf_options(opts);
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "save as PDF");
+    const pdf_root = default_pdf_dir(this.browser.profileDir, this.env);
+    const saved_to = resolve_safe_pdf_path(opts.save_path, pdf_root);
+    return this.withWorkingTitle(h, id, sessionId, async () => {
+      const is_bidi = this.isBidi(h);
+      const res = is_bidi
+        ? await h.client.send<{ data: string }>("BCM.printToPDF", build_bidi_print_params(sessionId, normalized), sessionId, 60_000)
+        : await h.client.send<{ data: string }>("Page.printToPDF", build_cdp_print_params(normalized), sessionId, 60_000);
+      const pdf_buf = validate_pdf_bytes(res?.data);
+      fs.mkdirSync(path.dirname(saved_to), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(saved_to, pdf_buf, { mode: 0o600 });
+      return {
+        target_id: id,
+        saved_to,
+        bytes: pdf_buf.length,
+        paper_size: normalized.paper_size,
+        landscape: normalized.landscape,
+        background: normalized.background,
+        margins_cm: normalized.margins_cm,
+        scale: normalized.scale,
+        protocol: is_bidi ? "bidi" : "cdp",
       };
     });
   }

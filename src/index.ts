@@ -76,6 +76,8 @@ Other environment variables:
                                (default: only <profile>/companion-uploads)
   BCM_SCREENSHOT_DIR           Dedicated folder for screenshot_tab savePath
                                (default: <profile>/screenshots; paths outside this folder are refused)
+  BCM_PDF_DIR                  Dedicated folder for save_pdf save_path
+                               (default: <profile>/pdfs; paths outside this folder are refused)
 
   -h, --help                   Show this help
 `;

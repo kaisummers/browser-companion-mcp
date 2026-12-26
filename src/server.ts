@@ -314,20 +314,46 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
-    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport, full page, or a single element by ref) and return it as MCP image content. Optionally save to a file.",
+    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport, full page, or a single element by ref or CSS selector) and return it as MCP image content. Refuses privacy-locked tabs and sensitive fields. Optionally save to a file.",
     inputSchema: {
       targetId,
-      ref: z.string().optional().describe('Optional short element ref from extract_page (e.g. "e1") to capture just that element.'),
+      ref: z.string().optional().describe('Optional short element ref from extract_page (e.g. "e1") to capture just that element sharply. Cannot be combined with selector or fullPage.'),
+      selector: z.string().optional().describe("Optional CSS selector (or shadow=/frame= bcm selector) to capture just that single element sharply. Cannot be combined with ref or fullPage."),
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
       savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, ref, format, fullPage, savePath, quality }) => run(companion, async () => {
-    const s = await companion.screenshot(targetId, { ref, format, fullPage, savePath, quality });
+  }, async ({ targetId, ref, selector, format, fullPage, savePath, quality }) => run(companion, async () => {
+    const s = await companion.screenshot(targetId, { ref, selector, format, fullPage, savePath, quality });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
+
+  server.registerTool("save_pdf", {
+    title: "Save owned tab as PDF",
+    description: "Save an owned tab as a PDF inside the companion PDFs folder (<profileDir>/pdfs or BCM_PDF_DIR) using Chromium DevTools print or Firefox WebDriver BiDi print. Refuses privacy-locked tabs and paths outside the companion PDFs folder.",
+    inputSchema: {
+      targetId,
+      save_path: z.string().optional().describe('Optional .pdf filename or path inside the companion PDFs folder (<profileDir>/pdfs or BCM_PDF_DIR). Defaults to an auto-named .pdf file. Paths outside that folder, non-.pdf names, or symlinks are refused.'),
+      paper_size: z.enum(["A4", "Letter", "Legal", "A3", "A5", "Tabloid"]).optional().describe('Paper size preset (default "A4").'),
+      landscape: z.boolean().optional().describe("Print in landscape orientation (default false)."),
+      margins: z.union([
+        z.number().min(0).max(10),
+        z.object({
+          top: z.number().min(0).max(10).optional(),
+          right: z.number().min(0).max(10).optional(),
+          bottom: z.number().min(0).max(10).optional(),
+          left: z.number().min(0).max(10).optional(),
+        }),
+      ]).optional().describe("Page margins: one number for all sides or { top, right, bottom, left } (default 1 cm)."),
+      margin_unit: z.enum(["cm", "in"]).optional().describe('Unit for margins (default "cm").'),
+      background: z.boolean().optional().describe("Include background colours and images (default true)."),
+      scale: z.number().min(0.1).max(2).optional().describe("Page scale factor between 0.1 and 2.0 (default 1)."),
+    },
+    annotations: { readOnlyHint: false },
+  }, async ({ targetId, save_path, paper_size, landscape, margins, margin_unit, background, scale }) =>
+    run(companion, async () => json(await companion.save_pdf(targetId, { save_path, paper_size, landscape, margins, margin_unit, background, scale }))));
 
 
   // ---------- AG-CR-020..027 ----------

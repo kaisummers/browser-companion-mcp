@@ -36,6 +36,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### PDF Export & Single-Element Screenshots (AG-CR-114)
+- **`save_pdf` tool:** saves an owned, unlocked tab as a PDF under `<profile>/pdfs` (or `BCM_PDF_DIR`) using Chromium DevTools `Page.printToPDF` or Firefox WebDriver BiDi `browsingContext.print`. Supports `paper_size` (`A4`, `Letter`, `Legal`, `A3`, `A5`, `Tabloid`), `landscape`, `margins` (uniform or per-side in `cm`/`in`), `background`, `scale`, and optional `save_path` (confined with `realpath` + symlink refusal, `.pdf` only, 50 MiB cap, `%PDF-` header validation).
+- **Single-element screenshots in `screenshot_tab`:** accepts CSS `selector` alongside `ref` (mutually exclusive, cannot combine with `fullPage`), scrolls the element into view, scales sharply to `devicePixelRatio`, and captures only that element on both Chromium and Firefox.
+- **Privacy lock & sensitive-field protection:** both `save_pdf` and `screenshot_tab` refuse privacy-locked tabs (`PrivacyStandOffError`), and element screenshots refuse password, OTP/MFA, and payment-card fields or containers holding them.
+
 ### Element Refs & Post-Action Read-Outs (AG-CR-108)
 - **Short element refs (`e1`, `e2`, ...):** `extract_page` assigns short refs to interactive elements, links, form fields, and embedded shadow/frame controls, bound to a per-tab page generation and DOM mutation counter.
 - **Refs in every action tool:** `click`, `move_mouse`, `type_text`, `fill_form`, `drag` (`from_ref`/`to_ref`), `scroll`, `wait_for`, and `screenshot_tab` (single-element clip on both Chromium CDP and Firefox WebDriver BiDi) all accept `ref` alongside `selector` and `x`/`y`.

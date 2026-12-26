@@ -806,6 +806,44 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return {} as T;
       }
 
+      case "BCM.printToPDF": {
+        const res = await this.raw.send<{ data: string }>(
+          "browsingContext.print",
+          params,
+          timeoutMs,
+        );
+        return { data: res.data } as T;
+      }
+
+      case "Page.printToPDF": {
+        const context = sessionId ?? "";
+        const in_to_cm = (v: unknown, fallback_cm: number): number =>
+          typeof v === "number" && Number.isFinite(v) ? Math.round(v * 2.54 * 10_000) / 10_000 : fallback_cm;
+        const bidi_params: Record<string, unknown> = {
+          context,
+          background: Boolean(params.printBackground ?? false),
+          orientation: params.landscape ? "landscape" : "portrait",
+          scale: typeof params.scale === "number" && Number.isFinite(params.scale) ? params.scale : 1,
+          shrinkToFit: true,
+          page: {
+            width: in_to_cm(params.paperWidth, 21.0),
+            height: in_to_cm(params.paperHeight, 29.7),
+          },
+          margin: {
+            top: in_to_cm(params.marginTop, 1.0),
+            right: in_to_cm(params.marginRight, 1.0),
+            bottom: in_to_cm(params.marginBottom, 1.0),
+            left: in_to_cm(params.marginLeft, 1.0),
+          },
+        };
+        const res = await this.raw.send<{ data: string }>(
+          "browsingContext.print",
+          bidi_params,
+          timeoutMs,
+        );
+        return { data: res.data } as T;
+      }
+
       case "Page.captureScreenshot": {
         const context = sessionId ?? "";
         const format = params.format === "webp" ? "webp" : "png";

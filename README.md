@@ -290,7 +290,8 @@ The server exposes 34 MCP tools:
 | `press_key` | Press a key with optional `modifiers` |
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
 | `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements with short refs (`e1`, `e2`, ...), selectors, and boxes |
-| `screenshot_tab` | PNG/WebP screenshot (viewport, `fullPage`, or single element by `ref`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`) |
+| `screenshot_tab` | PNG/WebP screenshot (viewport, `fullPage`, or single element by `ref` or CSS `selector`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`). Refuses privacy-locked tabs and sensitive fields |
+| `save_pdf` | Save an owned tab as a PDF inside `<profile>/pdfs` (or `BCM_PDF_DIR`) using Chromium DevTools print or Firefox WebDriver BiDi print: `paper_size` (`A4`, `Letter`, `Legal`, `A3`, `A5`, `Tabloid`), `landscape`, `margins` / `margin_unit`, `background`, `scale`, optional `save_path`. Refuses privacy-locked tabs and paths outside the PDFs folder |
 
 | `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
 | `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
@@ -433,7 +434,7 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   OAuth/SSO/login/MFA URLs, or pages containing `input[type="password"]`, `autocomplete="one-time-code"`, or
   MFA/passcode fields (checked via strictly boolean-only DOM signals that never read `.value`, `innerText`,
   `innerHTML`, or screenshots) — the MCP server locks the tab (`privacyLocked: true`). While locked, all
-  content-reading and input tools (`extract_page`, `screenshot_tab`, `evaluate_page`, `click`, `drag`,
+  content-reading, export, and input tools (`extract_page`, `screenshot_tab`, `save_pdf`, `evaluate_page`, `click`, `drag`,
   `move_mouse`, `scroll`, `type_text`, `press_key`) are hard-refused at the server layer. The active viewport
   border fades out, the bot cursor hides, and the hourglass is replaced by a padlock (`🔒` title prefix +
   SVG padlock favicon) so the user can type safely. Use `wait_for_privacy_release` (metadata-only polling) to
@@ -468,7 +469,7 @@ The same local protections apply in every transport, because they run inside the
 - `stdio` is only reachable by the local MCP client that started the companion.
 - `--http` binds to `127.0.0.1` by default and **always requires** `Authorization: Bearer <token>` (`BCM_AUTH_TOKEN`), caps concurrent sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
 - Each profile folder persists a unique `companionId` (UUID v4) and verifies OS process start time on markers and owned-browser records, so one companion never stops or hijacks another companion's browser.
-- `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`) with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
+- `screenshot_tab` `savePath` is confined to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`), and `save_pdf` `save_path` is confined to `<profile>/pdfs` (or `BCM_PDF_DIR`, `.pdf` only), both with `realpath` and symlink checks. Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
 
 **Relay mode (`--relay`)**
