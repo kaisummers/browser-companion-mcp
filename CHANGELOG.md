@@ -2,6 +2,13 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - 0.6.0-beta.1
+
+### Added
+- Find elements by description (AG-CR-075): new `find_element` tool matches a plain description against `extract_page` data (labels, text, placeholders, roles) locally, returns ranked selectors usable by `click`, `type_text`, `fill_form` and `wait_for`, and says when nothing matches. No model or network call. Field values are never returned. Refused while the privacy lock is on.
+- Region zoom screenshots (AG-CR-075): `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4). Chromium renders the clip at that scale; Firefox clips with WebDriver BiDi and the PNG is scaled locally inside the companion, with no external program. Same privacy lock rules as full screenshots.
+- GIF/MP4 export of recordings (AG-CR-075) is deferred to Wave 2 (`PH-AG-CR-075-GIF-MP4`): the earlier export depended on an external ffmpeg program and Linux font paths, which is not reliable across Windows and macOS.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Fixed

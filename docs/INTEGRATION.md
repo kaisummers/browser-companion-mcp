@@ -14,6 +14,12 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
 5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
 
+## Find by description and region zoom (AG-CR-075)
+
+- `find_element` (`targetId`, `description`, optional `maxResults`) matches a plain description such as "the Sign up button" against `extract_page` data locally and returns ranked `matches` with selectors that `click`, `type_text`, `fill_form` and `wait_for` accept. `matched: false` means nothing matched. Field values are never returned. Refused while the privacy lock is on. Works on Chromium and Firefox.
+- `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4) for a close-up. Chromium renders the clip at that scale. Firefox clips with WebDriver BiDi and the PNG is scaled inside the companion, so a scaled Firefox close-up is PNG only. Same privacy lock rules as full screenshots.
+- GIF/MP4 export of recordings is deferred to Wave 2 (`PH-AG-CR-075-GIF-MP4`).
+
 ## 0.5.0-rc.2 (release candidate)
 
 `0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
