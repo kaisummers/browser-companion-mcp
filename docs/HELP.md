@@ -240,6 +240,10 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
+### Tool groups (`--tools`)
+
+`--tools core,forms` (or `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`) loads only those tool groups. Groups: `core` (21 tools, about 4656 tokens), `forms` (4 tools, about 774 tokens), `debug` (3 tools, about 618 tokens), `display` (8 tools, about 1720 tokens). The default `all` loads all 36 tools (about 7766 tokens). `--tools` overrides the environment. Unknown or empty group lists stop startup. The choice is fixed at startup; tools outside the loaded groups are hidden from `tools/list` and refused with `tool '<name>' is disabled by --tools configuration`. `browser_status` shows the active groups under `tool_groups`.
+
 ### Waiting, forms, status, logs, dialogs, files, frames, phone views and recordings
 
 - `wait_for`: wait for a selector state, text, URL change/contains, or the page settling instead of fixed pauses. On timeout it lists met and unmet conditions. While the privacy lock is on, page-content conditions are not checked.

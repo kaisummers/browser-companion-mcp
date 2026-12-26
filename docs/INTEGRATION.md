@@ -112,6 +112,7 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--tab-groups` | – | enabled | Explicitly enable the bundled MV3 Tab Groups helper extension (overrides `BROWSER_COMPANION_TAB_GROUPS=0`) |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | OS default | Override automatic browser detection (Chromium-family, or Firefox) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | Primary only | Opt-in multi-browser allowlist (`brave,chrome,chromium,edge,firefox,custom` or `all`) |
+| `--tools <groups\|all>` | `BCM_TOOLS` (`BROWSER_COMPANION_TOOLS`) | `all` | Load only some tool groups (`core`, `forms`, `debug`, `display`, or `all`). Fixed at startup; unloaded tools are hidden and refused. `browser_status.tool_groups` reports the active groups |
 | `--port <n>` | `BROWSER_COMPANION_PORT` | `9222` | Loopback debug port for Firefox WebDriver BiDi (`127.0.0.1` only; `0` = ephemeral free port) |
 | `--cdp-port <n>` | `BCM_CDP_PORT` | unset (pipe) | Opt-in TCP CDP port for Chromium-family (`0` = auto). Default is `--remote-debugging-pipe` (no TCP port) |
 | `--process-recovery` / `--no-process-recovery` | `BCM_PROCESS_RECOVERY` (`BROWSER_COMPANION_PROCESS_RECOVERY`) | on (`true`) | Allow or refuse terminating verified stale companion-owned browser PIDs (see [section 5](#5-stale-browser-connection-failure--safe-recovery-contract)) |

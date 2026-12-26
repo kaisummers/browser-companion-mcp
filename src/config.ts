@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
+import { type ToolGroupSelection, resolve_tool_groups } from "./tool_groups.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -60,6 +61,8 @@ export interface CompanionConfig {
   cdpPort?: number;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
+  /** AG-CR-111: startup-fixed, immutable tool group selection (default "all"). */
+  readonly tool_groups?: ToolGroupSelection;
 }
 
 export interface CliOverrides {
@@ -81,6 +84,7 @@ export interface CliOverrides {
   max_profile_slots?: number;
   cdpPort?: number;
   companionId?: string;
+  tools?: string;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -245,6 +249,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--process-recovery": out.processRecoveryEnabled = true; break;
       case "--no-process-recovery": out.processRecoveryEnabled = false; break;
       case "--control-unopened-windows": out.control_unopened_windows = true; break;
+      case "--tools": out.tools = val(); break;
       case "--http": out.http = true; break;
       case "--http-port": {
         const p = Number(val());
@@ -309,7 +314,9 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const allowedBrowsers =
     overrides.allowedBrowsers ??
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
+  const tool_groups = resolve_tool_groups(overrides.tools, env);
   return {
+    tool_groups,
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
     profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? (instance ? instanceProfileDir(instance, env) : defaultProfileDir(env))),
     instance,

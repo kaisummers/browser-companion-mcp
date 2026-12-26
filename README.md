@@ -165,6 +165,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | --- | --- | --- |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | auto-detect (see [Browser resolution](#browser-resolution)) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
+| `--tools <groups\|all>` | `BCM_TOOLS` (`BROWSER_COMPANION_TOOLS`) | `all` (load every tool; see [Tool groups](#tool-groups-load-only-the-tools-you-need-ag-cr-111)) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (Firefox WebDriver BiDi port; falls back to a free loopback port if 9222 is taken) |
 | `--cdp-port <n>` (`0` = auto) | `BCM_CDP_PORT` | unset — Chromium-family uses `--remote-debugging-pipe` (zero TCP port) by default; set to opt into TCP CDP |
@@ -308,6 +309,31 @@ Element references: `extract_page` also returns `frames` and `shadowHosts`. Cont
 `click`, `type_text`, `press_key` and `navigate_tab` return a `pageStatus` object. `navigate_tab` and `close_tab` accept `force: true` to proceed past the unsaved-edits warning.
 
 All tab tools accept `targetId`; it may be omitted when exactly one owned tab is open.
+
+### Tool groups: load only the tools you need (AG-CR-111)
+
+Start the server with `--tools` to load only some tool groups, which leaves more of the AI's context free. The default is `all`, so existing setups load every tool exactly as before.
+
+```bash
+browser-companion-mcp --tools core,forms
+BCM_TOOLS=core,debug browser-companion-mcp
+```
+
+| Group | Tools | Tools loaded | Approx. tokens |
+| --- | --- | --- | --- |
+| `core` | `browser_status`, `list_browsers`, `launch_browser`, `stop_browser`, `open_tab`, `list_owned_tabs`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`, `wait_for_privacy_release`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `extract_page`, `screenshot_tab`, `wait_for` | 21 | 4656 |
+| `forms` | `fill_form`, `upload_file`, `get_downloads`, `handle_dialog` | 4 | 774 |
+| `debug` | `evaluate_page`, `get_console_logs`, `get_network_logs` | 3 | 618 |
+| `display` | `set_window_bounds`, `set_window_stack`, `hide_cursor`, `set_tab_working`, `set_handover`, `wait_for_user`, `set_viewport`, `recording` | 8 | 1720 |
+| `all` (default) | every tool | 36 | 7766 |
+
+Token counts are approximate: `Math.ceil(JSON.stringify(tools).length / 4)` over the real `tools/list` definitions of each group, measured on this branch. Groups can be combined with commas, for example `--tools core,forms,debug`.
+
+- `--tools` overrides `BCM_TOOLS`, which overrides `BROWSER_COMPANION_TOOLS`.
+- An unknown group name or an empty list stops startup with an error that lists the valid groups: `core`, `forms`, `debug`, `display`, `all`.
+- The choice is fixed at startup. No MCP tool can turn a group back on.
+- `tools/list` shows only the loaded tools. Calling a tool outside the loaded groups fails closed with `isError: true` and the message `tool '<name>' is disabled by --tools configuration`.
+- `browser_status` reports the active groups and the loaded tool count under `tool_groups`.
 
 ## Companion launcher
 

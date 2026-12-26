@@ -4,6 +4,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0-rc.2] - unreleased
 
+### Added
+- **AG-CR-111:** startup option `--tools` (env `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`, CLI overrides env) loads only the chosen tool groups: `core`, `forms`, `debug`, `display`, or `all`. The default `all` loads every tool unchanged. The selection is validated and frozen at startup. `tools/list` hides tools outside the loaded groups, and `tools/call` refuses them with `isError: true` and `tool '<name>' is disabled by --tools configuration`. `browser_status` reports the active groups and loaded tool count. Approximate token cost per group, from the real `tools/list` definitions: `core` 4656, `forms` 774, `debug` 618, `display` 1720, `all` 7766.
+
 ### Fixed
 - `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
 

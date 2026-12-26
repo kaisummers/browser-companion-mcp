@@ -4,6 +4,7 @@ import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
+import { DEFAULT_TOOL_GROUPS, apply_tool_group_filter, format_tool_groups_status, registered_tool_names } from "./tool_groups.js";
 
 export const VERSION = "0.5.0-rc.2";
 
@@ -77,7 +78,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "Report whether the dedicated companion browser is running, its loopback CDP port, binary, isolated profile directory and owned-tab counts.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
-  }, async () => run(companion, async () => json(await companion.status())));
+  }, async () => run(companion, async () => json({
+    ...(await companion.status()),
+    tool_groups: format_tool_groups_status(config.tool_groups ?? DEFAULT_TOOL_GROUPS, registered_tool_names(server)),
+  })));
 
   server.registerTool("list_browsers", {
     title: "List available browsers",
@@ -416,6 +420,9 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
     inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
   }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
+
+  // AG-CR-111: freeze the loaded tool set for this server (tools/list and tools/call).
+  apply_tool_group_filter(server, config.tool_groups ?? DEFAULT_TOOL_GROUPS);
 
   return { server, companion };
 }
