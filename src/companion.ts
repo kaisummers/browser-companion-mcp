@@ -1205,7 +1205,9 @@ export class Companion {
     try {
       const label = this.tabLabel(targetId);
       this.appliedTitleLabels.add(label);
-      if (active && targetId && (this.is_privacy_sensitive(targetId) || Boolean(detectSensitiveUrl(await this.getTargetUrl(h, targetId).catch(() => undefined))))) return;
+      // AG-INC-046: synchronous lock check for both start and stop, so stopping never yields across a navigation.
+      if (targetId && this.is_privacy_sensitive(targetId)) return;
+      if (active && targetId && Boolean(detectSensitiveUrl(await this.getTargetUrl(h, targetId).catch(() => undefined)))) return;
       // Both the start and stop scripts write the companion title prefix into the current document.
       if (targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
       const prev = this.previousTitleLabels(label);
@@ -4162,13 +4164,17 @@ export class Companion {
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
     // AG-INC-046: lazy console capture. Enable Runtime only for this explicit read on an unlocked tab,
     // then disable it again so the domain is not left active (a later read gets the replay).
-    if (!privacy.locked) {
-      await this.enable_runtime_console(h, id, sessionId);
-      // Give Chromium's replay of earlier console messages time to arrive before settling.
-      if (!this.isBidi(h)) await sleep(250);
+    try {
+      if (!privacy.locked) {
+        await this.enable_runtime_console(h, id, sessionId);
+        // Give Chromium's replay of earlier console messages time to arrive before settling.
+        if (!this.isBidi(h)) await sleep(250);
+      }
+      await this.settleLogs(id);
+    } finally {
+      // Always switch Runtime off again, even if settling fails.
+      await this.disable_runtime_console(h, id, sessionId);
     }
-    await this.settleLogs(id);
-    await this.disable_runtime_console(h, id, sessionId);
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.console;
