@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.6.0-beta.1] - unreleased
+
+### Fixed
+- **AG-INC-046:** Cloudflare human verification no longer hard-fails in companion-launched windows because of BCM's own automation fingerprint. CDP `Runtime.enable` is no longer sent when a tab is attached; console capture turns it on only for an explicit `get_console_logs` on an unlocked tab and turns it off again afterwards (earlier messages are replayed by Chromium and de-duplicated). Privacy-locked and verification pages never get `Runtime.enable`, and they get no main-world label injection: no title prefix, title observer, padlock or hourglass favicon. If a tab was labelled before the lock engaged, those BCM artefacts are removed. The privacy lock still blocks all AI read, screenshot and input tools on those pages. Launch flags were checked and contain no `--enable-automation`.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Fixed
