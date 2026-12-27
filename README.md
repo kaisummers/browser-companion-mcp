@@ -379,7 +379,7 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (v5 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
    npx browser-companion-mcp@beta install-gnome-helper
    ```
@@ -389,6 +389,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
      ```bash
      npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
+   - **Foreground opens (AG-INC-047):** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown or matches no window, helper v5 can match the browser by WM_CLASS from the browser name. After installing helper v5, log out and back in so GNOME Shell loads it.
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 

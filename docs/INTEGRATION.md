@@ -185,7 +185,7 @@ Use these patterns whenever an agent brings a browser task to the user's attenti
 ### Foreground vs. Background Windows & Tabs
 - **Background work (`focusMode: "background"`, default):** New background windows are placed at the bottom of the desktop window stack and kept there when GNOME Shell Focus Helper v3+ is active (`window_placement: "bottom_of_stack"`, `background_fallback: false`), without being minimised. When the helper is unavailable or on other platforms, they fall back to minimising (`window_placement: "minimized_fallback"`, `background_fallback: true`, `background_fallback_reason`).
 - **Explicit stack depth (`set_window_stack`):** Move an exclusively companion-owned window to `"top"` (or `0`), `"bottom"` (pinned to the bottom of the stack), or any 0-based numeric depth from the top (`1` = behind the frontmost window, etc.). Enforces the same ownership rules as `set_window_bounds` and never leaks privacy-locked tab titles to D-Bus.
-- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step.
+- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step. On GNOME Wayland, a foreground `open_tab` (new window, or a new tab in an existing window) also calls the GNOME Shell Focus Helper `ActivateWindow`, because GNOME refuses the browser's own activation request and only shows "Window is ready" (AG-INC-047). The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
 - **Zero stray windows:** Fresh launches automatically clean up the browser's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
 
 ### Signaling Active Work Clearly
@@ -370,7 +370,7 @@ When a companion daemon restarts while an older companion-launched browser proce
 
 ## 6. GNOME Wayland Cross-Browser Focus Helper
 
-On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`).
+On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` and foreground `open_tab` auto-detect the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`). Helper v5 first matches the companion browser PID (or its process group). If the PID is unknown or matches no window, `ActivateWindow` may activate a window whose WM_CLASS is the browser named in the hint (for example `Brave`), preferring the window that is asking for attention; it never matches by title alone, and `SetWindowStack` stays PID-only. The companion retries a missed activation briefly while a new window maps, and calls `/usr/bin/gdbus` directly.
 
 - Install: `npx browser-companion-mcp@beta install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
 - Uninstall: `npx browser-companion-mcp@beta uninstall-gnome-helper`.

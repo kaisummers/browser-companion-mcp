@@ -275,7 +275,7 @@ test("AG-INC-020 & AG-INC-021: GNOME helper v4 rejects title-only matches, unpin
   );
 
   ext.enable();
-  assert.equal(ext.Ping(), "4");
+  assert.equal(ext.Ping(), "5");
 
   // AG-INC-020: PID 9999 does NOT match otherAppWin (PID 5555) even with exact title!
   assert.deepEqual(ext.SetWindowStack(9999, "Secret Page Title", "bottom"), [false, -1, 0, ""]);

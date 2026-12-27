@@ -82,7 +82,7 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   Ping() {
-    return '4';
+    return '5';
   }
 
   /**
@@ -295,6 +295,66 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   /**
+   * AG-INC-047: browser identity tokens accepted for the ActivateWindow-only fallback.
+   * Each token maps to the WM_CLASS values that browser reports on GNOME Wayland.
+   */
+  _browser_token_from_hint(hint) {
+    const h = (hint || '').toLowerCase();
+    if (!h) return '';
+    if (/\bbrave\b/.test(h)) return 'brave';
+    if (/\bchromium\b/.test(h)) return 'chromium';
+    if (/\bfirefox\b/.test(h)) return 'firefox';
+    if (/\bedge\b/.test(h)) return 'edge';
+    if (/\bvivaldi\b/.test(h)) return 'vivaldi';
+    if (/\bopera\b/.test(h)) return 'opera';
+    if (/\bchrome\b/.test(h)) return 'chrome';
+    return '';
+  }
+
+  _wm_class_matches_browser(w, token) {
+    let wm = '';
+    try {
+      const cls = typeof w.get_wm_class === 'function' ? (w.get_wm_class() || '') : '';
+      const inst = typeof w.get_wm_class_instance === 'function' ? (w.get_wm_class_instance() || '') : '';
+      wm = (cls + ' ' + inst).toLowerCase();
+    } catch {
+      return false;
+    }
+    if (!wm.trim() || !token) return false;
+    if (token === 'chrome') return wm.includes('chrome') && !wm.includes('chromium');
+    if (token === 'edge') return wm.includes('msedge') || wm.includes('microsoft-edge') || /\bedge\b/.test(wm);
+    return wm.includes(token);
+  }
+
+  /**
+   * AG-INC-047: when the PID is unknown (0) or matches no window (attached browser, wrapper PID),
+   * ActivateWindow may fall back to windows whose WM_CLASS identifies the browser named in the hint.
+   * Never matches by title alone, and never used by SetWindowStack or KeepBehind.
+   */
+  _find_browser_window_by_class(title_hint) {
+    const token = this._browser_token_from_hint(title_hint);
+    if (!token) return null;
+    const candidates = global
+      .get_window_actors()
+      .map((a) => a.meta_window)
+      .filter((w) =>
+        w &&
+        !w.is_override_redirect() &&
+        w.get_window_type() === Meta.WindowType.NORMAL &&
+        !this._is_desktop_icon_window(w) &&
+        this._wm_class_matches_browser(w, token)
+      );
+    if (candidates.length === 0) return null;
+    const demanding = candidates.find((w) => {
+      try { return typeof w.is_demanding_attention === 'function' && w.is_demanding_attention(); } catch { return false; }
+    });
+    if (demanding) return demanding;
+    const stacked = global.display.sort_windows_by_stacking(candidates);
+    const top_down = [...stacked].reverse();
+    return top_down.find((w) => !w.minimized) || top_down[0] || null;
+  }
+
+  /**
    * AG-INC-020: match ONLY windows belonging to `pid` (or its process group).
    * Title hint narrows within those PID-matched windows; NEVER falls back to title-only matching.
    */
@@ -325,7 +385,10 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   ActivateWindow(pid, titleHint) {
-    const best = this._find_matching_window(pid, titleHint);
+    let best = this._find_matching_window(pid, titleHint);
+    if (!best) {
+      best = this._find_browser_window_by_class(titleHint);
+    }
     if (!best) {
       return [false, ''];
     }
