@@ -1,5 +1,7 @@
 # Integration Guide
 
+Brand: the locked Browser Companion MCP logo is Variant 2 · Guided Cursor, signed `by rippleweave.com`. Specification: [BRAND.md](BRAND.md); human-readable guide: [brand.html](brand.html).
+
 `browser-companion-mcp` drives dedicated local Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies), always on loopback with an isolated companion profile.
 
 This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.

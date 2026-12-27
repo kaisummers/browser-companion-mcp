@@ -1,5 +1,7 @@
 # browser-companion-mcp
 
+Browser Companion MCP — locked logo: Variant 2 · Guided Cursor, signed `by rippleweave.com`. See [docs/BRAND.md](docs/BRAND.md) (AI-optimised) and [docs/brand.html](docs/brand.html) (human-readable).
+
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
 (local desktop clients such as Cursor and Claude Desktop, and remote agents such as Grok Bot)
 safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
@@ -456,6 +458,8 @@ The same local protections apply in every transport, because they run inside the
 
 - [Integration Guide](docs/INTEGRATION.md) — single-approval setup, MCP client configs (Cursor, Claude Desktop, Grok Bot, stdio), and graceful task focus / privacy handoff patterns.
 - [User Help & FAQ](docs/HELP.md) — visual indicators (border, hourglass, padlock, Tab Groups), privacy stand-off explained, port `9222` troubleshooting, and profile reset.
+- [Brand & Logo](docs/BRAND.md) — locked Guided Cursor logo specification ([human-readable guide](docs/brand.html)).
+- [Documentation home](docs/index.html) — human-readable docs with the locked logo lockup.
 
 ## Development
 
