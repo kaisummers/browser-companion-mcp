@@ -189,6 +189,56 @@ test("filesystem root and unsafe --upload-dir values are refused", () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+
+test("symlink --upload-dir pointing at filesystem root is refused", () => {
+  const root = tmp();
+  const link = path.join(root, "root-link");
+  fs.symlinkSync("/", link);
+  assert.throws(() => validate_upload_dir_config(link, { create_default: false }), /filesystem root/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("upload directory replaced by a symlink to filesystem root after startup is refused", () => {
+  const root = tmp();
+  const later = path.join(root, "later-uploads");
+  const checked = validate_upload_dir_config(later, { create_default: false });
+  assert.equal(checked.upload_dir, path.resolve(later));
+  assert.equal(fs.existsSync(later), false);
+  fs.symlinkSync("/", later);
+  refused(
+    () => validate_upload_file_paths("etc/passwd", later),
+    "/",
+    /filesystem root/,
+  );
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("default uploads symlink pointing to its parent is refused", () => {
+  const root = tmp();
+  const parent = path.join(root, "browser-companion-mcp");
+  fs.mkdirSync(parent, { recursive: true });
+  fs.symlinkSync("..", path.join(parent, "uploads"));
+  assert.throws(
+    () => validate_upload_dir_config(undefined, { env: { XDG_DATA_HOME: root }, platform: "linux", homedir: root, create_default: true }),
+    /symbolic link that escapes elsewhere/,
+  );
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("UNC and null-byte data-home environment values fall back to homedir", () => {
+  const home = "/home/example";
+  const linux_fallback = path.join(home, ".local", "share", "browser-companion-mcp", "uploads");
+  assert.equal(resolve_default_upload_dir({ XDG_DATA_HOME: "//server/share" }, "linux", home), linux_fallback);
+  assert.equal(resolve_default_upload_dir({ XDG_DATA_HOME: "\\\\server\\share" }, "linux", home), linux_fallback);
+  assert.equal(resolve_default_upload_dir({ XDG_DATA_HOME: "/xdg\0data" }, "linux", home), linux_fallback);
+
+  const win_home = "C:\\Users\\example";
+  const win_fallback = path.win32.join(win_home, "AppData", "Local", "browser-companion-mcp", "uploads");
+  assert.equal(resolve_default_upload_dir({ LOCALAPPDATA: "//server/share" }, "win32", win_home), win_fallback);
+  assert.equal(resolve_default_upload_dir({ LOCALAPPDATA: "\\\\server\\share" }, "win32", win_home), win_fallback);
+  assert.equal(resolve_default_upload_dir({ LOCALAPPDATA: "C:\\Users\\example\\AppData\0Local" }, "win32", win_home), win_fallback);
+});
+
 test("CLI --upload-dir and default when unset", () => {
   const root = tmp();
   const explicit = path.join(root, "chosen");

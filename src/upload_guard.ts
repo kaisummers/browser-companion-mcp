@@ -24,22 +24,29 @@ export interface UploadDirOptions {
 const APP_DIR = "browser-companion-mcp";
 const UPLOADS_DIR = "uploads";
 
+function usable_data_home(value: string | undefined): boolean {
+  if (!value) return false;
+  if (value.includes("\0")) return false;
+  if (value.startsWith("\\\\") || value.startsWith("//")) return false;
+  return true;
+}
+
 export function resolve_default_upload_dir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   homedir: string = os.homedir(),
 ): string {
   if (platform === "win32") {
-    const local = env.LOCALAPPDATA && path.win32.isAbsolute(env.LOCALAPPDATA)
-      ? env.LOCALAPPDATA
+    const local = usable_data_home(env.LOCALAPPDATA) && path.win32.isAbsolute(env.LOCALAPPDATA!)
+      ? env.LOCALAPPDATA!
       : path.win32.join(homedir, "AppData", "Local");
     return path.win32.join(local, APP_DIR, UPLOADS_DIR);
   }
   if (platform === "darwin") {
     return path.posix.join(homedir, "Library", "Application Support", APP_DIR, UPLOADS_DIR);
   }
-  const xdg = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
-    ? env.XDG_DATA_HOME
+  const xdg = usable_data_home(env.XDG_DATA_HOME) && path.isAbsolute(env.XDG_DATA_HOME!)
+    ? env.XDG_DATA_HOME!
     : path.join(homedir, ".local", "share");
   return path.join(xdg, APP_DIR, UPLOADS_DIR);
 }
@@ -92,7 +99,7 @@ function ensure_default_upload_dir(dir: string): void {
     } catch {
       refuse_dir("default upload directory is a symbolic link that escapes elsewhere (" + dir + ")");
     }
-    if (!is_inside_root(parent_real, real) && real !== parent_real) {
+    if (!is_inside_root(parent_real, real)) {
       refuse_dir("default upload directory is a symbolic link that escapes elsewhere (" + dir + ")");
     }
     if (!fs.statSync(real).isDirectory()) {
@@ -159,6 +166,15 @@ export function validate_upload_dir_config(
     if (!st.isDirectory()) {
       refuse_dir("path is not a directory (" + resolved + ")");
     }
+    let real_dir: string;
+    try {
+      real_dir = fs.realpathSync(resolved);
+    } catch {
+      refuse_dir("path could not be resolved (" + resolved + ")");
+    }
+    if (is_filesystem_root(real_dir, platform) || real_dir.startsWith("\\\\") || real_dir.startsWith("//")) {
+      refuse_dir("filesystem root is not allowed (" + real_dir + ")");
+    }
   }
   return { upload_dir: resolved, upload_dir_is_default: false };
 }
@@ -197,6 +213,9 @@ export function validate_upload_file_paths(file_paths: string | string[], upload
     root_real = fs.realpathSync(upload_dir);
     if (!fs.statSync(root_real).isDirectory()) {
       refuse_upload("allowed upload directory is missing or not a directory", upload_dir);
+    }
+    if (is_filesystem_root(root_real, process.platform) || root_real.startsWith("\\\\") || root_real.startsWith("//")) {
+      refuse_upload("allowed upload directory is the filesystem root", upload_dir);
     }
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("upload_file refused:")) throw err;
