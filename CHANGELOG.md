@@ -4,6 +4,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### Security (AG-CR-140)
+- **`upload_file` is confined to one allowlisted directory.** `--upload-dir <path>` (env `BCM_UPLOAD_DIR`) sets that directory. When unset, the OS default is used and created with mode `0700` if missing: Linux `$XDG_DATA_HOME/browser-companion-mcp/uploads` (or `~/.local/share/browser-companion-mcp/uploads`), macOS `~/Library/Application Support/browser-companion-mcp/uploads`, Windows `%LOCALAPPDATA%\browser-companion-mcp\uploads`. Paths are canonicalised with `realpath` before they are passed to Chromium or Firefox. Traversal, symlink escapes, and non-regular files are refused. The previous `<profile>/companion-uploads` folder and `BCM_UPLOAD_DIRS` no longer widen the allowlist. Every rejection, the startup log, and the MCP `upload_file` tool description name the active upload directory.
+
 ### 0.5.0-rc.3
 - **Firefox BiDi holder owns the session:** client `session.end` and `session.new` are refused with a BiDi error and never forwarded. If the holder's BiDi session ends or its WebSocket to Firefox closes unexpectedly, the holder terminates Firefox and removes `bidi.sock` and `bidi.token`.
 - **Default browser on a fresh install:** when no browser is named, an OS default of Firefox no longer wins over an installed Chromium browser. Preference is Brave, then Chrome, then Chromium, then Edge, then Firefox. An explicit Firefox choice is still honoured.
