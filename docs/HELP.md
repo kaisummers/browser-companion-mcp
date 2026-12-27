@@ -232,3 +232,14 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+---
+
+## Documentation Map (`by rippleweave.com`)
+
+- **Getting Started (Human HTML):** `docs/index.html`
+- **API Reference (Separate):** `docs/api.html` (Human) · `docs/API.md` (AI-optimised)
+- **Security & Key Exchange:** `docs/security.html` (Human) · `docs/SECURITY.md` (AI-optimised)
+- **LLM TL;DR (Markdown):** `docs/LLM_TLDR.md`
+- **Integration & Recovery Contract:** `docs/INTEGRATION.md`
+- **Locked Brand & Logo Guide (Final v20):** `docs/brand.html` (Human) · `docs/BRAND.md` (AI-optimised)

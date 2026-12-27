@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API Reference — Browser Companion MCP (by rippleweave.com)</title>
+  <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="index.html" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+        <span class="badge">v0.5.0</span>
+      </a>
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
+      <nav id="doc-nav" aria-label="Documentation pages">
+        <ul>
+          <li><a href="index.html">Getting Started</a></li>
+          <li><a href="api.html" aria-current="page">API Reference</a></li>
+          <li><a href="security.html">Security</a></li>
+          <li><a href="brand.html">Brand</a></li>
+          <li><a href="API.md">API.md</a></li>
+          <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+        </ul>
+      </nav>
+      <div class="controls">
+        <button class="btn" id="text-size-btn" type="button" aria-label="Cycle text size">A+</button>
+        <button class="btn" id="theme-btn" type="button" aria-label="Switch to dark theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <span class="eyebrow">Separate API Reference &middot; rippleweave.com family</span>
+      <h1>Browser Companion MCP API &amp; Module Contracts</h1>
+      <p>
+        Kept separate from <a href="index.html">Getting Started</a>. This page documents both the
+        <strong>live <code>v0.5.0</code> MCP tool surface</strong> shipped today and the
+        <strong>locked RippleWeave / <code>a.genticly.com</code> family module API specification</strong>
+        (Option B + <code>rippleweave_app_base</code>) for suite integration.
+      </p>
+      <div class="pill-row">
+        <span class="status-pill status-pill--live">Live Runtime: v0.5.0 &middot; 36 MCP Tools &middot; e2ee_v1</span>
+        <span class="status-pill status-pill--target">Locked Target Spec: Option B + rippleweave_app_base &middot; Pre-Release Gated</span>
+      </div>
+      <ul class="toc-list" aria-label="On this page">
+        <li><a href="#live-vs-target">Live vs Target</a></li>
+        <li><a href="#live-mcp-tools">Live MCP Tools (v0.5.0)</a></li>
+        <li><a href="#family-module-model">Option B Module Descriptor</a></li>
+        <li><a href="#api-scoping-headers">API Scoping &amp; Headers</a></li>
+        <li><a href="#json-contracts">Strict JSON &amp; RFC 9457</a></li>
+      </ul>
+    </section>
+
+    <section id="live-vs-target">
+      <h2>1. Live Runtime vs Locked Family Target Specification</h2>
+      <div class="callout callout--warn">
+        <strong>Pre-release visibility gate &amp; truthfulness notice:</strong>
+        The current <code>browser-companion-mcp</code> <code>v0.5.0</code> binary exposes 36 local MCP tools over
+        <code>stdio</code>, loopback HTTP/SSE, and outbound <code>wss://</code> relay (<code>e2ee_v1</code>).
+        The RippleWeave suite-level module descriptor, per-module DPoP (<code>app_id</code>), <code>X-Org-Id</code>
+        gateway scoping, and HPKE notify contracts below are the <strong>locked target architecture</strong> for
+        staging integration and are pre-release gated — they are not yet enforced by the standalone <code>v0.5.0</code>
+        local CLI binary.
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Surface</th>
+              <th>Live Today (v0.5.0)</th>
+              <th>Locked Family Target (Staging-Gated)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>MCP tool transport</td>
+              <td><code>stdio</code>, loopback HTTP/SSE (<code>127.0.0.1</code>), outbound <code>wss://</code> relay</td>
+              <td>Same local companion transports + Option B suite hand-off via client-compiled native map</td>
+            </tr>
+            <tr>
+              <td>Auth &amp; scoping</td>
+              <td><code>BCM_RELAY_TOKEN</code> env var on outbound relay; loopback-only local CDP/BiDi</td>
+              <td>Per-module DPoP token (RFC 9449 + RFC 8693 <code>app_id</code>), mandatory <code>X-Org-Id</code>, <code>X-RW-Client</code> + <code>min_client_version</code></td>
+            </tr>
+            <tr>
+              <td>Input schema strictness</td>
+              <td>Zod tool schemas (<code>AG-CR-170</code> tracks <code>.strict()</code> / <code>additionalProperties: false</code>)</td>
+              <td>Strict <code>additionalProperties: false</code>, bounded fields, fail-closed unknown enums</td>
+            </tr>
+            <tr>
+              <td>Error format</td>
+              <td>MCP tool error results / JSON-RPC errors</td>
+              <td>Uniform RFC 9457 Problem Details (<code>application/problem+json</code>) on HTTP APIs</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="live-mcp-tools">
+      <h2>2. Live MCP Tool Surface (v0.5.0)</h2>
+      <p>
+        The live MCP server registers <strong>36 tools</strong> over the Model Context Protocol. All browser control
+        uses an isolated profile directory and strict tab ownership (the assistant can only read, drive, or close
+        tabs it created with <code>open_tab</code>).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Group</th>
+              <th>Tools (36 total)</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Browser &amp; Lifecycle (4)</td>
+              <td><code>browser_status</code>, <code>list_browsers</code>, <code>launch_browser</code>, <code>stop_browser</code></td>
+              <td>Chromium-family defaults to zero-port <code>--remote-debugging-pipe</code>; Firefox uses loopback WebDriver BiDi.</td>
+            </tr>
+            <tr>
+              <td>Tab &amp; Window Orchestration (9)</td>
+              <td><code>open_tab</code>, <code>list_owned_tabs</code>, <code>set_window_bounds</code>, <code>set_window_stack</code>, <code>focus_tab</code>, <code>navigate_tab</code>, <code>close_tab</code>, <code>close_tabs_by_tag</code>, <code>close_all_owned_tabs</code></td>
+              <td>Supports <code>stack: "background"</code> / <code>"normal"</code> / <code>"priority"</code> and tagged tab groups.</td>
+            </tr>
+            <tr>
+              <td>Interaction &amp; Extraction (12)</td>
+              <td><code>click</code>, <code>drag</code>, <code>move_mouse</code>, <code>scroll</code>, <code>type_text</code>, <code>press_key</code>, <code>fill_form</code>, <code>evaluate_page</code>, <code>extract_page</code>, <code>screenshot_tab</code>, <code>wait_for</code>, <code>hide_cursor</code></td>
+              <td>Tab-scoped virtual input only; DOM-first extraction with screenshot fallback.</td>
+            </tr>
+            <tr>
+              <td>Privacy, Handover &amp; Files (7)</td>
+              <td><code>wait_for_privacy_release</code>, <code>set_handover</code>, <code>wait_for_user</code>, <code>set_tab_working</code>, <code>upload_file</code>, <code>get_downloads</code>, <code>handle_dialog</code></td>
+              <td>Automatic privacy stand-off on auth/login/2FA/payment pages; <code>upload_file</code> restricted to one allowlisted directory (<code>AG-CR-140</code>).</td>
+            </tr>
+            <tr>
+              <td>Diagnostics &amp; Recording (4)</td>
+              <td><code>get_console_logs</code>, <code>get_network_logs</code>, <code>set_viewport</code>, <code>recording</code></td>
+              <td>Session diagnostics scoped strictly to owned tabs.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="family-module-model">
+      <h2>3. Locked Family &amp; Module Model (Option B + <code>rippleweave_app_base</code>)</h2>
+      <p>
+        Under the locked RippleWeave family architecture (<code>rippleweave.com</code> umbrella; <code>a.genticly.com</code>
+        technical relay and apps hub badged <code>by rippleweave.com</code>), Browser Companion MCP registers as a
+        typed module inside the <code>rippleweave_app_base</code> shell using <strong>Option B</strong>:
+      </p>
+      <ul>
+        <li><strong>Closed-enum <code>required_capabilities</code>:</strong> Modules declare only capabilities from a closed, versioned enum (for example <code>local_browser_companion</code>, <code>e2ee_relay_v2</code>). Unknown enum values <strong>fail closed</strong> — clients and servers reject them rather than silently downgrading.</li>
+        <li><strong>Canonical-origin path-only <code>web_fallback</code>:</strong> Any fallback web route MUST be a relative path on the canonical origin matching <code>^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$</code>, explicitly rejecting full URLs, protocol-relative <code>//host</code> paths, and <code>..</code> traversal segments.</li>
+        <li><strong>Client-compiled native hand-off map:</strong> Launching or handing off to the local desktop/browser companion uses a static hand-off map compiled into the client binary. The server <strong>never</strong> supplies raw URI schemes, custom protocol links, or OS intents.</li>
+      </ul>
+      <div class="code-wrap">
+        <pre><code>{
+  "module_id": "browser_companion_mcp",
+  "display_name": "Browser Companion MCP",
+  "brand_badge": "by rippleweave.com",
+  "min_client_version": "0.6.0",
+  "required_capabilities": [
+    "local_browser_companion",
+    "e2ee_relay_v2"
+  ],
+  "web_fallback": "/apps/browser-companion/status",
+  "native_handoff_key": "bcm_local_daemon"
+}</code></pre>
+        <button class="btn copy-btn" type="button" aria-label="Copy Option B module descriptor JSON">Copy</button>
+      </div>
+    </section>
+
+    <section id="api-scoping-headers">
+      <h2>4. API Scoping &amp; Transport Headers (Locked Target)</h2>
+      <p>
+        Every suite-routed HTTP call to the <code>a.genticly.com</code> relay and module control plane enforces strict
+        tenant isolation, per-module token scoping, and client version gating:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Header / Claim</th>
+              <th>Direction</th>
+              <th>Enforcement Rule</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Authorization: DPoP &lt;token&gt;</code> + <code>DPoP: &lt;proof&gt;</code></td>
+              <td>Request</td>
+              <td>Server-enforced per-module DPoP-bound token (RFC 9449) carrying an RFC 8693 <code>app_id</code> claim scoped strictly to <code>browser_companion_mcp</code>. Validates <code>jti</code> replay cache (or <code>DPoP-Nonce</code> on state changes), canonical <code>htm</code>/<code>htu</code>, <code>ath</code>, <code>cnf.jkt</code>, and <code>iat</code> skew (<code>&plusmn;60s</code>).</td>
+            </tr>
+            <tr>
+              <td><code>X-Org-Id</code></td>
+              <td>Request (Mandatory)</td>
+              <td>Required on every tenant-scoped request. Server verifies membership and derives ownership from the authenticated token — never trusting client-supplied <code>device_id</code> or <code>account_id</code> without binding checks.</td>
+            </tr>
+            <tr>
+              <td><code>Vary: X-Org-Id</code> &amp; <code>Cache-Control: private, no-store</code></td>
+              <td>Response (Mandatory)</td>
+              <td>Emitted on all tenant-scoped and token/ticket responses to prevent shared-cache cross-tenant leakage.</td>
+            </tr>
+            <tr>
+              <td><code>X-RW-Client</code></td>
+              <td>Request</td>
+              <td>Structured client identifier and semver (e.g. <code>bcm-cli/0.6.0</code>). Evaluated against server <code>min_client_version</code>; outdated clients fail closed with upgrade-required RFC 9457 error.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="json-contracts">
+      <h2>5. Strict JSON Schemas &amp; RFC 9457 Error Shapes</h2>
+      <p>
+        All request and descriptor JSON schemas enforce <code>additionalProperties: false</code>, explicit
+        <code>minLength</code>/<code>maxLength</code>/<code>maxItems</code> bounds, strict regex patterns (forbidding
+        the AAD delimiter <code>|</code> in IDs and forbidding <code>//</code> or <code>..</code> in paths), and
+        fail-closed handling for unknown enum values. Public JWK inputs allow public fields only (explicitly
+        forbidding private key material <code>d</code>).
+      </p>
+      <h3>Example: Module Capability Request Schema (Strict)</h3>
+      <div class="code-wrap">
+        <pre><code>{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["app_id", "required_capabilities", "web_fallback"],
+  "properties": {
+    "app_id": { "const": "browser_companion_mcp" },
+    "required_capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["local_browser_companion", "e2ee_relay_v2", "bidi_firefox", "cdp_pipe"]
+      }
+    },
+    "web_fallback": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 128,
+      "pattern": "^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$"
+    }
+  }
+}</code></pre>
+        <button class="btn copy-btn" type="button" aria-label="Copy strict JSON schema example">Copy</button>
+      </div>
+
+      <h3>Example: Uniform RFC 9457 Problem Details Error</h3>
+      <p>
+        Invalid and unauthorised tenant IDs return identical generic <code>403</code> payloads; gated or hidden
+        pre-release resources return <code>404</code> (never <code>403</code>). Responses never leak stack traces,
+        SQL details, or internal hostnames.
+      </p>
+      <div class="code-wrap">
+        <pre><code>{
+  "type": "https://a.genticly.com/problems/forbidden",
+  "title": "Forbidden",
+  "status": 403,
+  "detail": "Access denied for the requested organisation or module scope.",
+  "instance": "/api/v1/modules/browser_companion_mcp/sessions"
+}</code></pre>
+        <button class="btn copy-btn" type="button" aria-label="Copy RFC 9457 error example">Copy</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <ul class="footer-links">
+      <li><a href="index.html">Getting Started</a></li>
+      <li><a href="security.html">Security &amp; Key Exchange</a></li>
+      <li><a href="API.md">API.md (AI)</a></li>
+      <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+    </ul>
+  </footer>
+
+  <script src="docs.js" defer></script>
+</body>
+</html>

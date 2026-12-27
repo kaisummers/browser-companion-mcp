@@ -423,12 +423,11 @@
       <nav id="doc-nav" aria-label="Documentation sections">
         <ul>
           <li><a href="#tldr">Easy Mode</a></li>
-          <li><a href="#getting-started">Getting Started</a></li>
-          <li><a href="#background-stack">Background Stacking</a></li>
-          <li><a href="#set-window-stack">set_window_stack</a></li>
-          <li><a href="#gnome-helper">GNOME Helper v4</a></li>
-          <li><a href="#profile-slots">Profile Slots</a></li>
-          <li><a href="#privacy-security">Privacy &amp; Security</a></li>
+          <li><a href="#getting-started">Setup</a></li>
+          <li><a href="#family-model">Family</a></li>
+          <li><a href="#background-stack">Stacking</a></li>
+          <li><a href="api.html">API Reference</a></li>
+          <li><a href="security.html">Security</a></li>
           <li><a href="brand.html">Brand</a></li>
           <li><a href="#ai-docs">AI Docs</a></li>
         </ul>
@@ -479,6 +478,21 @@
         <pre><code>npx browser-companion-mcp install-gnome-helper</code></pre>
         <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
       </div>
+    </section>
+
+
+    <section id="family-model">
+      <h2>RippleWeave Family &amp; Module Model</h2>
+      <p>
+        <strong>Browser Companion MCP</strong> is part of the <strong>rippleweave.com</strong> product family
+        (<code>by rippleweave.com</code>), with <strong>a.genticly.com</strong> serving as the technical relay and
+        apps hub (also badged <code>by rippleweave.com</code>).
+      </p>
+      <ul>
+        <li><strong>Option B + <code>rippleweave_app_base</code>:</strong> Registers as a typed suite module declaring closed-enum <code>required_capabilities</code> (unknown values fail closed), a canonical-origin path-only <code>web_fallback</code> (rejecting <code>//host</code> and <code>..</code>), and a client-compiled native hand-off map for desktop/browser companion routing — never server-supplied URI schemes or OS intents.</li>
+        <li><strong>Separate API &amp; Security References:</strong> Full MCP tool contracts, suite API scoping headers (per-module DPoP <code>app_id</code>, mandatory <code>X-Org-Id</code> with <code>Vary: X-Org-Id</code> and <code>Cache-Control: private, no-store</code>, <code>X-RW-Client</code> + <code>min_client_version</code>), and key-exchange protocols (live <code>e2ee_v1</code> vs locked target RFC 9180 HPKE Base P-256 + opaque 128-bit <code>wake_id</code> + hash-chained transparency log) live in dedicated pages so Getting Started stays concise:
+          <a href="api.html">API Reference</a> &middot; <a href="security.html">Security &amp; Key Exchange</a>.</li>
+      </ul>
     </section>
 
     <section id="background-stack">
@@ -723,12 +737,14 @@
       <h2>AI-Optimised Markdown Documentation</h2>
       <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
       <ul>
+        <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live v0.5.0 + locked RippleWeave family target)</li>
+        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (36 MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
+        <li><a href="./SECURITY.md">docs/SECURITY.md</a> &amp; <a href="./security.html">docs/security.html</a> — Security &amp; Key Exchange (live <code>e2ee_v1</code>, target HPKE Base P-256, <code>wake_id</code>, transparency log, Security Net v1.1)</li>
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
         <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
-        <li><a href="./BRAND.md">docs/BRAND.md</a> — locked Guided Cursor logo specification</li>
+        <li><a href="./BRAND.md">docs/BRAND.md</a> &amp; <a href="./brand.html">docs/brand.html</a> — locked Guided Cursor v20 logo specification &amp; guide</li>
         <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
-        <li><a href="./brand.html">docs/brand.html</a> — human-readable brand and logo guide</li>
       </ul>
     </section>
   </main>
