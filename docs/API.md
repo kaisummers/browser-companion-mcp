@@ -95,11 +95,13 @@ All HTTP request schemas require `additionalProperties: false`, explicit `minLen
       "type": "string",
       "minLength": 2,
       "maxLength": 128,
-      "pattern": "\\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\\z"
+      "pattern": "^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$"
     }
   }
 }
 ```
+
+JSON Schema uses the ECMA-262 regex dialect. Without the `/m` flag, `^...$` is a true start/end-of-input match, so the schema pattern above is the correct JSON Schema form. `\A` and `\z` are not anchors in ECMA-262; they match the literal letters `A` and `z`. PCRE, Ruby, Python, and multiline server or client engines must instead use true end-of-input anchoring (`\z` / full-match, never a bare `$`).
 
 ### Uniform RFC 9457 Problem Details (`application/problem+json`)
 

@@ -268,12 +268,13 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 128,
-      "pattern": "\\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\\z"
+      "pattern": "^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$"
     }
   }
 }</code></pre>
         <button class="btn copy-btn" type="button" aria-label="Copy strict JSON schema example">Copy</button>
       </div>
+      <p>JSON Schema uses the ECMA-262 regex dialect. Without the <code>/m</code> flag, <code>^...$</code> is a true start/end-of-input match, so the schema pattern above is the correct JSON Schema form. <code>\A</code> and <code>\z</code> are not anchors in ECMA-262; they match the literal letters <code>A</code> and <code>z</code>. PCRE, Ruby, Python, and multiline server or client engines must instead use true end-of-input anchoring (<code>\z</code> / full-match, never a bare <code>$</code>).</p>
 
       <h3>Example: Uniform RFC 9457 Problem Details Error</h3>
       <p>
