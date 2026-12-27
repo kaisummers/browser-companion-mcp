@@ -171,7 +171,7 @@ test("set_window_stack_os calls SetWindowStack over D-Bus, respects privacy lock
   assert.deepEqual(calls[0].slice(-4), [
     "org.gnome.Shell.Extensions.BrowserCompanionFocus.SetWindowStack",
     "4242",
-    "'Agent Page'",
+    "''",
     "'bottom'",
   ]);
 
@@ -409,8 +409,8 @@ test("bundled GNOME helper metadata and extension.js expose v4 PID-only matching
   const meta = JSON.parse(fs.readFileSync(path.join(ext_dir, "metadata.json"), "utf8"));
   const src = fs.readFileSync(path.join(ext_dir, "extension.js"), "utf8");
 
-  assert.equal(meta.version, 5);
-  assert.ok(src.includes("Ping() {\n    return '5';\n  }"));
+  assert.equal(meta.version, 6);
+  assert.ok(src.includes("Ping() {\n    return '6';\n  }"));
   assert.ok(src.includes("_on_focus_changed"), "AG-INC-021: unpins window when user focuses it");
   assert.ok(src.includes("GLib.idle_add"), "AG-INC-021: defers restack check on idle");
   assert.ok(src.includes("_consume_arm"), "AG-INC-021: disarms KeepBehind after catching companion window");

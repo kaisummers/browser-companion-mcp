@@ -156,32 +156,31 @@ async function call_activate_window(exec: ExecFileFn, pid: number, hint: string)
   }
 }
 
+/**
+ * AG-INC-047 (Web Security HOLD): exact lowercase browser tokens the GNOME helper (v6+) accepts for
+ * ActivateWindow when the PID is 0. Page titles and display names are never sent to ActivateWindow.
+ */
+const GNOME_BROWSER_TOKENS: ReadonlySet<string> = new Set(["brave", "chrome", "chromium", "edge", "vivaldi", "opera", "firefox"]);
+
+function gnome_browser_token(browser_key: BrowserKey | undefined): string {
+  return browser_key && GNOME_BROWSER_TOKENS.has(browser_key) ? browser_key : "";
+}
+
 async function raiseLinuxWayland(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
   const pid = typeof opts.pid === "number" && opts.pid > 0 ? Math.floor(opts.pid) : 0;
-  const titleHint = opts.privacyLocked ? "" : (opts.title ?? "").trim();
-  // AG-INC-047: the browser name is not private, so it is safe to send for privacy-locked tabs and lets
-  // GNOME helper v5+ match the browser by WM_CLASS when the PID is unknown or matches no window.
-  const browser_hint = (opts.browserKey && DISPLAY_NAMES[opts.browserKey]) || "";
+  const browser_token = gnome_browser_token(opts.browserKey);
 
   // Option A: Scoped GNOME Shell Focus Helper D-Bus extension (no Shell.Eval)
-  let helper_available = true;
-  for (let attempt = 0; attempt < WAYLAND_ACTIVATE_ATTEMPTS && helper_available; attempt++) {
-    if (attempt > 0) await delay_ms(WAYLAND_ACTIVATE_RETRY_MS);
-    // With no PID the helper can only match by browser WM_CLASS, so the hint must name the browser.
-    const primary_hint = pid === 0 && browser_hint ? (titleHint ? browser_hint + " " + titleHint : browser_hint) : titleHint || browser_hint;
-    const first = await call_activate_window(exec, pid, primary_hint);
-    if (first === "raised") return { attempted: true, raised: true, method: "gnome-shell-dbus" };
-    if (first === "helper_unavailable") {
-      helper_available = false;
-      break;
-    }
-    if (browser_hint && (pid !== 0 || primary_hint !== browser_hint)) {
-      const fallback = await call_activate_window(exec, 0, browser_hint);
-      if (fallback === "raised") return { attempted: true, raised: true, method: "gnome-shell-dbus" };
-      if (fallback === "helper_unavailable") {
-        helper_available = false;
-        break;
-      }
+  // With a known PID, ActivateWindow matches only that PID and never falls back to WM_CLASS, so a
+  // missed PID is not retried with PID 0 (that could raise a window the companion does not own).
+  // With no PID, only the exact allowlisted browser token is sent; without one the helper is not called.
+  if (pid > 0 || browser_token) {
+    let helper_available = true;
+    for (let attempt = 0; attempt < WAYLAND_ACTIVATE_ATTEMPTS && helper_available; attempt++) {
+      if (attempt > 0) await delay_ms(WAYLAND_ACTIVATE_RETRY_MS);
+      const outcome = await call_activate_window(exec, pid, browser_token);
+      if (outcome === "raised") return { attempted: true, raised: true, method: "gnome-shell-dbus" };
+      if (outcome === "helper_unavailable") helper_available = false;
     }
   }
 
@@ -470,7 +469,8 @@ export async function set_window_stack_os(opts: OsStackOptions): Promise<OsStack
     };
   }
 
-  const title_hint = opts.privacy_locked ? "" : (opts.title ?? "").trim();
+  // AG-INC-047: never send a page title to the GNOME helper over the session bus.
+  const title_hint = "";
   const depth_arg = typeof opts.depth === "number" ? String(opts.depth) : opts.depth;
 
   try {

@@ -1,6 +1,8 @@
 // AG-INC-047: on GNOME Wayland, foreground open_tab and focus_tab must ask the GNOME Shell Focus Helper
-// to activate the browser window; background opens must never do so. Helper v5 may fall back to the
-// browser WM_CLASS for ActivateWindow only, never by title alone, and SetWindowStack stays PID-only.
+// to activate the browser window; background opens must never do so. Helper v6 falls back to the browser
+// WM_CLASS for ActivateWindow only when pid is 0 and the hint is an exact allowlisted lowercase browser
+// token, never by title or substring, never after a non-zero pid misses, and never returns a window title.
+// SetWindowStack stays PID-only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -172,52 +174,81 @@ test("gnome_wayland_focus: background open_tab never calls ActivateWindow", asyn
   }
 });
 
-for (const [browser_key, browser_name] of [["brave", "Brave"], ["chrome", "Chrome"], ["chromium", "Chromium"], ["firefox", "Firefox"]] as const) {
-  test("gnome_wayland_focus: unknown pid (0) falls back to pid 0 with the " + browser_name + " hint", async () => {
+for (const browser_key of ["brave", "chrome", "chromium", "firefox"] as const) {
+  test("gnome_wayland_focus: unknown pid (0) sends pid 0 with only the exact " + browser_key + " token", async () => {
     const calls: gdbus_call[] = [];
-    const exec = make_exec(calls, (args) => (activate_args({ file: "", args }).pid === "0" ? "(true, '')\n" : "(false, '')\n"));
+    const exec = make_exec(calls, () => "(true, 'token')\n");
     const res = await raiseBrowserWindowOs({ browserKey: browser_key, title: "Example Domain", platform: "linux", env: wayland_env, exec: exec as any });
     assert.equal(res.raised, true);
-    const acts = activate_calls(calls);
-    assert.equal(activate_args(acts[0]).pid, "0");
-    assert.ok(acts.some((c) => activate_args(c).pid === "0" && activate_args(c).hint.startsWith("'" + browser_name)), "fallback hint names " + browser_name);
+    const acts = activate_calls(calls).map(activate_args);
+    assert.ok(acts.length >= 1);
+    for (const a of acts) assert.deepEqual(a, { pid: "0", hint: "'" + browser_key + "'" });
   });
 
-  test("gnome_wayland_focus: unmatched pid falls back to pid 0 with the " + browser_name + " hint", async () => {
+  test("gnome_wayland_focus: unmatched pid " + browser_key + " never retries with pid 0 and never sends the page title", async () => {
     const calls: gdbus_call[] = [];
-    const exec = make_exec(calls, (args) => (activate_args({ file: "", args }).pid === "0" ? "(true, '')\n" : "(false, '')\n"));
-    const res = await raiseBrowserWindowOs({ pid: 999999, browserKey: browser_key, title: "Example Domain", platform: "linux", env: wayland_env, exec: exec as any });
-    assert.equal(res.raised, true);
+    const exec = make_exec(calls, () => "(false, '')\n");
+    const res = await raiseBrowserWindowOs({ pid: 999999, browserKey: browser_key, title: "Chrome Firefox download", platform: "linux", env: wayland_env, exec: exec as any, skipNotify: true });
+    assert.equal(res.raised, false);
     const acts = activate_calls(calls).map(activate_args);
-    assert.equal(acts[0].pid, "999999");
-    assert.deepEqual(acts[1], { pid: "0", hint: "'" + browser_name + "'" });
+    assert.ok(acts.length >= 1);
+    for (const a of acts) assert.deepEqual(a, { pid: "999999", hint: "'" + browser_key + "'" }, "only the owned pid and exact token are sent");
+    assert.equal(JSON.stringify(calls).includes("download"), false, "page title never sent to the helper");
   });
 }
+
+test("gnome_wayland_focus: unknown pid with no allowlisted browser token never calls ActivateWindow", async () => {
+  for (const browser_key of [undefined, "custom"] as const) {
+    const calls: gdbus_call[] = [];
+    const exec = make_exec(calls, () => "(true, 'token')\n");
+    const res = await raiseBrowserWindowOs({ browserKey: browser_key as any, title: "Firefox download", platform: "linux", env: wayland_env, exec: exec as any, skipNotify: true });
+    assert.equal(res.raised, false);
+    assert.equal(activate_calls(calls).length, 0, "no pid and no allowlisted token: helper not called");
+  }
+});
+
+test("gnome_wayland_focus: foreground open_tab never passes the page title to ActivateWindow", async () => {
+  const calls: gdbus_call[] = [];
+  const { comp, dir } = make_mock_companion({ browser_key: "brave", pid: 4105, calls });
+  try {
+    await comp.openTab({ url: "https://example.com/", newWindow: true, focusMode: "foreground" });
+    const acts = activate_calls(calls).map(activate_args);
+    assert.ok(acts.length >= 1);
+    for (const a of acts) {
+      assert.ok(["'brave'", "''"].includes(a.hint), "hint is the exact token or empty: " + a.hint);
+      assert.notEqual(a.pid, "0");
+    }
+    assert.equal(JSON.stringify(activate_calls(calls)).includes("Example Domain"), false, "page title never sent");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("gnome_wayland_focus: foreground open_tab with no known pid still activates via the Brave hint", async () => {
   const calls: gdbus_call[] = [];
   const { comp, dir } = make_mock_companion({
     browser_key: "brave",
     calls,
-    activate_reply: (args) => (activate_args({ file: "", args }).hint === "'Brave'" ? "(true, '')\n" : "(false, '')\n"),
+    activate_reply: (args) => (activate_args({ file: "", args }).hint === "'brave'" ? "(true, 'token')\n" : "(false, '')\n"),
   });
   try {
     const opened = (await comp.openTab({ url: "https://example.com/", newWindow: true, focusMode: "foreground" })) as any;
     const acts = activate_calls(calls).map(activate_args);
-    assert.ok(acts.some((a) => a.pid === "0" && a.hint === "'Brave'"), "pid 0 fallback with Brave hint: " + JSON.stringify(acts));
+    assert.ok(acts.some((a) => a.pid === "0" && a.hint === "'brave'"), "pid 0 fallback with exact brave token: " + JSON.stringify(acts));
     assert.equal(opened.window_raised, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-// ---------- GNOME helper v5 runtime behaviour ----------
+// ---------- GNOME helper v6 runtime behaviour ----------
 
 function load_helper(windows: any[]) {
   const src = fs.readFileSync(path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm", "extension.js"), "utf8");
   const body = src
     .replace(/^import .*$/gm, "")
-    .replace("export default class BrowserCompanionFocusExtension extends Extension", "class BrowserCompanionFocusExtension");
+    .replace("export default class BrowserCompanionFocusExtension extends Extension", "class BrowserCompanionFocusExtension")
+    .replace(/^const BROWSER_WM_CLASSES/m, "var BROWSER_WM_CLASSES");
   const activated: any[] = [];
   const factory = new Function("Gio", "GLib", "Meta", "Main", "global", body + "; return new BrowserCompanionFocusExtension();");
   const ext = factory(
@@ -273,49 +304,96 @@ function make_window(opts: { pid: number; title: string; wm_class: string; deman
   };
 }
 
-test("gnome_wayland_focus: helper v5 ActivateWindow falls back to WM_CLASS for pid 0 only", () => {
-  for (const [hint, wm_class] of [["Brave", "Brave-browser"], ["Chrome", "Google-chrome"], ["Chromium", "Chromium-browser"], ["Firefox", "firefox"]] as const) {
-    const other_app = make_window({ pid: 10, title: hint + " notes", wm_class: "gedit" });
+test("gnome_wayland_focus: helper v6 ActivateWindow matches exact WM_CLASS for pid 0 with an exact token only", () => {
+  for (const [token, wm_class] of [["brave", "Brave-browser"], ["chrome", "Google-chrome"], ["chromium", "Chromium-browser"], ["firefox", "firefox"], ["edge", "Microsoft-edge"], ["vivaldi", "vivaldi-stable"], ["opera", "Opera"]] as const) {
+    const other_app = make_window({ pid: 10, title: token + " notes", wm_class: "gedit" });
     const browser_window = make_window({ pid: 20, title: "Example Domain", wm_class });
     const { ext, activated } = load_helper([other_app, browser_window]);
-    assert.equal(ext.Ping(), "5");
-    assert.equal(ext.ActivateWindow(0, hint)[0], true, hint + " pid 0 matches by WM_CLASS");
-    assert.equal(activated.at(-1), browser_window, hint + " must not activate a non-browser window whose title mentions it");
+    assert.equal(ext.Ping(), "6");
+    assert.deepEqual(ext.ActivateWindow(0, token), [true, "token"], token + " pid 0 matches exact WM_CLASS");
+    assert.equal(activated.at(-1), browser_window, token + " must not activate a non-browser window whose title mentions it");
     const before = activated.length;
-    assert.deepEqual(ext.ActivateWindow(777, hint), [false, ""], hint + " non-zero unmatched pid never falls back to WM_CLASS");
+    assert.deepEqual(ext.ActivateWindow(777, token), [false, ""], token + " non-zero unmatched pid never falls back to WM_CLASS");
     assert.equal(activated.length, before);
   }
 });
 
-test("gnome_wayland_focus: helper v5 fallback prefers the window demanding attention and never matches by title alone", () => {
+test("gnome_wayland_focus: helper v6 rejects ActivateWindow(0, 'Chrome Firefox download') and other non-exact tokens", () => {
+  const firefox_window = make_window({ pid: 20, title: "Downloads", wm_class: "firefox", demanding: true });
+  const chrome_window = make_window({ pid: 21, title: "Example Domain", wm_class: "Google-chrome" });
+  const { ext, activated } = load_helper([firefox_window, chrome_window]);
+  for (const bad of ["Chrome Firefox download", "firefox download", "Brave", "Chrome", "Firefox", "chrome firefox", " brave", "brave ", "", "google-chrome", "__proto__", "constructor", "toString"]) {
+    assert.deepEqual(ext.ActivateWindow(0, bad), [false, ""], JSON.stringify(bad) + " must be rejected");
+  }
+  assert.equal(activated.length, 0, "no window is activated by a non-allowlisted hint");
+});
+
+test("gnome_wayland_focus: helper v6 exact token never substring-matches a lookalike WM_CLASS", () => {
+  const lookalike = make_window({ pid: 30, title: "Brave", wm_class: "brave-browser-helper-notes" });
+  const chromium = make_window({ pid: 31, title: "Chromium", wm_class: "Chromium-browser" });
+  const { ext, activated } = load_helper([lookalike, chromium]);
+  assert.deepEqual(ext.ActivateWindow(0, "brave"), [false, ""], "lookalike WM_CLASS containing brave is not Brave");
+  assert.deepEqual(ext.ActivateWindow(0, "chrome"), [false, ""], "chromium is not chrome");
+  assert.equal(activated.length, 0);
+});
+
+test("gnome_wayland_focus: helper v6 pid 0 refuses when matching windows belong to more than one process", () => {
+  const owned_brave = make_window({ pid: 20, title: "Companion", wm_class: "Brave-browser", demanding: true });
+  const personal_brave = make_window({ pid: 40, title: "Personal", wm_class: "Brave-browser" });
+  const { ext, activated } = load_helper([owned_brave, personal_brave]);
+  assert.deepEqual(ext.ActivateWindow(0, "brave"), [false, ""], "ambiguous owner: refuse rather than raise a possibly unowned window");
+  assert.equal(activated.length, 0);
+  assert.deepEqual(ext.ActivateWindow(40, "brave"), [true, "pid"], "known pid still matches its own window");
+  assert.equal(activated.at(-1), personal_brave);
+});
+
+test("gnome_wayland_focus: helper v6 fallback prefers the window demanding attention and never matches by title alone", () => {
   const top_brave = make_window({ pid: 20, title: "Personal", wm_class: "Brave-browser" });
   const demanding_brave = make_window({ pid: 20, title: "Companion", wm_class: "Brave-browser", demanding: true });
   const { ext, activated } = load_helper([demanding_brave, top_brave]);
-  assert.equal(ext.ActivateWindow(0, "Brave")[0], true);
+  assert.equal(ext.ActivateWindow(0, "brave")[0], true);
   assert.equal(activated.at(-1), demanding_brave, "prefers the window asking for attention");
 
-  const title_only = make_window({ pid: 30, title: "Brave", wm_class: "gedit" });
+  const title_only = make_window({ pid: 30, title: "brave", wm_class: "gedit" });
   const second = load_helper([title_only]);
-  assert.deepEqual(second.ext.ActivateWindow(0, "Brave"), [false, ""], "title alone never matches");
-  assert.deepEqual(second.ext.ActivateWindow(0, "Secret Page Title"), [false, ""], "hint without a browser name never matches");
+  assert.deepEqual(second.ext.ActivateWindow(0, "brave"), [false, ""], "title alone never matches");
+  assert.deepEqual(second.ext.ActivateWindow(0, "Secret Page Title"), [false, ""], "hint without a browser token never matches");
   assert.equal(second.activated.length, 0);
 });
 
-test("gnome_wayland_focus: helper v5 SetWindowStack stays PID-only", () => {
+test("gnome_wayland_focus: helper v6 never returns a window title from ActivateWindow or SetWindowStack", () => {
+  const brave_window = make_window({ pid: 20, title: "SUPER SECRET BANK OTP 123456", wm_class: "Brave-browser" });
+  const { ext } = load_helper([brave_window]);
+  const by_pid = ext.ActivateWindow(20, "SUPER SECRET BANK OTP 123456");
+  assert.deepEqual(by_pid, [true, "pid"]);
+  const by_token = ext.ActivateWindow(0, "brave");
+  assert.deepEqual(by_token, [true, "token"]);
+  const stacked = ext.SetWindowStack(20, "SUPER SECRET BANK OTP 123456", "bottom");
+  assert.equal(stacked[0], true);
+  for (const reply of [by_pid, by_token, stacked]) {
+    assert.equal(JSON.stringify(reply).includes("SECRET"), false, "reply never carries the window title");
+  }
+  const src = fs.readFileSync(path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm", "extension.js"), "utf8");
+  const activate_body = src.slice(src.indexOf("  ActivateWindow(pid, browserToken) {"), src.indexOf("  SetWindowStack(pid, titleHint, depth) {"));
+  assert.equal(activate_body.includes("get_title"), false, "ActivateWindow never reads the window title");
+});
+
+test("gnome_wayland_focus: helper v6 SetWindowStack stays PID-only", () => {
   const brave_window = make_window({ pid: 20, title: "Example Domain", wm_class: "Brave-browser", demanding: true });
   const { ext } = load_helper([brave_window]);
-  assert.deepEqual(ext.SetWindowStack(0, "Brave", "bottom"), [false, -1, 0, ""]);
-  assert.deepEqual(ext.SetWindowStack(999, "Brave", "top"), [false, -1, 0, ""]);
+  assert.deepEqual(ext.SetWindowStack(0, "brave", "bottom"), [false, -1, 0, ""]);
+  assert.deepEqual(ext.SetWindowStack(999, "brave", "top"), [false, -1, 0, ""]);
   assert.equal(brave_window.lowered, 0);
   assert.equal(ext.SetWindowStack(20, "", "bottom")[0], true, "pid match still works");
 });
 
-test("gnome_wayland_focus: helper v5 non-zero unmatched pid with another browser name in the title does not activate it", () => {
+test("gnome_wayland_focus: helper v6 non-zero unmatched pid with another browser name in the title does not activate it", () => {
   const firefox_window = make_window({ pid: 20, title: "Downloads", wm_class: "firefox", demanding: true });
   const brave_window = make_window({ pid: 21, title: "Example Domain", wm_class: "Brave-browser" });
   const { ext, activated } = load_helper([firefox_window, brave_window]);
+  assert.deepEqual(ext.ActivateWindow(99999, "firefox"), [false, ""]);
   assert.deepEqual(ext.ActivateWindow(99999, "Firefox download page"), [false, ""]);
   assert.equal(activated.length, 0, "Firefox must not be activated by a title on a non-zero unmatched pid");
-  assert.equal(ext.ActivateWindow(0, "Brave")[0], true);
-  assert.equal(activated.at(-1), brave_window, "pid 0 with Brave hint still activates Brave via WM_CLASS");
+  assert.equal(ext.ActivateWindow(0, "brave")[0], true);
+  assert.equal(activated.at(-1), brave_window, "pid 0 with brave token still activates Brave via exact WM_CLASS");
 });

@@ -13,9 +13,9 @@ const DBUS_IFACE = `
     </method>
     <method name="ActivateWindow">
       <arg type="u" direction="in" name="pid"/>
-      <arg type="s" direction="in" name="titleHint"/>
+      <arg type="s" direction="in" name="browserToken"/>
       <arg type="b" direction="out" name="activated"/>
-      <arg type="s" direction="out" name="matchedTitle"/>
+      <arg type="s" direction="out" name="matchedBy"/>
     </method>
     <method name="KeepBehind">
       <arg type="u" direction="in" name="pid"/>
@@ -33,6 +33,22 @@ const DBUS_IFACE = `
     </method>
   </interface>
 </node>`;
+
+/**
+ * AG-INC-047 (Web Security HOLD): exact lowercase browser tokens accepted by ActivateWindow when pid is 0.
+ * Each token maps to the exact lowercased WM_CLASS / WM_CLASS instance values that browser reports.
+ * The caller's string is looked up as a whole key; it is never split, searched, or substring-matched,
+ * so a page title such as "Chrome Firefox download" is rejected without scanning any window.
+ */
+const BROWSER_WM_CLASSES = new Map([
+  ['brave', new Set(['brave-browser', 'brave'])],
+  ['chrome', new Set(['google-chrome', 'google-chrome-stable', 'google-chrome-beta', 'google-chrome-unstable'])],
+  ['chromium', new Set(['chromium', 'chromium-browser'])],
+  ['edge', new Set(['microsoft-edge', 'microsoft-edge-stable', 'microsoft-edge-beta', 'microsoft-edge-dev', 'msedge'])],
+  ['vivaldi', new Set(['vivaldi-stable', 'vivaldi'])],
+  ['opera', new Set(['opera'])],
+  ['firefox', new Set(['firefox', 'firefox-esr', 'firefox-nightly', 'firefox-bin', 'navigator'])],
+]);
 
 export default class BrowserCompanionFocusExtension extends Extension {
   enable() {
@@ -82,7 +98,7 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   Ping() {
-    return '5';
+    return '6';
   }
 
   /**
@@ -294,47 +310,29 @@ export default class BrowserCompanionFocusExtension extends Extension {
     });
   }
 
-  /**
-   * AG-INC-047: browser identity tokens accepted for the ActivateWindow-only fallback.
-   * Each token maps to the WM_CLASS values that browser reports on GNOME Wayland.
-   */
-  _browser_token_from_hint(hint) {
-    const h = (hint || '').toLowerCase();
-    if (!h) return '';
-    if (/\bbrave\b/.test(h)) return 'brave';
-    if (/\bchromium\b/.test(h)) return 'chromium';
-    if (/\bfirefox\b/.test(h)) return 'firefox';
-    if (/\bedge\b/.test(h)) return 'edge';
-    if (/\bvivaldi\b/.test(h)) return 'vivaldi';
-    if (/\bopera\b/.test(h)) return 'opera';
-    if (/\bchrome\b/.test(h)) return 'chrome';
-    return '';
-  }
-
-  _wm_class_matches_browser(w, token) {
-    let wm = '';
+  _wm_class_matches_browser(w, allowed_classes) {
     try {
-      const cls = typeof w.get_wm_class === 'function' ? (w.get_wm_class() || '') : '';
-      const inst = typeof w.get_wm_class_instance === 'function' ? (w.get_wm_class_instance() || '') : '';
-      wm = (cls + ' ' + inst).toLowerCase();
+      const cls = typeof w.get_wm_class === 'function' ? String(w.get_wm_class() || '').toLowerCase() : '';
+      const inst = typeof w.get_wm_class_instance === 'function' ? String(w.get_wm_class_instance() || '').toLowerCase() : '';
+      return (cls !== '' && allowed_classes.has(cls)) || (inst !== '' && allowed_classes.has(inst));
     } catch {
       return false;
     }
-    if (!wm.trim() || !token) return false;
-    if (token === 'chrome') return wm.includes('chrome') && !wm.includes('chromium');
-    if (token === 'edge') return wm.includes('msedge') || wm.includes('microsoft-edge') || /\bedge\b/.test(wm);
-    return wm.includes(token);
   }
 
   /**
    * AG-INC-047: only when the PID is 0 (unknown), ActivateWindow may fall back to windows whose
-   * WM_CLASS identifies the browser named in the hint. A non-zero PID that matches no window never
-   * falls back, so an untrusted page title naming another browser cannot activate that browser.
-   * Never matches by title alone, and never used by SetWindowStack or KeepBehind.
+   * WM_CLASS exactly equals one of the classes of the allowlisted browser token.
+   * Ownership limit: with pid 0 the helper cannot tell a companion-owned window from the user's own
+   * window of the same browser, so it activates only when every matching window belongs to ONE process
+   * (same pid). If windows of two or more processes share that browser class, it refuses rather than
+   * guess and possibly raise an unowned window. A non-zero PID that matches no window never falls back.
+   * Never matches by title, and never used by SetWindowStack or KeepBehind.
    */
-  _find_browser_window_by_class(title_hint) {
-    const token = this._browser_token_from_hint(title_hint);
-    if (!token) return null;
+  _find_browser_window_by_class(browser_token) {
+    if (typeof browser_token !== 'string') return null;
+    const allowed_classes = BROWSER_WM_CLASSES.get(browser_token);
+    if (!allowed_classes) return null;
     const candidates = global
       .get_window_actors()
       .map((a) => a.meta_window)
@@ -343,9 +341,11 @@ export default class BrowserCompanionFocusExtension extends Extension {
         !w.is_override_redirect() &&
         w.get_window_type() === Meta.WindowType.NORMAL &&
         !this._is_desktop_icon_window(w) &&
-        this._wm_class_matches_browser(w, token)
+        this._wm_class_matches_browser(w, allowed_classes)
       );
     if (candidates.length === 0) return null;
+    const owner_pids = new Set(candidates.map((w) => w.get_pid()));
+    if (owner_pids.size > 1) return null;
     const demanding = candidates.find((w) => {
       try { return typeof w.is_demanding_attention === 'function' && w.is_demanding_attention(); } catch { return false; }
     });
@@ -385,11 +385,22 @@ export default class BrowserCompanionFocusExtension extends Extension {
     return prefer_visible(pid_windows) || null;
   }
 
-  ActivateWindow(pid, titleHint) {
-    let best = this._find_matching_window(pid, titleHint);
-    // AG-INC-047: WM_CLASS fallback runs only when pid === 0; window-focus.ts sends its clean (0, browser_hint) call after a miss.
-    if (!best && Number(pid) === 0) {
-      best = this._find_browser_window_by_class(titleHint);
+  /**
+   * AG-INC-047 (Web Security HOLD): pid > 0 matches only windows of that pid (or its process group) and
+   * never falls back to WM_CLASS. pid 0 accepts only an exact allowlisted lowercase browser token.
+   * The second argument is never used as a title hint, and the reply never carries a window title:
+   * it returns (activated, matched_by) where matched_by is "pid", "token", or "".
+   */
+  ActivateWindow(pid, browserToken) {
+    const target_pid = Number(pid) || 0;
+    let best = null;
+    let matched_by = '';
+    if (target_pid > 0) {
+      best = this._find_matching_window(target_pid, '');
+      if (best) matched_by = 'pid';
+    } else if (target_pid === 0) {
+      best = this._find_browser_window_by_class(browserToken);
+      if (best) matched_by = 'token';
     }
     if (!best) {
       return [false, ''];
@@ -397,7 +408,7 @@ export default class BrowserCompanionFocusExtension extends Extension {
     this._watched.get(best)?.();
     this._unpin_window_bottom(best);
     Main.activateWindow(best);
-    return [true, best.get_title() || ''];
+    return [true, matched_by];
   }
 
   SetWindowStack(pid, titleHint, depth) {
@@ -406,7 +417,8 @@ export default class BrowserCompanionFocusExtension extends Extension {
       return [false, -1, 0, ''];
     }
     const depth_str = String(depth ?? '').trim().toLowerCase();
-    const matched_title = target.get_title() || '';
+    // AG-INC-047: never return the matched window title to session-bus callers.
+    const matched_title = '';
     this._watched.get(target)?.();
     if (target.minimized) {
       target.unminimize();
