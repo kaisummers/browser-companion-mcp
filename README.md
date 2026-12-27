@@ -198,7 +198,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
 | `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |
-| – | `BCM_UPLOAD_DIRS` | none (extra folders `upload_file` may read from, besides `<profile>/companion-uploads`) |
+| `--upload-dir <path>` | `BCM_UPLOAD_DIR` | OS default upload directory (see below). `upload_file` reads only from this one directory. |
 | `-h`, `--help` | – | show every option |
 
 ## Secret hygiene (relay & HTTP tokens)
@@ -298,7 +298,7 @@ The server exposes 34 MCP tools:
 | `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
 | `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
 | `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
-| `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
+| `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
@@ -459,7 +459,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory, set with `--upload-dir` or `BCM_UPLOAD_DIR`. When neither is set, the default is `$XDG_DATA_HOME/browser-companion-mcp/uploads` on Linux (`~/.local/share/browser-companion-mcp/uploads` when `XDG_DATA_HOME` is unset), `~/Library/Application Support/browser-companion-mcp/uploads` on macOS, and `%LOCALAPPDATA%\browser-companion-mcp\uploads` on Windows. The default directory is created with mode `0700` if it is missing. Paths are canonicalised with `realpath`; traversal, symlinks that escape the directory, and non-regular files are refused. Every rejection, the startup log, and the `upload_file` tool description name the active upload directory.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 

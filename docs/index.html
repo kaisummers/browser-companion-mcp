@@ -466,7 +466,7 @@
           <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
           <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
           <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
-          <tr><td>(none)</td><td><code>BCM_UPLOAD_DIRS</code></td><td>only <code>&lt;profile&gt;/companion-uploads</code></td></tr>
+          <tr><td><code>--upload-dir &lt;path&gt;</code></td><td><code>BCM_UPLOAD_DIR</code></td><td>OS default <code>browser-companion-mcp/uploads</code> directory; <code>upload_file</code> reads only from this one directory</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_HOST</code></td><td>loopback only</td></tr>
           <tr><td><code>-h</code>, <code>--help</code></td><td>–</td><td>show every option</td></tr>
@@ -506,7 +506,7 @@
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
         <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. Windows is not yet supported in <code>0.5.0-beta.1</code>.</li>
-        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads from <code>&lt;profile&gt;/companion-uploads</code> or folders listed in <code>BCM_UPLOAD_DIRS</code>.</li>
+        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads regular files inside one allowed upload directory (<code>--upload-dir</code> / <code>BCM_UPLOAD_DIR</code>, or the OS default). The active directory is named in the startup log, the tool description, and every rejection.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
         <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
       </ul>

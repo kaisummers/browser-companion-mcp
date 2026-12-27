@@ -211,7 +211,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default `browser-companion-mcp/uploads` directory). The active directory is named in the startup log, the tool description, and every rejection.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 
@@ -248,7 +248,7 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 - `click`, `type_text`, `press_key` and `navigate_tab` include `pageStatus`. `navigate_tab` / `close_tab` warn about possible unsaved edits unless `force: true`.
 - `get_console_logs` and `get_network_logs` read logs of owned tabs only; nothing is returned while privacy-locked, and tokens are redacted.
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
-- `upload_file` only accepts files in `<profile>/companion-uploads` or folders listed in `BCM_UPLOAD_DIRS`. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
+- `upload_file` only accepts regular files in the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default). Place or copy files there before uploading. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
 
