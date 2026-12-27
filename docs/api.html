@@ -78,7 +78,7 @@
         <strong>Pre-release visibility gate &amp; truthfulness notice:</strong>
         The current <code>browser-companion-mcp</code> <code>v0.5.0</code> binary exposes 36 local MCP tools over
         <code>stdio</code>, loopback HTTP/SSE, and outbound <code>wss://</code> relay (<code>e2ee_v1</code>).
-        The RippleWeave suite-level module descriptor, per-module DPoP (<code>app_id</code>), <code>X-Org-Id</code>
+        The RippleWeave suite-level module descriptor, per-module DPoP (<code>app_id</code> + audience <code>aud</code>), <code>X-Org-Id</code>
         gateway scoping, and HPKE notify contracts below are the <strong>locked target architecture</strong> for
         staging integration and are pre-release gated — they are not yet enforced by the standalone <code>v0.5.0</code>
         local CLI binary.
@@ -101,7 +101,7 @@
             <tr>
               <td>Auth &amp; scoping</td>
               <td><code>BCM_RELAY_TOKEN</code> env var on outbound relay; loopback-only local CDP/BiDi</td>
-              <td>Per-module DPoP token (RFC 9449 + RFC 8693 <code>app_id</code>), mandatory <code>X-Org-Id</code>, <code>X-RW-Client</code> + <code>min_client_version</code></td>
+              <td>Per-module DPoP token (RFC 9449 + RFC 8693 <code>app_id</code> + audience <code>aud</code>), mandatory <code>X-Org-Id</code>, <code>X-RW-Client</code> + <code>min_client_version</code></td>
             </tr>
             <tr>
               <td>Input schema strictness</td>
@@ -174,8 +174,10 @@
       </p>
       <ul>
         <li><strong>Closed-enum <code>required_capabilities</code>:</strong> Modules declare only capabilities from a closed, versioned enum (for example <code>local_browser_companion</code>, <code>e2ee_relay_v2</code>). Unknown enum values <strong>fail closed</strong> — clients and servers reject them rather than silently downgrading.</li>
-        <li><strong>Canonical-origin path-only <code>web_fallback</code>:</strong> Any fallback web route MUST be a relative path on the canonical origin matching <code>^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$</code>, explicitly rejecting full URLs, protocol-relative <code>//host</code> paths, and <code>..</code> traversal segments.</li>
+        <li><strong>Canonical-origin path-only <code>web_fallback</code>:</strong> Any fallback web route MUST be a relative path on the canonical origin full-matching <code>\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z</code> (Rule 21 <code>\A</code> / <code>\z</code> anchors, never a bare <code>$</code>, which can match before a trailing newline in PCRE, Ruby, and multiline engines), explicitly rejecting bare <code>/</code>, <code>..</code>, protocol-relative <code>//host</code>, query strings (<code>?</code>), fragments (<code>#</code>), and full URLs.</li>
         <li><strong>Client-compiled native hand-off map:</strong> Launching or handing off to the local desktop/browser companion uses a static hand-off map compiled into the client binary. The server <strong>never</strong> supplies raw URI schemes, custom protocol links, or OS intents.</li>
+        <li><strong>Outlined-path SVG icons (Rule 21):</strong> Module icons are sanitised outlined-path SVG only, capped at <strong>32 KB</strong>. Banned: <code>&lt;text&gt;</code>, <code>&lt;script&gt;</code>, <code>&lt;foreignObject&gt;</code>, <code>&lt;image&gt;</code>, external <code>href</code>, <code>@import</code>, and inline <code>on*=</code> event handlers. The descriptor carries an <code>icon_sha256</code> integrity digest; a mismatch is rejected.</li>
+        <li><strong>Shared host runtime:</strong> Any shared host runtime loads <strong>first-party modules only</strong>. CI enforces a <strong>dependency and import allowlist</strong>. Untrusted parsers run in a <strong>capped isolate or process</strong> with memory, CPU, and time caps.</li>
       </ul>
       <div class="code-wrap">
         <pre><code>{
@@ -188,7 +190,8 @@
     "e2ee_relay_v2"
   ],
   "web_fallback": "/apps/browser-companion/status",
-  "native_handoff_key": "bcm_local_daemon"
+  "native_handoff_key": "bcm_local_daemon",
+  "icon_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }</code></pre>
         <button class="btn copy-btn" type="button" aria-label="Copy Option B module descriptor JSON">Copy</button>
       </div>
@@ -213,7 +216,7 @@
             <tr>
               <td><code>Authorization: DPoP &lt;token&gt;</code> + <code>DPoP: &lt;proof&gt;</code></td>
               <td>Request</td>
-              <td>Server-enforced per-module DPoP-bound token (RFC 9449) carrying an RFC 8693 <code>app_id</code> claim scoped strictly to <code>browser_companion_mcp</code>. Validates <code>jti</code> replay cache (or <code>DPoP-Nonce</code> on state changes), canonical <code>htm</code>/<code>htu</code>, <code>ath</code>, <code>cnf.jkt</code>, and <code>iat</code> skew (<code>&plusmn;60s</code>).</td>
+              <td>Server-enforced per-module DPoP-bound token (RFC 9449) carrying an RFC 8693 <code>app_id</code> claim scoped strictly to <code>browser_companion_mcp</code> and an audience (<code>aud</code>) claim bound to that module. A token whose <code>aud</code> or <code>app_id</code> does not match the called module is rejected. Validates <code>jti</code> replay cache (or <code>DPoP-Nonce</code> on state changes), canonical <code>htm</code>/<code>htu</code>, <code>ath</code>, <code>cnf.jkt</code>, and <code>iat</code> skew (<code>&plusmn;60s</code>).</td>
             </tr>
             <tr>
               <td><code>X-Org-Id</code></td>
@@ -239,8 +242,7 @@
       <h2>5. Strict JSON Schemas &amp; RFC 9457 Error Shapes</h2>
       <p>
         All request and descriptor JSON schemas enforce <code>additionalProperties: false</code>, explicit
-        <code>minLength</code>/<code>maxLength</code>/<code>maxItems</code> bounds, strict regex patterns (forbidding
-        the AAD delimiter <code>|</code> in IDs and forbidding <code>//</code> or <code>..</code> in paths), and
+        <code>minLength</code>/<code>maxLength</code>/<code>maxItems</code> bounds, the Rule 21 full-match <code>web_fallback</code> pattern (<code>\A</code> ... <code>\z</code>), length-prefixed AAD fields rather than delimiter concatenation, and
         fail-closed handling for unknown enum values. Public JWK inputs allow public fields only (explicitly
         forbidding private key material <code>d</code>).
       </p>
@@ -266,7 +268,7 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 128,
-      "pattern": "^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$"
+      "pattern": "\\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\\z"
     }
   }
 }</code></pre>

@@ -25,22 +25,29 @@ What the `v0.5.0` local companion enforces today:
 
 Pre-release / staging-gated target architecture for suite-level notifications, key distribution, and `e2ee_v2` hardening (`AG-CR-169`):
 
-1. **Per-App Notify Keypairs — RFC 9180 HPKE Base (P-256):**
+1. **Per-App and Per-User Notify Keypairs — RFC 9180 HPKE Base (P-256):**
    - Suite: `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM` (HPKE Base mode).
-   - Scoped per module (`app_id = "browser_companion_mcp"`) so key compromise or rotation in one module never affects another.
+   - Notify keypairs are **per-app and per-user**, not per-app only, so key compromise or rotation for one user or module does not expose another.
    - Validate curve points (on-curve, non-identity) and pin exact shared-secret byte encoding across WebCrypto and native clients.
-2. **Pinned Canonical AAD:**
-   - Every HPKE seal and AEAD payload binds canonical Associated Data: `purpose|org_id|device_id|version`.
-   - The pipe delimiter (`|`) is strictly banned by schema regex in all ID fields (`^[A-Za-z0-9_-]{1,64}$`).
+   - **Emitter authenticity (Rule 15):** automated emitters prove sender authenticity with a **sender signature or HPKE Auth**. Base mode alone is not treated as sender authentication.
+   - **Nonce cap (Rule 15):** each key enforces a **`2^32` cap on random 96-bit GCM nonces**. The sender fails closed and rotates the key before the count reaches `2^32`.
+2. **Pinned Canonical / Length-Prefixed AAD (Rule 14):**
+   - Every HPKE seal and AEAD payload binds pinned canonical AAD built from **explicit uint32 length-prefixed fields** in fixed order: `purpose`, `org_id`, `device_id`, `version`.
+   - AAD is **not** delimiter concatenation (`purpose|org_id|device_id|version` is not used), so field boundaries cannot collide.
 3. **Opaque 128-Bit `wake_id` Push Wakes:**
    - Push notifications carry ONLY a 128-bit random opaque `wake_id`.
+   - The `wake_id` is **single-use** and **consumed atomically on resolution** (transactional `DELETE ... RETURNING`). A second resolution of the same `wake_id` fails closed.
    - Zero plaintext content, zero sensitive user/org metadata, and zero gated feature IDs in push payloads.
-   - Client fetches the encrypted payload over an authenticated, DPoP-scoped (`app_id`), `X-Org-Id`-bound channel with `Vary: X-Org-Id` and `Cache-Control: private, no-store`.
+   - `device_install_id` and `hosted_app_ids` are **separate identifiers** and are never conflated: device installation identity is not a hosted module ID.
+   - Client fetches the encrypted payload over an authenticated, DPoP-scoped (`app_id` + audience `aud`), `X-Org-Id`-bound channel with `Vary: X-Org-Id` and `Cache-Control: private, no-store`.
 4. **Hash-Chained Key Transparency Log & Pinning:**
    - Agent and companion public keys are published to a hash-chained transparency log and verified alongside client-side key pinning, proof-of-possession on upload, and authorising-device endorsement signatures to defeat server-MITM key swaps.
 5. **Real-Time Socket Revocation & CSWSH Defence:**
    - Strict `Origin` allowlist on WebSocket upgrade (omitted `Origin` allowed only for native DPoP-issued tickets consumed atomically).
    - Sockets tagged by verified `user:<id>`, `device:<id>`, `session:<id>`; actively closed (`4001`) on revocation; max connection TTL 12–24 h.
+
+6. **Shared Host Runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.
+7. **Module Icons and Hand-Off (Rule 21):** Module icons are sanitised **outlined-path SVG**, capped at **32 KB**. Banned: `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=` event handlers. Descriptors carry an `icon_sha256` integrity digest. `web_fallback` is a canonical-origin path that full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (never a bare `$`). It rejects bare `/`, `..`, `//`, query strings (`?`), and fragments (`#`). Native hand-off uses a client-compiled map — never server-supplied URI schemes or intents.
 
 ---
 

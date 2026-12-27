@@ -96,22 +96,23 @@
       </div>
       <div class="card-grid">
         <div class="card">
-          <h3>Per-App Notify Keypairs (RFC 9180 HPKE)</h3>
+          <h3>Per-App and Per-User Notify Keypairs (RFC 9180 HPKE)</h3>
           <p>
-            Each RippleWeave module maintains dedicated per-app notify keypairs using
+            Each RippleWeave module maintains dedicated <strong>per-app and per-user</strong> notify keypairs (not per-app only) using
             <strong>RFC 9180 HPKE Base mode on P-256</strong>
             (<code>DHKEM(P-256, HKDF-SHA256)</code>, <code>HKDF-SHA256</code>, <code>AES-256-GCM</code>).
-            Keys are scoped to a single <code>app_id</code> and rotated independently without sharing decryption
-            material across modules.
+            Keys are scoped to one <code>app_id</code> and one user, and rotated independently without sharing decryption
+            material across modules or users. Emitter authenticity (Rule 15) requires a <strong>sender signature or HPKE Auth</strong>.
+            Each key enforces a <strong><code>2^32</code> cap on random 96-bit GCM nonces</strong> and fails closed, rotating before the count reaches <code>2^32</code>.
           </p>
         </div>
         <div class="card">
-          <h3>Pinned Canonical AAD</h3>
+          <h3>Pinned Canonical / Length-Prefixed AAD</h3>
           <p>
-            Every HPKE seal and AEAD payload binds a pinned canonical Associated Data string:
-            <code>purpose|org_id|device_id|version</code>. The pipe delimiter (<code>|</code>) is strictly
-            banned by schema regex across all identifier fields so AAD boundaries can never collide or be
-            forged across tenants or devices.
+            Every HPKE seal and AEAD payload binds <strong>pinned canonical / length-prefixed AAD</strong> (Rule 14):
+            explicit uint32 length-prefixed fields in fixed order (<code>purpose</code>, <code>org_id</code>,
+            <code>device_id</code>, <code>version</code>). Delimiter concatenation is not used, so AAD boundaries
+            cannot collide or be forged across tenants or devices.
           </p>
         </div>
       </div>
@@ -119,11 +120,12 @@
       <div class="code-wrap">
         <pre><code>// Locked Target HPKE Base (P-256) Envelope Parameters
 Cipher Suite : DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM (RFC 9180 Base)
-Key Scope    : Per-app notify keypair (app_id = "browser_companion_mcp")
-Canonical AAD: purpose + "|" + org_id + "|" + device_id + "|" + version
-ID Invariant : pattern "^[A-Za-z0-9_-]{1,64}$" ("|" strictly forbidden in all IDs)
+Key Scope    : Per-app and per-user notify keypair (app_id = "browser_companion_mcp")
+Canonical AAD: uint32be(len(purpose)) || purpose || uint32be(len(org_id)) || org_id || uint32be(len(device_id)) || device_id || uint32be(len(version)) || version
+Emitter Auth : Sender signature or HPKE Auth (Rule 15)
+Nonce Cap    : 2^32 random 96-bit GCM nonces per key; fail closed and rotate before 2^32
 Curve Checks : Validate on-curve, non-identity points; exact shared-secret byte encoding
-Auth Binding : Per-module DPoP token (RFC 8693 app_id) + mandatory X-Org-Id</code></pre>
+Auth Binding : Per-module DPoP token (RFC 8693 app_id + audience aud) + mandatory X-Org-Id</code></pre>
         <button class="btn copy-btn" type="button" aria-label="Copy target HPKE parameters">Copy</button>
       </div>
     </section>
@@ -131,9 +133,11 @@ Auth Binding : Per-module DPoP token (RFC 8693 app_id) + mandatory X-Org-Id</cod
     <section id="wake-transparency">
       <h2>3. Opaque 128-Bit <code>wake_id</code> Push Wakes &amp; Key Transparency Log</h2>
       <ul>
-        <li><strong>Zero-plaintext push wakes:</strong> Push notifications carry only an opaque 128-bit random <code>wake_id</code> (base64url/hex). Payloads contain zero plaintext content, zero user/org metadata, and zero gated feature identifiers. On receipt, the client fetches the encrypted envelope over an authenticated, DPoP-scoped, <code>X-Org-Id</code>-bound channel with <code>Cache-Control: private, no-store</code> and <code>Vary: X-Org-Id</code>.</li>
+        <li><strong>Single-use, zero-plaintext push wakes:</strong> Push notifications carry only an opaque 128-bit random <code>wake_id</code> (base64url/hex). The <code>wake_id</code> is <strong>single-use</strong> and <strong>consumed atomically on resolution</strong> (transactional <code>DELETE ... RETURNING</code>); a second resolution fails closed. Payloads contain zero plaintext content, zero user/org metadata, and zero gated feature identifiers. <code>device_install_id</code> and <code>hosted_app_ids</code> are <strong>separate identifiers</strong> and are never conflated. On receipt, the client fetches the encrypted envelope over an authenticated, DPoP-scoped (<code>app_id</code> + audience <code>aud</code>), <code>X-Org-Id</code>-bound channel with <code>Cache-Control: private, no-store</code> and <code>Vary: X-Org-Id</code>.</li>
         <li><strong>Hash-chained Key Transparency Log:</strong> Agent and companion public keys are published to a hash-chained transparency log and verified alongside client-side key pinning, proof-of-possession on upload, and authorising-device endorsement signatures — defeating silent server-MITM key swaps during enrolment or rotation.</li>
         <li><strong>Active revocation on real-time sockets:</strong> Relay/control WebSockets tag connections with verified identity/device/session bindings, enforce strict <code>Origin</code> allowlists (omitted <code>Origin</code> permitted only for native DPoP-issued tickets consumed atomically), enforce max connection TTL (12&ndash;24 h), and actively close sockets with code <code>4001</code> on revocation.</li>
+        <li><strong>Shared host runtime:</strong> Any shared host runtime loads <strong>first-party modules only</strong>. CI enforces a <strong>dependency and import allowlist</strong>. Untrusted parsers run in a <strong>capped isolate or process</strong> with memory, CPU, and time caps.</li>
+        <li><strong>Module icons and hand-off (Rule 21):</strong> Module icons are sanitised <strong>outlined-path SVG</strong>, capped at <strong>32 KB</strong>. Banned: <code>&lt;text&gt;</code>, <code>&lt;script&gt;</code>, <code>&lt;foreignObject&gt;</code>, <code>&lt;image&gt;</code>, external <code>href</code>, <code>@import</code>, and inline <code>on*=</code> event handlers. Descriptors carry an <code>icon_sha256</code> integrity digest. <code>web_fallback</code> full-matches <code>\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z</code> (never a bare <code>$</code>) and rejects bare <code>/</code>, <code>..</code>, <code>//</code>, query strings (<code>?</code>), and fragments (<code>#</code>). Native hand-off uses a client-compiled map — never server-supplied URI schemes or intents.</li>
       </ul>
     </section>
 

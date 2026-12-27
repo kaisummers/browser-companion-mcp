@@ -17,16 +17,20 @@
 - **Family & Module Model (Option B + `rippleweave_app_base`):**
   - Canonical Protrusion B `by rippleweave.com` badge (`right: -16px`, `top: calc(100% - 3px)`, `9.5px`, `1.5px 6px`, lettering `z-index: 2` over badge `z-index: 1`).
   - Closed-enum `required_capabilities` (unknown values fail closed).
-  - Canonical-origin path-only `web_fallback` (`^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$`; rejects `//host` and `..`).
+  - Canonical-origin path-only `web_fallback` full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (Rule 21 `\A`/`\z`, never a bare `$`). Rejects bare `/`, `..`, `//`, query strings (`?`), and fragments (`#`).
   - Client-compiled native hand-off map for desktop/browser companion routing — **never** server-supplied URI schemes or intents.
+  - Outlined-path SVG icons sanitised with a **32 KB** cap (ban `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, inline `on*=`) plus an `icon_sha256` digest.
+  - Shared host runtime: **first-party modules only**, CI **dependency and import allowlist**, and untrusted parsers in a **capped isolate/process** (memory/CPU/time caps).
 - **API Scoping & Headers:**
-  - Server-enforced per-module DPoP-bound tokens (RFC 9449 + RFC 8693 `app_id` claim).
+  - Server-enforced per-module DPoP-bound tokens (RFC 9449 + RFC 8693 `app_id` claim + audience `aud`).
   - Mandatory `X-Org-Id` request header; mandatory `Vary: X-Org-Id` and `Cache-Control: private, no-store` response headers.
   - `X-RW-Client` + `min_client_version` negotiation (fail-closed on outdated clients).
   - Strict JSON schemas (`additionalProperties: false`, bounded fields, fail-closed unknown enums) and uniform RFC 9457 Problem Details errors.
 - **Key Exchange & Hardening (`AG-CR-169` roadmap):**
-  - Per-app notify keypairs using **RFC 9180 HPKE Base (P-256)** + pinned canonical AAD (`purpose|org_id|device_id|version`, `|` banned in IDs).
-  - Opaque 128-bit `wake_id` push wakes (zero-plaintext, zero sensitive metadata, zero gated feature IDs).
+  - **Per-app and per-user** notify keypairs using **RFC 9180 HPKE Base (P-256)** + pinned canonical / length-prefixed AAD (explicit uint32 length-prefixed `purpose`, `org_id`, `device_id`, `version`; not delimiter concatenation).
+  - Emitter authenticity requires a **sender signature or HPKE Auth**; each key has a **`2^32` cap on random 96-bit GCM nonces** and fails closed / rotates before `2^32` (Rule 15).
+  - Opaque 128-bit `wake_id` push wakes are **single-use** and **consumed atomically on resolution** (transactional `DELETE ... RETURNING`), with zero-plaintext payloads, zero sensitive metadata, and zero gated feature IDs.
+  - `device_install_id` and `hosted_app_ids` are separate identifiers and are never conflated.
   - Agent & companion public keys in a hash-chained **key transparency log** + client-side pinning + proof-of-possession.
 
 ---

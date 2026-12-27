@@ -11,7 +11,7 @@
 | Surface | Live Today (`v0.5.0`) | Locked Family Target (Staging-Gated) |
 | --- | --- | --- |
 | Transports | `stdio`, loopback HTTP/SSE (`127.0.0.1`), outbound `wss://` relay | Same local companion transports + Option B client-compiled native hand-off |
-| Auth & scoping | `BCM_RELAY_TOKEN` env var on outbound relay; loopback-only local CDP/BiDi | Server-enforced per-module DPoP (RFC 9449 + RFC 8693 `app_id`), mandatory `X-Org-Id`, `X-RW-Client` + `min_client_version` |
+| Auth & scoping | `BCM_RELAY_TOKEN` env var on outbound relay; loopback-only local CDP/BiDi | Server-enforced per-module DPoP (RFC 9449 + RFC 8693 `app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` + `min_client_version` |
 | Schemas | Zod MCP tool schemas (`AG-CR-170` tracks strict `additionalProperties: false`) | Strict `additionalProperties: false`, bounded lengths/items, fail-closed unknown enums |
 | Error format | MCP tool errors / JSON-RPC errors | Uniform RFC 9457 Problem Details (`application/problem+json`) |
 
@@ -34,8 +34,10 @@ All tools operate inside an isolated browser profile with strict tab ownership (
 Under the locked `rippleweave.com` / `a.genticly.com` suite architecture, Browser Companion MCP integrates as a typed module in `rippleweave_app_base`:
 
 1. **Closed-enum `required_capabilities`:** Only registered enum values are accepted; unknown enum values **fail closed** (rejected, never ignored or downgraded).
-2. **Canonical-origin path-only `web_fallback`:** Must match `^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$`. Full URLs, protocol-relative `//host` paths, and `..` traversal segments are forbidden.
+2. **Canonical-origin path-only `web_fallback`:** Must full-match `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (Rule 21: `\A` / `\z` anchors, never a bare `$`, which can match before a trailing newline in PCRE, Ruby, and multiline engines). Rejects bare `/`, `..`, protocol-relative `//host`, query strings (`?`), fragments (`#`), and full URLs.
 3. **Client-compiled native hand-off map:** Native desktop/browser companion routing uses a static map compiled into the client binary. Servers **never** supply URI schemes, custom protocol links, or OS intents.
+4. **Outlined-path SVG icons (Rule 21):** Module icons are sanitised outlined-path SVG only, capped at **32 KB**. Banned: `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=` event handlers. The descriptor carries an `icon_sha256` integrity digest, and clients reject an icon whose digest does not match.
+5. **Shared host runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.
 
 ### Example Option B Module Descriptor (Target)
 
@@ -50,7 +52,8 @@ Under the locked `rippleweave.com` / `a.genticly.com` suite architecture, Browse
     "e2ee_relay_v2"
   ],
   "web_fallback": "/apps/browser-companion/status",
-  "native_handoff_key": "bcm_local_daemon"
+  "native_handoff_key": "bcm_local_daemon",
+  "icon_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
@@ -58,7 +61,7 @@ Under the locked `rippleweave.com` / `a.genticly.com` suite architecture, Browse
 
 ## 4. API Scoping & Transport Headers (Locked Target)
 
-- **`Authorization: DPoP <token>` + `DPoP: <proof>`:** Server-enforced per-module DPoP-bound access token (RFC 9449) with RFC 8693 `app_id` claim scoped to `browser_companion_mcp`. Validates `jti` replay cache (or `DPoP-Nonce` on state changes), canonical `htm`/`htu`, `ath`, `cnf.jkt`, and `iat` skew (`±60s`).
+- **`Authorization: DPoP <token>` + `DPoP: <proof>`:** Server-enforced per-module DPoP-bound access token (RFC 9449) with RFC 8693 `app_id` claim scoped to `browser_companion_mcp` **and** an audience (`aud`) claim bound to that module. A token whose `aud` or `app_id` does not match the called module is rejected. Validates `jti` replay cache (or `DPoP-Nonce` on state changes), canonical `htm`/`htu`, `ath`, `cnf.jkt`, and `iat` skew (`±60s`).
 - **`X-Org-Id` (mandatory request header):** Enforced on every tenant-scoped endpoint. Responses MUST include `Vary: X-Org-Id` and `Cache-Control: private, no-store`. Ownership is derived from authenticated token/session bindings — never from untrusted client-supplied `device_id`, `token_id`, or `account_id`.
 - **`X-RW-Client` + `min_client_version`:** Client sends structured identifier + semver (e.g. `bcm-cli/0.6.0`); server fails closed if below `min_client_version`.
 - **Fail-closed unknown enums:** All request/response enums reject unknown values.
@@ -67,7 +70,7 @@ Under the locked `rippleweave.com` / `a.genticly.com` suite architecture, Browse
 
 ## 5. Strict JSON Schema & RFC 9457 Error Contract
 
-All HTTP request schemas require `additionalProperties: false`, explicit `minLength`/`maxLength`/`maxItems`, regex patterns banning `|` in AAD-bound IDs and banning `//` or `..` in paths, and public-only JWK schemas (forbidding private `d`).
+All HTTP request schemas require `additionalProperties: false`, explicit `minLength`/`maxLength`/`maxItems`, the Rule 21 full-match `web_fallback` pattern (`\A` ... `\z`), length-prefixed AAD fields rather than delimiter concatenation, and public-only JWK schemas (forbidding private `d`).
 
 ### Strict Capability Request Schema
 
@@ -92,7 +95,7 @@ All HTTP request schemas require `additionalProperties: false`, explicit `minLen
       "type": "string",
       "minLength": 2,
       "maxLength": 128,
-      "pattern": "^/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$"
+      "pattern": "\\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\\z"
     }
   }
 }

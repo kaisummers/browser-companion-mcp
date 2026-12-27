@@ -499,7 +499,7 @@ Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave
 
 - **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
 - **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live `v0.5.0` runtime vs locked Option B + `rippleweave_app_base` target architecture
-- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 36 live MCP tools, Option B module descriptor, per-module DPoP (`app_id`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 36 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
 - **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
 - **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
 - **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
