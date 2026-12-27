@@ -327,8 +327,9 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   /**
-   * AG-INC-047: when the PID is unknown (0) or matches no window (attached browser, wrapper PID),
-   * ActivateWindow may fall back to windows whose WM_CLASS identifies the browser named in the hint.
+   * AG-INC-047: only when the PID is 0 (unknown), ActivateWindow may fall back to windows whose
+   * WM_CLASS identifies the browser named in the hint. A non-zero PID that matches no window never
+   * falls back, so an untrusted page title naming another browser cannot activate that browser.
    * Never matches by title alone, and never used by SetWindowStack or KeepBehind.
    */
   _find_browser_window_by_class(title_hint) {
@@ -386,7 +387,8 @@ export default class BrowserCompanionFocusExtension extends Extension {
 
   ActivateWindow(pid, titleHint) {
     let best = this._find_matching_window(pid, titleHint);
-    if (!best) {
+    // AG-INC-047: WM_CLASS fallback runs only when pid === 0; window-focus.ts sends its clean (0, browser_hint) call after a miss.
+    if (!best && Number(pid) === 0) {
       best = this._find_browser_window_by_class(titleHint);
     }
     if (!best) {

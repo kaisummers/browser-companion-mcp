@@ -273,7 +273,7 @@ function make_window(opts: { pid: number; title: string; wm_class: string; deman
   };
 }
 
-test("gnome_wayland_focus: helper v5 ActivateWindow falls back to WM_CLASS for pid 0 and unmatched pid", () => {
+test("gnome_wayland_focus: helper v5 ActivateWindow falls back to WM_CLASS for pid 0 only", () => {
   for (const [hint, wm_class] of [["Brave", "Brave-browser"], ["Chrome", "Google-chrome"], ["Chromium", "Chromium-browser"], ["Firefox", "firefox"]] as const) {
     const other_app = make_window({ pid: 10, title: hint + " notes", wm_class: "gedit" });
     const browser_window = make_window({ pid: 20, title: "Example Domain", wm_class });
@@ -281,8 +281,9 @@ test("gnome_wayland_focus: helper v5 ActivateWindow falls back to WM_CLASS for p
     assert.equal(ext.Ping(), "5");
     assert.equal(ext.ActivateWindow(0, hint)[0], true, hint + " pid 0 matches by WM_CLASS");
     assert.equal(activated.at(-1), browser_window, hint + " must not activate a non-browser window whose title mentions it");
-    assert.equal(ext.ActivateWindow(777, hint)[0], true, hint + " unmatched pid matches by WM_CLASS");
-    assert.equal(activated.at(-1), browser_window);
+    const before = activated.length;
+    assert.deepEqual(ext.ActivateWindow(777, hint), [false, ""], hint + " non-zero unmatched pid never falls back to WM_CLASS");
+    assert.equal(activated.length, before);
   }
 });
 
@@ -307,4 +308,14 @@ test("gnome_wayland_focus: helper v5 SetWindowStack stays PID-only", () => {
   assert.deepEqual(ext.SetWindowStack(999, "Brave", "top"), [false, -1, 0, ""]);
   assert.equal(brave_window.lowered, 0);
   assert.equal(ext.SetWindowStack(20, "", "bottom")[0], true, "pid match still works");
+});
+
+test("gnome_wayland_focus: helper v5 non-zero unmatched pid with another browser name in the title does not activate it", () => {
+  const firefox_window = make_window({ pid: 20, title: "Downloads", wm_class: "firefox", demanding: true });
+  const brave_window = make_window({ pid: 21, title: "Example Domain", wm_class: "Brave-browser" });
+  const { ext, activated } = load_helper([firefox_window, brave_window]);
+  assert.deepEqual(ext.ActivateWindow(99999, "Firefox download page"), [false, ""]);
+  assert.equal(activated.length, 0, "Firefox must not be activated by a title on a non-zero unmatched pid");
+  assert.equal(ext.ActivateWindow(0, "Brave")[0], true);
+  assert.equal(activated.at(-1), brave_window, "pid 0 with Brave hint still activates Brave via WM_CLASS");
 });
