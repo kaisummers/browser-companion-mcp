@@ -492,3 +492,15 @@ Resolution order (first non-empty wins):
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+## Documentation & RippleWeave Family Architecture
+
+Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave.com`), with **a.genticly.com** as the technical relay and apps hub.
+
+- **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
+- **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live `v0.5.0` runtime vs locked Option B + `rippleweave_app_base` target architecture
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 36 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
+- **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
+- **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
+- **Brand & Locked Final v20 Logo:** [`docs/BRAND.md`](docs/BRAND.md) · [`docs/brand.html`](docs/brand.html)
