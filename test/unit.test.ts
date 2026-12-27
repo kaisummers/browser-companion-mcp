@@ -1530,7 +1530,7 @@ test("Wayland raiseBrowserWindowOs Option A: GNOME Shell D-Bus helper raises Fir
     assert.equal(res.raised, true);
     assert.equal(res.method, "gnome-shell-dbus");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].file, "gdbus");
+    assert.equal(calls[0].file, "/usr/bin/gdbus");
     assert.ok(calls[0].args.includes("org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow"));
     assert.ok(calls[0].args.includes("7777"));
   }

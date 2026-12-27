@@ -59,7 +59,8 @@ export function parse_devtools_active_port(raw: string): devtools_active_port {
  */
 function open_devtools_active_port(file: string): number {
   const nofollow = fs.constants.O_NOFOLLOW ?? 0;
-  const flags = fs.constants.O_RDONLY | nofollow;
+  const nonblock = fs.constants.O_NONBLOCK ?? 0;
+  const flags = fs.constants.O_RDONLY | nofollow | nonblock;
   try {
     return fs.openSync(file, flags);
   } catch (err) {
@@ -69,7 +70,7 @@ function open_devtools_active_port(file: string): number {
     if (nofollow !== 0 && (code === "EINVAL" || code === "ENOSYS")) {
       const lst = fs.lstatSync(file);
       if (!lst.isFile() || lst.isSymbolicLink()) throw new Error("DevToolsActivePort is not a regular file");
-      const fd = fs.openSync(file, fs.constants.O_RDONLY);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | nonblock);
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
         fs.closeSync(fd);
@@ -80,7 +81,7 @@ function open_devtools_active_port(file: string): number {
     if (nofollow === 0) {
       const lst = fs.lstatSync(file);
       if (!lst.isFile() || lst.isSymbolicLink()) throw new Error("DevToolsActivePort is not a regular file");
-      const fd = fs.openSync(file, fs.constants.O_RDONLY);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | nonblock);
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
         fs.closeSync(fd);

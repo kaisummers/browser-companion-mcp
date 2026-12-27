@@ -2005,6 +2005,22 @@ export class Companion {
     if (info && !uncommitted) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    // AG-INC-047: on GNOME Wayland the browser's own activation request (Target.activateTarget /
+    // Page.bringToFront) is refused by focus-stealing prevention ("Window is ready" + dock shake),
+    // so a foreground open asks the GNOME helper to activate the window. Background opens never do.
+    let foreground_raise: OsRaiseResult | undefined;
+    if (wantForeground && isLinuxWayland(this.platform, this.env)) {
+      const is_locked = Boolean(privacy.locked);
+      foreground_raise = await this.raiseWindowOsFn({
+        pid: h.pid,
+        browserKey,
+        title: is_locked ? undefined : (labeledTitle ?? info?.title ?? undefined),
+        privacyLocked: is_locked,
+        skipNotify: true,
+        platform: this.platform,
+        env: this.env,
+      }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    }
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
     let windowBounds: Record<string, unknown> | undefined;
     if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
@@ -2045,6 +2061,7 @@ export class Companion {
       newWindow: Boolean(opts.newWindow),
       focusMode,
       window_placement,
+      ...(foreground_raise ? { window_raised: foreground_raise.raised, raise_method: foreground_raise.method } : {}),
       ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
       ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,

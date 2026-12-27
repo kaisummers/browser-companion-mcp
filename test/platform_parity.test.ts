@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -487,6 +488,21 @@ test("AG-CR-109: symlinked DevToolsActivePort is rejected without following the 
     fs.mkdirSync(big);
     fs.writeFileSync(path.join(big, "DevToolsActivePort"), "1\n/devtools/browser/" + UUID + "\n" + "x".repeat(5000));
     assert.throws(() => read_devtools_active_port(big), /too large/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-109: FIFO at DevToolsActivePort is rejected immediately without hanging", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-109-fifo-"));
+  try {
+    const fifo = path.join(dir, "DevToolsActivePort");
+    const made = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
+    assert.equal(made.status, 0, made.stderr || "mkfifo failed");
+    const started = Date.now();
+    assert.throws(() => read_devtools_active_port(dir), /regular file/);
+    assert.ok(Date.now() - started < 1000, "FIFO open must not hang");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
