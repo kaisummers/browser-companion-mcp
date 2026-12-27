@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
+import { validate_upload_dir_config } from "./upload_guard.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -60,6 +61,10 @@ export interface CompanionConfig {
   cdpPort?: number;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
+  /** AG-CR-140: single directory upload_file may read from. */
+  upload_dir?: string;
+  /** AG-CR-140: true when upload_dir is the OS default rather than --upload-dir / BCM_UPLOAD_DIR. */
+  upload_dir_is_default?: boolean;
 }
 
 export interface CliOverrides {
@@ -81,6 +86,7 @@ export interface CliOverrides {
   max_profile_slots?: number;
   cdpPort?: number;
   companionId?: string;
+  upload_dir?: string;
 }
 
 export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
@@ -229,6 +235,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--browser": out.browser = val(); break;
       case "--allowed-browsers": out.allowedBrowsers = parseAllowedBrowsers(val(), { allowEmpty: false }); break;
       case "--profile-dir": out.profileDir = val(); break;
+      case "--upload-dir": out.upload_dir = val(); break;
       case "--port": {
         const p = Number(val());
         if (!Number.isInteger(p) || p < 0 || p > 65535) throw new Error("--port must be an integer 0-65535 (0 = auto)");
@@ -352,6 +359,11 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
         : DEFAULT_MAX_PROFILE_SLOTS),
     control_unopened_windows:
       overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
+    ...(() => {
+      const raw_upload = overrides.upload_dir ?? (env.BCM_UPLOAD_DIR !== undefined && env.BCM_UPLOAD_DIR !== "" ? env.BCM_UPLOAD_DIR : undefined);
+      const checked = validate_upload_dir_config(raw_upload, { env, create_default: false });
+      return { upload_dir: checked.upload_dir, upload_dir_is_default: checked.upload_dir_is_default };
+    })(),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)

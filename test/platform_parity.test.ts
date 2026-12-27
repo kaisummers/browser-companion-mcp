@@ -27,7 +27,8 @@ import {
   windows_system_binary,
 } from "../src/platform_parity.js";
 import { candidateBinaries, resolveBrowserBinary } from "../src/discovery.js";
-import { resolve_browser_transport } from "../src/browser.js";
+import { BrowserManager, resolve_browser_transport } from "../src/browser.js";
+import { loadConfig } from "../src/config.js";
 import { assertDedicatedProfileDir, defaultProfileDir } from "../src/config.js";
 import { raiseBrowserWindowOs } from "../src/window-focus.js";
 
@@ -379,7 +380,8 @@ test("AG-CR-109: mismatched /json/version browser id fails closed and ws URL is 
     assert.equal(version_matches_browser_path(bad, info), false, String(bad));
   }
   const browser_src = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "src", "browser.ts"), "utf8");
-  assert.match(browser_src, /verify_windows_listener_owner\(verified_devtools\.port, m\.pid\)/);
+  assert.match(browser_src, /verify_listener_owner_fn\(verified_devtools\.port, m\.pid\)/);
+  assert.match(browser_src, /verify_windows_listener_owner\(port, launched_pid\)/);
   assert.match(browser_src, /version_matches_browser_path\(v\.webSocketDebuggerUrl, verified_devtools\)/);
   assert.match(browser_src, /ws_url = devtools_ws_url\(verified_devtools\)/);
   assert.match(browser_src, /CdpClient\.connect\(ws_url\)/);
@@ -435,5 +437,57 @@ test("AG-CR-109: PowerShell and osascript are invoked by absolute system paths",
     const src = fs.readFileSync(path.join(root, f), "utf8");
     assert.equal(/(?:execFileSync|execFile|exec)\(\s*["']powershell\.exe["']/.test(src), false, f + " must not invoke bare powershell.exe");
     assert.equal(/file:\s*"osascript"/.test(src), false, f + " must not invoke bare osascript");
+  }
+});
+
+
+test("AG-CR-109: Windows Firefox BiDi attach() refuses a foreign-owned loopback listener", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-109-bidi-"));
+  const profile_dir = path.join(dir, "profile");
+  fs.mkdirSync(profile_dir, { recursive: true });
+  try {
+    const cfg = loadConfig({ profileDir: profile_dir, browser: "/usr/bin/firefox" }, {});
+    let checked: { port: number; pid: number } | undefined;
+    const mgr = new BrowserManager(cfg, {
+      platform: "win32",
+      verify_listener_owner: async (port, launched_pid) => {
+        checked = { port, pid: launched_pid };
+        return false;
+      },
+    });
+    const marker = {
+      pid: 4242,
+      port: 9,
+      profileDir: profile_dir,
+      browserBin: "/usr/bin/firefox",
+      headless: true,
+      startedAt: new Date().toISOString(),
+      protocol: "bidi" as const,
+      transport: "websocket" as const,
+    };
+    await assert.rejects(
+      () => (mgr as unknown as { attach: (m: typeof marker) => Promise<unknown> }).attach(marker),
+      /listener is not owned by the launched browser/,
+    );
+    assert.deepEqual(checked, { port: 9, pid: 4242 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-109: symlinked DevToolsActivePort is rejected without following the link", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-109-nofollow-"));
+  try {
+    const real = path.join(dir, "real-port");
+    fs.writeFileSync(real, `39221\n/devtools/browser/${UUID}\n`);
+    fs.symlinkSync(real, path.join(dir, "DevToolsActivePort"));
+    assert.throws(() => read_devtools_active_port(dir), /regular file|ELOOP/);
+    const big = path.join(dir, "big");
+    fs.mkdirSync(big);
+    fs.writeFileSync(path.join(big, "DevToolsActivePort"), "1\n/devtools/browser/" + UUID + "\n" + "x".repeat(5000));
+    assert.throws(() => read_devtools_active_port(big), /too large/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

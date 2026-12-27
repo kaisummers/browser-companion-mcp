@@ -57,23 +57,64 @@ export function parse_devtools_active_port(raw: string): devtools_active_port {
  * Read <user-data-dir>/DevToolsActivePort without following a symlink. Returns undefined when the
  * file does not exist yet; throws when it exists but is malformed or not a regular file.
  */
+function open_devtools_active_port(file: string): number {
+  const nofollow = fs.constants.O_NOFOLLOW ?? 0;
+  const flags = fs.constants.O_RDONLY | nofollow;
+  try {
+    return fs.openSync(file, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") throw new Error("DevToolsActivePort is not a regular file");
+    // Fall back only when the OS rejects O_NOFOLLOW itself. Never follow a symlink.
+    if (nofollow !== 0 && (code === "EINVAL" || code === "ENOSYS")) {
+      const lst = fs.lstatSync(file);
+      if (!lst.isFile() || lst.isSymbolicLink()) throw new Error("DevToolsActivePort is not a regular file");
+      const fd = fs.openSync(file, fs.constants.O_RDONLY);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
+        fs.closeSync(fd);
+        throw new Error("DevToolsActivePort is not a regular file");
+      }
+      return fd;
+    }
+    if (nofollow === 0) {
+      const lst = fs.lstatSync(file);
+      if (!lst.isFile() || lst.isSymbolicLink()) throw new Error("DevToolsActivePort is not a regular file");
+      const fd = fs.openSync(file, fs.constants.O_RDONLY);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
+        fs.closeSync(fd);
+        throw new Error("DevToolsActivePort is not a regular file");
+      }
+      return fd;
+    }
+    throw err;
+  }
+}
+
 export function read_devtools_active_port(
   profile_dir: string,
-  io: { lstat?: typeof fs.lstatSync; read?: (p: string) => string } = {},
+  _io: { lstat?: typeof fs.lstatSync; read?: (p: string) => string } = {},
 ): devtools_active_port | undefined {
   const file = path.join(profile_dir, DEVTOOLS_ACTIVE_PORT_FILE);
-  const lstat = io.lstat ?? fs.lstatSync;
-  let st: fs.Stats;
+  let fd: number;
   try {
-    st = lstat(file);
+    fd = open_devtools_active_port(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw err;
   }
-  if (!st.isFile()) throw new Error("DevToolsActivePort is not a regular file");
-  if (st.size > MAX_DEVTOOLS_ACTIVE_PORT_BYTES) throw new Error("DevToolsActivePort is too large");
-  const raw = (io.read ?? ((p: string) => fs.readFileSync(p, "utf8")))(file);
-  return parse_devtools_active_port(raw);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error("DevToolsActivePort is not a regular file");
+    if (st.size > MAX_DEVTOOLS_ACTIVE_PORT_BYTES) throw new Error("DevToolsActivePort is too large");
+    const buf = Buffer.alloc(MAX_DEVTOOLS_ACTIVE_PORT_BYTES + 1);
+    const bytes_read = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytes_read > MAX_DEVTOOLS_ACTIVE_PORT_BYTES) throw new Error("DevToolsActivePort is too large");
+    return parse_devtools_active_port(buf.subarray(0, bytes_read).toString("utf8"));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Remove a stale DevToolsActivePort before launch so an old port is never mistaken for the new one. */

@@ -244,6 +244,8 @@ export function cmdlineHasExactProfileArg(
 
 export interface BrowserManagerDeps {
   platform?: NodeJS.Platform;
+  /** Test seam: override the Windows loopback listener-owner check. */
+  verify_listener_owner?: (port: number, launched_pid: number) => Promise<boolean>;
   isAlive?: (pid: number) => boolean;
   getCmdline?: (pid: number) => string;
   getStartTime?: (pid: number) => Promise<string | null> | string | null;
@@ -580,6 +582,7 @@ export class BrowserManager {
   /** AG-INC-037: ownership verification cached against the live ProtocolClient instance (cleared on disconnect). */
   private verified_connection?: { client: ProtocolClient; marker: InstanceMarker };
   private readonly platform: NodeJS.Platform;
+  private readonly verify_listener_owner_fn: (port: number, launched_pid: number) => Promise<boolean>;
   private readonly is_alive_fn: (pid: number) => boolean;
   private readonly get_cmdline_fn: (pid: number) => string;
   private readonly get_start_time_async_fn: (pid: number) => Promise<string | null>;
@@ -594,6 +597,7 @@ export class BrowserManager {
     this.profileDir = dir;
     this.companionId = config.companionId ?? load_or_create_companion_id(path.resolve(config.profileDir));
     this.platform = deps.platform ?? process.platform;
+    this.verify_listener_owner_fn = deps.verify_listener_owner ?? ((port, launched_pid) => verify_windows_listener_owner(port, launched_pid));
     this.is_alive_fn = deps.isAlive ?? pidAlive;
     this.get_cmdline_fn = deps.getCmdline ?? cmdlineOf;
     this.get_start_time_async_fn = deps.getStartTime
@@ -932,6 +936,18 @@ export class BrowserManager {
           });
         }
       } else {
+        if (this.platform === "win32") {
+          // AG-CR-109: same listener-owner check as Windows CDP attach. A loopback BiDi port can be
+          // answered by another local user's process, so refuse unless the listener belongs to the launched browser.
+          if (!(await this.verify_listener_owner_fn(m.port, m.pid))) {
+            throw new BrowserConnectionError({
+              code: "STALE_BIDI_SESSION",
+              message: `Refusing Windows BiDi endpoint on port ${m.port}: listener is not owned by the launched browser (PID ${m.pid})`,
+              browser: browserKey,
+              port: m.port,
+            });
+          }
+        }
         try {
           adapter = await BidiProtocolAdapter.connect(m.port, { sessionId: m.bidiSessionId, timeoutMs: 5000 });
         } catch (err) {
@@ -987,7 +1003,7 @@ export class BrowserManager {
       if (verified_devtools.port !== m.port) {
         refuse(`Refusing Windows CDP endpoint on port ${m.port}: DevToolsActivePort names port ${verified_devtools.port}`);
       }
-      if (!(await verify_windows_listener_owner(verified_devtools.port, m.pid))) {
+      if (!(await this.verify_listener_owner_fn(verified_devtools.port, m.pid))) {
         refuse(`Refusing Windows CDP endpoint on port ${m.port}: listener is not owned by the launched browser (PID ${m.pid})`);
       }
       if (!version_matches_browser_path(v.webSocketDebuggerUrl, verified_devtools)) {
