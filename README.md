@@ -1,5 +1,9 @@
 # browser-companion-mcp
 
+Browser Companion MCP by rippleweave.com
+
+Brand: rippleweave.com is the umbrella brand for the AI suite. a.genticly.com is the technical relay endpoint and secondary OS apps hub, badged by rippleweave.com; it is not a standalone brand.
+
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
 (local desktop clients such as Cursor and Claude Desktop, and remote agents such as Grok Bot)
 safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
@@ -120,7 +124,7 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
 Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee --e2ee-peer-pubkey <client-pubkey>`).
-Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or managed, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
+Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or the managed a.genticly.com relay by rippleweave.com, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
 # Plaintext-over-TLS 1.3 pass-through

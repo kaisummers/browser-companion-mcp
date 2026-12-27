@@ -1,5 +1,9 @@
 # User Help & FAQ
 
+Browser Companion MCP by rippleweave.com
+
+Brand: rippleweave.com is the umbrella brand for the AI suite. a.genticly.com is the technical relay endpoint and secondary OS apps hub, badged by rippleweave.com; it is not a standalone brand.
+
 This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions. The companion drives Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies).
 
 ## Visual Indicators: What Do They Mean?

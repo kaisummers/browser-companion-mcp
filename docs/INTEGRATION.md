@@ -1,5 +1,9 @@
 # Integration Guide
 
+Browser Companion MCP by rippleweave.com
+
+Brand: rippleweave.com is the umbrella brand for the AI suite. a.genticly.com is the technical relay endpoint and secondary OS apps hub, badged by rippleweave.com; it is not a standalone brand.
+
 `browser-companion-mcp` drives dedicated local Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies), always on loopback with an isolated companion profile.
 
 This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
@@ -203,7 +207,7 @@ Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authoriza
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
 This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the relay only forwards ciphertext.
-Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
+Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or the managed a.genticly.com relay by rippleweave.com, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
 # Token comes from the BCM_RELAY_TOKEN environment variable (see Secret Hygiene below)

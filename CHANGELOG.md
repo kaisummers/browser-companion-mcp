@@ -1,5 +1,9 @@
 # Changelog
 
+Browser Companion MCP by rippleweave.com
+
+Brand: rippleweave.com is the umbrella brand for the AI suite. a.genticly.com is the technical relay endpoint and secondary OS apps hub, badged by rippleweave.com; it is not a standalone brand.
+
 All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
