@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Browser Companion MCP — Documentation (v0.5.0)</title>
+  <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
   <style>
     :root {
       --bg: #ffffff;
@@ -213,16 +214,200 @@
       tbody tr { padding: 0.65rem; border-radius: 8px; margin-bottom: 0.5rem; }
       td { padding: 0.25rem 0; }
     }
+
+    /* ---- Locked logo: Browser Companion MCP · Variant 2 · Guided Cursor (AG-CR-151) ---- */
+    :root {
+      --rw-bcm-surf: #f8fafc;
+      --rw-bcm-ink: #0f172a;
+      --rw-bcm-c1: #0284c7;
+      --rw-bcm-c2: #4f46e5;
+      --rw-bcm-badge-text: #5b6b82;
+      --rw-bcm-badge-bg: rgba(255, 255, 255, 0.84);
+      --rw-bcm-badge-border: rgba(100, 116, 139, 0.24);
+      --rw-bcm-badge-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+    html[data-theme="dark"] {
+      --rw-bcm-surf: #0f172a;
+      --rw-bcm-ink: #f8fafc;
+      --rw-bcm-c1: #38bdf8;
+      --rw-bcm-c2: #a5b4fc;
+      --rw-bcm-badge-text: #a8b6ca;
+      --rw-bcm-badge-bg: rgba(30, 41, 59, 0.82);
+      --rw-bcm-badge-border: rgba(148, 163, 184, 0.24);
+      --rw-bcm-badge-shadow: 0 1px 2px rgba(2, 6, 23, 0.35);
+    }
+    .rw-bcm-svg { display: block; width: 64px; height: 64px; overflow: visible; }
+    .rw-bcm-svg .rw-c1-stroke { stroke: var(--rw-bcm-c1); }
+    .rw-bcm-svg .rw-c2-stroke { stroke: var(--rw-bcm-c2); }
+    .rw-bcm-svg .rw-surf-stroke { stroke: var(--rw-bcm-surf); }
+    .rw-bcm-svg .rw-c1-fill { fill: var(--rw-bcm-c1); }
+    .rw-bcm-svg .rw-c2-fill { fill: var(--rw-bcm-c2); }
+    .rw-bcm-cursor { transform-box: fill-box; transform-origin: 0 0; animation: rw_bcm_cursor 3.6s ease-in-out infinite; }
+    .rw-bcm-ripple-a { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_a 3.6s ease-out infinite; }
+    .rw-bcm-ripple-b { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_b 3.6s ease-out infinite; }
+    @keyframes rw_bcm_cursor {
+      0% { transform: translate(7px, 5px); }
+      26%, 100% { transform: translate(0, 0); }
+      32% { transform: translate(0.8px, 0.8px) scale(0.94); }
+      40% { transform: translate(0, 0) scale(1); }
+    }
+    @keyframes rw_bcm_rip_a {
+      0%, 30% { transform: scale(0.3); opacity: 0; }
+      36% { opacity: 0.8; }
+      70%, 100% { transform: scale(1.35); opacity: 0; }
+    }
+    @keyframes rw_bcm_rip_b {
+      0%, 40% { transform: scale(0.3); opacity: 0; }
+      46% { opacity: 0.6; }
+      84%, 100% { transform: scale(1.6); opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .rw-bcm-cursor, .rw-bcm-ripple-a, .rw-bcm-ripple-b { animation: none !important; }
+      .rw-bcm-ripple-a, .rw-bcm-ripple-b { opacity: 0; }
+    }
+
+    /* Lockup: mark + wordmark, with the quiet by rippleweave.com badge anchored to the wordmark. */
+    .rw-bcm-lockup {
+      position: relative;
+      isolation: isolate;
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      width: max-content;
+      max-width: 100%;
+      padding-right: 6px;
+      padding-bottom: 12px;
+    }
+    .rw-bcm-mark-box {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      position: relative;
+      z-index: 3;
+    }
+    .rw-bcm-wordmark-box.rw-bcm-badge-anchor {
+      position: relative;
+      isolation: isolate;
+      display: inline-block;
+      line-height: 1;
+      min-width: max-content;
+      z-index: 2;
+    }
+    /* Layering rule: primary logo lettering always renders in front of the badge. */
+    .rw-bcm-badge-anchor > .rw-bcm-wm { position: relative; z-index: 2; display: inline-block; line-height: 1; }
+    .rw-bcm-wm {
+      font-size: 1.48rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1;
+      color: var(--rw-bcm-ink);
+      white-space: nowrap;
+    }
+    .rw-bcm-wm-accent { color: var(--rw-bcm-c1); }
+    .rw-bcm-corner-badge {
+      position: absolute;
+      right: -5px;
+      top: calc(100% - 3px);
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      font-size: 9.5px;
+      font-weight: 450;
+      line-height: 1.15;
+      letter-spacing: 0.005em;
+      white-space: nowrap;
+      pointer-events: none;
+      color: var(--rw-bcm-badge-text);
+      background: var(--rw-bcm-badge-bg);
+      border: 1px solid var(--rw-bcm-badge-border);
+      box-shadow: var(--rw-bcm-badge-shadow);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+    }
+    .rw-bcm-lockup--header { gap: 10px; padding-bottom: 10px; }
+    .rw-bcm-lockup--header .rw-bcm-svg { width: 40px; height: 40px; }
+    .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1.12rem; }
+    .brand { gap: 0.6rem; align-items: center; }
+    .header-inner { padding-top: 0.6rem; padding-bottom: 0.35rem; }
+    .hero-lockup { margin: 0.25rem 0 1.1rem; }
+
+    /* Header stays on one row on desktop; nav collapses behind a burger at <= 768px. */
+    .nav-burger { display: none; gap: 0.35rem; }
+    .nav-burger-arrow { font-size: 0.8em; line-height: 1; }
+    .header-inner { max-width: 1280px; flex-wrap: nowrap; gap: 0.75rem; }
+    .brand { flex: 0 0 auto; }
+    header nav { flex: 0 1 auto; min-width: 0; }
+    header nav ul { gap: 0.6rem; flex-wrap: nowrap; }
+    header nav a { font-size: 0.84rem; white-space: nowrap; }
+    .controls { flex: 0 0 auto; }
+    .rw-bcm-lockup--header { gap: 8px; padding-bottom: 9px; padding-right: 5px; }
+    .rw-bcm-lockup--header .rw-bcm-svg { width: 32px; height: 32px; }
+    .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1rem; }
+    .rw-bcm-lockup--header .rw-bcm-corner-badge { font-size: 8.5px; padding: 1px 5px; }
+    pre, .code-wrap { max-width: 100%; }
+    pre { min-width: 0; }
+    :not(pre) > code { overflow-wrap: anywhere; word-break: break-word; }
+    @media (max-width: 768px) {
+      .header-inner { flex-wrap: wrap; row-gap: 0.5rem; }
+      .nav-burger { display: inline-flex; margin-left: auto; }
+      .controls { display: none; }
+      header nav { display: none; flex-basis: 100%; order: 3; }
+      header nav.is-open { display: block; }
+      header nav ul { flex-direction: column; align-items: stretch; gap: 0; flex-wrap: nowrap; }
+      header nav li a { display: flex; align-items: center; min-height: 40px; padding: 0 0.25rem; font-size: 0.95rem; }
+      header nav .nav-controls { display: flex; gap: 0.5rem; padding: 0.5rem 0.25rem 0.25rem; }
+    }
+
+    /* Code blocks: the Copy button sits in its own column, so code never runs behind it. */
+    .code-wrap { display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.5rem 0.45rem 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius); }
+    .code-wrap pre { flex: 1 1 auto; border: 0; background: transparent; padding: 0.45rem 0.25rem 0.45rem 1rem; }
+    .code-wrap .copy-btn { position: static; transform: none; flex: 0 0 auto; }
+    @media (max-width: 768px) {
+      .header-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+      .brand { min-width: 0; justify-self: start; }
+      .nav-burger { margin-left: auto; flex: 0 0 auto; }
+      header nav { order: 3; }
+      .rw-bcm-lockup--header { gap: 7px; }
+      .rw-bcm-lockup--header .rw-bcm-svg { width: 30px; height: 30px; }
+      .rw-bcm-lockup--header .rw-bcm-wm { font-size: 0.95rem; }
+      .brand .badge { padding: 0.15rem 0.45rem; }
+    }
+    @media (max-width: 480px) {
+      .hero .rw-bcm-lockup { gap: 10px; }
+      .hero .rw-bcm-lockup .rw-bcm-svg { width: 52px; height: 52px; }
+      .hero .rw-bcm-lockup .rw-bcm-wm { font-size: 1.08rem; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="header-inner">
-      <a class="brand" href="#tldr">
-        <span>Browser Companion MCP</span>
+      <a class="brand" href="#tldr" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
         <span class="badge">v0.5.0</span>
       </a>
-      <nav aria-label="Documentation sections">
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span class="nav-burger-arrow" aria-hidden="true">▾</span></button>
+      <nav id="doc-nav" aria-label="Documentation sections">
         <ul>
           <li><a href="#tldr">Easy Mode</a></li>
           <li><a href="#getting-started">Getting Started</a></li>
@@ -231,6 +416,7 @@
           <li><a href="#gnome-helper">GNOME Helper v4</a></li>
           <li><a href="#profile-slots">Profile Slots</a></li>
           <li><a href="#privacy-security">Privacy &amp; Security</a></li>
+          <li><a href="brand.html">Brand</a></li>
           <li><a href="#ai-docs">AI Docs</a></li>
         </ul>
       </nav>
@@ -243,6 +429,25 @@
 
   <main>
     <section id="tldr" class="hero">
+      <div class="hero-lockup">
+        <span class="rw-bcm-lockup">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+      </div>
       <h1>Safe, isolated browser control for AI assistants</h1>
       <p>
         Browser Companion MCP gives AI assistants structured control over a dedicated local browser window
@@ -482,6 +687,7 @@
         <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
+        <li><strong>Firefox BiDi holder.</strong> Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</li>
         <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads regular files inside one allowed upload directory (<code>--upload-dir</code> / <code>BCM_UPLOAD_DIR</code>, or the OS default). The active directory is named in the startup log, the tool description, and every rejection.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
         <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
@@ -507,7 +713,9 @@
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
         <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
+        <li><a href="./BRAND.md">docs/BRAND.md</a> — locked Guided Cursor logo specification</li>
         <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
+        <li><a href="./brand.html">docs/brand.html</a> — human-readable brand and logo guide</li>
       </ul>
     </section>
   </main>
@@ -530,6 +738,33 @@
         themeBtn.textContent = dark ? "Dark" : "Light";
       });
 
+
+      const navBtn = document.getElementById("nav-btn");
+      const docNav = document.getElementById("doc-nav");
+      const controls = document.querySelector(".controls");
+      const mobileControls = document.createElement("div");
+      mobileControls.className = "nav-controls";
+      docNav.appendChild(mobileControls);
+      const mobileQuery = window.matchMedia("(max-width: 768px)");
+      function placeControls() {
+        if (mobileQuery.matches) mobileControls.appendChild(controls);
+        else document.querySelector(".header-inner").appendChild(controls);
+        controls.style.display = mobileQuery.matches ? "flex" : "";
+      }
+      placeControls();
+      mobileQuery.addEventListener("change", placeControls);
+      navBtn.addEventListener("click", function () {
+        const open = docNav.classList.toggle("is-open");
+        navBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        navBtn.setAttribute("aria-label", open ? "Close documentation menu" : "Open documentation menu");
+      });
+      docNav.addEventListener("click", function (event) {
+        if (event.target.closest("a") && docNav.classList.contains("is-open")) {
+          docNav.classList.remove("is-open");
+          navBtn.setAttribute("aria-expanded", "false");
+          navBtn.setAttribute("aria-label", "Open documentation menu");
+        }
+      });
       sizeBtn.addEventListener("click", function () {
         sizeIdx = (sizeIdx + 1) % sizes.length;
         root.style.setProperty("--font-size", sizes[sizeIdx] + "px");
@@ -548,6 +783,5 @@
       });
     })();
   </script>
-<p>Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</p>
 </body>
 </html>

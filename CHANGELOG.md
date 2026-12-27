@@ -4,6 +4,10 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [0.5.0] - unreleased
 
+### Brand (AG-CR-151)
+- **Locked logo integrated into the living docs.** The locked Browser Companion MCP logo, Variant 2 · Guided Cursor, with the tucked bottom-right `by rippleweave.com` badge, is now the header and hero lockup and the favicon of `docs/index.html`. Added the human-readable brand guide `docs/brand.html`, the AI-optimised specification `docs/BRAND.md`, and standalone assets `docs/brand/browser-companion-mcp-mark.svg` and `docs/brand/browser-companion-mcp-favicon.svg`. Pure SVG and CSS, with `prefers-reduced-motion` support. Runtime status indicators (bot cursor, hourglass and padlock tab favicons) are unchanged.
+- Moved a stray Firefox BiDi holder note that rendered after the docs page script into the Privacy and Security section of `docs/index.html`.
+
 ### Security (AG-CR-140)
 - **`upload_file` is confined to one allowlisted directory.** `--upload-dir <path>` (env `BCM_UPLOAD_DIR`) sets that directory. When unset, the OS default is used and created with mode `0700` if missing: Linux `$XDG_DATA_HOME/browser-companion-mcp/uploads` (or `~/.local/share/browser-companion-mcp/uploads`), macOS `~/Library/Application Support/browser-companion-mcp/uploads`, Windows `%LOCALAPPDATA%\browser-companion-mcp\uploads`. Paths are canonicalised with `realpath` before they are passed to Chromium or Firefox. Traversal, symlink escapes, and non-regular files are refused. The previous `<profile>/companion-uploads` folder and `BCM_UPLOAD_DIRS` no longer widen the allowlist. Every rejection, the startup log, and the MCP `upload_file` tool description name the active upload directory.
 
