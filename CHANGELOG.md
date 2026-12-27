@@ -2,6 +2,45 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - AG-INC-047
+
+### Fixed
+- **GNOME Wayland foreground opens (AG-INC-047):** `open_tab` with `focusMode: "foreground"` or `focus: true` now asks the GNOME Shell Focus Helper to activate the window on GNOME Wayland, both for a new window and for a new tab in an existing window. Before, only `focus_tab` did this, so a foreground open relied on the browser's own activation request, which GNOME refuses with the "Window is ready" notification and a shaking dock icon. The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
+- **PID unknown (AG-INC-047):** GNOME Shell Focus Helper v6 lets `ActivateWindow` fall back to WM_CLASS only when the PID is 0 and the second argument is exactly one lowercase allowlisted browser token (`brave`, `chrome`, `chromium`, `edge`, `vivaldi`, `opera`, `firefox`), matched against an exact set of that browser's WM_CLASS values. Any other string, including a page title or a display name, is rejected without scanning windows. A non-zero PID matches only windows of that PID (or its process group) and never falls back to WM_CLASS; the companion no longer retries a missed PID with PID 0, so an unowned window is not raised. With PID 0, if the matching windows belong to more than one process, the helper refuses. The companion sends only the exact browser token (never a page title) to `ActivateWindow`, and sends no title to `SetWindowStack`. `ActivateWindow` returns `(activated, matched_by)` (`pid`, `token`, or empty) and `SetWindowStack` returns an empty matched-title field, so no window title is returned to session-bus callers. Title-only matching stays removed, and `SetWindowStack` stays PID-only. The companion retries a missed activation briefly while a new window maps. Re-run `install-gnome-helper` and log out and back in to load helper v6.
+- GNOME helper calls now run `/usr/bin/gdbus` by absolute path.
+
+## [0.5.0-rc.2] - unreleased
+
+### Fixed
+- `package.json` `repository.url` now points at `git+https://github.com/kaisummers/browser-companion-mcp.git`, so npm provenance matches the GitHub repository that publishes the package. `homepage` and `bugs` no longer point at the old GitLab namespace.
+
+## [0.5.0-rc.1] - unreleased
+
+### Release
+- Release candidate `0.5.0-rc.1`, for npm's `beta` tag. Testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on `0.2.0`, so the bare `npx -y browser-companion-mcp` is unchanged.
+- Ubuntu, macOS, and Windows all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
+
+### Fixed (rc.4 ultrareview)
+- **AG-INC-028:** the pipe holder no longer merges its own environment over the Firefox environment, so `SNAP_NAME` and `SNAP_INSTANCE_NAME` stay removed.
+- **AG-INC-029:** a slow Firefox start no longer leaves Firefox running without its holder. The holder stops Firefox's process group if it is signalled during startup, skips the graceful wait when no control channel is open, caps each connection attempt at the remaining deadline, and reports the browser PID right after spawn so the parent can stop exactly that process.
+- **AG-INC-031:** `open_tab` no longer blocks on slow sites or reports the browser unreachable. `Page.navigate` is bounded at 5 seconds and only that timeout is ignored; the requested URL stays in ownership until the page commits; navigation errors are reported as a warning; cleanup always runs; label and privacy rules are applied again when the slow page loads.
+- **AG-INC-035:** on Windows, Chromium-family browsers no longer try the Unix-socket holder and fall back to port mode. `browser_status` reports the transport actually in use.
+- **AG-INC-032:** every path that starts the primary browser now moves tab-ownership state to the chosen profile slot, and live owned tabs (including tabs in a secondary browser) are carried into the new slot's file. The `companionId` check on loaded entries is kept.
+- **AG-INC-030:** a Firefox profile locked by another Firefox falls back to the next slot again. Only log output written by the current launch is considered, so an old "already running" line cannot cause a false fallback.
+- **AG-INC-033:** the HTTP auth-token minimum length and HTTP session limits are checked only in HTTP mode, so stdio and relay start even when leftover HTTP settings are invalid. No minimum length was added for the relay token.
+- **AG-INC-033:** an invalid `BCM_HTTP_PORT` (for example `notaport`) is checked only in HTTP mode, so stdio and relay still start.
+- **AG-CR-105:** the pre-release checks script always works in a fresh `bcm-prerelease-*` folder and removes only that folder, so a caller-supplied `BCM_PRERELEASE_WORK_DIR` is left in place.
+- **AG-INC-036:** process start times on macOS and Windows no longer depend on timezone or language. A start time that cannot be read keeps the record but never allows stopping or signalling the process.
+- **AG-INC-037:** the process start-time check runs once when a browser is attached and is cached for that live connection, cleared on disconnect. Helper processes are started asynchronously, and a process is always re-verified before it is stopped.
+
+### Upgrade from 0.4.x (AG-INC-034)
+- Records without a `companionId` stay **not mine** and are never adopted.
+- `browser_status` reports a verified 0.4.x browser still open on the profile as `legacyBrowser`. `launch_browser` and `open_tab` stop with a message naming `stop_browser({ legacy: true })` and `useNewSlot: true`, and do not fall back automatically.
+- `stop_browser({ legacy: true })` stops only that verified old browser (alive, exact profile argument, start time consistent with `startedAt`) and never attaches to it. `useNewSlot: true` on `launch_browser` or `open_tab` opens a fresh browser on the next free slot. An unverifiable or non-legacy holder still uses the normal slot fallback.
+
+### Security
+- **Windows known gap:** on Windows, Chromium-family browsers use port mode, so a local debugging port on `127.0.0.1` is open and reachable by other programs running as the same user.
+
 ## [0.5.0] - unreleased
 
 ### Family Architecture & Security Docs Cascade (AG-CR-177)

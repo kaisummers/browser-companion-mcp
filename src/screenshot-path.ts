@@ -12,6 +12,27 @@ export function default_screenshot_dir(profile_dir: string, env: NodeJS.ProcessE
   return path.join(path.resolve(profile_dir), "screenshots");
 }
 
+/**
+ * Canonical form of `p`: realpath of its deepest existing ancestor, with the missing tail appended.
+ * Resolves symlinked parents (macOS /var -> /private/var) even when the leaf does not exist yet.
+ * A symlink at the leaf itself is resolved too; callers check leaf symlinks separately with lstat.
+ */
+function canonical_with_missing_tail(p: string): string {
+  let cur = path.resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return tail.length ? path.join(real, ...tail) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      tail.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function is_inside_root(real_root: string, candidate: string): boolean {
   const rel = path.relative(real_root, candidate);
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
@@ -28,7 +49,8 @@ export function resolve_safe_screenshot_path(save_path: string, allowed_root: st
   }
 
   fs.mkdirSync(allowed_root, { recursive: true, mode: 0o700 });
-  const real_root = fs.realpathSync(allowed_root);
+  // Windows 8.3 short names (RUNNER~1) expand only with realpathSync.native, same as the candidate path.
+  const real_root = fs.realpathSync.native(allowed_root);
 
   const refuse = (detail?: string): never => {
     throw new Error(
@@ -38,14 +60,18 @@ export function resolve_safe_screenshot_path(save_path: string, allowed_root: st
     );
   };
 
-  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(real_root, raw);
+  // AG-INC-040: compare canonical paths. On macOS the temp dir /var/... is a symlink to /private/var/...,
+  // so an absolute savePath written as /var/... names the same folder as the realpath'd root.
+  const requested = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(real_root, raw);
+  const candidate = canonical_with_missing_tail(requested);
   if (!is_inside_root(real_root, candidate)) {
     refuse("path escapes screenshots directory");
   }
 
   // If the destination itself already exists, refuse symlinks and directories.
   try {
-    const st = fs.lstatSync(candidate);
+    // lstat the path as requested, so a symlink leaf is still seen as a symlink (canonical form follows it).
+    const st = fs.lstatSync(requested);
     if (st.isSymbolicLink()) refuse("destination is a symbolic link");
     if (st.isDirectory()) refuse("destination is a directory");
   } catch (err) {
@@ -61,7 +87,7 @@ export function resolve_safe_screenshot_path(save_path: string, allowed_root: st
   }
 
   // Check every existing path component from real_root down to cur for symlinks escaping real_root.
-  const real_existing = fs.realpathSync(cur);
+  const real_existing = fs.realpathSync.native(cur);
   if (real_existing !== real_root && !is_inside_root(real_root, real_existing)) {
     refuse("ancestor symbolic link points outside screenshots directory");
   }

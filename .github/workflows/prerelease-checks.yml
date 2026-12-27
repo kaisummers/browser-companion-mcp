@@ -1,0 +1,65 @@
+name: Pre-release checks
+
+# AG-CR-105: manually triggered pre-release check on Windows and macOS. Runs the five checks in
+# scripts/ci-prerelease-checks.mjs (console/network redaction + early capture, key chords / F-keys /
+# unknown keys, slow-site open_tab + ownership/privacy, slot -001 with live tabs, relative screenshot
+# save + escape refusal). The per-push CI in ci.yml stays slim.
+on:
+  workflow_dispatch:
+    inputs:
+      browsers:
+        description: "Comma-separated browser keys to test (blank = every installed supported browser)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prerelease-checks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prerelease:
+    name: pre-release checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Installed browsers
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows)
+              for p in "$PROGRAMFILES/Google/Chrome/Application/chrome.exe" "$(printenv "PROGRAMFILES(X86)")/Microsoft/Edge/Application/msedge.exe" "$PROGRAMFILES/Mozilla Firefox/firefox.exe"; do
+                if [ -f "$p" ]; then echo "found: $p"; else echo "missing: $p"; fi
+              done ;;
+            *)
+              for a in "Google Chrome" "Microsoft Edge" "Firefox"; do
+                if [ -d "/Applications/$a.app" ]; then echo "found: $a"; else echo "missing: $a"; fi
+              done
+              sw_vers || true ;;
+          esac
+      - name: Pre-release checks (headed)
+        shell: bash
+        env:
+          BCM_PRERELEASE_BROWSERS: ${{ inputs.browsers }}
+        run: node scripts/ci-prerelease-checks.mjs
+      - name: Upload pre-release report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcm-prerelease-report-${{ matrix.os }}
+          path: bcm-prerelease-report.json
+          if-no-files-found: warn

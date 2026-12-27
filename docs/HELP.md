@@ -4,6 +4,38 @@ Brand: the locked Browser Companion MCP logo is Variant 2 · Guided Cursor, sign
 
 This guide explains the visual indicators you see in the companion browser window, how privacy protection works, and how to troubleshoot common setup questions. The companion drives Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies).
 
+## 0.5.0-rc.2 (release candidate)
+
+`0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
+
+```bash
+npx -y browser-companion-mcp@beta
+```
+
+The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
+
+### Upgrading from 0.4.x
+
+- A browser record or marker written by 0.4.x has no `companionId`, so 0.5.0 treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
+- If a browser started by 0.4.x is still open on the profile after the upgrade, `browser_status` reports it as `legacyBrowser`, and `launch_browser` and `open_tab` stop with a clear message instead of opening a second browser. The message names both choices:
+  - `stop_browser({ legacy: true })` closes only that old browser, and only when it is verified: the process is alive, its command line has the exact profile argument, and its start time matches the record's `startedAt` within a small tolerance. If anything cannot be read or is unclear, the stop is refused. It never attaches to the old browser.
+  - `useNewSlot: true` on `launch_browser` or `open_tab` leaves the old browser alone and opens a fresh browser on the next free profile slot.
+- If the old browser cannot be verified, or the profile is held by anything else, the normal numbered slot fallback is used.
+
+### Windows: local debugging port (known gap)
+
+On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
+
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
+
 ## Visual Indicators: What Do They Mean?
 
 | Indicator | What it means |
@@ -146,14 +178,14 @@ On GNOME Wayland, background windows opened by `open_tab` (`focusMode: "backgrou
 To enable bottom-of-stack placement, arbitrary stack depth, and automatic cross-browser priority window raising (Firefox, Brave, and Chrome), install or upgrade to the bundled scoped GNOME Shell helper (v3) once:
 
 ```bash
-npx browser-companion-mcp install-gnome-helper
+npx browser-companion-mcp@beta install-gnome-helper
 ```
 
 - **Why a one-time desktop log out and log back in is needed:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
 - **No reboot or computer restart is required.**
 - **GNOME Shell helper v4:** Matches windows by browser PID / process group only (never title alone), unpins a background window immediately when you click or focus it, and disarms `KeepBehind` after catching the single companion-requested window.
 - **Fallback when helper v3+/v4 is absent:** If the GNOME helper is not installed, is older than v3, or you are not on GNOME Wayland, `open_tab` with `focusMode: "background"` (and `set_window_stack` with `depth: "bottom"`) automatically falls back to minimising the companion window and reports `window_placement: "minimized_fallback"` and `background_fallback: true`. For `focus_tab`, `browser-companion-mcp` fires a native desktop notification (`org.freedesktop.Notifications`) with zero logoff.
-- To remove it later: `npx browser-companion-mcp uninstall-gnome-helper`.
+- To remove it later: `npx browser-companion-mcp@beta uninstall-gnome-helper`.
 
 ## Profile slots: automatic fallback when a profile is in use (0.5.0)
 
@@ -186,6 +218,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Always (every mode)**
 - **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.2`.
 - **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.

@@ -15,8 +15,9 @@ import {
 } from "../src/profile-slots.js";
 import { loadConfig, parseArgs } from "../src/config.js";
 import { acquireInstanceLock, INSTANCE_LOCK_FILE } from "../src/instance-lock.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 let tmp_root: string;
 const sleepers: ChildProcess[] = [];
 
@@ -188,7 +189,7 @@ test("BCM-CR-013: server start with the profile held by another live companion s
   const lock = acquireInstanceLock(base, undefined, { max_profile_slots: 5 });
   assert.equal(lock.profileDir, base + "-001");
   // Another companion process finds -001 locked by the first fallback's live server and moves on to -002.
-  const other = spawnSync(process.execPath, ["-e", `import(${JSON.stringify(path.join(ROOT, "dist", "src", "instance-lock.js"))}).then((m) => { const l = m.acquireInstanceLock(${JSON.stringify(base)}, undefined, { max_profile_slots: 5 }); console.log(l.profileDir); })`], { encoding: "utf8" });
+  const other = spawnSync(process.execPath, ["-e", `import(${JSON.stringify(pathToFileURL(path.join(ROOT, "dist", "src", "instance-lock.js")).href)}).then((m) => { const l = m.acquireInstanceLock(${JSON.stringify(base)}, undefined, { max_profile_slots: 5 }); console.log(l.profileDir); })`], { encoding: "utf8" });
   assert.equal(other.stdout.trim(), base + "-002", "a second fallback skips the slot the first fallback locked: " + other.stderr);
   lock.release();
   assert.throws(() => acquireInstanceLock(base, undefined, { max_profile_slots: 0 }), /already running with the profile/);

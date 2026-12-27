@@ -462,21 +462,33 @@ export function loadTransportConfig(
   }
   const mode: TransportConfig["mode"] = relayUrl ? "relay" : httpMode ? "http" : "stdio";
 
-  const httpPortRaw =
+  const parsed_http_port =
     overrides.httpPort ??
     (env.BCM_HTTP_PORT !== undefined
       ? Number(env.BCM_HTTP_PORT)
       : env.BROWSER_COMPANION_HTTP_PORT !== undefined
         ? Number(env.BROWSER_COMPANION_HTTP_PORT)
         : 3847);
-  if (!Number.isInteger(httpPortRaw) || httpPortRaw < 0 || httpPortRaw > 65535) {
-    throw new Error("HTTP port must be an integer 0-65535 (0 = auto)");
+  const http_port_valid =
+    Number.isInteger(parsed_http_port) && parsed_http_port >= 0 && parsed_http_port <= 65535;
+  // AG-INC-033: an invalid HTTP port is rejected only in HTTP mode, matching the HTTP session settings.
+  // stdio and relay ignore a leftover BCM_HTTP_PORT such as "notaport" and keep the default port.
+  let httpPortRaw = 3847;
+  if (mode === "http") {
+    if (!http_port_valid) {
+      throw new Error("HTTP port must be an integer 0-65535 (0 = auto)");
+    }
+    httpPortRaw = parsed_http_port;
+  } else if (http_port_valid) {
+    httpPortRaw = parsed_http_port;
   }
 
   const httpHost = (overrides.httpHost ?? env.BCM_HTTP_HOST ?? env.BROWSER_COMPANION_HTTP_HOST ?? LOOPBACK).trim() || LOOPBACK;
   const authTokenRaw = overrides.authToken ?? env.BCM_AUTH_TOKEN ?? env.BROWSER_COMPANION_AUTH_TOKEN ?? undefined;
   const authToken = authTokenRaw?.trim() || undefined;
-  if (authToken !== undefined && authToken.length < MIN_AUTH_TOKEN_LENGTH) {
+  // AG-INC-033: validate HTTP-only settings ONLY when mode === "http".
+  // Do not impose a minimum length on relay tokens so existing --relay --token setups keep working.
+  if (mode === "http" && authToken !== undefined && authToken.length < MIN_AUTH_TOKEN_LENGTH) {
     throw new Error(`Auth token must be at least ${MIN_AUTH_TOKEN_LENGTH} characters long (got ${authToken.length}).`);
   }
   const requireAuth = overrides.requireAuth ?? truthy(env.BCM_REQUIRE_AUTH);
@@ -493,21 +505,33 @@ export function loadTransportConfig(
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
   const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
   const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
-  const httpMaxSessions =
+  const parsedHttpMaxSessions =
     overrides.httpMaxSessions ??
     (env.BCM_HTTP_MAX_SESSIONS !== undefined && env.BCM_HTTP_MAX_SESSIONS.trim() !== ""
       ? Number(env.BCM_HTTP_MAX_SESSIONS)
       : 32);
-  if (!Number.isInteger(httpMaxSessions) || httpMaxSessions < 1 || httpMaxSessions > 10000) {
-    throw new Error("BCM_HTTP_MAX_SESSIONS must be an integer 1-10000");
+  let httpMaxSessions = 32;
+  if (mode === "http") {
+    if (!Number.isInteger(parsedHttpMaxSessions) || parsedHttpMaxSessions < 1 || parsedHttpMaxSessions > 10000) {
+      throw new Error("BCM_HTTP_MAX_SESSIONS must be an integer 1-10000");
+    }
+    httpMaxSessions = parsedHttpMaxSessions;
+  } else if (Number.isInteger(parsedHttpMaxSessions) && parsedHttpMaxSessions >= 1 && parsedHttpMaxSessions <= 10000) {
+    httpMaxSessions = parsedHttpMaxSessions;
   }
-  const httpSessionTtlMs =
+  const parsedHttpSessionTtlMs =
     overrides.httpSessionTtlMs ??
     (env.BCM_HTTP_SESSION_TTL_MS !== undefined && env.BCM_HTTP_SESSION_TTL_MS.trim() !== ""
       ? Number(env.BCM_HTTP_SESSION_TTL_MS)
       : 30 * 60 * 1000);
-  if (!Number.isInteger(httpSessionTtlMs) || httpSessionTtlMs < 1000) {
-    throw new Error("BCM_HTTP_SESSION_TTL_MS must be an integer >= 1000");
+  let httpSessionTtlMs = 30 * 60 * 1000;
+  if (mode === "http") {
+    if (!Number.isInteger(parsedHttpSessionTtlMs) || parsedHttpSessionTtlMs < 1000) {
+      throw new Error("BCM_HTTP_SESSION_TTL_MS must be an integer >= 1000");
+    }
+    httpSessionTtlMs = parsedHttpSessionTtlMs;
+  } else if (Number.isInteger(parsedHttpSessionTtlMs) && parsedHttpSessionTtlMs >= 1000) {
+    httpSessionTtlMs = parsedHttpSessionTtlMs;
   }
 
   return {

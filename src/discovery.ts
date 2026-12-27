@@ -24,7 +24,7 @@ const LINUX_PATHS = [
 ];
 
 function macPaths(): string[] {
-  const apps = ["/Applications", path.join(os.homedir(), "Applications")];
+  const apps = ["/Applications", path.posix.join(os.homedir(), "Applications")];
   const rel = [
     "Brave Browser.app/Contents/MacOS/Brave Browser",
     "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -34,7 +34,7 @@ function macPaths(): string[] {
     "Firefox Developer Edition.app/Contents/MacOS/firefox",
     "Firefox Nightly.app/Contents/MacOS/firefox",
   ];
-  return apps.flatMap((a) => rel.map((r) => path.join(a, r)));
+  return apps.flatMap((a) => rel.map((r) => path.posix.join(a, r)));
 }
 
 function winPaths(env: NodeJS.ProcessEnv): string[] {
@@ -51,6 +51,11 @@ function winPaths(env: NodeJS.ProcessEnv): string[] {
   return roots.flatMap((r) => rel.map((x) => path.win32.join(r, x)));
 }
 
+/** Path rules of the platform being inspected, so simulated Linux/macOS paths stay POSIX on a Windows host. */
+function path_for_platform(platform: NodeJS.Platform): path.PlatformPath {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
 function isExecutable(p: string): boolean {
   try {
     const st = fs.statSync(p);
@@ -62,9 +67,10 @@ function isExecutable(p: string): boolean {
   }
 }
 
+/** Look up a Linux binary name on PATH. Linux PATH entries are separated by ":" and joined with "/". */
 function which(name: string, env: NodeJS.ProcessEnv): string | undefined {
-  for (const dir of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
-    const p = path.join(dir, name);
+  for (const dir of (env.PATH ?? "").split(":").filter(Boolean)) {
+    const p = path.posix.join(dir, name);
     if (isExecutable(p)) return p;
   }
   return undefined;
@@ -282,7 +288,7 @@ export function resolveBrowserBinary(explicit?: string, opts: ResolveOptions = {
   const exec = opts.isExecutable ?? isExecutable;
   const find = (name: string) => which(name, env);
   if (explicit) {
-    const p = explicit.includes("/") || explicit.includes("\\") ? path.resolve(explicit) : find(explicit) ?? explicit;
+    const p = explicit.includes("/") || explicit.includes("\\") ? path_for_platform(platform).resolve(explicit) : find(explicit) ?? explicit;
     if (!exec(p)) throw new Error(`Browser binary not found or not executable: ${explicit}`);
     return { path: p, name: path.basename(p), source: "explicit" };
   }
@@ -325,7 +331,7 @@ export function detectInstalledBrowsers(explicit?: string, opts: ResolveOptions 
   let explicitPath: string | undefined;
   let explicitFamily: BrowserFamily | undefined;
   if (explicit) {
-    const candidate = explicit.includes("/") || explicit.includes("\\") ? path.resolve(explicit) : find(explicit) ?? explicit;
+    const candidate = explicit.includes("/") || explicit.includes("\\") ? path_for_platform(platform).resolve(explicit) : find(explicit) ?? explicit;
     if (exec(candidate)) {
       explicitPath = candidate;
       explicitFamily = familyOfBinary(candidate);

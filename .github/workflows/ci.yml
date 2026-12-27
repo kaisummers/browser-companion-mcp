@@ -31,7 +31,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: Core test suite (unit, firefox, e2ee, transports)
-        run: node --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js
+        run: node --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js dist/test/profile_slots.test.js dist/test/pipe_transport.test.js dist/test/v050_security_and_ownership.test.js dist/test/v050_review_fixes.test.js dist/test/v050_rc2_holder_and_fixes.test.js dist/test/v050_rc3_session_ownership.test.js dist/test/v050_rc4_ultrareview_fixes.test.js
 
   live:
     name: live browsers (${{ matrix.os }})

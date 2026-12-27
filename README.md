@@ -37,7 +37,29 @@ npm install
 npm run build
 ```
 
-Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
+Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`). That installs npm `latest` (`0.2.0`). For the `0.5.0-rc.2` release candidate, use `browser-companion-mcp@beta` instead (see below).
+
+## 0.5.0-rc.2 (release candidate)
+
+`0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
+
+```bash
+npx -y browser-companion-mcp@beta
+```
+
+The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
+
+### Upgrading from 0.4.x
+
+- A browser record or marker written by 0.4.x has no `companionId`, so 0.5.0 treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
+- If a browser started by 0.4.x is still open on the profile after the upgrade, `browser_status` reports it as `legacyBrowser`, and `launch_browser` and `open_tab` stop with a clear message instead of opening a second browser. The message names both choices:
+  - `stop_browser({ legacy: true })` closes only that old browser, and only when it is verified: the process is alive, its command line has the exact profile argument, and its start time matches the record's `startedAt` within a small tolerance. If anything cannot be read or is unclear, the stop is refused. It never attaches to the old browser.
+  - `useNewSlot: true` on `launch_browser` or `open_tab` leaves the old browser alone and opens a fresh browser on the next free profile slot.
+- If the old browser cannot be verified, or the profile is held by anything else, the normal numbered slot fallback is used.
+
+### Windows: local debugging port (known gap)
+
+On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
 ## Getting started (0.5.0)
 
@@ -54,7 +76,7 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"]
+      "args": ["-y", "browser-companion-mcp@beta"]
     }
   }
 }
@@ -62,25 +84,35 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
 
 **Local mode over HTTP (loopback, bearer token required)**
 ```bash
-export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp@beta --http --http-port 3847
 ```
 The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`.
 
 **Relay mode with end-to-end encryption (remote clients)** — store the relay token in your keyring once, then:
 ```bash
-export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
+export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 **GNOME Shell helper v4 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
-npx -y browser-companion-mcp install-gnome-helper
+npx -y browser-companion-mcp@beta install-gnome-helper
 ```
 Then log out of the desktop and log back in once (no reboot). GNOME Shell on Wayland loads new extensions when the session starts.
 
 **See every option**
 ```bash
-npx -y browser-companion-mcp --help
+npx -y browser-companion-mcp@beta --help
 ```
+
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
 
 ## MCP client configuration
 
@@ -349,16 +381,17 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (v6 — exports only `Ping()`, `ActivateWindow(pid, browserToken)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
-   npx browser-companion-mcp install-gnome-helper
+   npx browser-companion-mcp@beta install-gnome-helper
    ```
    - **One-time desktop log out & log back in required:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
    - **No reboot or computer restart is required.**
    - Remove anytime with:
      ```bash
-     npx browser-companion-mcp uninstall-gnome-helper
+     npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
+   - **Foreground opens (AG-INC-047):** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (never a page title), and helper v6 matches that browser by exact WM_CLASS, refusing if matching windows belong to more than one process. A known PID that matches no window is never retried with PID 0. The helper never returns window titles. After installing helper v6, log out and back in so GNOME Shell loads it.
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
@@ -395,6 +428,7 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   and filesystem roots are refused.
 - **Private pipe / loopback only.** Chromium-family browsers default to `--remote-debugging-pipe` (inherited stdio fds 3/4 — no TCP port at all). Firefox WebDriver BiDi and opt-in `--cdp-port` listen on `127.0.0.1` only. The server refuses to start if
   `BROWSER_COMPANION_HOST` names a non-loopback host and refuses CDP WebSocket URLs that are not loopback.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.2`.
 - **Attach only to our own instance.** Whoever launches the companion writes a marker
   (`browser-companion-instance.json`: pid, port, profile) in the profile dir. Before attaching, the server
   checks the marker, that the pid is alive, and (on Linux/macOS) that the process command line uses the

@@ -96,7 +96,6 @@ export function is_browser_executable(argv0: string): boolean {
  */
 export function argv_uses_profile_as_browser(argv: readonly string[], profile_dir: string): boolean {
   if (argv.length < 2 || !is_browser_executable(argv[0])) return false;
-  const target = path.resolve(profile_dir);
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg) continue;
@@ -112,7 +111,7 @@ export function argv_uses_profile_as_browser(argv: readonly string[], profile_di
     } else if ((arg === "-profile" || arg === "--profile") && i + 1 < argv.length) {
       candidate = argv[++i];
     }
-    if (candidate && path.resolve(candidate) === target) return true;
+    if (candidate && same_profile_for_match(candidate, profile_dir)) return true;
   }
   return false;
 }
@@ -121,8 +120,68 @@ export function argv_uses_profile_as_browser(argv: readonly string[], profile_di
  * True when a command line refers to exactly this profile directory. A plain substring test would also
  * match the sibling slot <dir>-001, so the match must end at the end of the argument or at a separator.
  */
+/**
+ * Resolve a profile path for command-line matching. A POSIX absolute path such as "/h/profile"
+ * (used by simulated Linux fixtures) must not gain a Windows drive letter on a Windows host.
+ */
+function resolve_profile_for_match(profile_dir: string): string {
+  if (process.platform === "win32" && profile_dir.startsWith("/") && !profile_dir.startsWith("//")) {
+    return path.posix.resolve(profile_dir);
+  }
+  return path.resolve(profile_dir);
+}
+
+/**
+ * True when two profile paths name the same directory.
+ * path.resolve alone leaves Windows 8.3 short names (RUNNER~1) unequal to the long name,
+ * so both sides are canonicalised with realpathSync.native when they exist.
+ */
+function same_profile_for_match(a: string, b: string): boolean {
+  const left = resolve_profile_for_match(a);
+  const right = resolve_profile_for_match(b);
+  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  if (fold(left) === fold(right)) return true;
+  try {
+    return fold(fs.realpathSync.native(left)) === fold(fs.realpathSync.native(right));
+  } catch {
+    return false;
+  }
+}
+
+
+/** Profile directory arguments written on a browser command line, quotes removed. */
+function extract_profile_arguments_from_cmdline_text(cmd: string): string[] {
+  const found: string[] = [];
+  if (!cmd) return found;
+  const re = /(?:^|[\s\0])(?:--user-data-dir|--profile|-profile)(?:=|[ \t]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(cmd))) {
+    let i = match.index + match[0].length;
+    while (cmd[i] === " " || cmd[i] === "\t") i++;
+    if (i >= cmd.length) break;
+    const quote = cmd[i];
+    let value: string;
+    if (quote === '"' || quote === "'") {
+      const end = cmd.indexOf(quote, i + 1);
+      value = end < 0 ? cmd.slice(i + 1) : cmd.slice(i + 1, end);
+      re.lastIndex = end < 0 ? cmd.length : end + 1;
+    } else {
+      let end = i;
+      while (end < cmd.length && cmd[end] !== " " && cmd[end] !== "\t" && cmd[end] !== "\0") end++;
+      value = cmd.slice(i, end);
+      re.lastIndex = end;
+    }
+    if (value) found.push(value);
+  }
+  return found;
+}
+
 export function cmdline_uses_profile(cmdline: string, profile_dir: string): boolean {
-  const needle = path.resolve(profile_dir);
+  const extracted = extract_profile_arguments_from_cmdline_text(cmdline);
+  if (extracted.length > 0) {
+    return extracted.some((candidate) => same_profile_for_match(candidate, profile_dir));
+  }
+  const needle = resolve_profile_for_match(profile_dir);
   let from = 0;
   for (;;) {
     const at = cmdline.indexOf(needle, from);
@@ -392,4 +451,9 @@ export async function choose_profile_slot(base_dir: string, max_slots: number, o
     return { dir, slot, claim };
   }
   throw new ProfileSlotsExhaustedError(profile_slots_exhausted_message(base, max_slots, holds));
+}
+
+/** Browser log / error text that means the profile is locked by another running browser. */
+export function is_profile_in_use_error(text: string): boolean {
+  return /already running|profile (is )?(in use|locked)|cannot lock|lock file|ProcessSingleton|SingletonLock|another instance/i.test(text ?? "");
 }

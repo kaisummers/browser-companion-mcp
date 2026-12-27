@@ -12,8 +12,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { CdpClient } from "../src/cdp.js";
 import { probeCdp } from "../src/discovery.js";
 import { loadConfig, parseArgs } from "../src/config.js";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let server: http.Server;

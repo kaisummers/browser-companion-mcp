@@ -30,7 +30,10 @@ const PLATFORM = process.platform;
 const LABEL = "CI Bot";
 const TAG = "bcm-ci";
 const HEADLESS = /^(1|true|yes)$/i.test(process.env.BCM_CI_HEADLESS ?? "");
-const STRICT_OS_FOCUS = PLATFORM === "win32" || /^(1|true|yes)$/i.test(process.env.BCM_CI_STRICT_OS_FOCUS ?? "");
+// AG-INC-042: hosted Windows runners have no interactive foreground window (the probe reports "Idle"),
+// so the OS foreground check is reported as info there. Elsewhere Windows stays strict.
+const HOSTED_WINDOWS_CI = PLATFORM === "win32" && process.env.GITHUB_ACTIONS === "true";
+const STRICT_OS_FOCUS = !HOSTED_WINDOWS_CI && (PLATFORM === "win32" || /^(1|true|yes)$/i.test(process.env.BCM_CI_STRICT_OS_FOCUS ?? ""));
 const PROFILE_DIR = path.resolve(process.env.BCM_CI_PROFILE_DIR ?? path.join(ROOT, "bcm-ci-profile-" + process.pid));
 const REPORT = path.resolve(process.env.BCM_CI_REPORT ?? path.join(process.cwd(), "bcm-ci-report.json"));
 const SCREENSHOT_DIR = path.resolve(process.env.BCM_CI_SCREENSHOT_DIR ?? path.join(process.cwd(), "bcm-ci-screenshots"));
@@ -138,6 +141,38 @@ function companionProcesses() {
 }
 let PROFILE_USED_FF_FALLBACK = false;
 
+// AG-INC-043: when launch_browser fails on a hosted runner, print the tail of the browser's own log so a
+// runner-only startup failure is visible in the CI output. The browser writes browser-companion-browser.log
+// in its profile dir (primary browser: PROFILE_DIR; others: PROFILE_DIR/browsers/<key>), including slot -NNN folders.
+const BROWSER_LOG_NAMES = ["browser-companion-browser.log", "browser.log"];
+function logBrowserLogTail(browser, launch, max_lines = 60) {
+  const dirs = new Set([PROFILE_DIR, path.join(PROFILE_DIR, "browsers", browser)]);
+  if (typeof launch?.json?.profileDir === "string") dirs.add(launch.json.profileDir);
+  for (let slot = 1; slot <= 5; slot++) {
+    const suffix = "-" + String(slot).padStart(3, "0");
+    dirs.add(PROFILE_DIR + suffix);
+    dirs.add(path.join(PROFILE_DIR, "browsers", browser + suffix));
+  }
+  if (browser === "firefox") {
+    dirs.add(path.join(os.homedir(), "browser-companion-mcp", "firefox-profile"));
+    const ff_root = path.join(os.homedir(), "browser-companion-mcp", "firefox-profiles");
+    try { for (const name of fs.readdirSync(ff_root)) dirs.add(path.join(ff_root, name)); } catch { /* none */ }
+  }
+  let found = 0;
+  for (const dir of dirs) {
+    for (const name of BROWSER_LOG_NAMES) {
+      const file = path.join(dir, name);
+      let raw;
+      try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+      found++;
+      const lines = raw.replace(/\s+$/, "").split(/\n/).slice(-max_lines);
+      log(`${browser}: last ${lines.length} line(s) of ${file}`);
+      for (const line of lines) console.log("    " + line);
+    }
+  }
+  if (!found) log(`${browser}: no browser log found under ${PROFILE_DIR}`);
+}
+
 // ---------------------------------------------------------------- OS foreground window probes
 function probeForeground() {
   if (HEADLESS) return { supported: false, reason: "headless" };
@@ -152,7 +187,9 @@ function probeForeground() {
         "$sb=New-Object System.Text.StringBuilder 1024; [void][BcmFg]::GetWindowText($h,$sb,1024)",
         "$n=(Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName",
         "@{ hwnd=[int64]$h; pid=$p; title=$sb.ToString(); process=$n } | ConvertTo-Json -Compress",
-      ].join("; ");
+        // Newlines, not "; ": a "; " after the "{" of the C# class made Add-Type fail to compile
+        // (AddTypeCompilerError) on every foreground probe, so the Windows log filled with that noise.
+      ].join("\n");
       const j = JSON.parse(execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 30_000 }));
       return { supported: true, method: "GetForegroundWindow", ...j };
     }
@@ -280,7 +317,13 @@ async function captureStep(browser, targetId, fileName, tabIdentity, stepName, l
   if (targetId) badge = await evaluate(targetId, badgeScript(browser, tabIdentity, stepName, lines));
   // Read the badge back from the live DOM so the assertion covers what is actually rendered.
   const rendered = targetId ? await evaluate(targetId, "(() => { const el = document.getElementById('__bcm-ci-step-badge'); return el ? { badge: el.children[0]?.textContent ?? '', lines: [...el.children].slice(2).map((d) => d.textContent) } : null; })()") : null;
-  const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: file }) : { ok: false, text: "no targetId" };
+  // AG-INC-042: save under a relative filename inside the companion screenshots folder (absolute paths
+  // outside it are refused), then copy the saved file into the CI artifact directory.
+  const shot = targetId ? await call("screenshot_tab", { targetId, format: "png", savePath: fileName }) : { ok: false, text: "no targetId" };
+  const saved_to = typeof shot.json?.savedTo === "string" ? shot.json.savedTo : undefined;
+  if (shot.ok && saved_to && fs.existsSync(saved_to)) {
+    try { fs.copyFileSync(saved_to, file); } catch { /* checked below by pngInfo */ }
+  }
   const infoP = pngInfo(file);
   const entry = { browser, tab: tabIdentity, step: stepName, file: fileName, path: file, ...infoP, badge: rendered?.badge ?? badge?.badge ?? null, badgeLines: rendered?.lines ?? badge?.lines ?? [], badgeTimestamp: badge?.timestamp ?? null };
   const bc = badgeBrowserCheck(browser, entry.badge, entry.badgeLines);
@@ -297,7 +340,10 @@ async function testBrowser(browser, base) {
   const R = (report.browsers[browser] = {});
   const launch = await call("launch_browser", { browser, headless: HEADLESS });
   R.launch = launch.json ?? launch.text;
-  if (!check(browser, "launch_browser", launch.ok, { res: launch.json ?? launch.text })) return;
+  if (!check(browser, "launch_browser", launch.ok, { res: launch.json ?? launch.text })) {
+    logBrowserLogTail(browser, launch);
+    return;
+  }
   if (browser === "firefox" && typeof launch.json?.profileDir === "string" && norm(launch.json.profileDir).includes(norm(path.join(os.homedir(), "browser-companion-mcp", "firefox-profile")))) PROFILE_USED_FF_FALLBACK = true;
   await sleep(1000);
 

@@ -47,12 +47,30 @@ export class OwnershipStore {
     return this._file;
   }
 
-  /** AG-INC-022: move tab-ownership state into the chosen profile slot directory. */
+  /**
+   * AG-INC-022 + AG-INC-032: move tab-ownership state into the chosen profile slot directory,
+   * carrying any live entries already owned by this companion (including secondary-browser tabs
+   * and tabs opened before the slot sync) into the new slot's file while still enforcing the
+   * companionId check on whatever is loaded from disk.
+   */
   setProfileDir(profileDir: string): void {
     const next = path.join(path.resolve(profileDir), STATE_FILE);
     if (next === this._file) return;
+    const prev_entries = this.list();
     this._file = next;
     this.reload();
+    if (prev_entries.length > 0) {
+      let merged = false;
+      for (const entry of prev_entries) {
+        if (!this.owned.has(entry.targetId)) {
+          this.owned.set(entry.targetId, entry);
+          merged = true;
+        }
+      }
+      if (merged) {
+        try { this.persist(); } catch { /* ignore */ }
+      }
+    }
   }
 
   private reload(): void {

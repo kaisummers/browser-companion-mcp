@@ -12,8 +12,9 @@ import { parseArgs, loadConfig } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { relayFrameAgentName } from "../src/relay.js";
 import { startHttpServer } from "../src/http.js";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 test("agent brand mapping for known harness clientInfo names", () => {
   const cases: [string, string][] = [

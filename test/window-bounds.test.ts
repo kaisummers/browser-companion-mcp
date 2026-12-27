@@ -7,8 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { fileURLToPath } from "node:url";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let server: http.Server;
 let base: string;
@@ -78,6 +80,7 @@ test("AG-REQ-005 CDP: set_window_bounds sizes, maximises and fullscreens an owne
     try { await m.call("stop_browser"); } catch { /* ignore */ }
     await m.client.close();
     fs.rmSync(m.profileDir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([m.profileDir]);
   }
 });
 
@@ -97,5 +100,6 @@ test("AG-REQ-005 Firefox BiDi: set_window_bounds sizes, maximises and fullscreen
     try { await m.call("stop_browser"); } catch { /* ignore */ }
     await m.client.close();
     fs.rmSync(m.profileDir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([m.profileDir]);
   }
 });

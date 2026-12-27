@@ -53,7 +53,7 @@ test("AG-INC-024 (unit): PipeCdpClient speaks NUL-delimited JSON-RPC over fds 3/
   await assert.rejects(() => client.send("Browser.getVersion"), /closed/i);
 });
 
-test("AG-INC-024 (unit): ensure_and_verify_holder_dir refuses wrong permissions (0755) and symlinks", () => {
+test("AG-INC-024 (unit): ensure_and_verify_holder_dir refuses wrong permissions (0755) and symlinks", { skip: process.platform === "win32" && "Unix-socket holder is not used on Windows" }, () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-holder-dir-"));
   fs.chmodSync(parent, 0o700);
   try {
@@ -84,7 +84,7 @@ function pid_alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-test("AG-INC-024 Option B (live Chrome E2E): detached pipe holder survives companion restart, cleans up sessions, enforces socket/token/single-client/ownership, and leaves zero TCP ports or orphans", { skip: !hasChrome && "Chrome not installed", timeout: 90_000 }, async () => {
+test("AG-INC-024 Option B (live Chrome E2E): detached pipe holder survives companion restart, cleans up sessions, enforces socket/token/single-client/ownership, and leaves zero TCP ports or orphans", { skip: (process.platform === "win32" && "Unix-socket holder is not used on Windows") || (!hasChrome && "Chrome not installed"), timeout: 90_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-pipe-holder-e2e-"));
   const srv = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -234,7 +234,7 @@ test("AG-INC-024 Option B (live Chrome E2E): detached pipe holder survives compa
   }
 });
 
-test("AG-INC-024 Option B (live Chrome E2E): SIGKILLing holder ends browser cleanly; next start removes stale socket only after proving holder is gone", { skip: !hasChrome && "Chrome not installed", timeout: 60_000 }, async () => {
+test("AG-INC-024 Option B (live Chrome E2E): SIGKILLing holder ends browser cleanly; next start removes stale socket only after proving holder is gone", { skip: (process.platform === "win32" && "Unix-socket holder is not used on Windows") || (!hasChrome && "Chrome not installed"), timeout: 60_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-pipe-kill-e2e-"));
   const cfg = loadConfig({ profileDir: dir, headless: true, browser: "/usr/bin/google-chrome" }, {});
   const comp1 = new Companion(cfg);

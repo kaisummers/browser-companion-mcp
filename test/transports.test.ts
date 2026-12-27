@@ -10,6 +10,7 @@ import { loadConfig, loadTransportConfig, parseArgs } from "../src/config.js";
 import { startHttpServer, verifyBearerToken, isOriginAllowed } from "../src/http.js";
 import { startRelayClient, validateRelayUrl, RELAY_SUBPROTOCOL } from "../src/relay.js";
 import { E2eeSession, isE2eeEnvelope } from "../src/e2ee.js";
+import { fileURLToPath } from "node:url";
 
 // ---------- Minimal zero-dependency RFC 6455 mock WebSocket relay server ----------
 interface MockWsConn {
@@ -588,7 +589,7 @@ test("relay: missing API key stops with a clear message; rejected key is reporte
 
 test("relay: CLI accepts the https:// relay address and reports a missing key (AG-INC-008)", async () => {
   const { spawnSync } = await import("node:child_process");
-  const bin = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "bin", "browser-companion-mcp");
+  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "bin", "browser-companion-mcp");
   const env = { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profileDir } as Record<string, string>;
   delete env.BCM_RELAY_TOKEN; delete env.BROWSER_COMPANION_RELAY_TOKEN; delete env.BCM_AUTH_TOKEN; delete env.BROWSER_COMPANION_AUTH_TOKEN;
   const r = spawnSync(process.execPath, [bin, "--relay", "https://127.0.0.1:9/api/v1/relay"], { env, encoding: "utf8", timeout: 20000 });
