@@ -275,7 +275,7 @@
       gap: 14px;
       width: max-content;
       max-width: 100%;
-      padding-right: 6px;
+      padding-right: 20px; /* room for the 16px Protrusion B badge */
       padding-bottom: 12px;
     }
     .rw-bcm-mark-box {
@@ -291,12 +291,19 @@
       isolation: isolate;
       display: inline-block;
       line-height: 1;
-      min-width: max-content;
+      min-width: 86px; /* canonical anchor: short wordmarks shift the badge right (Final v20) */
+      text-align: left;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; /* same strut metrics as locked v20 */
       z-index: 2;
+      padding-bottom: 0.31px; /* Card 4: visible text baseline -> badge top border = 1px */
+    }
+    @media (max-width: 430px) {
+      .rw-bcm-wordmark-box.rw-bcm-badge-anchor { padding-bottom: 1.69px; }
     }
     /* Layering rule: primary logo lettering always renders in front of the badge. */
     .rw-bcm-badge-anchor > .rw-bcm-wm { position: relative; z-index: 2; display: inline-block; line-height: 1; }
     .rw-bcm-wm {
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
       font-size: 1.48rem;
       font-weight: 700;
       letter-spacing: -0.025em;
@@ -307,7 +314,7 @@
     .rw-bcm-wm-accent { color: var(--rw-bcm-c1); }
     .rw-bcm-corner-badge {
       position: absolute;
-      right: -5px;
+      right: -16px; /* Protrusion B, locked Final v20 */
       top: calc(100% - 3px);
       z-index: 1;
       display: inline-flex;
@@ -315,6 +322,7 @@
       justify-content: center;
       padding: 1.5px 6px;
       border-radius: 999px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
       font-size: 9.5px;
       font-weight: 450;
       line-height: 1.15;
@@ -331,7 +339,7 @@
     .rw-bcm-lockup--header { gap: 10px; padding-bottom: 10px; }
     .rw-bcm-lockup--header .rw-bcm-svg { width: 40px; height: 40px; }
     .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1.12rem; }
-    .brand { gap: 0.6rem; align-items: center; }
+    .brand { gap: 0.5rem; align-items: center; }
     .header-inner { padding-top: 0.6rem; padding-bottom: 0.35rem; }
     .hero-lockup { margin: 0.25rem 0 1.1rem; }
 
@@ -344,10 +352,9 @@
     header nav ul { gap: 0.6rem; flex-wrap: nowrap; }
     header nav a { font-size: 0.84rem; white-space: nowrap; }
     .controls { flex: 0 0 auto; }
-    .rw-bcm-lockup--header { gap: 8px; padding-bottom: 9px; padding-right: 5px; }
+    .rw-bcm-lockup--header { gap: 8px; padding-bottom: 9px; padding-right: 18px; }
     .rw-bcm-lockup--header .rw-bcm-svg { width: 32px; height: 32px; }
     .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1rem; }
-    .rw-bcm-lockup--header .rw-bcm-corner-badge { font-size: 8.5px; padding: 1px 5px; }
     pre, .code-wrap { max-width: 100%; }
     pre { min-width: 0; }
     :not(pre) > code { overflow-wrap: anywhere; word-break: break-word; }
@@ -379,7 +386,13 @@
     @media (max-width: 480px) {
       .hero .rw-bcm-lockup { gap: 10px; }
       .hero .rw-bcm-lockup .rw-bcm-svg { width: 52px; height: 52px; }
-      .hero .rw-bcm-lockup .rw-bcm-wm { font-size: 1.08rem; }
+      .hero .rw-bcm-lockup .rw-bcm-wm { font-size: 1.02rem; } /* Final v20 mobile wordmark */
+    }
+
+    /* Compact header lockup: tune only the anchor bottom so the badge keeps the 1px baseline gap. */
+    .rw-bcm-lockup--header .rw-bcm-badge-anchor { padding-bottom: 2.01px; }
+    @media (max-width: 768px) {
+      .rw-bcm-lockup--header .rw-bcm-badge-anchor { padding-bottom: 0.8px; }
     }
   </style>
 </head>

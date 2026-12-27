@@ -1,6 +1,6 @@
 # Brand & Logo — Browser Companion MCP
 
-Locked logo: **Variant 2 · Guided Cursor**, locked by Kai Summers on 27 Dec 2026 (AG-CR-151).
+Locked logo: **Variant 2 · Guided Cursor**, locked by Kai Summers on 27 Dec 2026 (AG-CR-151). Synced to RippleWeave family logos **Final v20** (Card 4 — Browser Companion MCP, locked 27 Dec 2026 13:07 UTC).
 
 Human-readable guide: [brand.html](brand.html). Canonical assets: [brand/browser-companion-mcp-mark.svg](brand/browser-companion-mcp-mark.svg) (animated) and [brand/browser-companion-mcp-favicon.svg](brand/browser-companion-mcp-favicon.svg) (resting pose for 16/24/32px).
 
@@ -26,9 +26,13 @@ Standalone SVG files pick the palette with `prefers-color-scheme`. HTML docs pic
 
 - Wordmark: `Browser Companion` in ink, `MCP` in `--svg-c1`. Weight 700, letter-spacing `-0.025em`, `white-space: nowrap`.
 - Badge text is lowercase `by rippleweave.com`.
-- The badge is anchored to the wordmark box, not the icon + text row: `right: -5px; top: calc(100% - 3px)`, so it sits tucked just proud of the bottom-right corner.
+- Canonical Protrusion B badge (Final v20): anchored to the wordmark box (`.rw-bcm-badge-anchor`), not the icon + text row: `right: -16px; top: calc(100% - 3px)`.
+- Anchor: `position: relative; isolation: isolate; display: inline-block; line-height: 1; min-width: 86px; text-align: left`. The anchor uses the Inter font stack so its line-box metrics match v20.
+- Baseline gap: the visible typographic text baseline (non-descender letters) to the top border of the badge is **1px**. The badge stays `top: calc(100% - 3px)`; only the anchor bottom is tuned: `padding-bottom: 0.31px` on desktop and `1.69px` at `<=430px`. The compact docs header lockup uses `2.01px` desktop and `0.8px` at `<=768px` (`docs/brand.html` header: `1.09px` desktop, `1.08px` at `<=430px`).
+- Optical `[icon] <app_name>` gap (rightmost visible icon ink to leftmost ink of the `B`): matches Card 4, 19.75px desktop and 14.50px at `<=430px` as specified by v20. Lockup `gap: 14px` desktop, `10px` at `<=430px`; mark 64px desktop, 52px at `<=430px`; wordmark `1.48rem` desktop, `1.02rem` at `<=430px`.
+- Breathing room: the lockup reserves `padding-right: 20px` (header `18px`) so the 16px protrusion never clips.
 - Badge style: pill (`border-radius: 999px`), `font-size: 9.5px`, `font-weight: 450`, `padding: 1.5px 6px`. Light: text `#5b6b82`, background `rgba(255, 255, 255, 0.84)`, border `rgba(100, 116, 139, 0.24)`. Dark: text `#a8b6ca`, background `rgba(30, 41, 59, 0.82)`, border `rgba(148, 163, 184, 0.24)`.
-- Layering: primary logo lettering always sits in front of the badge. Wordmark `z-index: 2`, badge `z-index: 1`, mark `z-index: 3`.
+- Layering: primary logo lettering always sits in front of the badge. Wordmark `z-index: 2`, badge `z-index: 1`, mark `z-index: 3`. Descenders such as the `p` in `Companion` float in front of the pill.
 
 ## Motion
 

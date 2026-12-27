@@ -5,6 +5,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 ## [0.5.0] - unreleased
 
 ### Brand (AG-CR-151)
+- **Synced to RippleWeave family logos Final v20 (Card 4 — Browser Companion MCP).** The `by rippleweave.com` badge now uses the canonical Protrusion B placement (`right: -16px`, `top: calc(100% - 3px)`, `9.5px`, `1.5px 6px`) with the lettering in front (`z-index: 2` over `1`). The anchor uses `min-width: 86px`, and its bottom is tuned so the badge sits 1px below the typographic text baseline. The hero and brand lockups match the Card 4 optical [icon] name gap, and the lockups reserve room so the 16px protrusion never clips on desktop or 390px mobile. `docs/brand.html` adds the v20 spec table and a copy-ready lockup HTML + CSS snippet; `docs/BRAND.md` records the v20 values.
 - **Locked logo integrated into the living docs.** The locked Browser Companion MCP logo, Variant 2 · Guided Cursor, with the tucked bottom-right `by rippleweave.com` badge, is now the header and hero lockup and the favicon of `docs/index.html`. Added the human-readable brand guide `docs/brand.html`, the AI-optimised specification `docs/BRAND.md`, and standalone assets `docs/brand/browser-companion-mcp-mark.svg` and `docs/brand/browser-companion-mcp-favicon.svg`. Pure SVG and CSS, with `prefers-reduced-motion` support. Runtime status indicators (bot cursor, hourglass and padlock tab favicons) are unchanged.
 - Moved a stray Firefox BiDi holder note that rendered after the docs page script into the Privacy and Security section of `docs/index.html`.
 
