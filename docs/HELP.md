@@ -211,7 +211,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default `browser-companion-mcp/uploads` directory). The active directory is named in the startup log, the tool description, and every rejection.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default `browser-companion-mcp/uploads` directory). Only flat files placed directly in that directory are accepted. Leaf symbolic links are refused with `O_NOFOLLOW`, and the browser is given an owner-only `0700` staging copy. The active directory is named in the startup log, the tool description, and every rejection.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 

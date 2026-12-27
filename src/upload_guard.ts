@@ -198,9 +198,133 @@ function lexically_inside(root: string, candidate: string): boolean {
   return is_inside_root(path.resolve(root), candidate);
 }
 
+const STAGING_MAX_AGE_MS = 15 * 60 * 1000;
+const staged_dirs = new Set<string>();
+
+export function upload_staging_root(): string {
+  return path.join(os.tmpdir(), "browser-companion-mcp-upload-staging");
+}
+
+function current_uid(): number | undefined {
+  return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+function assert_owner_only_dir(dir: string, label: string): void {
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(dir);
+  } catch {
+    throw new Error(label + " is missing");
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new Error(label + " is not a real directory");
+  }
+  const uid = current_uid();
+  if (uid !== undefined && lst.uid !== uid) {
+    throw new Error(label + " is not owned by the current user");
+  }
+  if ((lst.mode & 0o777) !== 0o700) {
+    throw new Error(label + " is not owner-only (0700)");
+  }
+}
+
+function ensure_staging_root(): string {
+  const root = upload_staging_root();
+  try {
+    fs.lstatSync(root);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    fs.chmodSync(root, 0o700);
+  }
+  assert_owner_only_dir(root, "upload staging directory");
+  return root;
+}
+
+function prune_stale_staging(root: string): void {
+  const cutoff = Date.now() - STAGING_MAX_AGE_MS;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const child = path.join(root, name);
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(child);
+    } catch {
+      continue;
+    }
+    if (!lst.isDirectory() || lst.isSymbolicLink()) continue;
+    if (lst.mtimeMs < cutoff) {
+      fs.rmSync(child, { recursive: true, force: true });
+      staged_dirs.delete(child);
+    }
+  }
+}
+
+/** Remove staging copies created by this process. Called from Companion.stop() and tests. */
+export function cleanup_upload_staging(): void {
+  for (const dir of [...staged_dirs]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    staged_dirs.delete(dir);
+  }
+}
+
+function open_upload_leaf(leaf: string, upload_dir: string): number {
+  const nofollow = fs.constants.O_NOFOLLOW;
+  if (typeof nofollow !== "number" || nofollow === 0) {
+    refuse_upload("symbolic-link-safe open is not available on this platform", upload_dir);
+  }
+  const flags = fs.constants.O_RDONLY | nofollow | (fs.constants.O_NONBLOCK ?? 0);
+  try {
+    return fs.openSync(leaf, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") refuse_upload("file not found in allowed upload directory", upload_dir);
+    if (code === "ELOOP") refuse_upload("symbolic links are not allowed", upload_dir);
+    refuse_upload("path could not be opened safely", upload_dir);
+  }
+}
+
+function stage_open_file(fd: number, basename: string, upload_dir: string): string {
+  const staging_root = ensure_staging_root();
+  prune_stale_staging(staging_root);
+  const staged_dir = fs.mkdtempSync(path.join(staging_root, "upload-"));
+  fs.chmodSync(staged_dir, 0o700);
+  assert_owner_only_dir(staged_dir, "upload staging copy directory");
+  const staged_path = path.join(staged_dir, basename);
+  let out_fd: number | undefined;
+  try {
+    out_fd = fs.openSync(staged_path, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      let written = 0;
+      while (written < n) {
+        written += fs.writeSync(out_fd, buf, written, n - written);
+      }
+    }
+    fs.fchmodSync(out_fd, 0o600);
+  } catch (err) {
+    fs.rmSync(staged_dir, { recursive: true, force: true });
+    if (err instanceof Error && err.message.startsWith("upload_file refused:")) throw err;
+    refuse_upload("could not stage the upload file", upload_dir);
+  } finally {
+    if (out_fd !== undefined) fs.closeSync(out_fd);
+  }
+  staged_dirs.add(staged_dir);
+  return staged_path;
+}
+
 /**
- * Validate upload_file paths against one allowlisted directory.
- * Returns canonical real paths only. Relative paths resolve against the upload directory, never process.cwd().
+ * Validate upload_file paths against one allowlisted directory and stage owner-only copies.
+ * Only flat files directly inside the upload directory are accepted.
+ * The leaf is opened with O_NOFOLLOW and checked with fstat on the open descriptor.
+ * Returns staged copy paths only. Relative paths resolve against the upload directory, never process.cwd().
  */
 export function validate_upload_file_paths(file_paths: string | string[], upload_dir: string): string[] {
   const list = Array.isArray(file_paths) ? file_paths : [file_paths];
@@ -223,7 +347,7 @@ export function validate_upload_file_paths(file_paths: string | string[], upload
   }
 
   const configured_root = path.resolve(upload_dir);
-  const canonical: string[] = [];
+  const staged: string[] = [];
 
   for (const raw of list) {
     if (typeof raw !== "string" || raw.trim() === "" || raw.includes("\0")) {
@@ -236,42 +360,35 @@ export function validate_upload_file_paths(file_paths: string | string[], upload
       refuse_upload("path is outside the allowed upload directory", upload_dir);
     }
 
-    let target_real: string;
+    const parent = path.dirname(candidate);
+    if (parent !== root_real && parent !== configured_root) {
+      refuse_upload("path is in a subdirectory; place the file directly inside " + root_real, upload_dir);
+    }
+    const basename = path.basename(candidate);
+    if (!basename || basename === "." || basename === "..") {
+      refuse_upload("path is invalid", upload_dir);
+    }
+
+    const leaf = path.join(root_real, basename);
+    const fd = open_upload_leaf(leaf, upload_dir);
     try {
-      target_real = fs.realpathSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") {
-        refuse_upload("file not found in allowed upload directory", upload_dir);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        refuse_upload("path is not a regular file", upload_dir);
       }
-      refuse_upload("path could not be resolved", upload_dir);
+      staged.push(stage_open_file(fd, basename, upload_dir));
+    } finally {
+      fs.closeSync(fd);
     }
-
-    if (!is_inside_root(root_real, target_real)) {
-      refuse_upload("path is outside the allowed upload directory", upload_dir);
-    }
-
-    let lst: fs.Stats;
-    let st: fs.Stats;
-    try {
-      lst = fs.lstatSync(target_real);
-      st = fs.statSync(target_real);
-    } catch {
-      refuse_upload("file not found in allowed upload directory", upload_dir);
-    }
-    if (!lst.isFile() || !st.isFile()) {
-      refuse_upload("path is not a regular file", upload_dir);
-    }
-    canonical.push(target_real);
   }
-  return canonical;
+  return staged;
 }
 
 export function upload_file_tool_description(upload_dir: string): string {
   const active = active_upload_dir_path(upload_dir);
   return (
-    "Set files on a file input in an owned tab. Only regular files inside the allowed upload directory (" +
+    "Set files on a file input in an owned tab. Only regular files placed directly inside the allowed upload directory (" +
     active +
-    ") are accepted. Relative paths are resolved against that directory. Copy or place files there before calling upload_file."
+    ") are accepted. Files in subdirectories and symbolic links are refused. Relative paths are resolved against that directory. Copy or place files there before calling upload_file."
   );
 }

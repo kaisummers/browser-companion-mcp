@@ -11,7 +11,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
-import { active_upload_dir_path, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
+import { active_upload_dir_path, cleanup_upload_staging, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
 import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
@@ -463,6 +463,7 @@ export class Companion {
   }
 
   disconnectAll(): void {
+    cleanup_upload_staging();
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     this.browser.disconnect();
@@ -948,6 +949,7 @@ export class Companion {
   }
 
   async stop(opts: { browser?: string; force?: boolean; legacy?: boolean } = {}): Promise<Record<string, unknown>> {
+    cleanup_upload_staging();
     const force = Boolean(opts.force);
     // AG-INC-034: one-off verified legacy stop for a 0.4.x browser holding the profile (never attaches).
     if (opts.legacy) {

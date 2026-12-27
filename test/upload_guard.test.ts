@@ -13,6 +13,8 @@ import {
   validate_upload_dir_config,
   validate_upload_file_paths,
   upload_file_tool_description,
+  cleanup_upload_staging,
+  upload_staging_root,
 } from "../src/upload_guard.js";
 
 function tmp(): string {
@@ -85,17 +87,38 @@ test("default upload directory symlink escaping elsewhere is refused", () => {
   fs.rmSync(outside, { recursive: true, force: true });
 });
 
-test("regular files inside the allowlisted directory are allowed and canonicalised", () => {
+test("regular flat files inside the allowlisted directory are staged as owner-only copies", () => {
+  const root = tmp();
+  const upload = path.join(root, "uploads");
+  fs.mkdirSync(upload, { recursive: true });
+  const file = path.join(upload, "inside.txt");
+  fs.writeFileSync(file, "ok");
+  fs.chmodSync(file, 0o664);
+  const staged_abs = validate_upload_file_paths(file, upload);
+  const staged_rel = validate_upload_file_paths("inside.txt", upload);
+  for (const staged of [...staged_abs, ...staged_rel]) {
+    assert.equal(path.basename(staged), "inside.txt");
+    assert.notEqual(staged, fs.realpathSync(file));
+    assert.equal(fs.readFileSync(staged, "utf8"), "ok");
+    assert.equal(fs.statSync(staged).mode & 0o777, 0o600);
+    const staged_dir = path.dirname(staged);
+    assert.equal(fs.statSync(staged_dir).mode & 0o777, 0o700);
+    assert.equal(path.dirname(staged_dir), upload_staging_root());
+    assert.equal(fs.statSync(upload_staging_root()).mode & 0o777, 0o700);
+  }
+  cleanup_upload_staging();
+  for (const staged of [...staged_abs, ...staged_rel]) assert.equal(fs.existsSync(staged), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("subdirectory paths inside the upload directory are refused", () => {
   const root = tmp();
   const upload = path.join(root, "uploads");
   fs.mkdirSync(path.join(upload, "nested"), { recursive: true });
-  const file = path.join(upload, "inside.txt");
-  const nested = path.join(upload, "nested", "deep.txt");
-  fs.writeFileSync(file, "ok");
-  fs.writeFileSync(nested, "deep");
-  assert.deepEqual(validate_upload_file_paths(file, upload), [fs.realpathSync(file)]);
-  assert.deepEqual(validate_upload_file_paths("inside.txt", upload), [fs.realpathSync(file)]);
-  assert.deepEqual(validate_upload_file_paths(["nested/deep.txt"], upload), [fs.realpathSync(nested)]);
+  fs.writeFileSync(path.join(upload, "nested", "deep.txt"), "deep");
+  const active = fs.realpathSync(upload);
+  refused(() => validate_upload_file_paths("nested/deep.txt", upload), active, /subdirectory/);
+  refused(() => validate_upload_file_paths(path.join(upload, "nested", "deep.txt"), upload), active, /place the file directly inside/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -123,7 +146,7 @@ test("sibling prefix-collision directory is refused", () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("symlink escapes are refused and an internal symlink is canonicalised", () => {
+test("symlink escapes and internal leaf symlinks are refused", () => {
   const root = tmp();
   const upload = path.join(root, "uploads");
   const outside = path.join(root, "outside");
@@ -137,12 +160,9 @@ test("symlink escapes are refused and an internal symlink is canonicalised", () 
   fs.symlinkSync(outside, path.join(upload, "dir-out"));
   fs.symlinkSync(inside_file, path.join(upload, "leaf-in"));
   const active = fs.realpathSync(upload);
-  refused(() => validate_upload_file_paths(path.join(upload, "leaf-out"), upload), active, /outside the allowed upload directory/);
-  refused(() => validate_upload_file_paths(path.join(upload, "dir-out", "secret.txt"), upload), active, /outside the allowed upload directory/);
-  assert.deepEqual(
-    validate_upload_file_paths(path.join(upload, "leaf-in"), upload),
-    [fs.realpathSync(inside_file)],
-  );
+  refused(() => validate_upload_file_paths(path.join(upload, "leaf-out"), upload), active, /symbolic links are not allowed/);
+  refused(() => validate_upload_file_paths(path.join(upload, "dir-out", "secret.txt"), upload), active, /subdirectory/);
+  refused(() => validate_upload_file_paths(path.join(upload, "leaf-in"), upload), active, /symbolic links are not allowed/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -156,7 +176,7 @@ test("non-regular files inside the allowlisted directory are refused", () => {
   const active = fs.realpathSync(upload);
   refused(() => validate_upload_file_paths(path.join(upload, "subdir"), upload), active, /not a regular file|outside the allowed upload directory/);
   refused(() => validate_upload_file_paths(fifo, upload), active, /not a regular file/);
-  refused(() => validate_upload_file_paths(path.join(upload, "null-link"), upload), active, /outside the allowed upload directory|not a regular file/);
+  refused(() => validate_upload_file_paths(path.join(upload, "null-link"), upload), active, /symbolic links are not allowed/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
