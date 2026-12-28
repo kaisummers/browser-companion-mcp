@@ -117,6 +117,9 @@ export const PAGE_HELPERS_JS = String.raw`
       }
       return false;
     };
+    // AG-CR-075 HOLD-2: when aria-labelledby points straight at a control, a contenteditable, or a hidden element,
+    // the root itself holds the field's typed text, so it contributes nothing (a plain <label> root is unaffected).
+    if (el.nodeType === 1 && skip_node(el, false)) return "";
     const walk = (node, is_root) => {
       if (!node) return;
       if (node.nodeType === 3) { parts.push(node.nodeValue || ""); return; }

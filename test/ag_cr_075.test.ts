@@ -143,6 +143,7 @@ async function check_field_values_hidden(tab: string, engine: string): Promise<v
 
 const WRAPPED_SELECT_PAGE = "<title>Wrapped</title><form onsubmit='return false'>" +
   "<label>Account <select id=tier><option value=s selected>SecretTier</option><option value=o>Other</option></select></label>" +
+  "<div id=ce-lbl contenteditable=true>CeRootSecret</div><input id=ce-target type=text aria-labelledby=ce-lbl placeholder=SafeHint>" +
   "<div id=shadowhost></div></form>" +
   "<script>document.getElementById('shadowhost').attachShadow({mode:'open'}).innerHTML=" +
   "'<label>ShadowAccount <select id=shadowtier><option value=s selected>ShadowSecretTier</option><option value=o>Other</option></select></label>';</script>";
@@ -182,6 +183,16 @@ async function check_wrapped_select_label(tab: string, engine: string): Promise<
   assert.equal(secret.json.matches.length, 0, engine + ": SecretTier must not match: " + secret.text);
   const shadow_secret = await call("find_element", { targetId: tab, description: "ShadowSecretTier" });
   assert.equal(shadow_secret.json.matches.length, 0, engine + ": ShadowSecretTier must not match: " + shadow_secret.text);
+  // aria-labelledby pointing straight at a contenteditable root must not use that element's typed text as the label.
+  const ce_label = field_label(page.json.formFields, "ce-target");
+  assert.ok(ce_label !== undefined, engine + ": #ce-target form field missing: " + page.text);
+  assert.ok(!ce_label!.includes("CeRootSecret"), engine + ": #ce-target label leaks contenteditable root text: " + ce_label);
+  for (const e of page.json.interactive ?? []) {
+    assert.ok(!String(e.text ?? "").includes("CeRootSecret"), engine + ": interactive " + e.selector + " leaks CeRootSecret");
+  }
+  const ce_secret = await call("find_element", { targetId: tab, description: "CeRootSecret" });
+  assert.equal(ce_secret.isError, false, ce_secret.text);
+  assert.equal(ce_secret.json.matches.length, 0, engine + ": CeRootSecret must not match: " + ce_secret.text);
 }
 
 async function open(p: string): Promise<string> {
