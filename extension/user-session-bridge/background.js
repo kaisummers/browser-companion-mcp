@@ -274,6 +274,9 @@ async function reload_grants_from_session() {
   if (stored.deny_sites_configured === true) {
     deny_sites = Array.isArray(stored.deny_sites) ? stored.deny_sites.map(String) : [];
     deny_sites_configured = true;
+  } else if (stored.deny_sites_configured === false) {
+    deny_sites = [];
+    deny_sites_configured = false;
   }
   granted_tabs.clear();
   const now = Date.now();
@@ -607,12 +610,21 @@ async function handle_native_message(msg) {
     const resolver = pending_host_approvals.get(msg.request_id);
     if (resolver) {
       pending_host_approvals.delete(msg.request_id);
-      resolver({ ok: msg.ok === true, error: msg.error });
+      resolver({ ok: msg.ok === true, error: msg.error, expires_at: msg.expires_at ?? (msg.grant && msg.grant.expires_at) });
     }
     return;
   }
 
   if (msg.type === "configure") {
+    // H5: only an explicit policy_loaded === true marks deny-sites configured. Anything else
+    // (missing marker, policy_loaded false) resets to fail-closed so user-tab commands stay blocked.
+    if (msg.policy_loaded !== true) {
+      deny_sites = [];
+      deny_sites_configured = false;
+      await persist_session_state();
+      send_native({ type: "configure_ack", deny_sites_count: 0, policy_loaded: false });
+      return;
+    }
     deny_sites = Array.isArray(msg.deny_sites) ? msg.deny_sites.map(String) : [];
     deny_sites_configured = true;
     await persist_session_state();
@@ -710,6 +722,14 @@ function wait_for_host_approval(request_id) {
       resolve(result);
     });
   });
+}
+
+/** Low: parse the host-approved expires_at (epoch ms or ISO string). Returns null when missing or invalid. */
+function parse_host_expires_at(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : null;
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function challenge_expired(req) {
@@ -940,8 +960,16 @@ chrome.runtime.onMessage.addListener((msg, sender, send_response) => {
         return;
       }
 
-      const ttl_seconds = Math.min(3600, Math.max(60, Number(msg.ttl_seconds || approved_req.ttl_seconds || 900)));
-      const expires_at = Date.now() + ttl_seconds * 1000;
+      // Low: use the host-approved expiry, never the popup's ttl_seconds. Missing/invalid expiry fails closed.
+      const expires_at = parse_host_expires_at(decision.expires_at);
+      if (expires_at === null || !(Date.now() < expires_at)) {
+        for (const item of attached) await detach_tab_safely(item.tab_id);
+        send_native({ type: "revoke_session", reason: "host_expires_at_invalid" });
+        pending_request = null;
+        await persist_session_state();
+        send_response({ ok: false, error: "host_expires_at_invalid" });
+        return;
+      }
       pending_request = null;
 
       for (const item of attached) {

@@ -393,6 +393,8 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
   private readonly pending_rpc = new Map<string, PendingRpc>();
   private next_rpc_id = 1;
   private closed = false;
+  /** H5: true only after the published deny-sites policy loaded and validated cleanly. */
+  private policy_loaded = false;
 
   constructor(options: {
     input: Readable;
@@ -462,9 +464,28 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     return this.call_extension("named_operation", { tab_id, operation });
   }
 
-  /** H5: Push configured deny-sites to the extension SW. */
+  /** H5: Record whether the published deny-sites policy loaded cleanly. A failed reload resets it to false. */
+  set_policy_loaded(loaded: boolean): void {
+    this.policy_loaded = loaded === true;
+  }
+
+  is_policy_loaded(): boolean {
+    return this.policy_loaded;
+  }
+
+  /**
+   * H5: Push configured deny-sites to the extension SW. Marks the policy loaded.
+   * The extension only treats deny-sites as configured when policy_loaded === true.
+   */
   configure_deny_sites(deny_sites: ReadonlyArray<string>): void {
-    this.send_message({ type: "configure", deny_sites: [...deny_sites] });
+    this.policy_loaded = true;
+    this.send_message({ type: "configure", deny_sites: [...deny_sites], policy_loaded: true });
+  }
+
+  /** H5: Tell the extension the policy is unavailable so it resets to fail-closed (unconfigured). */
+  notify_policy_unavailable(): void {
+    this.policy_loaded = false;
+    this.send_message({ type: "configure", deny_sites: [], policy_loaded: false });
   }
 
   /**
@@ -538,7 +559,9 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
 
     if (msg.type === "host_hello") {
-      this.configure_deny_sites(this.manager.get_deny_sites());
+      // H5: never configure the extension from an unloaded policy; an empty list would fail open.
+      if (this.policy_loaded) this.configure_deny_sites(this.manager.get_deny_sites());
+      else this.notify_policy_unavailable();
       return;
     }
 
@@ -568,7 +591,14 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
         tabs: Array.isArray(msg.tabs) ? msg.tabs : undefined,
         user_clicked_accept: msg.user_clicked_accept === true,
       });
-      this.send_message({ type: "approve_session_result", request_id: String(msg.request_id ?? ""), ...res });
+      // Low: include the host-approved grant expiry so the extension never derives it from the popup TTL.
+      const approved_expires_at = res.ok === true && res.grant ? res.grant.expires_at : undefined;
+      this.send_message({
+        type: "approve_session_result",
+        request_id: String(msg.request_id ?? ""),
+        ...res,
+        ...(approved_expires_at ? { expires_at: approved_expires_at } : {}),
+      });
       return;
     }
 

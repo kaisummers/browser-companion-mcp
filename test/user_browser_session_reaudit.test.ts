@@ -46,6 +46,7 @@ interface HarnessOptions {
   frame_tree?: unknown;
   on_send_command?: (tab_id: number, method: string, params: Record<string, unknown>, h: SwHarness) => void;
   host_approves?: boolean;
+  host_expires_at?: string | null;
 }
 
 interface SwHarness {
@@ -85,7 +86,7 @@ function load_service_worker(opts: HarnessOptions = {}): SwHarness {
           native_out.push(structuredClone(m));
           // Simulated host acknowledges approve_session (host approval now precedes debugger attach).
           if (m.type === "approve_session" && opts.host_approves !== false && Array.isArray(m.tabs) && m.tabs.length > 0) {
-            setTimeout(() => native_on_message?.({ type: "approve_session_result", request_id: m.request_id, ok: true }), 1);
+            setTimeout(() => native_on_message?.({ type: "approve_session_result", request_id: m.request_id, ok: true, ...(opts.host_expires_at === null ? {} : { expires_at: opts.host_expires_at ?? new Date(Date.now() + 900_000).toISOString() }) }), 1);
           } else if (m.type === "approve_session" && opts.host_approves === false) {
             setTimeout(() => native_on_message?.({ type: "approve_session_result", request_id: m.request_id, ok: false, error: "site_denied_by_policy" }), 1);
           }
@@ -238,7 +239,7 @@ test("re-audit [H5]: SW enforces --deny-sites and privacy lock BEFORE sendComman
   // deny-sites delivered by host configure message.
   const denied = load_service_worker({ stored: { ...granted_state(), deny_sites_configured: false } });
   await tick();
-  await denied.native_message({ type: "configure", deny_sites: ["example.com"] });
+  await denied.native_message({ type: "configure", deny_sites: ["example.com"], policy_loaded: true });
   await denied.native_message({ type: "cdp_command", id: "d1", tab_id: 10, method: "Page.captureScreenshot", params: {} });
   assert.equal(denied.last_rpc()?.error, "site_denied_by_policy");
   assert.equal(denied.sent_commands.some((c) => c.method === "Page.captureScreenshot"), false);
@@ -295,6 +296,8 @@ test("re-audit [H5]: --deny-sites reaches both managers; MCP <-> NativeIpcServer
     ext_out.on("data", (c: Buffer) => { for (const m of reader.push(c)) to_ext.push(m as unknown as Record<string, unknown>); });
     host = new NativeMessagingHost({ input: ext_in, output: ext_out, manager });
     host.start();
+    // As --native-host does when the published deny-sites file loaded cleanly.
+    host.set_policy_loaded(true);
     ipc = new NativeIpcServer(tmp, "default");
     await ipc.start((msg) => host!.handle_mcp_ipc_request(msg));
 
@@ -864,5 +867,134 @@ test("re-audit r2 [Low]: missing deny-sites file fails closed (null, not empty l
     assert.equal(read_deny_sites_for_native_host(tmp, "default"), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------- HOLD fixes (Web Security SME Bot, MR !20)
+
+test("HOLD-2: --native-host without a published deny-sites file never configures the extension on host_hello", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-hold2-deny-"));
+  const cli = path.resolve(process.cwd(), "dist", "src", "index.js");
+  const run_hello = () => new Promise<{ out: Buffer; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [cli, "--native-host"], {
+      env: { ...process.env, BCM_USER_SESSION_IPC_DIR: tmp, BCM_INSTANCE: "default" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => chunks.push(c));
+    child.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
+    child.stdin.write(encode_native_message({ type: "host_hello" }));
+    setTimeout(() => child.kill("SIGTERM"), 2500);
+    child.on("exit", () => resolve({ out: Buffer.concat(chunks), stderr }));
+  });
+  try {
+    const missing = await run_hello();
+    assert.ok(missing.stderr.includes("deny_sites_unavailable"), missing.stderr);
+    const missing_frames = missing.out.length >= 4 ? new NativeMessageFrameReader().push(missing.out) as Array<Record<string, unknown>> : [];
+    assert.equal(missing_frames.some((f) => f.type === "configure" && f.policy_loaded === true), false, JSON.stringify(missing_frames));
+    const missing_cfg = missing_frames.find((f) => f.type === "configure");
+    assert.ok(missing_cfg, "expected explicit policy_loaded:false configure");
+    assert.equal(missing_cfg?.policy_loaded, false);
+
+    const sw = load_service_worker({ stored: { ...granted_state(), deny_sites_configured: true, deny_sites: [] } });
+    await tick();
+    await sw.native_message(missing_cfg!);
+    assert.equal(sw.storage.deny_sites_configured, false);
+    await sw.native_message({ type: "cdp_command", id: "h2", tab_id: 10, method: "Page.captureScreenshot", params: {} });
+    assert.equal(sw.last_rpc()?.error, "deny_sites_not_configured");
+    assert.equal(sw.sent_commands.length, 0);
+
+    const legacy = load_service_worker({ stored: { ...granted_state(), deny_sites_configured: false } });
+    await tick();
+    await legacy.native_message({ type: "configure", deny_sites: [] });
+    assert.equal(legacy.storage.deny_sites_configured, false);
+
+    fs.writeFileSync(path.join(tmp, "ubs-default.deny-sites.json"), "{not json");
+    const bad = await run_hello();
+    const bad_frames = bad.out.length >= 4 ? new NativeMessageFrameReader().push(bad.out) as Array<Record<string, unknown>> : [];
+    assert.equal(bad_frames.some((f) => f.type === "configure" && f.policy_loaded === true), false, JSON.stringify(bad_frames));
+
+    write_deny_sites_for_native_host(tmp, "default", ["bank.example"]);
+    const good = await run_hello();
+    const good_frames = good.out.length >= 4 ? new NativeMessageFrameReader().push(good.out) as Array<Record<string, unknown>> : [];
+    const good_cfg = good_frames.find((f) => f.type === "configure" && f.policy_loaded === true);
+    assert.ok(good_cfg, JSON.stringify(good_frames));
+    assert.deepEqual(good_cfg?.deny_sites, ["bank.example"]);
+    const ok_sw = load_service_worker({ stored: { ...granted_state(), deny_sites_configured: false } });
+    await tick();
+    await ok_sw.native_message(good_cfg!);
+    assert.equal(ok_sw.storage.deny_sites_configured, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("HOLD-2: host policy_loaded flag resets when a reload fails", () => {
+  const manager = new UserBrowserSessionManager();
+  const host = new NativeMessagingHost({ input: new PassThrough(), output: new PassThrough(), manager });
+  assert.equal(host.is_policy_loaded(), false);
+  host.set_policy_loaded(true);
+  assert.equal(host.is_policy_loaded(), true);
+  host.set_policy_loaded(false);
+  assert.equal(host.is_policy_loaded(), false);
+});
+
+test("Low-1: extension uses host-approved expires_at and fails closed when it is missing or invalid", async () => {
+  const w = wire_real_extension_to_host();
+  const manager = new UserBrowserSessionManager();
+  const host = new NativeMessagingHost({ input: w.ext_to_host, output: w.host_to_ext, manager });
+  host.start();
+  host.configure_deny_sites([]);
+  try {
+    await wait_for(() => w.storage.deny_sites_configured === true);
+    const req = await manager.request_user_browser_session({ ttl_seconds: 120 });
+    await wait_for(() => Boolean(w.storage.pending_request));
+    const accepted = await w.popup({ action: "user_accept_session", request_id: req.request_id, confirmation_code: req.confirmation_code, tab_ids: [10], ttl_seconds: 3600 });
+    assert.equal(accepted?.ok, true, JSON.stringify(accepted));
+    const stored_expiry = Number(accepted?.expires_at);
+    assert.ok(stored_expiry < Date.now() + 180_000, "expiry must follow host TTL, not popup 3600s");
+    assert.ok(stored_expiry > Date.now() + 60_000);
+  } finally {
+    await host.close();
+  }
+
+  const missing = load_service_worker({ stored: pending_state(60_000), attached: [], host_expires_at: null });
+  await tick();
+  const res = await missing.popup_message({ action: "user_accept_session", request_id: "r1", confirmation_code: "123456", tab_ids: [10], ttl_seconds: 3600 });
+  assert.equal(res?.ok, false);
+  assert.equal(res?.error, "host_expires_at_invalid");
+  assert.equal(missing.attached.has(10), false);
+});
+
+test("Low-2: end_user_browser_session falls back only when the native host is unavailable", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-low2-"));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-low2-prof-"));
+  const prev_dir = process.env.BCM_USER_SESSION_IPC_DIR;
+  process.env.BCM_USER_SESSION_IPC_DIR = tmp;
+  let ipc: NativeIpcServer | null = null;
+  try {
+    const companion = new Companion(loadConfig({ profileDir: profile }));
+    const fallback = await companion.end_user_browser_session();
+    assert.equal(fallback.ok, true);
+
+    ipc = new NativeIpcServer(tmp, "default");
+    await ipc.start(async () => ({ ok: false, error: "end_failed" }));
+    const refused = await companion.end_user_browser_session();
+    assert.equal(refused.ok, false);
+    await ipc.stop();
+    ipc = null;
+
+    ipc = new NativeIpcServer(tmp, "default");
+    await ipc.start(async () => { throw new Error("drop"); });
+    const closed = await companion.end_user_browser_session();
+    assert.equal(closed.ok, false);
+  } finally {
+    if (ipc) await ipc.stop().catch(() => {});
+    if (prev_dir === undefined) delete process.env.BCM_USER_SESSION_IPC_DIR;
+    else process.env.BCM_USER_SESSION_IPC_DIR = prev_dir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(profile, { recursive: true, force: true });
   }
 });

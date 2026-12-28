@@ -600,8 +600,23 @@ export class Companion {
     try {
       const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
       if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
-    } catch {
-      // Native host not running: end the local manager state.
+      // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
+      return {
+        ok: false,
+        revoked_grant_ids: [],
+        detached_tab_ids: [],
+        cleared_pending_requests: 0,
+      };
+    } catch (err) {
+      // Low: fall back to the local manager only when the native host is actually unavailable.
+      if ((err as Error).message !== "native_host_unavailable") {
+        return {
+          ok: false,
+          revoked_grant_ids: [],
+          detached_tab_ids: [],
+          cleared_pending_requests: 0,
+        };
+      }
     }
     return this.user_browser_session.end_user_browser_session(grant_id);
   }
