@@ -4,6 +4,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ## [Unreleased] - AG-INC-047
 
+### Added
+- Find elements by description (AG-CR-075): new `find_element` tool matches a plain description against `extract_page` data (labels, text, placeholders, roles) locally, returns ranked selectors usable by `click`, `type_text`, `fill_form` and `wait_for`, and says when nothing matches. No model or network call. Field values are never returned. Refused while the privacy lock is on.
+- Region zoom screenshots (AG-CR-075): `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4). Chromium renders the clip at that scale; Firefox clips with WebDriver BiDi and the PNG is scaled locally inside the companion, with no external program. Same privacy lock rules as full screenshots.
+- GIF/MP4 export of recordings (AG-CR-075) is deferred to Wave 2 (`PH-AG-CR-075-GIF-MP4`): the earlier export depended on an external ffmpeg program and Linux font paths, which is not reliable across Windows and macOS.
+
 ### Fixed
 - **Cross-agent relay request isolation (AG-CR-190):** `RelayMcpTransport` now assigns each dispatched JSON-RPC request a unique internal request ID (also used to scope per-request relay `X-Agent-Name` metadata) and restores the caller's exact original `id` (preserving number vs string type) on the reply. Concurrent agents sharing the same caller JSON-RPC ID (for example both using `id: 1`) can no longer overwrite each other's pending response, receive each other's page data, or time out, and late responses after a timeout are dropped instead of broadcast as `mcp_notification`.
 - **Transient password-field privacy watcher (AG-CR-191):** `PRIVACY_WATCH_SCRIPT` in `src/privacy.ts` now stores a check function instead of a one-time IIFE result, so `MutationObserver` and `focusin` callbacks re-run the boolean privacy check between probes and mark `seen: true` when a sensitive field appears and disappears before the next poll (dropping console/network logs and recording frames captured during that window).

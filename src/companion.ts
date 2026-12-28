@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { collect_candidates, rank_candidates } from "./find_element.js";
+import { scale_png } from "./png_scale.js";
 import {
   BROWSER_KEYS,
   type BrowserKey,
@@ -3362,6 +3364,16 @@ export class Companion {
     });
   }
 
+  /** AG-CR-075 (1): find elements by plain description from extract_page data. Local matching only; never returns field values. */
+  async findElement(targetId: string | undefined, p: { description: string; maxResults?: number }): Promise<Record<string, unknown>> {
+    const description = String(p.description ?? "").trim().slice(0, 300);
+    if (!description) throw new Error("find_element needs a description.");
+    const data = await this.extractPage(targetId, { maxElements: 300 });
+    const matches = rank_candidates(description, collect_candidates(data), p.maxResults ?? 5);
+    if (!matches.length) return { targetId: data.targetId, description, matched: false, matches: [], message: "Nothing on this page matches that description." };
+    return { targetId: data.targetId, description, matched: true, matches };
+  }
+
   async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "extract content from");
     return this.withWorkingTitle(h, id, sessionId, async () => {
@@ -3374,12 +3386,30 @@ export class Companion {
     });
   }
 
-  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; region?: { x: number; y: number; width: number; height: number }; scale?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
+      // AG-CR-075 (2): region zoom. Chromium renders the clip at the requested scale; Firefox BiDi clips only,
+      // so its PNG clip is scaled locally afterwards (no external program).
+      const region = opts.region;
+      const scale = opts.scale ?? (region ? 2 : 1);
+      if (region) {
+        for (const k of ["x", "y", "width", "height"] as const) if (!Number.isFinite(region[k])) throw new Error("region needs numeric x, y, width and height in CSS pixels.");
+        if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 || region.width > 10000 || region.height > 10000) throw new Error("region must have x, y >= 0 and width, height between 1 and 10000 CSS pixels.");
+      }
+      if (!Number.isFinite(scale) || scale < 0.1 || scale > 4) throw new Error("scale must be between 0.1 and 4.");
+      if (region && region.width * region.height * scale * scale > 40_000_000) throw new Error("region times scale is too large (over 40 megapixels).");
+      const bidi_zoom = !!region && this.isBidi(h) && scale !== 1;
+      if (bidi_zoom && format === "webp") throw new Error("region zoom with scale on Firefox returns PNG only; use format png.");
+      if (region) {
+        params.clip = { x: region.x, y: region.y, width: region.width, height: region.height, scale };
+        if (opts.fullPage) params.captureBeyondViewport = true;
+      } else if (opts.scale !== undefined && scale !== 1) {
+        throw new Error("scale needs a region.");
+      }
       let data: string;
       let minimizedWinId: number | undefined;
       if ((h.protocol ?? h.client.protocol) !== "bidi") {
@@ -3403,8 +3433,18 @@ export class Companion {
           }
         }
       } else {
-        ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        try {
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        } catch (err) {
+          // Firefox BiDi clips only inside the viewport unless the origin is the document (fullPage).
+          const message = (err as Error).message ?? "";
+          if (region && !opts.fullPage && this.isBidi(h) && /dimensions of requested screenshot are incorrect|outside the viewport/i.test(message)) {
+            throw new Error("Region is outside the current viewport on Firefox; pass fullPage: true or scroll the region into view.");
+          }
+          throw err;
+        }
       }
+      if (bidi_zoom) data = scale_png(Buffer.from(data, "base64"), scale).png.toString("base64");
       let savedTo: string | undefined;
       if (opts.savePath) {
         const screenshot_root = default_screenshot_dir(this.browser.profileDir, this.env);
@@ -3413,7 +3453,7 @@ export class Companion {
         fs.writeFileSync(savedTo, Buffer.from(data, "base64"), { mode: 0o600 });
       }
       return {
-        meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
+        meta: { targetId: id, format, fullPage: !!opts.fullPage, ...(region ? { region, scale } : {}), bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
         base64: data,
         mimeType: format === "webp" ? "image/webp" : "image/png",
       };
@@ -4663,7 +4703,7 @@ export class Companion {
 }
 
 function extractScript(maxText: number, maxEls: number): string {
-  return `(() => {
+  return withHelpers(`
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const visible = (el) => {
     const s = getComputedStyle(el);
@@ -4690,14 +4730,28 @@ function extractScript(maxText: number, maxEls: number): string {
     return parts.join(" > ");
   };
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
-  const label = (el) => (el.getAttribute("aria-label") || (el.innerText || "").trim() || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  const label = (el) => {
+    const own = el.tagName === "LABEL" ? bcm_safe_label_text(el) : (el.innerText || "").trim();
+    return (el.getAttribute("aria-label") || own || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
+  // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
+  // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
+  const button_like_input = (el) => el.tagName === "INPUT" && ["submit", "button", "reset"].includes(String(el.type || "").toLowerCase());
+  const interactive_text = (el) => {
+    const tag = el.tagName;
+    const editable_field = (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like_input(el);
+    const editable_host = !!el.isContentEditable;
+    if (!editable_field && !editable_host) return label(el);
+    const associated_label = el.labels && el.labels[0] ? bcm_safe_label_text(el.labels[0]) : "";
+    return (el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
   const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
     .map((h) => ({ level: Number(h.tagName[1]), text: (h.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 200) }));
   const links = Array.from(document.querySelectorAll("a[href]")).filter(visible).slice(0, MAX_ELS)
     .map((a) => ({ text: label(a), href: a.href, selector: selectorFor(a), box: box(a) }));
   const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
     .map((e) => {
-      const lab = e.labels && e.labels[0] ? e.labels[0].innerText.trim() : (e.getAttribute("aria-label") || "");
+      const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
       const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
         placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
       if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
@@ -4707,7 +4761,7 @@ function extractScript(maxText: number, maxEls: number): string {
     });
   const interactiveSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [onclick], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
   const interactive = Array.from(document.querySelectorAll(interactiveSel)).filter(visible).slice(0, MAX_ELS)
-    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: label(e),
+    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: interactive_text(e),
       disabled: !!e.disabled, selector: selectorFor(e), box: box(e) }));
   const rawText = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
   return {
@@ -4716,7 +4770,7 @@ function extractScript(maxText: number, maxEls: number): string {
     text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
     headings, links, formFields: fields, interactive,
   };
-})()`;
+`);
 }
 
 const MAX_LOG_RETURN = 500;
@@ -4810,7 +4864,19 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     return o;
   };
   const interSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=option], [role=combobox], [role=checkbox], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
-  const interOf = (e, p, win) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, text: (e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) });
+  const interOf = (e, p, win) => {
+    const tag = e.tagName;
+    const button_like = tag === "INPUT" && ["submit", "button", "reset"].includes(String(e.type || "").toLowerCase());
+    const editable = ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like) || !!e.isContentEditable;
+    let text;
+    if (editable) {
+      const associated_label = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : "";
+      text = e.getAttribute("aria-label") || associated_label || e.getAttribute("placeholder") || e.getAttribute("title") || e.getAttribute("name") || "";
+    } else {
+      text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? e.value : "") || "";
+    }
+    return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: text.toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) };
+  };
   const shadowHosts = [];
   const scanShadow = (root, p) => {
     for (const el of root.querySelectorAll("*")) {
