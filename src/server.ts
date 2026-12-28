@@ -555,7 +555,14 @@ export async function startStdioServer(config: CompanionConfig): Promise<void> {
   const { server, companion } = createServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const shutdown = () => { companion.disconnectAll(); process.exit(0); };
+  let shutting_down = false;
+  const shutdown = () => {
+    if (shutting_down) return;
+    shutting_down = true;
+    // Wait for geolocation grants to be restored before exiting, but never hang shutdown.
+    const exit_timer = setTimeout(() => process.exit(0), 4000);
+    void companion.disconnectAll().then(() => process.exit(0), () => process.exit(0));
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   process.stdin.on("close", shutdown);

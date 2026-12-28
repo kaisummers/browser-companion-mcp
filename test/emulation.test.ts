@@ -1,10 +1,12 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   apply_emulation,
   parse_emulation_input,
@@ -416,6 +418,85 @@ describe("AG-CR-115 live Chromium emulation", () => {
     await companion.set_emulation(id, { reset: true });
     await companion.closeTab(id);
   });
+
+  test("AG-CR-115 revokes geolocation grants when the companion disconnects without stop_browser", async () => {
+    const perm = async (c: Companion, id: string) => (await c.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    assert.equal(await perm(companion, id), "granted");
+
+    await companion.disconnectAll();
+
+    const cfg = loadConfig({}, {
+      BCM_PROFILE_DIR: profile_dir,
+      BCM_HEADLESS: "true",
+      BCM_TRANSPORT: "port",
+    });
+    const reconnected = new Companion(cfg);
+    try {
+      await reconnected.launch();
+      assert.equal(await perm(reconnected, id), "prompt", "disconnectAll must restore geolocation to prompt before detaching");
+      await reconnected.closeTab(id);
+    } finally {
+      try { await reconnected.disconnectAll(); } catch {}
+      companion = reconnected;
+    }
+  });
+
+
+  test("AG-CR-115 revokes persisted geolocation grants after the companion is killed and reconnects", async () => {
+    const child_src = `
+      import { loadConfig } from ${JSON.stringify(pathToFileURL(path.resolve("dist/src/config.js")).href)};
+      import { Companion } from ${JSON.stringify(pathToFileURL(path.resolve("dist/src/companion.js")).href)};
+      const cfg = loadConfig({}, { BCM_PROFILE_DIR: process.env.BCM_PROFILE_DIR, BCM_HEADLESS: "true", BCM_TRANSPORT: "port" });
+      const companion = new Companion(cfg);
+      await companion.launch();
+      const tab = await companion.openTab({ url: process.env.BCM_TEST_URL });
+      await companion.set_emulation(String(tab.targetId), { location: { latitude: 51.5, longitude: -0.12 } });
+      process.stdout.write(JSON.stringify({ id: String(tab.targetId) }) + "\\n");
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", child_src], {
+      env: { ...process.env, BCM_PROFILE_DIR: profile_dir, BCM_TEST_URL: base_url },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const id = await new Promise<string>((resolve, reject) => {
+      let out = "";
+      const timer = setTimeout(() => reject(new Error("child companion did not report a tab")), 20000);
+      child.stdout.on("data", (chunk) => {
+        out += String(chunk);
+        const line = out.split("\\n").find((l) => l.startsWith("{"));
+        if (!line) return;
+        clearTimeout(timer);
+        resolve(String(JSON.parse(line).id));
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error("child companion exited early: " + String(code)));
+      });
+    });
+    child.kill("SIGKILL");
+    await new Promise((resolve) => child.on("exit", resolve));
+
+    const cfg = loadConfig({}, {
+      BCM_PROFILE_DIR: profile_dir,
+      BCM_HEADLESS: "true",
+      BCM_TRANSPORT: "port",
+    });
+    const reconnected = new Companion(cfg);
+    try {
+      await reconnected.launch();
+      await new Promise((r) => setTimeout(r, 500));
+      const state = (await reconnected.evaluatePage(id, "window.read_geo_permission()")).value;
+      assert.equal(state, "prompt", "reconnect after a killed companion must restore persisted geolocation grants to prompt");
+      await reconnected.closeTab(id);
+    } finally {
+      try { await reconnected.disconnectAll(); } catch {}
+      companion = reconnected;
+    }
+  });
+
   test("refuses unowned tabs and privacy-locked tabs", async () => {
     await assert.rejects(
       () => companion.set_emulation("not-an-owned-tab-id", { color_scheme: "dark" }),
@@ -538,5 +619,27 @@ describe("AG-CR-115 live Firefox BiDi emulation", { skip: !firefox_binary }, () 
       );
     }
     await companion.closeTab(id);
+  });
+
+  test("Firefox: disconnectAll without stop_browser does not leave geolocation granted", async () => {
+    const perm = async (c: Companion, id: string) => (await c.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    await companion.disconnectAll();
+
+    const cfg = loadConfig({ browser: firefox_binary, headless: true, profileDir: profile_dir }, {
+      BCM_ALLOWED_BROWSERS: "firefox",
+      BCM_TRANSPORT: "port",
+    });
+    const reconnected = new Companion(cfg);
+    try {
+      await reconnected.launch();
+      assert.notEqual(await perm(reconnected, id), "granted", "Firefox geolocation must not stay granted after disconnectAll");
+      await reconnected.closeTab(id);
+    } finally {
+      try { await reconnected.disconnectAll(); } catch {}
+      companion = reconnected;
+    }
   });
 });

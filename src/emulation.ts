@@ -253,8 +253,16 @@ const HTTP_ORIGIN_PATTERN = /^https?:\/\/[^/\s]+$/;
  * origin, and owned tab, so a grant is restored to "prompt" once no owned tab still
  * emulates location on that origin.
  */
+export interface GeoGrantRecord {
+  scope: string;
+  origin: string;
+  tab_ids: string[];
+}
+
 export class GeoGrantTracker {
   private readonly grants = new Map<string, Map<string, Set<string>>>();
+  /** Called after every change so the companion can persist tracked grants across restarts. */
+  on_change?: () => void;
 
   note_grant(scope: string, tab_id: string, origin: string): void {
     let origins = this.grants.get(scope);
@@ -268,6 +276,7 @@ export class GeoGrantTracker {
       origins.set(origin, tabs);
     }
     tabs.add(tab_id);
+    this.on_change?.();
   }
 
   holds_origin(scope: string, origin: string): boolean {
@@ -292,6 +301,16 @@ export class GeoGrantTracker {
     return Array.from(this.grants.keys());
   }
 
+  /** Snapshot of every tracked grant, for persistence. */
+  records(): GeoGrantRecord[] {
+    const out: GeoGrantRecord[] = [];
+    for (const [scope, origins] of this.grants) {
+      for (const [origin, tabs] of origins) out.push({ scope, origin, tab_ids: Array.from(tabs) });
+    }
+    return out;
+  }
+
+
   /** Drop this tab's hold on origin. Returns true when the origin was ours and no owned tab holds it any more. */
   drop(scope: string, tab_id: string, origin: string): boolean {
     const origins = this.grants.get(scope);
@@ -301,6 +320,7 @@ export class GeoGrantTracker {
     if (tabs.size > 0) return false;
     origins.delete(origin);
     if (origins.size === 0) this.grants.delete(scope);
+    this.on_change?.();
     return true;
   }
 }

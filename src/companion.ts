@@ -35,7 +35,7 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
-import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport } from "./emulation.js";
+import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport, type GeoGrantRecord } from "./emulation.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -357,6 +357,8 @@ export class Companion {
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
     this.ownership = new OwnershipStore(this.browser.profileDir, { companionId: this.companion_id });
+    this.geo_grants.on_change = () => this.persist_geo_grants();
+    this.load_persisted_geo_grants();
     this.custom_owned_browsers = Boolean(opts.ownedBrowsers);
     this.ownedBrowsers =
       opts.ownedBrowsers ??
@@ -503,6 +505,7 @@ export class Companion {
   private async clearAllSignals(): Promise<void> {
     // Restore geolocation permissions granted by set_emulation before the browsers go away,
     // because Chromium persists granted permissions in the profile.
+    await this.stale_geo_reconcile.catch(() => undefined);
     for (const scope of this.geo_grants.scopes()) {
       const mgr = this.getManagerForKey(scope as BrowserKey);
       if (!mgr) continue;
@@ -532,7 +535,11 @@ export class Companion {
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
   }
 
-  disconnectAll(): void {
+  async disconnectAll(): Promise<void> {
+    // AG-CR-115: the browser keeps running for reconnect, so restore geolocation grants made by
+    // set_emulation before detaching; otherwise the restarted server has an empty tracker and
+    // can never revoke them. Best-effort and bounded so one broken session cannot block detach.
+    await this.revoke_tracked_geo_grants_before_detach();
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     void this.user_browser_session.end_user_browser_session().catch(() => {});
@@ -813,7 +820,13 @@ export class Companion {
   }
 
   private syncStateStoresToProfileDir(profileDir: string): void {
+    const prev_geo_file = this.geo_grants_file();
     this.ownership.setProfileDir(profileDir);
+    const next_geo_file = this.geo_grants_file();
+    if (prev_geo_file !== next_geo_file && fs.existsSync(prev_geo_file) && !fs.existsSync(next_geo_file)) {
+      try { fs.renameSync(prev_geo_file, next_geo_file); } catch { /* keep going; load below is best-effort */ }
+    }
+    this.load_persisted_geo_grants();
     if (!this.custom_owned_browsers) {
       this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
     }
@@ -1197,6 +1210,7 @@ export class Companion {
 
   private ensureClientEventHooks(h: BrowserHandle, browserKey: BrowserKey): void {
     if (this.hookedClients.has(h.client)) return;
+    this.queue_stale_geo_reconcile(h, browserKey);
     this.hookedClients.add(h.client);
     // Clear any stale cached sessions belonging to an earlier ProtocolClient for this browser.
     const prefix = browserKey + ":";
@@ -3707,6 +3721,10 @@ export class Companion {
   private observations = new Map<string, TabObservation>();
   /** Geolocation permissions granted by set_emulation, refcounted per browser scope, origin and owned tab. */
   private readonly geo_grants = new GeoGrantTracker();
+  /** Grants loaded from disk that a previous companion process left behind (crash/kill). */
+  private readonly stale_geo_grants = new Set<string>();
+  private stale_geo_reconcile: Promise<void> = Promise.resolve();
+  private geo_grants_loading = false;
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -5025,6 +5043,156 @@ export class Companion {
   }
 
 
+
+  private geo_grants_file(): string {
+    return path.join(path.dirname(this.ownership.file), "browser-companion-geo-grants.json");
+  }
+
+  private geo_grant_key(scope: string, origin: string, tab_id: string): string {
+    return scope + "\n" + origin + "\n" + tab_id;
+  }
+
+  private persist_geo_grants(): void {
+    if (this.geo_grants_loading) return;
+    const file = this.geo_grants_file();
+    try {
+      const records = this.geo_grants.records();
+      if (records.length === 0) {
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.tmp`;
+      const payload = { version: 1, companionId: this.companion_id, grants: records };
+      fs.writeFileSync(tmp, JSON.stringify(payload) + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch {
+      /* persistence is best-effort; in-memory tracking still drives revocation */
+    }
+  }
+
+  /** Load grants persisted by a previous process so a crash/kill cannot orphan them. */
+  private load_persisted_geo_grants(): void {
+    let parsed: { companionId?: string; grants?: GeoGrantRecord[] } | undefined;
+    try {
+      parsed = JSON.parse(fs.readFileSync(this.geo_grants_file(), "utf8")) as { companionId?: string; grants?: GeoGrantRecord[] };
+    } catch {
+      return;
+    }
+    if (!parsed || !Array.isArray(parsed.grants)) return;
+    if (parsed.companionId && parsed.companionId !== this.companion_id) return;
+    this.geo_grants_loading = true;
+    try {
+      for (const rec of parsed.grants) {
+        if (!rec || typeof rec.scope !== "string" || typeof rec.origin !== "string" || !Array.isArray(rec.tab_ids)) continue;
+        if (!/^https?:\/\/[^/\s]+$/.test(rec.origin) || rec.scope.length > 64 || rec.origin.length > 512) continue;
+        for (const tab_id of rec.tab_ids) {
+          if (typeof tab_id !== "string" || tab_id.length === 0 || tab_id.length > 128) continue;
+          const key = this.geo_grant_key(rec.scope, rec.origin, tab_id);
+          if (this.geo_grants.origins_of_tab(rec.scope, tab_id).includes(rec.origin)) continue;
+          this.geo_grants.note_grant(rec.scope, tab_id, rec.origin);
+          this.stale_geo_grants.add(key);
+        }
+      }
+    } finally {
+      this.geo_grants_loading = false;
+    }
+  }
+
+  private queue_stale_geo_reconcile(h: BrowserHandle, browser_key: string): void {
+    if (this.stale_geo_grants.size === 0) return;
+    this.stale_geo_reconcile = this.stale_geo_reconcile
+      .then(() => this.reconcile_stale_geo_grants(h, browser_key))
+      .catch(() => undefined);
+  }
+
+  /**
+   * A previous companion process died without disconnectAll(). Its persisted grants are restored
+   * to "prompt" on reconnect, unless this process has since taken the same origin over again.
+   */
+  private async reconcile_stale_geo_grants(h: BrowserHandle, browser_key: string): Promise<void> {
+    if (this.isBidi(h)) {
+      for (const key of Array.from(this.stale_geo_grants)) {
+        if (key.startsWith(browser_key + "\n")) this.stale_geo_grants.delete(key);
+      }
+      return;
+    }
+    const stale_origins = new Set<string>();
+    for (const key of this.stale_geo_grants) {
+      const [scope, origin] = key.split("\n");
+      if (scope === browser_key && origin) stale_origins.add(origin);
+    }
+    for (const origin of stale_origins) {
+      const live_holder = this.geo_grants.records().some((rec) =>
+        rec.scope === browser_key && rec.origin === origin && rec.tab_ids.some((tab_id) => !this.stale_geo_grants.has(this.geo_grant_key(browser_key, origin, tab_id))),
+      );
+      if (!live_holder) {
+        const restored = await this.restore_geo_prompt_bounded(h, origin);
+        if (!restored) continue; // keep the persisted record so a later reconnect can retry
+      }
+      for (const tab_id of this.geo_grants.tabs_in_scope(browser_key)) {
+        const key = this.geo_grant_key(browser_key, origin, tab_id);
+        if (!this.stale_geo_grants.has(key)) continue;
+        this.stale_geo_grants.delete(key);
+        this.geo_grants.drop(browser_key, tab_id, origin);
+      }
+    }
+  }
+
+  private async with_geo_timeout<T>(work: Promise<T>, timeout_ms = 2000): Promise<T | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeout_ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Restore one origin's geolocation permission to "prompt". Returns false on error or timeout. */
+  private async restore_geo_prompt_bounded(h: BrowserHandle, origin: string): Promise<boolean> {
+    const failed = Symbol("failed");
+    const result = await this.with_geo_timeout<unknown>(
+      h.client.send("Browser.setPermission", { origin, permission: { name: "geolocation" }, setting: "prompt" }, undefined, 2000).catch(() => failed),
+    );
+    return result !== failed && result !== undefined;
+  }
+
+  /** Restore every tracked geolocation grant to "prompt" while CDP/BiDi sessions are still attached. */
+  private async revoke_tracked_geo_grants_before_detach(): Promise<void> {
+    await this.stale_geo_reconcile.catch(() => undefined);
+    const scopes = this.geo_grants.scopes();
+    if (scopes.length === 0) return;
+    await Promise.all(scopes.map(async (scope) => {
+      try {
+        const mgr = this.getManagerForKey(scope as BrowserKey);
+        if (!mgr) return;
+        const h = await this.with_geo_timeout(mgr.connect());
+        if (!h) return;
+        if (this.isBidi(h)) {
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+            for (const origin of this.geo_grants.origins_of_tab(scope, tid)) this.geo_grants.drop(scope, tid, origin);
+          }
+          return;
+        }
+        const origins = new Set<string>();
+        for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+          for (const origin of this.geo_grants.origins_of_tab(scope, tid)) origins.add(origin);
+        }
+        for (const origin of origins) {
+          if (!(await this.restore_geo_prompt_bounded(h, origin))) continue;
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) this.geo_grants.drop(scope, tid, origin);
+        }
+      } catch {
+        /* one broken browser must not block the others or the detach */
+      }
+    }));
+  }
+
   /** Transport for geolocation-grant bookkeeping on a tab that may already be closing. */
   private geo_transport(h: BrowserHandle, browser_key: string, tab_id: string): EmulationTransport {
     const sid = this.sessions.get(tab_id);
@@ -5054,6 +5222,7 @@ export class Companion {
     input: EmulationInput,
   ): Promise<EmulationResult> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change emulation settings on");
+    await this.stale_geo_reconcile;
     const tab_obs = this.obs(id);
     if (!tab_obs.emulation) tab_obs.emulation = {};
     const transport = {
