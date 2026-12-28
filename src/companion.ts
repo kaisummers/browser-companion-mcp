@@ -13,6 +13,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
+import { active_upload_dir_path, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
 import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
@@ -321,6 +322,10 @@ export class Companion {
     this.primaryKeyCache = opts.primaryBrowserKey;
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
+    // AG-CR-140: create the default upload directory at companion startup when --upload-dir is unset.
+    if (this.config.upload_dir_is_default || (!this.config.upload_dir && !(this.env.BCM_UPLOAD_DIR && this.env.BCM_UPLOAD_DIR !== ""))) {
+      validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+    }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
@@ -2002,6 +2007,22 @@ export class Companion {
     if (info && !uncommitted) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    // AG-INC-047: on GNOME Wayland the browser's own activation request (Target.activateTarget /
+    // Page.bringToFront) is refused by focus-stealing prevention ("Window is ready" + dock shake),
+    // so a foreground open asks the GNOME helper to activate the window. Background opens never do.
+    let foreground_raise: OsRaiseResult | undefined;
+    if (wantForeground && isLinuxWayland(this.platform, this.env)) {
+      const is_locked = Boolean(privacy.locked);
+      foreground_raise = await this.raiseWindowOsFn({
+        pid: h.pid,
+        browserKey,
+        title: is_locked ? undefined : (labeledTitle ?? info?.title ?? undefined),
+        privacyLocked: is_locked,
+        skipNotify: true,
+        platform: this.platform,
+        env: this.env,
+      }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    }
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
     let windowBounds: Record<string, unknown> | undefined;
     if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
@@ -2042,6 +2063,7 @@ export class Companion {
       newWindow: Boolean(opts.newWindow),
       focusMode,
       window_placement,
+      ...(foreground_raise ? { window_raised: foreground_raise.raised, raise_method: foreground_raise.method } : {}),
       ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
       ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
@@ -4185,28 +4207,38 @@ export class Companion {
     return { targetId: id, handled: true, action: p.action, dialog };
   }
 
-  private uploadAllowedDirs(): string[] {
-    const extra = (this.env.BCM_UPLOAD_DIRS ?? "").split(path.delimiter).map((s) => s.trim()).filter(Boolean);
-    return [this.companionDir("uploads"), ...extra].map((d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } });
+  /** AG-CR-140: the single directory upload_file may read from. */
+  active_upload_dir(): string {
+    const configured = this.config.upload_dir;
+    if (configured) return active_upload_dir_path(configured);
+    const checked = validate_upload_dir_config(
+      this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined,
+      { env: this.env, platform: this.platform, create_default: false },
+    );
+    return active_upload_dir_path(checked.upload_dir);
+  }
+
+  private prepare_upload_dir(): string {
+    if (this.config.upload_dir) {
+      if (this.config.upload_dir_is_default) {
+        validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+      }
+      return this.config.upload_dir;
+    }
+    const raw = this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined;
+    const checked = validate_upload_dir_config(raw, { env: this.env, platform: this.platform, create_default: true });
+    return checked.upload_dir;
   }
 
   async uploadFile(
     targetId: string | undefined,
     p: { selector: string; files: string[] },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     if (!p.selector) throw new Error("upload_file needs the selector of a file input.");
     if (!Array.isArray(p.files) || p.files.length === 0) throw new Error("upload_file needs at least one file path.");
-    const allowed = this.uploadAllowedDirs();
-    const resolved: string[] = [];
-    for (const f of p.files) {
-      let real: string;
-      try { real = fs.realpathSync(path.resolve(f)); } catch { throw new Error("Upload file not found: " + f); }
-      const ok = allowed.some((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
-      if (!ok) throw new Error("Refusing upload: " + f + " is outside the allowed upload folders (" + allowed.join(", ") + "). Set BCM_UPLOAD_DIRS to allow more folders.");
-      if (!fs.statSync(real).isFile()) throw new Error("Upload path is not a file: " + f);
-      resolved.push(real);
-    }
+    const upload_dir = this.prepare_upload_dir();
+    const resolved = validate_upload_file_paths(p.files, upload_dir);
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     let frameId: string | undefined;
     let local = p.selector;
     const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector);

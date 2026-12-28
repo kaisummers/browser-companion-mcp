@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Browser Companion MCP — Documentation (v0.5.0-rc.2)</title>
+  <title>Browser Companion MCP — Documentation (v0.5.0)</title>
+  <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
   <style>
     :root {
       --bg: #ffffff;
@@ -213,25 +214,221 @@
       tbody tr { padding: 0.65rem; border-radius: 8px; margin-bottom: 0.5rem; }
       td { padding: 0.25rem 0; }
     }
+
+    /* ---- Locked logo: Browser Companion MCP · Variant 2 · Guided Cursor (AG-CR-151) ---- */
+    :root {
+      --rw-bcm-surf: #f8fafc;
+      --rw-bcm-ink: #0f172a;
+      --rw-bcm-c1: #0284c7;
+      --rw-bcm-c2: #4f46e5;
+      --rw-bcm-badge-text: #5b6b82;
+      --rw-bcm-badge-bg: rgba(255, 255, 255, 0.84);
+      --rw-bcm-badge-border: rgba(100, 116, 139, 0.24);
+      --rw-bcm-badge-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+    html[data-theme="dark"] {
+      --rw-bcm-surf: #0f172a;
+      --rw-bcm-ink: #f8fafc;
+      --rw-bcm-c1: #38bdf8;
+      --rw-bcm-c2: #a5b4fc;
+      --rw-bcm-badge-text: #a8b6ca;
+      --rw-bcm-badge-bg: rgba(30, 41, 59, 0.82);
+      --rw-bcm-badge-border: rgba(148, 163, 184, 0.24);
+      --rw-bcm-badge-shadow: 0 1px 2px rgba(2, 6, 23, 0.35);
+    }
+    .rw-bcm-svg { display: block; width: 64px; height: 64px; overflow: visible; }
+    .rw-bcm-svg .rw-c1-stroke { stroke: var(--rw-bcm-c1); }
+    .rw-bcm-svg .rw-c2-stroke { stroke: var(--rw-bcm-c2); }
+    .rw-bcm-svg .rw-surf-stroke { stroke: var(--rw-bcm-surf); }
+    .rw-bcm-svg .rw-c1-fill { fill: var(--rw-bcm-c1); }
+    .rw-bcm-svg .rw-c2-fill { fill: var(--rw-bcm-c2); }
+    .rw-bcm-cursor { transform-box: fill-box; transform-origin: 0 0; animation: rw_bcm_cursor 3.6s ease-in-out infinite; }
+    .rw-bcm-ripple-a { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_a 3.6s ease-out infinite; }
+    .rw-bcm-ripple-b { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_b 3.6s ease-out infinite; }
+    @keyframes rw_bcm_cursor {
+      0% { transform: translate(7px, 5px); }
+      26%, 100% { transform: translate(0, 0); }
+      32% { transform: translate(0.8px, 0.8px) scale(0.94); }
+      40% { transform: translate(0, 0) scale(1); }
+    }
+    @keyframes rw_bcm_rip_a {
+      0%, 30% { transform: scale(0.3); opacity: 0; }
+      36% { opacity: 0.8; }
+      70%, 100% { transform: scale(1.35); opacity: 0; }
+    }
+    @keyframes rw_bcm_rip_b {
+      0%, 40% { transform: scale(0.3); opacity: 0; }
+      46% { opacity: 0.6; }
+      84%, 100% { transform: scale(1.6); opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .rw-bcm-cursor, .rw-bcm-ripple-a, .rw-bcm-ripple-b { animation: none !important; }
+      .rw-bcm-ripple-a, .rw-bcm-ripple-b { opacity: 0; }
+    }
+
+    /* Lockup: mark + wordmark, with the quiet by rippleweave.com badge anchored to the wordmark. */
+    .rw-bcm-lockup {
+      position: relative;
+      isolation: isolate;
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      width: max-content;
+      max-width: 100%;
+      padding-right: 20px; /* room for the 16px Protrusion B badge */
+      padding-bottom: 12px;
+    }
+    .rw-bcm-mark-box {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      position: relative;
+      z-index: 3;
+    }
+    .rw-bcm-wordmark-box.rw-bcm-badge-anchor {
+      position: relative;
+      isolation: isolate;
+      display: inline-block;
+      line-height: 1;
+      min-width: 86px; /* canonical anchor: short wordmarks shift the badge right (Final v20) */
+      text-align: left;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; /* same strut metrics as locked v20 */
+      z-index: 2;
+      padding-bottom: 0.31px; /* Card 4: visible text baseline -> badge top border = 1px */
+    }
+    @media (max-width: 430px) {
+      .rw-bcm-wordmark-box.rw-bcm-badge-anchor { padding-bottom: 1.69px; }
+    }
+    /* Layering rule: primary logo lettering always renders in front of the badge. */
+    .rw-bcm-badge-anchor > .rw-bcm-wm { position: relative; z-index: 2; display: inline-block; line-height: 1; }
+    .rw-bcm-wm {
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 1.48rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1;
+      color: var(--rw-bcm-ink);
+      white-space: nowrap;
+    }
+    .rw-bcm-wm-accent { color: var(--rw-bcm-c1); }
+    .rw-bcm-corner-badge {
+      position: absolute;
+      right: -16px; /* Protrusion B, locked Final v20 */
+      top: calc(100% - 3px);
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 9.5px;
+      font-weight: 450;
+      line-height: 1.15;
+      letter-spacing: 0.005em;
+      white-space: nowrap;
+      pointer-events: none;
+      color: var(--rw-bcm-badge-text);
+      background: var(--rw-bcm-badge-bg);
+      border: 1px solid var(--rw-bcm-badge-border);
+      box-shadow: var(--rw-bcm-badge-shadow);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+    }
+    .rw-bcm-lockup--header { gap: 10px; padding-bottom: 10px; }
+    .rw-bcm-lockup--header .rw-bcm-svg { width: 40px; height: 40px; }
+    .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1.12rem; }
+    .brand { gap: 0.5rem; align-items: center; }
+    .header-inner { padding-top: 0.6rem; padding-bottom: 0.35rem; }
+    .hero-lockup { margin: 0.25rem 0 1.1rem; }
+
+    /* Header stays on one row on desktop; nav collapses behind a burger at <= 768px. */
+    .nav-burger { display: none; gap: 0.35rem; }
+    .nav-burger-arrow { font-size: 0.8em; line-height: 1; }
+    .header-inner { max-width: 1280px; flex-wrap: nowrap; gap: 0.75rem; }
+    .brand { flex: 0 0 auto; }
+    header nav { flex: 0 1 auto; min-width: 0; }
+    header nav ul { gap: 0.6rem; flex-wrap: nowrap; }
+    header nav a { font-size: 0.84rem; white-space: nowrap; }
+    .controls { flex: 0 0 auto; }
+    .rw-bcm-lockup--header { gap: 8px; padding-bottom: 9px; padding-right: 18px; }
+    .rw-bcm-lockup--header .rw-bcm-svg { width: 32px; height: 32px; }
+    .rw-bcm-lockup--header .rw-bcm-wm { font-size: 1rem; }
+    pre, .code-wrap { max-width: 100%; }
+    pre { min-width: 0; }
+    :not(pre) > code { overflow-wrap: anywhere; word-break: break-word; }
+    @media (max-width: 768px) {
+      .header-inner { flex-wrap: wrap; row-gap: 0.5rem; }
+      .nav-burger { display: inline-flex; margin-left: auto; }
+      .controls { display: none; }
+      header nav { display: none; flex-basis: 100%; order: 3; }
+      header nav.is-open { display: block; }
+      header nav ul { flex-direction: column; align-items: stretch; gap: 0; flex-wrap: nowrap; }
+      header nav li a { display: flex; align-items: center; min-height: 40px; padding: 0 0.25rem; font-size: 0.95rem; }
+      header nav .nav-controls { display: flex; gap: 0.5rem; padding: 0.5rem 0.25rem 0.25rem; }
+    }
+
+    /* Code blocks: the Copy button sits in its own column, so code never runs behind it. */
+    .code-wrap { display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.5rem 0.45rem 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius); }
+    .code-wrap pre { flex: 1 1 auto; border: 0; background: transparent; padding: 0.45rem 0.25rem 0.45rem 1rem; }
+    .code-wrap .copy-btn { position: static; transform: none; flex: 0 0 auto; }
+    @media (max-width: 768px) {
+      .header-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+      .brand { min-width: 0; justify-self: start; }
+      .nav-burger { margin-left: auto; flex: 0 0 auto; }
+      header nav { order: 3; }
+      .rw-bcm-lockup--header { gap: 7px; }
+      .rw-bcm-lockup--header .rw-bcm-svg { width: 30px; height: 30px; }
+      .rw-bcm-lockup--header .rw-bcm-wm { font-size: 0.95rem; }
+      .brand .badge { padding: 0.15rem 0.45rem; }
+    }
+    @media (max-width: 480px) {
+      .hero .rw-bcm-lockup { gap: 10px; }
+      .hero .rw-bcm-lockup .rw-bcm-svg { width: 52px; height: 52px; }
+      .hero .rw-bcm-lockup .rw-bcm-wm { font-size: 1.02rem; } /* Final v20 mobile wordmark */
+    }
+
+    /* Compact header lockup: tune only the anchor bottom so the badge keeps the 1px baseline gap. */
+    .rw-bcm-lockup--header .rw-bcm-badge-anchor { padding-bottom: 2.01px; }
+    @media (max-width: 768px) {
+      .rw-bcm-lockup--header .rw-bcm-badge-anchor { padding-bottom: 0.8px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="header-inner">
-      <a class="brand" href="#tldr">
-        <span>Browser Companion MCP</span>
-        <span class="badge">v0.5.0-rc.2</span>
+      <a class="brand" href="#tldr" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+        <span class="badge">v0.5.0</span>
       </a>
-      <nav aria-label="Documentation sections">
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span class="nav-burger-arrow" aria-hidden="true">▾</span></button>
+      <nav id="doc-nav" aria-label="Documentation sections">
         <ul>
           <li><a href="#tldr">Easy Mode</a></li>
-          <li><a href="#multi-tab">Multi-tab</a></li>
-          <li><a href="#getting-started">Getting Started</a></li>
-          <li><a href="#background-stack">Background Stacking</a></li>
-          <li><a href="#set-window-stack">set_window_stack</a></li>
-          <li><a href="#gnome-helper">GNOME Helper v4</a></li>
-          <li><a href="#profile-slots">Profile Slots</a></li>
-          <li><a href="#privacy-security">Privacy &amp; Security</a></li>
+          <li><a href="#getting-started">Setup</a></li>
+          <li><a href="#family-model">Family</a></li>
+          <li><a href="#background-stack">Stacking</a></li>
+          <li><a href="api.html">API Reference</a></li>
+          <li><a href="security.html">Security</a></li>
+          <li><a href="brand.html">Brand</a></li>
           <li><a href="#ai-docs">AI Docs</a></li>
         </ul>
       </nav>
@@ -243,30 +440,26 @@
   </header>
 
   <main>
-    <section id="linux-beta">
-      <h2>0.5.0-rc.2 (release candidate)</h2>
-      <p><code>0.5.0-rc.2</code> is a <strong>release candidate</strong>. Install it from npm with the <strong><code>beta</code></strong> tag:</p>
-      <div class="code-wrap">
-        <pre><code>npx -y browser-companion-mcp@beta</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta" aria-label="Copy release candidate command">Copy</button>
-      </div>
-      <p>The bare command <code>npx -y browser-companion-mcp</code> installs whatever npm tags as <code>latest</code>, which stays on <code>0.2.0</code>. <strong>Ubuntu, macOS, and Windows</strong> all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.</p>
-      <h3>Upgrading from 0.4.x</h3>
-      <ul>
-        <li>A browser record or marker written by 0.4.x has no <code>companionId</code>, so 0.5.0 treats it as <strong>not mine</strong>. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.</li>
-        <li>If a browser started by 0.4.x is still open on the profile after the upgrade, <code>browser_status</code> reports it as <code>legacyBrowser</code>, and <code>launch_browser</code> and <code>open_tab</code> stop with a clear message instead of opening a second browser. The message names both choices:
-          <ul>
-            <li><code>stop_browser({ legacy: true })</code> closes only that old browser, and only when it is verified: the process is alive, its command line has the exact profile argument, and its start time matches the record's <code>startedAt</code> within a small tolerance. If anything cannot be read or is unclear, the stop is refused. It never attaches to the old browser.</li>
-            <li><code>useNewSlot: true</code> on <code>launch_browser</code> or <code>open_tab</code> leaves the old browser alone and opens a fresh browser on the next free profile slot.</li>
-          </ul>
-        </li>
-        <li>If the old browser cannot be verified, or the profile is held by anything else, the normal numbered slot fallback is used.</li>
-      </ul>
-      <h3>Windows: local debugging port (known gap)</h3>
-      <p>On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on <code>127.0.0.1</code> (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.</p>
-    </section>
-
     <section id="tldr" class="hero">
+      <div class="hero-lockup">
+        <span class="rw-bcm-lockup">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+      </div>
       <h1>Safe, isolated browser control for AI assistants</h1>
       <p>
         Browser Companion MCP gives AI assistants structured control over a dedicated local browser window
@@ -274,29 +467,32 @@
         tab ownership, automatic privacy stand-off on logins, and true bottom-of-stack background windows.
       </p>
       <div class="code-wrap">
-        <pre><code>npx -y browser-companion-mcp@beta</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta" aria-label="Copy quick start command">Copy</button>
+        <pre><code>npx -y browser-companion-mcp</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp" aria-label="Copy quick start command">Copy</button>
       </div>
       <p style="margin-bottom:0">
         On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v4 once to enable bottom-of-stack
         background windows, arbitrary window stack depth, and priority window raising:
       </p>
       <div class="code-wrap" style="margin-bottom:0">
-        <pre><code>npx browser-companion-mcp@beta install-gnome-helper</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp@beta install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
+        <pre><code>npx browser-companion-mcp install-gnome-helper</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
       </div>
     </section>
 
-    <section id="multi-tab">
-      <h2>Multi-tab workflow (Chromium)</h2>
-      <p>To put several tabs in <strong>one</strong> bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):</p>
-      <ol>
-        <li>Launch with the Tab Groups helper enabled. It is on by default; pass <code>--tab-groups</code> to override <code>BROWSER_COMPANION_TAB_GROUPS=0</code>. Do not use <code>--no-tab-groups</code> if you need multiple tabs in one window and want them shown in the same tab group.</li>
-        <li>Open the first tab with <code>open_tab</code> and keep its returned <code>targetId</code>.</li>
-        <li>Open each later tab with <code>open_tab</code> using <code>newWindow: false</code>, <code>windowTargetId: "&lt;first tab's targetId&gt;"</code>, and the same <code>tag</code> as the first tab.</li>
-        <li>Check each later result: <code>windowCreated</code> is <code>false</code>, <code>confirmedWindowId</code> matches the first tab's <code>confirmedWindowId</code>, and <code>tabGroup.groupId</code> matches the first tab's <code>tabGroup.groupId</code> (<code>tabGroup.grouped</code> is <code>true</code>).</li>
-        <li><strong>Using the same <code>tag</code> alone does not mean the tabs share a window.</strong> A <code>tag</code> only labels the tab group and selects tabs for <code>close_tabs_by_tag</code>. Without <code>windowTargetId</code>, <code>open_tab</code> opens a new window, and <code>newWindow: false</code> on its own is treated the same way (unless <code>--tack</code> is set). <code>windowTargetId</code> must name a tab in a window that the calling agent opened.</li>
-      </ol>
+
+    <section id="family-model">
+      <h2>RippleWeave Family &amp; Module Model</h2>
+      <p>
+        <strong>Browser Companion MCP</strong> is part of the <strong>rippleweave.com</strong> product family
+        (<code>by rippleweave.com</code>), with <strong>a.genticly.com</strong> serving as the technical relay and
+        apps hub (also badged <code>by rippleweave.com</code>).
+      </p>
+      <ul>
+        <li><strong>Option B + <code>rippleweave_app_base</code>:</strong> Registers as a typed suite module declaring closed-enum <code>required_capabilities</code> (unknown values fail closed), a canonical-origin path-only <code>web_fallback</code> that full-matches the Rule 21 <code>\A</code>/<code>\z</code> pattern (rejecting bare <code>/</code>, <code>..</code>, <code>//host</code>, query strings, and fragments), sanitised outlined-path SVG icons (32 KB cap, <code>icon_sha256</code>), and a client-compiled native hand-off map for desktop/browser companion routing — never server-supplied URI schemes or OS intents. Any shared host runtime loads first-party modules only, with a CI dependency and import allowlist and untrusted parsers isolated in a capped isolate or process.</li>
+        <li><strong>Separate API &amp; Security References:</strong> Full MCP tool contracts, suite API scoping headers (per-module DPoP <code>app_id</code> + audience <code>aud</code>, mandatory <code>X-Org-Id</code> with <code>Vary: X-Org-Id</code> and <code>Cache-Control: private, no-store</code>, <code>X-RW-Client</code> + <code>min_client_version</code>), and key-exchange protocols (live <code>e2ee_v1</code> vs locked target per-app and per-user RFC 9180 HPKE Base P-256 + length-prefixed AAD + single-use opaque 128-bit <code>wake_id</code> + hash-chained transparency log) live in dedicated pages so Getting Started stays concise:
+          <a href="api.html">API Reference</a> &middot; <a href="security.html">Security &amp; Key Exchange</a>.</li>
+      </ul>
     </section>
 
     <section id="background-stack">
@@ -416,13 +612,13 @@
             <td>Places a matching normal window at <code>"top"</code>, <code>"bottom"</code> (pinned), or any 0-based depth using <code>Meta.Display.sort_windows_by_stacking</code>, <code>raise()</code>, and <code>lower()</code>.</td>
           </tr>
           <tr>
-            <td><code>ActivateWindow(pid, titleHint)</code></td>
+            <td><code>ActivateWindow(pid, browserToken)</code></td>
             <td>Unpins a window from the bottom and activates it for <code>focus_tab</code>.</td>
           </tr>
         </tbody>
       </table>
       <p>
-        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp@beta install-gnome-helper</code>
+        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp install-gnome-helper</code>
         followed by a one-time desktop log out and log back in (no reboot needed), because GNOME Shell on Wayland
         loads extension updates when the Wayland session starts.
       </p>
@@ -434,17 +630,17 @@
       <h3>Install from source</h3>
       <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
       <h3>Local mode over stdio</h3>
-      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp@beta</code>.</p>
+      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
       <h3>Local mode over HTTP (loopback, bearer token)</h3>
-      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp@beta --http --http-port 3847</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847</code></pre></div>
       <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
       <h3>Relay mode with end-to-end encryption</h3>
-      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
       <h3>GNOME Shell helper v4 on GNOME Wayland</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta install-gnome-helper</code></pre></div>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
       <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
       <h3>See every option</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta --help</code></pre></div>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp --help</code></pre></div>
       <div>
       <table>
         <thead><tr><th>Option</th><th>Environment variable</th><th>Default</th></tr></thead>
@@ -479,7 +675,7 @@
           <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
           <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
           <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
-          <tr><td>(none)</td><td><code>BCM_UPLOAD_DIRS</code></td><td>only <code>&lt;profile&gt;/companion-uploads</code></td></tr>
+          <tr><td><code>--upload-dir &lt;path&gt;</code></td><td><code>BCM_UPLOAD_DIR</code></td><td>OS default <code>browser-companion-mcp/uploads</code> directory; <code>upload_file</code> reads only from this one directory</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_HOST</code></td><td>loopback only</td></tr>
           <tr><td><code>-h</code>, <code>--help</code></td><td>–</td><td>show every option</td></tr>
@@ -518,8 +714,8 @@
         <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
-        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in <code>0.5.0-rc.2</code>.</li>
-        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads from <code>&lt;profile&gt;/companion-uploads</code> or folders listed in <code>BCM_UPLOAD_DIRS</code>.</li>
+        <li><strong>Firefox BiDi holder.</strong> Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</li>
+        <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads regular files inside one allowed upload directory (<code>--upload-dir</code> / <code>BCM_UPLOAD_DIR</code>, or the OS default). The active directory is named in the startup log, the tool description, and every rejection.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
         <li><strong>No secrets in logs.</strong> Tokens are read from environment variables.</li>
       </ul>
@@ -541,16 +737,20 @@
       <h2>AI-Optimised Markdown Documentation</h2>
       <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
       <ul>
+        <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live v0.5.0 + locked RippleWeave family target)</li>
+        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (36 MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
+        <li><a href="./SECURITY.md">docs/SECURITY.md</a> &amp; <a href="./security.html">docs/security.html</a> — Security &amp; Key Exchange (live <code>e2ee_v1</code>, target HPKE Base P-256, <code>wake_id</code>, transparency log, Security Net v1.1)</li>
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
         <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
+        <li><a href="./BRAND.md">docs/BRAND.md</a> &amp; <a href="./brand.html">docs/brand.html</a> — locked Guided Cursor v20 logo specification &amp; guide</li>
         <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
       </ul>
     </section>
   </main>
 
   <footer>
-    Browser Companion MCP v0.5.0-rc.2 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
+    Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
   </footer>
 
   <script>
@@ -567,6 +767,33 @@
         themeBtn.textContent = dark ? "Dark" : "Light";
       });
 
+
+      const navBtn = document.getElementById("nav-btn");
+      const docNav = document.getElementById("doc-nav");
+      const controls = document.querySelector(".controls");
+      const mobileControls = document.createElement("div");
+      mobileControls.className = "nav-controls";
+      docNav.appendChild(mobileControls);
+      const mobileQuery = window.matchMedia("(max-width: 768px)");
+      function placeControls() {
+        if (mobileQuery.matches) mobileControls.appendChild(controls);
+        else document.querySelector(".header-inner").appendChild(controls);
+        controls.style.display = mobileQuery.matches ? "flex" : "";
+      }
+      placeControls();
+      mobileQuery.addEventListener("change", placeControls);
+      navBtn.addEventListener("click", function () {
+        const open = docNav.classList.toggle("is-open");
+        navBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        navBtn.setAttribute("aria-label", open ? "Close documentation menu" : "Open documentation menu");
+      });
+      docNav.addEventListener("click", function (event) {
+        if (event.target.closest("a") && docNav.classList.contains("is-open")) {
+          docNav.classList.remove("is-open");
+          navBtn.setAttribute("aria-expanded", "false");
+          navBtn.setAttribute("aria-label", "Open documentation menu");
+        }
+      });
       sizeBtn.addEventListener("click", function () {
         sizeIdx = (sizeIdx + 1) % sizes.length;
         root.style.setProperty("--font-size", sizes[sizeIdx] + "px");
@@ -585,6 +812,5 @@
       });
     })();
   </script>
-<p>Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</p>
 </body>
 </html>

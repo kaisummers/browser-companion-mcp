@@ -1,5 +1,7 @@
 # browser-companion-mcp
 
+Browser Companion MCP — locked logo: Variant 2 · Guided Cursor, signed `by rippleweave.com`. See [docs/BRAND.md](docs/BRAND.md) (AI-optimised) and [docs/brand.html](docs/brand.html) (human-readable).
+
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
 (local desktop clients such as Cursor and Claude Desktop, and remote agents such as Grok Bot)
 safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
@@ -208,7 +210,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
 | `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |
-| – | `BCM_UPLOAD_DIRS` | none (extra folders `upload_file` may read from, besides `<profile>/companion-uploads`) |
+| `--upload-dir <path>` | `BCM_UPLOAD_DIR` | OS default upload directory (see below). `upload_file` reads only from this one directory. |
 | `-h`, `--help` | – | show every option |
 
 ## Secret hygiene (relay & HTTP tokens)
@@ -308,7 +310,7 @@ The server exposes 36 MCP tools:
 | `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
 | `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
 | `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
-| `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
+| `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
@@ -380,7 +382,7 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (v6 — exports only `Ping()`, `ActivateWindow(pid, browserToken)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
    npx browser-companion-mcp@beta install-gnome-helper
    ```
@@ -390,6 +392,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
      ```bash
      npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
+   - **Foreground opens (AG-INC-047):** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (never a page title), and helper v6 matches that browser by exact WM_CLASS, refusing if matching windows belong to more than one process. A known PID that matches no window is never retried with PID 0. The helper never returns window titles. After installing helper v6, log out and back in so GNOME Shell loads it.
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
@@ -470,7 +473,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory, set with `--upload-dir` or `BCM_UPLOAD_DIR`. When neither is set, the default is `$XDG_DATA_HOME/browser-companion-mcp/uploads` on Linux (`~/.local/share/browser-companion-mcp/uploads` when `XDG_DATA_HOME` is unset), `~/Library/Application Support/browser-companion-mcp/uploads` on macOS, and `%LOCALAPPDATA%\browser-companion-mcp\uploads` on Windows. The default directory is created with mode `0700` if it is missing. Paths are canonicalised with `realpath`; traversal, symlinks that escape the directory, and non-regular files are refused. Every rejection, the startup log, and the `upload_file` tool description name the active upload directory.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 
@@ -490,6 +493,8 @@ The same local protections apply in every transport, because they run inside the
 
 - [Integration Guide](docs/INTEGRATION.md) — single-approval setup, MCP client configs (Cursor, Claude Desktop, Grok Bot, stdio), and graceful task focus / privacy handoff patterns.
 - [User Help & FAQ](docs/HELP.md) — visual indicators (border, hourglass, padlock, Tab Groups), privacy stand-off explained, port `9222` troubleshooting, and profile reset.
+- [Brand & Logo](docs/BRAND.md) — locked Guided Cursor logo specification ([human-readable guide](docs/brand.html)).
+- [Documentation home](docs/index.html) — human-readable docs with the locked logo lockup.
 
 ## Development
 
@@ -522,3 +527,15 @@ Resolution order (first non-empty wins):
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+## Documentation & RippleWeave Family Architecture
+
+Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave.com`), with **a.genticly.com** as the technical relay and apps hub.
+
+- **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
+- **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live `v0.5.0` runtime vs locked Option B + `rippleweave_app_base` target architecture
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 36 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
+- **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
+- **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
+- **Brand & Locked Final v20 Logo:** [`docs/BRAND.md`](docs/BRAND.md) · [`docs/brand.html`](docs/brand.html)

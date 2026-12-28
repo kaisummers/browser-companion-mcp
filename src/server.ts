@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
+import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
 export const VERSION = "0.5.0-rc.2";
@@ -404,7 +405,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("upload_file", {
     title: "Upload files to a file input",
-    description: "Set files on a file input in an owned tab. Only files inside the companion uploads folder (<profile>/companion-uploads) or folders listed in BCM_UPLOAD_DIRS are allowed.",
+    description: upload_file_tool_description(companion.active_upload_dir()),
     inputSchema: { targetId, selector: z.string().min(1), files: z.array(z.string().min(1)).min(1).max(20) },
   }, async ({ targetId, selector, files }) => run(companion, async () => json(await companion.uploadFile(targetId, { selector, files }))));
 
