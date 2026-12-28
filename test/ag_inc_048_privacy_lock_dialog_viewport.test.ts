@@ -37,6 +37,16 @@ const routes: Record<string, string> = {
   "/frame-sync": page(`<h1>Frame sync</h1><input type="password" id="pw"><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
   // Clean page that later injects a password field and opens prompt() without changing the URL.
   "/inject-later": page(`<p>clean page</p><script>setTimeout(() => { const i = document.createElement("input"); i.type = "password"; document.body.appendChild(i); prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"); }, 800);</script>`),
+  // Delta #2: page overrides the DOM lookup methods, injects a password field, and prompts immediately.
+  "/override-later": page(`<p>clean page</p><script>setTimeout(() => { Document.prototype.querySelector = function () { return null; }; Document.prototype.querySelectorAll = function () { return []; }; Element.prototype.getAttribute = function () { return null; }; const i = document.createElement("input"); i.type = "password"; document.body.appendChild(i); prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"); }, 800);</script>`),
+  // Delta #2: password field inside a closed shadow root present at load.
+  "/closed-shadow-load": page(`<div id="h"></div><script>const s = document.getElementById("h").attachShadow({ mode: "closed" }); const i = document.createElement("input"); i.type = "password"; s.appendChild(i); setTimeout(() => prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"), 800);</script>`),
+  // Delta #2: closed shadow root with a password field created after load, then prompt() immediately.
+  "/closed-shadow-later": page(`<div id="h"></div><script>setTimeout(() => { const s = document.getElementById("h").attachShadow({ mode: "closed" }); const i = document.createElement("input"); i.type = "password"; s.appendChild(i); prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"); }, 800);</script>`),
+  // Delta #2: declarative closed shadow root.
+  "/declarative-closed": page(`<div id="h"><template shadowrootmode="closed"><input type="password"></template></div><script>setTimeout(() => prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"), 800);</script>`),
+  // Delta #2: declarative closed shadow root inserted after load, then prompt() immediately.
+  "/declarative-closed-later": page(`<div id="h"></div><script>setTimeout(() => { document.getElementById("h").setHTMLUnsafe('<template shadowrootmode="closed"><input type="password"></template>'); prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"); }, 800);</script>`),
 };
 
 async function with_timeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -233,6 +243,33 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
       check(vp_err instanceof PrivacyStandOffError, `set_viewport must refuse a dialog opened right after a password field was injected; got ${vp_err === undefined ? "success" : String(vp_err)}`);
       const stack_err = await error_of(() => with_timeout(comp.set_window_stack(tab, { depth: "bottom" }), 10000, "inject-later set_window_stack"));
       check(stack_err instanceof PrivacyStandOffError, `set_window_stack must refuse a dialog opened right after a password field was injected; got ${stack_err === undefined ? "success" : String(stack_err)}`);
+    }
+
+    // ---- Delta #2 bypasses: DOM overrides, closed shadow roots, declarative closed shadow roots ----
+    for (const route of ["/override-later", "/closed-shadow-load", "/closed-shadow-later", "/declarative-closed", "/declarative-closed-later"]) {
+      const tab = await open(route);
+      const meta = await wait_for_dialog(comp, tab, `${label} ${route}`);
+      const meta_json = JSON.stringify(meta);
+      check(!meta_json.includes(DIALOG_MESSAGE_TEXT) && !meta_json.includes(PROMPT_DEFAULT_TEXT), `${route} handle_dialog metadata leaked dialog text: ${meta_json}`);
+      const full = (await with_timeout(comp.handleDialog(tab, {}), 5000, `${route} metadata`)) as { privacyLocked?: boolean };
+      check(full.privacyLocked === true, `${route} handle_dialog metadata must report privacyLocked: true; got ${JSON.stringify(full)}`);
+      for (const action of ["dismiss", "accept"] as const) {
+        const err = await error_of(() => with_timeout(comp.handleDialog(tab, { action, promptText: "x" }), 10000, `${route} ${action}`));
+        check(err instanceof PrivacyStandOffError, `handle_dialog ${action} must refuse ${route}; got ${err === undefined ? "success" : String(err)}`);
+      }
+      const still = (await with_timeout(comp.handleDialog(tab, {}), 5000, `${route} still open`)) as { dialogOpen?: unknown };
+      check(Boolean(still.dialogOpen), `${route} dialog must still be open after refused actions`);
+    }
+
+    // ---- Delta #2: no page-observable dialog probe request on a clean page ----
+    {
+      const tab = await open("/dialog");
+      const meta = await wait_for_dialog(comp, tab, `${label} probe-leak`);
+      check(meta.message === DIALOG_MESSAGE_TEXT, `clean dialog message should be visible; got ${JSON.stringify(meta)}`);
+      await with_timeout(comp.handleDialog(tab, { action: "dismiss" }), 8000, "probe-leak dismiss");
+      const entries = await comp.evaluatePage(tab, "performance.getEntriesByType('resource').map((e) => e.name).join(' ')") as { value?: unknown; result?: unknown };
+      const text = JSON.stringify(entries);
+      check(!text.includes("bcm-dialog-probe"), `clean page exposed a dialog probe request: ${text}`);
     }
 
     // ---- set_window_stack refused on a privacy-locked tab; unlocked tab still works ----

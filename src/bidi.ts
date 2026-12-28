@@ -772,7 +772,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
           "script.evaluate",
           {
             expression: String(params.expression ?? ""),
-            target: { context },
+            // AG-INC-048: an optional sandbox runs the privacy check in a realm the page cannot tamper with.
+            target: typeof params.sandbox === "string" && params.sandbox ? { context, sandbox: params.sandbox } : { context },
             awaitPromise: Boolean(params.awaitPromise),
             resultOwnership: "none",
           },
@@ -936,7 +937,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
         // Evaluate in a (child) browsing context. Returns by value.
         const res = await this.raw.send<any>("script.evaluate", {
           expression: String(params.expression ?? ""),
-          target: { context: String(params.frameId ?? "") },
+          target: typeof params.sandbox === "string" && params.sandbox
+            ? { context: String(params.frameId ?? ""), sandbox: params.sandbox }
+            : { context: String(params.frameId ?? "") },
           awaitPromise: true,
           resultOwnership: "none",
         }, timeoutMs);
@@ -945,6 +948,19 @@ export class BidiProtocolAdapter implements ProtocolClient {
           return { result: {}, exceptionDetails: { text, exception: { description: text } } } as T;
         }
         return { result: { value: deserializeRemoteValue(res.result) } } as T;
+      }
+
+      case "BCM.closedShadowPrivate": {
+        // AG-INC-048: browser-side serialization of the document including closed shadow roots.
+        const context = String(params.frameId ?? sessionId ?? "");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression: "document",
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 64, includeShadowTree: "all" },
+        }, timeoutMs);
+        return { tree: res?.result ?? null } as T;
       }
 
       case "Page.createIsolatedWorld": {

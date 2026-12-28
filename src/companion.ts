@@ -66,8 +66,8 @@ import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
   PRIVACY_WATCH_SCRIPT,
-  dialog_privacy_probe_script,
-  DIALOG_PROBE_HOST,
+  scan_privacy_snapshot,
+  dom_mutation_may_be_sensitive,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -337,14 +337,13 @@ export class Companion {
   /** AG-INC-048: main-frame navigation generation. A DOM privacy check records the generation it started in. */
   private privacy_doc_seq = new Map<string, number>();
   private privacy_checked_seq = new Map<string, number>();
-  /** AG-INC-048: latest pre-dialog privacy report from the Chromium document-start dialog hook. */
-  private dialog_probe = new Map<string, "clean" | "sensitive" | "unverified">();
+  /** AG-INC-048: Chromium browser-side DOM baseline for dialog privacy (CDP DOM domain, never page script). */
+  private dom_baseline = new Map<string, { verified: boolean; dirty: boolean; gen: number }>();
+  private dom_tracking_sessions = new Set<string>();
   /** AG-INC-048: fresh privacy result for the dialog currently open (clean only when verified while it is open). */
   private dialog_fresh = new Map<string, "clean" | "sensitive" | "unverified">();
   /** AG-INC-048: original dialog text, kept so a dialog redacted at capture can be shown once freshly verified clean. */
   private dialog_original = new Map<string, DialogInfo>();
-  /** AG-INC-048: per-companion-session secret authenticating Chromium pre-dialog probe requests. */
-  private readonly dialog_probe_token = crypto.randomBytes(16).toString("hex");
   /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
   private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
@@ -1214,20 +1213,9 @@ export class Companion {
         void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
         return;
       }
-      if (method === "Network.requestWillBeSent" && sessionId) {
-        const probe_tid = this.sessionToTarget.get(browserKey + ":" + sessionId);
-        const probe_url = typeof params?.request?.url === "string" ? params.request.url : "";
-        const probe_prefix = `https://${DIALOG_PROBE_HOST}/`;
-        if (probe_tid && probe_url.startsWith(probe_prefix)) {
-          // Only a request carrying this session's secret token is a genuine hook report; page-forged ones are ignored.
-          const parts = probe_url.slice(probe_prefix.length).split(/[?#]/)[0].split("/");
-          const state = parts.length === 2 && parts[0] === this.dialog_probe_token ? parts[1] : "";
-          if (state === "clean" || state === "sensitive" || state === "unverified") {
-            this.dialog_probe.set(probe_tid, state);
-            if (this.observations.get(probe_tid)?.dialog) this.dialog_fresh.set(probe_tid, state);
-          }
-          return;
-        }
+      if (method.startsWith("DOM.") && sessionId) {
+        const dom_tid = this.sessionToTarget.get(browserKey + ":" + sessionId);
+        if (dom_tid) this.note_dom_mutation(dom_tid, method, params);
       }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
@@ -1714,8 +1702,9 @@ export class Companion {
 
   /**
    * AG-INC-048: fresh boolean-only privacy result for the dialog currently open.
-   * Firefox BiDi still answers script evaluation while a dialog is open. Chromium does not, so it relies on
-   * the report the document-start hook sent just before the dialog opened. Missing reports are unverified.
+   * Firefox BiDi still answers script evaluation while a dialog is open, run in a BiDi sandbox the page
+   * cannot tamper with, plus a browser-side closed-shadow snapshot. Chromium blocks DOM commands while a
+   * dialog is open, so it relies on the CDP DOM baseline and mutation tracking recorded before it opened.
    */
   private async fresh_dialog_privacy(h: BrowserHandle, target_id: string, session_id: string): Promise<"clean" | "sensitive" | "unverified"> {
     if (!this.observations.get(target_id)?.dialog) return "unverified";
@@ -1732,13 +1721,15 @@ export class Companion {
     try {
       const r = await h.client.send<{ result?: { value?: { reason?: PrivacyReason | null; crossOriginFrames?: string[] } }; exceptionDetails?: unknown }>(
         "Runtime.evaluate",
-        { expression: PRIVACY_BOOLEAN_CHECK_SCRIPT, returnByValue: true },
+        { expression: PRIVACY_BOOLEAN_CHECK_SCRIPT, sandbox: "bcm_privacy", returnByValue: true },
         session_id,
         timeout_ms,
       );
       if (r.exceptionDetails || !r.result?.value) return "unverified";
       const res = r.result.value;
       if (res.reason) return "sensitive";
+      const shadow = await this.bidi_closed_shadow_privacy(h, session_id, session_id, timeout_ms);
+      if (shadow !== "clean") return shadow;
       const tree = await this.frameTree(h, session_id).catch(() => null);
       if (!tree) return "unverified";
       for (const f of tree) {
@@ -1747,15 +1738,24 @@ export class Companion {
       const children = tree.filter((n) => n.depth > 0);
       if ((res.crossOriginFrames?.length ?? 0) > 0 || children.length > 0) {
         for (const f of children) {
-          const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, session_id, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, timeout_ms).catch(() => null);
+          const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, session_id, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, timeout_ms, "bcm_privacy").catch(() => null);
           if (!fr) return "unverified";
           if (fr.reason) return "sensitive";
+          const child_shadow = await this.bidi_closed_shadow_privacy(h, session_id, f.frameId, timeout_ms);
+          if (child_shadow !== "clean") return child_shadow;
         }
       }
       return "clean";
     } catch {
       return "unverified";
     }
+  }
+
+  /** AG-INC-048: browser-side Firefox view of closed shadow roots in one browsing context. Errors fail closed. */
+  private async bidi_closed_shadow_privacy(h: BrowserHandle, session_id: string, frame_id: string, timeout_ms: number): Promise<"clean" | "sensitive" | "unverified"> {
+    const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, session_id, timeout_ms).catch(() => null);
+    if (!hit || hit.tree === undefined || hit.tree === null) return "unverified";
+    return scan_privacy_snapshot(hit.tree);
   }
 
   private async reconcilePrivacy(
@@ -1881,10 +1881,75 @@ export class Companion {
 
     if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
     if (opts.navComplete) clear_nav_pending();
+    // AG-INC-048: refresh the Chromium browser-side DOM baseline while no dialog blocks DOM commands.
+    if (!this.isBidi(h)) await this.refresh_dom_baseline(h, targetId, sessionId);
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
     return { locked: false };
+  }
+
+  private async enable_dom_tracking(h: BrowserHandle, sessionId: string): Promise<void> {
+    if (this.dom_tracking_sessions.has(sessionId)) return;
+    try {
+      await h.client.send("DOM.enable", {}, sessionId);
+      this.dom_tracking_sessions.add(sessionId);
+    } catch {
+      // Without DOM events a later baseline cannot be trusted; dialogs then fail closed.
+    }
+  }
+
+  /** AG-INC-048: a CDP DOM event after the clean baseline invalidates it when it could add a sensitive field. */
+  private note_dom_mutation(tid: string, method: string, params: any): void {
+    const baseline = this.dom_baseline.get(tid);
+    if (!baseline) return;
+    baseline.gen += 1;
+    if (method === "DOM.documentUpdated") {
+      baseline.verified = false;
+      baseline.dirty = true;
+      return;
+    }
+    if (dom_mutation_may_be_sensitive(method, params)) baseline.dirty = true;
+  }
+
+  private chromium_dialog_baseline_clean(tid: string): boolean {
+    const baseline = this.dom_baseline.get(tid);
+    return Boolean(baseline?.verified) && !baseline?.dirty;
+  }
+
+  /**
+   * AG-INC-048: take a browser-side CDP DOM snapshot (pierce includes open and closed shadow roots and
+   * same-origin child documents) and mark it as the clean baseline only if it is clean, no child frame is
+   * unchecked or out of process, and no mutation arrived while the snapshot was taken.
+   */
+  private async refresh_dom_baseline(h: BrowserHandle, tid: string, sessionId: string): Promise<void> {
+    if (this.observations.get(tid)?.dialog) return;
+    await this.enable_dom_tracking(h, sessionId);
+    const baseline = this.dom_baseline.get(tid) ?? { verified: false, dirty: true, gen: 0 };
+    this.dom_baseline.set(tid, baseline);
+    const gen_at_start = baseline.gen;
+    let result: "clean" | "sensitive" | "unverified" = "unverified";
+    try {
+      if (!this.dom_tracking_sessions.has(sessionId)) throw new Error("dom tracking unavailable");
+      const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId, 5000);
+      result = scan_privacy_snapshot(doc?.root);
+      if (result === "clean") {
+        const tree = await this.frameTree(h, sessionId);
+        if (!tree.length) result = "unverified";
+        // Out-of-process frames report mutations on their own session after the dialog event; fail closed.
+        if (tree.some((f) => f.oopif)) result = "unverified";
+        if ((this.unchecked_frames.get(tid)?.size ?? 0) > 0) result = "unverified";
+      }
+    } catch {
+      result = "unverified";
+    }
+    if (baseline.gen !== gen_at_start && result === "clean") {
+      // A mutation landed while snapshotting; keep the previous state unless it was already dirty.
+      if (!baseline.verified) baseline.dirty = true;
+      return;
+    }
+    baseline.verified = result === "clean";
+    baseline.dirty = result !== "clean";
   }
 
   /** Enforce both tab ownership and privacy stand-off before any content-reading or input tool runs. */
@@ -2771,11 +2836,9 @@ export class Companion {
     // network events arriving during observer setup are never dropped by handleObservationEvent.
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
-    // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so install the
-    // document-start hook that reports the boolean privacy result just before a dialog opens.
-    if (!this.isBidi(h)) {
-      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: dialog_privacy_probe_script(this.dialog_probe_token) }, sessionId).catch(() => undefined);
-    }
+    // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so track browser-side
+    // DOM mutations from a clean CDP snapshot taken before any dialog opens. No page script is trusted.
+    if (!this.isBidi(h)) await this.enable_dom_tracking(h, sessionId);
     this.obs(targetId).enabled = false;
     // A fresh session starts with every CDP domain disabled.
     this.runtime_console_enabled.delete(targetId);
@@ -3935,10 +3998,9 @@ export class Companion {
     const locked = Boolean(this.privacyLocks.get(tid)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(tid)?.url));
     if (method === "Page.javascriptDialogOpening") {
       const dialog_url = this.ownership.get(tid)?.url;
-      // AG-INC-048: the pre-dialog report belongs to this dialog only.
-      const probe = this.dialog_probe.get(tid);
-      this.dialog_probe.delete(tid);
-      this.dialog_fresh.set(tid, probe ?? "unverified");
+      // AG-INC-048: Chromium decides from the browser-side DOM baseline and the mutations delivered before
+      // this event (Blink emits them synchronously). Firefox re-checks live in a BiDi sandbox while open.
+      this.dialog_fresh.set(tid, this.isBidi(h) ? "unverified" : this.chromium_dialog_baseline_clean(tid) ? "clean" : "unverified");
       // AG-INC-048: keep the text only while it is unverified; output paths redact unless freshly verified clean.
       const original: DialogInfo = {
         type: String(params?.type ?? "alert"),
@@ -3961,7 +4023,6 @@ export class Companion {
     if (method === "Page.javascriptDialogClosed") {
       o.dialog = undefined;
       this.dialog_fresh.delete(tid);
-      this.dialog_probe.delete(tid);
       this.dialog_original.delete(tid);
       return;
     }
@@ -4187,7 +4248,7 @@ export class Companion {
   }
 
   /** Evaluate in a frame. Top frame uses the tab session; child frames use isolated worlds (CDP) or the child context (BiDi). */
-  private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000): Promise<T> {
+  private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000, sandbox?: string): Promise<T> {
     let contextId: number | string | undefined;
     let useBidiFrame = false;
     if (frameId && this.isBidi(h)) {
@@ -4202,7 +4263,7 @@ export class Companion {
       contextId = w.executionContextId;
     }
     const r = useBidiFrame
-      ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression }, undefined, timeoutMs)
+      ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression, ...(sandbox ? { sandbox } : {}) }, undefined, timeoutMs)
       : await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}) }, sessionId, timeoutMs);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
     return r.result?.value as T;
