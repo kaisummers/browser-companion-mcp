@@ -45,6 +45,7 @@ import {
 } from "./labels.js";
 import { ensureBotCursorScript } from "./cursor.js";
 import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand } from "./agent-brand.js";
+import { agent_icon_script, agent_icon_status, load_agent_icon_override, resolve_agent_icon, type agent_icon_override } from "./agent_icon.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
@@ -66,6 +67,20 @@ import {
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
+import {
+  UserBrowserSessionManager,
+  UserBrowserSessionError,
+  type EndUserBrowserSessionResult,
+  type RequestUserBrowserSessionInput,
+  type RequestUserBrowserSessionResult,
+} from "./user_browser_session.js";
+import {
+  NativeIpcClient,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  write_deny_sites_for_native_host,
+} from "./native_messaging_host.js";
+import { resolve_configured_deny_sites } from "./user_browser_session.js";
 import { jsString, withHelpers } from "./page-helpers.js";
 import {
   consoleArgsText,
@@ -276,6 +291,8 @@ export class Companion {
   readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  readonly user_browser_session: UserBrowserSessionManager;
+  private readonly user_session_ipc: NativeIpcClient;
   private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
@@ -309,8 +326,14 @@ export class Companion {
   private runtime_console_enabled = new Set<string>();
   /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
   private console_seen_stamps = new Map<string, Set<string>>();
+  /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
+  private readonly agent_icon_override: agent_icon_override;
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
+    this.agent_icon_override = load_agent_icon_override(config.agent_icon, config.agent_icon_sha256);
+    if (this.agent_icon_override.state === "rejected") {
+      process.stderr.write("browser-companion-mcp: --agent-icon ignored, using the monogram: " + this.agent_icon_override.reason + "\n");
+    }
     this.browser = opts.primaryManager ?? new BrowserManager(config);
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
@@ -332,6 +355,18 @@ export class Companion {
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
+    // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
+    const deny_sites = resolve_configured_deny_sites(process.argv.slice(2), this.env);
+    this.user_browser_session = new UserBrowserSessionManager({ deny_sites });
+    this.user_session_ipc = new NativeIpcClient({
+      runtime_dir: default_user_session_ipc_dir(this.env),
+      session_id: user_session_ipc_id(this.env),
+    });
+    try {
+      write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
+    } catch {
+      // Publishing deny-sites is best effort; the native host also reads env/argv.
+    }
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -470,6 +505,7 @@ export class Companion {
   disconnectAll(): void {
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
+    void this.user_browser_session.end_user_browser_session().catch(() => {});
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
       mgr.disconnect();
@@ -500,10 +536,102 @@ export class Companion {
       ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
       staleOwnedTabs: anyRunning ? owned.filter((t) => !live.has(t.targetId)).length : 0,
       privacyLockedTabs: lockedCount,
+      agent_icon: agent_icon_status(this.agent_icon_override),
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
+      user_browser_session: this.user_browser_session.get_status(),
     };
+  }
+
+  /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
+  async request_user_browser_session(
+    input: RequestUserBrowserSessionInput = {},
+  ): Promise<RequestUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
+    if ((input.browser ?? "chromium") === "firefox") {
+      return this.user_browser_session.request_user_browser_session({ ...input, agent_id: active_agent });
+    }
+    // H5: forward to the --native-host process over the authenticated local IPC so the request reaches the extension.
+    try {
+      const reply = await this.user_session_ipc.request({
+        op: "request_user_browser_session",
+        ...input,
+        agent_id: active_agent,
+      });
+      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      throw new Error(String(reply.error ?? "native_host_request_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    // H5: fail closed — without the native host the request can never reach the extension.
+    return {
+      ok: false,
+      supported: true,
+      browser: "chromium",
+      status: "unsupported",
+      message:
+        "User Session Bridge native host is not running. Install it with `browser-companion-mcp install-native-host --extension-id <id>` and enable the User Session Bridge extension.",
+    };
+  }
+
+  /**
+   * AG-CR-131: Run a user-tab action (named read operation or allowlisted CDP method) on a granted tab.
+   * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
+   */
+  async user_browser_tab_action(input: {
+    tab_id: number;
+    operation?: string;
+    method?: string;
+    params?: Record<string, unknown>;
+    extra_args?: Record<string, unknown>;
+  }): Promise<unknown> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      if (reply.ok === true) return reply.result;
+      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    if (input.operation !== undefined) {
+      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+    }
+    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+  }
+
+  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
+      // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
+      return {
+        ok: false,
+        revoked_grant_ids: [],
+        detached_tab_ids: [],
+        cleared_pending_requests: 0,
+      };
+    } catch (err) {
+      // Low: fall back to the local manager only when the native host is actually unavailable.
+      if ((err as Error).message !== "native_host_unavailable") {
+        return {
+          ok: false,
+          revoked_grant_ids: [],
+          detached_tab_ids: [],
+          cleared_pending_requests: 0,
+        };
+      }
+    }
+    return this.user_browser_session.end_user_browser_session(grant_id);
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -1524,6 +1652,16 @@ export class Companion {
     return this.cursorLabel(targetId);
   }
 
+  /**
+   * AG-CR-119: icon for a resolved agent label. The custom PNG applies only to the configured --agent-name
+   * brand, or, when no agent name is configured, to the fallback label ("Agent" or a custom --label).
+   */
+  private agent_icon_for(label: string) {
+    const configured = resolveAgentBrand(this.config.agentName);
+    const fallback = this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL;
+    return resolve_agent_icon(label, this.agent_icon_override, configured ?? fallback);
+  }
+
   /** Labels whose leading title prefix must be stripped: the current one, the configured one, and any applied earlier. */
   private stripLabels(current: string): string[] {
     return [...new Set([current, this.config.label, ...this.appliedTitleLabels])];
@@ -1553,7 +1691,8 @@ export class Companion {
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1565,7 +1704,8 @@ export class Companion {
     down: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
@@ -3905,6 +4045,8 @@ export class Companion {
     const message = sanitizeText((p.message ?? (p.state === "working" ? "Please wait" : "Your turn")).trim(), 160);
     const label = this.tabLabel(id);
     await this.evaluate(h, sessionId, handoverShowScript(p.state, message, label));
+    // AG-CR-119: the controlling agent icon beside the banner caption (closed shadow root, canvas only).
+    await this.evaluate(h, sessionId, agent_icon_script(this.agent_icon_for(this.cursorLabel(id)), "handover")).catch(() => undefined);
     this.handoverTabs.add(id);
     this.ensureHandoverHeartbeat();
     return { targetId: id, state: p.state, message, advisoryOnly: true };
