@@ -321,6 +321,7 @@ The server exposes 43 MCP tools:
 | `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
+| `set_emulation` | Per-tab emulation overrides: `location`, `timezone`, `language`, `color_scheme`, `reduced_motion`, `offline`, or `reset: true` (Firefox reports unsupported media settings cleanly) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
 | `find_element` | Find elements in an owned tab by a plain description; ranked selectors, says when nothing matches, never returns field values |
 

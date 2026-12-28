@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,7 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport, type GeoGrantRecord } from "./emulation.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
@@ -356,6 +358,8 @@ export class Companion {
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
     this.ownership = new OwnershipStore(this.browser.profileDir, { companionId: this.companion_id });
+    this.geo_grants.on_change = () => this.persist_geo_grants();
+    this.load_persisted_geo_grants();
     this.custom_owned_browsers = Boolean(opts.ownedBrowsers);
     this.ownedBrowsers =
       opts.ownedBrowsers ??
@@ -500,6 +504,18 @@ export class Companion {
   /** Disconnect CDP sockets for primary and all secondary browser instances without killing detached browsers. */
   /** AG-CR-021/027: remove handover banners and recording indicators, stop recordings and timers. */
   private async clearAllSignals(): Promise<void> {
+    // Restore geolocation permissions granted by set_emulation before the browsers go away,
+    // because Chromium persists granted permissions in the profile.
+    await this.stale_geo_reconcile.catch(() => undefined);
+    for (const scope of this.geo_grants.scopes()) {
+      const mgr = this.getManagerForKey(scope as BrowserKey);
+      if (!mgr) continue;
+      const h = await mgr.connect().catch(() => undefined);
+      if (!h) continue;
+      for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+        await this.release_geo_grants_for_tab(h, scope, tid);
+      }
+    }
     for (const [tid, o] of this.observations) {
       if (o.recording?.timer) clearInterval(o.recording.timer);
       o.recording = undefined;
@@ -520,7 +536,11 @@ export class Companion {
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
   }
 
-  disconnectAll(): void {
+  async disconnectAll(): Promise<void> {
+    // AG-CR-115: the browser keeps running for reconnect, so restore geolocation grants made by
+    // set_emulation before detaching; otherwise the restarted server has an empty tracker and
+    // can never revoke them. Best-effort and bounded so one broken session cannot block detach.
+    await this.revoke_tracked_geo_grants_before_detach();
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     void this.user_browser_session.end_user_browser_session().catch(() => {});
@@ -801,7 +821,16 @@ export class Companion {
   }
 
   private syncStateStoresToProfileDir(profileDir: string): void {
+    const prev_geo_file = this.geo_grants_file();
     this.ownership.setProfileDir(profileDir);
+    const next_geo_file = this.geo_grants_file();
+    if (prev_geo_file !== next_geo_file && fs.existsSync(prev_geo_file)) {
+      try {
+        if (fs.existsSync(next_geo_file)) fs.rmSync(prev_geo_file, { force: true });
+        else fs.renameSync(prev_geo_file, next_geo_file);
+      } catch { /* keep going; load below is best-effort */ }
+    }
+    if (this.geo_grants_loaded_path !== next_geo_file) this.load_persisted_geo_grants();
     if (!this.custom_owned_browsers) {
       this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
     }
@@ -1185,6 +1214,7 @@ export class Companion {
 
   private ensureClientEventHooks(h: BrowserHandle, browserKey: BrowserKey): void {
     if (this.hookedClients.has(h.client)) return;
+    this.queue_stale_geo_reconcile(h, browserKey);
     this.hookedClients.add(h.client);
     // Clear any stale cached sessions belonging to an earlier ProtocolClient for this browser.
     const prefix = browserKey + ":";
@@ -1206,6 +1236,7 @@ export class Companion {
         if (navTid) this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        void this.release_geo_grants_for_tab(h, browserKey, params.targetId);
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
         this.network_mocks.clear_tab(params.targetId);
@@ -1215,6 +1246,9 @@ export class Companion {
         const tid = params.targetInfo.targetId as string | undefined;
         if (tid && this.ownership.isOwned(tid)) {
           const url = typeof params.targetInfo.url === "string" ? params.targetInfo.url : undefined;
+          if (this.geo_grants.origins_of_tab(browserKey, tid).length > 0 || this.observations.get(tid)?.emulation?.location) {
+            void sync_tab_geo_origin(this.geo_transport(h, browserKey, tid), tid, this.observations.get(tid)?.emulation, url).catch(() => undefined);
+          }
           const prev = this.privacyLocks.get(tid);
           const urlReason = detectSensitiveUrl(url);
           if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
@@ -2991,12 +3025,15 @@ export class Companion {
           await h.client.send("Target.closeTarget", { targetId: id });
           closed.push(id);
         } catch { /* already gone */ }
+        await this.release_geo_grants_for_tab(h, key, id);
         if (sid) this.sessionToTarget.delete(key + ":" + sid);
         this.sessions.delete(id);
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
         this.clear_nav_privacy_state(id);
+        const tab_obs = this.observations.get(id);
+        if (tab_obs) tab_obs.emulation = undefined;
       }
     }
     this.ownership.remove(ids);
@@ -3686,6 +3723,14 @@ export class Companion {
   // ============================================================================================
 
   private observations = new Map<string, TabObservation>();
+  /** Geolocation permissions granted by set_emulation, refcounted per browser scope, origin and owned tab. */
+  private readonly geo_grants = new GeoGrantTracker();
+  /** Grants loaded from disk that a previous companion process left behind (crash/kill). */
+  private readonly stale_geo_grants = new Set<string>();
+  private stale_geo_reconcile: Promise<void> = Promise.resolve();
+  private geo_grants_loading = false;
+  /** Grants file already loaded by this process; a later launch_browser on the same profile must not reload it over live state. */
+  private geo_grants_loaded_path: string | null = null;
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -5001,6 +5046,229 @@ export class Companion {
     o.viewport = { width, height, deviceScaleFactor: dsf, mobile, touch: touchApplied, ...(p.orientation ? { orientation: p.orientation } : {}) };
     const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio, touchPoints: navigator.maxTouchPoints })").catch(() => undefined);
     return { targetId: id, requested: o.viewport, viewport: vp, ...(this.isBidi(h) && touch ? { note: "Touch emulation is not applied on Firefox." } : {}) };
+  }
+
+
+
+  private geo_grants_file(): string {
+    return path.join(path.dirname(this.ownership.file), "browser-companion-geo-grants.json");
+  }
+
+  private geo_grant_key(scope: string, origin: string, tab_id: string): string {
+    return scope + "\n" + origin + "\n" + tab_id;
+  }
+
+  private persist_geo_grants(): void {
+    if (this.geo_grants_loading) return;
+    const file = this.geo_grants_file();
+    try {
+      const records = this.geo_grants.records();
+      if (records.length === 0) {
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      const payload = { version: 1, companionId: this.companion_id, grants: records };
+      // Unpredictable name plus O_EXCL | O_NOFOLLOW: never write through a pre-planted file or symlink.
+      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(payload) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+    } catch {
+      /* persistence is best-effort; in-memory tracking still drives revocation */
+    }
+  }
+
+  /** Load grants persisted by a previous process so a crash/kill cannot orphan them. */
+  private load_persisted_geo_grants(): void {
+    const file = this.geo_grants_file();
+    this.geo_grants_loaded_path = file;
+    let parsed: { companionId?: string; grants?: GeoGrantRecord[] } | undefined;
+    let fd: number | undefined;
+    try {
+      if (!fs.lstatSync(file).isFile()) return; // refuse symlinks and non-regular files
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      parsed = JSON.parse(fs.readFileSync(fd, "utf8")) as { companionId?: string; grants?: GeoGrantRecord[] };
+    } catch {
+      return;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+    if (!parsed || !Array.isArray(parsed.grants)) return;
+    if (parsed.companionId && parsed.companionId !== this.companion_id) return;
+    this.geo_grants_loading = true;
+    try {
+      for (const rec of parsed.grants) {
+        if (!rec || typeof rec.scope !== "string" || typeof rec.origin !== "string" || !Array.isArray(rec.tab_ids)) continue;
+        if (!/^https?:\/\/[^/\s]+$/.test(rec.origin) || rec.scope.length > 64 || rec.origin.length > 512) continue;
+        for (const tab_id of rec.tab_ids) {
+          if (typeof tab_id !== "string" || tab_id.length === 0 || tab_id.length > 128) continue;
+          const key = this.geo_grant_key(rec.scope, rec.origin, tab_id);
+          if (this.geo_grants.origins_of_tab(rec.scope, tab_id).includes(rec.origin)) continue;
+          this.geo_grants.note_grant(rec.scope, tab_id, rec.origin);
+          this.stale_geo_grants.add(key);
+        }
+      }
+    } finally {
+      this.geo_grants_loading = false;
+    }
+  }
+
+  private queue_stale_geo_reconcile(h: BrowserHandle, browser_key: string): void {
+    if (this.stale_geo_grants.size === 0) return;
+    this.stale_geo_reconcile = this.stale_geo_reconcile
+      .then(() => this.reconcile_stale_geo_grants(h, browser_key))
+      .catch(() => undefined);
+  }
+
+  /**
+   * A previous companion process died without disconnectAll(). Its persisted grants are restored
+   * to "prompt" on reconnect, unless this process has since taken the same origin over again.
+   */
+  private async reconcile_stale_geo_grants(h: BrowserHandle, browser_key: string): Promise<void> {
+    if (this.isBidi(h)) {
+      for (const key of Array.from(this.stale_geo_grants)) {
+        if (key.startsWith(browser_key + "\n")) this.stale_geo_grants.delete(key);
+      }
+      return;
+    }
+    const stale_origins = new Set<string>();
+    for (const key of this.stale_geo_grants) {
+      const [scope, origin] = key.split("\n");
+      if (scope === browser_key && origin) stale_origins.add(origin);
+    }
+    for (const origin of stale_origins) {
+      const live_holder = this.geo_grants.records().some((rec) =>
+        rec.scope === browser_key && rec.origin === origin && rec.tab_ids.some((tab_id) => !this.stale_geo_grants.has(this.geo_grant_key(browser_key, origin, tab_id))),
+      );
+      if (!live_holder) {
+        const restored = await this.restore_geo_prompt_bounded(h, origin);
+        if (!restored) continue; // keep the persisted record so a later reconnect can retry
+      }
+      for (const tab_id of this.geo_grants.tabs_in_scope(browser_key)) {
+        const key = this.geo_grant_key(browser_key, origin, tab_id);
+        if (!this.stale_geo_grants.has(key)) continue;
+        this.stale_geo_grants.delete(key);
+        this.geo_grants.drop(browser_key, tab_id, origin);
+      }
+    }
+  }
+
+  private async with_geo_timeout<T>(work: Promise<T>, timeout_ms = 2000): Promise<T | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeout_ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Restore one origin's geolocation permission to "prompt". Returns false on error or timeout. */
+  private async restore_geo_prompt_bounded(h: BrowserHandle, origin: string): Promise<boolean> {
+    const failed = Symbol("failed");
+    const result = await this.with_geo_timeout<unknown>(
+      h.client.send("Browser.setPermission", { origin, permission: { name: "geolocation" }, setting: "prompt" }, undefined, 2000).catch(() => failed),
+    );
+    return result !== failed && result !== undefined;
+  }
+
+  /** Restore every tracked geolocation grant to "prompt" while CDP/BiDi sessions are still attached. */
+  private async revoke_tracked_geo_grants_before_detach(): Promise<void> {
+    await this.stale_geo_reconcile.catch(() => undefined);
+    const scopes = this.geo_grants.scopes();
+    if (scopes.length === 0) return;
+    await Promise.all(scopes.map(async (scope) => {
+      try {
+        const mgr = this.getManagerForKey(scope as BrowserKey);
+        if (!mgr) return;
+        const h = await this.with_geo_timeout(mgr.connect());
+        if (!h) return;
+        if (this.isBidi(h)) {
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+            for (const origin of this.geo_grants.origins_of_tab(scope, tid)) this.geo_grants.drop(scope, tid, origin);
+          }
+          return;
+        }
+        const origins = new Set<string>();
+        for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+          for (const origin of this.geo_grants.origins_of_tab(scope, tid)) origins.add(origin);
+        }
+        for (const origin of origins) {
+          if (!(await this.restore_geo_prompt_bounded(h, origin))) continue;
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) this.geo_grants.drop(scope, tid, origin);
+        }
+      } catch {
+        /* one broken browser must not block the others or the detach */
+      }
+    }));
+  }
+
+  /** Transport for geolocation-grant bookkeeping on a tab that may already be closing. */
+  private geo_transport(h: BrowserHandle, browser_key: string, tab_id: string): EmulationTransport {
+    const sid = this.sessions.get(tab_id);
+    return {
+      is_bidi: this.isBidi(h),
+      send: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, sid),
+      send_browser: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression) => {
+        if (!sid) return undefined;
+        const val = await this.evaluate(h, sid, expression).catch(() => undefined);
+        return typeof val === "string" ? val : undefined;
+      },
+      browser_scope: browser_key,
+      geo_grants: this.geo_grants,
+      tab_id,
+    };
+  }
+
+  private async release_geo_grants_for_tab(h: BrowserHandle, browser_key: string, tab_id: string): Promise<void> {
+    if (this.geo_grants.origins_of_tab(browser_key, tab_id).length === 0) return;
+    await release_tab_geo_grants(this.geo_transport(h, browser_key, tab_id), tab_id).catch(() => undefined);
+  }
+
+  /** AG-CR-115: Per-tab emulation overrides (location, timezone, language, color_scheme, reduced_motion, offline). */
+  async set_emulation(
+    targetId: string | undefined,
+    input: EmulationInput,
+  ): Promise<EmulationResult> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change emulation settings on");
+    await this.stale_geo_reconcile;
+    const tab_obs = this.obs(id);
+    if (!tab_obs.emulation) tab_obs.emulation = {};
+    const transport = {
+      is_bidi: this.isBidi(h),
+      send: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, sessionId),
+      send_browser: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression: string): Promise<string | undefined> => {
+        const val = await this.evaluate(h, sessionId, expression);
+        return typeof val === "string" ? val : undefined;
+      },
+      browser_scope: this.ownership.get(id)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom",
+
+      geo_grants: this.geo_grants,
+      tab_id: id,
+    };
+    const result = await apply_emulation(id, transport, tab_obs.emulation, input);
+    if (Object.keys(result.active).length === 0 && !tab_obs.emulation.original_user_agent) {
+      tab_obs.emulation = undefined;
+    }
+    return result;
   }
 
   async recording(

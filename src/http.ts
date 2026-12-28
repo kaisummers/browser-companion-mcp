@@ -494,7 +494,7 @@ export async function startHttpServer(
     }
     sessions.clear();
     recovered_sessions.clear();
-    companion.disconnectAll();
+    await companion.disconnectAll();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
 

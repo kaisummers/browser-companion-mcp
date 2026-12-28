@@ -488,6 +488,25 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
   }, async (a) => run(companion, async () => json(await companion.setViewport(a.targetId, a))));
 
+  server.registerTool("set_emulation", {
+    title: "Emulate location, time zone, language, media preferences, or offline mode",
+    description: "Override per-tab emulation settings on one owned tab: location ({ latitude, longitude, accuracy? }), IANA timezone, BCP-47 language, color_scheme (dark | light | no-preference | system), reduced_motion (reduce | no-preference | system), and offline (true | false). Pass null for any setting or reset: true to restore normal behaviour. Settings not supported by Firefox WebDriver BiDi are reported in unsupported.",
+    inputSchema: {
+      targetId,
+      location: z.object({
+        latitude: z.number(),
+        longitude: z.number(),
+        accuracy: z.number().optional(),
+      }).nullable().optional(),
+      timezone: z.string().nullable().optional(),
+      language: z.string().nullable().optional(),
+      color_scheme: z.enum(["dark", "light", "no-preference", "system"]).nullable().optional(),
+      reduced_motion: z.enum(["reduce", "no-preference", "system"]).nullable().optional(),
+      offline: z.boolean().nullable().optional(),
+      reset: z.boolean().optional(),
+    },
+  }, async (a) => run(companion, async () => json(await companion.set_emulation(a.targetId, a))));
+
   server.registerTool("recording", {
     title: "Record an owned tab to local frames",
     description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
@@ -536,7 +555,14 @@ export async function startStdioServer(config: CompanionConfig): Promise<void> {
   const { server, companion } = createServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const shutdown = () => { companion.disconnectAll(); process.exit(0); };
+  let shutting_down = false;
+  const shutdown = () => {
+    if (shutting_down) return;
+    shutting_down = true;
+    // Wait for geolocation grants to be restored before exiting, but never hang shutdown.
+    const exit_timer = setTimeout(() => process.exit(0), 4000);
+    void companion.disconnectAll().then(() => process.exit(0), () => process.exit(0));
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   process.stdin.on("close", shutdown);
