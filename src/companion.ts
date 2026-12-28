@@ -306,6 +306,12 @@ export class Companion {
   private privacyLocks = new Map<string, PrivacyState>();
   private network_mocks = new NetworkMockRegistry();
   private nav_privacy_pending = new Map<string, { url?: string; started_at: number }>();
+  /** Top-level navigations in flight, until their load has been reconciled. */
+  private top_nav_loading = new Set<string>();
+  /** Child frames whose document has started but whose load has not yet been reconciled. tab -> frame -> url. */
+  private unchecked_frames = new Map<string, Map<string, string>>();
+  /** Last known child-frame document URLs (URL metadata only). tab -> frame -> url. */
+  private child_frame_urls = new Map<string, Map<string, string>>();
   private privacyCheckedUrl = new Map<string, string>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
@@ -801,7 +807,7 @@ export class Companion {
       this.sessions.delete(t.targetId);
       this.privacyLocks.delete(t.targetId);
       this.privacyCheckedUrl.delete(t.targetId);
-      this.nav_privacy_pending.delete(t.targetId);
+      this.clear_nav_privacy_state(t.targetId);
       this.workingTabs.delete(t.targetId);
     }
   }
@@ -1011,6 +1017,9 @@ export class Companion {
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
     this.nav_privacy_pending.clear();
+    this.top_nav_loading.clear();
+    this.unchecked_frames.clear();
+    this.child_frame_urls.clear();
     this.network_mocks.clear_all();
     this.launchingBrowsers.clear();
 
@@ -1063,7 +1072,7 @@ export class Companion {
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
         this.network_mocks.clear_tab(params.targetId);
-        this.nav_privacy_pending.delete(params.targetId);
+        this.clear_nav_privacy_state(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -1082,35 +1091,106 @@ export class Companion {
         method === "Page.frameStartedLoading"
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
-        const is_top = !params?.parentId && (!params?.frameId || params.frameId === tid);
-        if (tid && is_top && this.ownership.isOwned(tid)) {
-          const nav_url = typeof params?.url === "string" && params.url ? params.url : this.nav_privacy_pending.get(tid)?.url;
-          this.nav_privacy_pending.set(tid, { url: nav_url, started_at: Date.now() });
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const is_child = Boolean(params?.parentId) || Boolean(frame_id && tid && frame_id !== tid);
+        if (tid && this.ownership.isOwned(tid)) {
+          const nav_url = typeof params?.url === "string" && params.url ? params.url : undefined;
+          if (is_child && frame_id) {
+            this.mark_child_frame_unchecked(tid, frame_id, nav_url);
+          } else if (!is_child) {
+            // A new top-level document drops the previous document's child frames.
+            this.unchecked_frames.delete(tid);
+            this.child_frame_urls.delete(tid);
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, nav_url);
+          }
         }
       } else if (
-        (method === "Page.frameNavigated" && !params?.frame?.parentId) ||
+        method === "Page.frameNavigated" ||
         method === "Page.domContentEventFired" ||
         method === "Page.loadEventFired" ||
-        (method === "Page.frameStoppedLoading" && (!params?.frameId || params.frameId === (sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined)))
+        method === "Page.frameStoppedLoading" ||
+        method === "Page.frameDetached" ||
+        method === "Page.navigationFailed" ||
+        method === "Page.downloadWillBegin"
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
+          const frame_id = typeof params?.frameId === "string" ? params.frameId
+            : typeof params?.frame?.id === "string" ? params.frame.id : undefined;
+          const is_child = Boolean(params?.parentId) || Boolean(params?.frame?.parentId) || Boolean(frame_id && frame_id !== tid);
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
-          if (frameUrl && frameUrl !== "about:blank") {
+          if (is_child && frame_id && frameUrl) this.remember_child_frame_url(tid, frame_id, frameUrl);
+          if (!is_child && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
             this.ownership.update(tid, { url: frameUrl });
           }
-          const is_nav_complete =
+          const is_commit = method === "Page.frameNavigated";
+          if (is_child && is_commit && frame_id) {
+            // Child document committed; keep it unchecked until its load is reconciled.
+            this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
+          } else if (!is_child && is_commit) {
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, frameUrl);
+          }
+          const child_done = is_child && (
             method === "Page.domContentEventFired" ||
             method === "Page.loadEventFired" ||
-            method === "Page.frameStoppedLoading";
-          if (!is_nav_complete) {
-            this.nav_privacy_pending.set(tid, { url: frameUrl ?? this.nav_privacy_pending.get(tid)?.url, started_at: Date.now() });
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.frameDetached" ||
+            method === "Page.navigationFailed"
+          );
+          const top_done = !is_child && (
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.navigationFailed" ||
+            method === "Page.downloadWillBegin"
+          );
+          if (child_done || top_done || (!is_child && is_commit)) {
+            const pending_before = this.nav_privacy_pending.get(tid);
+            this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: child_done || top_done })
+              .then((privacy) => {
+                if (child_done && frame_id) this.unchecked_frames.get(tid)?.delete(frame_id);
+                if (method === "Page.frameDetached" && frame_id) this.child_frame_urls.get(tid)?.delete(frame_id);
+                if (top_done) this.top_nav_loading.delete(tid);
+                if ((child_done || top_done) && !privacy.locked) {
+                  const still_unchecked = (this.unchecked_frames.get(tid)?.size ?? 0) > 0;
+                  if (
+                    pending_before &&
+                    this.nav_privacy_pending.get(tid) === pending_before &&
+                    !still_unchecked &&
+                    !this.top_nav_loading.has(tid)
+                  ) {
+                    this.nav_privacy_pending.delete(tid);
+                  }
+                }
+                if (!privacy.locked) {
+                  const owned = this.ownership.get(tid);
+                  return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+                }
+                return undefined;
+              })
+              .catch(() => undefined);
           }
-          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: is_nav_complete })
+        }
+      } else if (method === "Browser.downloadWillBegin") {
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const tid = frame_id && this.ownership.isOwned(frame_id)
+          ? frame_id
+          : (sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined);
+        const sid = tid ? this.sessions.get(tid) : undefined;
+        if (tid && sid && this.ownership.isOwned(tid) && (this.nav_privacy_pending.has(tid) || this.top_nav_loading.has(tid))) {
+          const pending_before = this.nav_privacy_pending.get(tid);
+          this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true, navComplete: true })
             .then((privacy) => {
-              if (!privacy.locked) {
-                const owned = this.ownership.get(tid);
-                return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+              this.top_nav_loading.delete(tid);
+              if (
+                !privacy.locked &&
+                pending_before &&
+                this.nav_privacy_pending.get(tid) === pending_before &&
+                (this.unchecked_frames.get(tid)?.size ?? 0) === 0
+              ) {
+                this.nav_privacy_pending.delete(tid);
               }
               return undefined;
             })
@@ -1308,6 +1388,40 @@ export class Companion {
    * Check whether an owned tab is on a sensitive screen (URL metadata first, then strictly boolean-only DOM check).
    * When already locked on the same URL, stays locked with ZERO Runtime.evaluate calls on the page.
    */
+  private mark_nav_privacy_pending(tid: string, url?: string): void {
+    const prev = this.nav_privacy_pending.get(tid);
+    this.nav_privacy_pending.set(tid, { url: url || prev?.url, started_at: Date.now() });
+  }
+
+  private remember_child_frame_url(tid: string, frame_id: string, url?: string): void {
+    if (!url) return;
+    let urls = this.child_frame_urls.get(tid);
+    if (!urls) {
+      urls = new Map();
+      this.child_frame_urls.set(tid, urls);
+    }
+    urls.set(frame_id, url);
+  }
+
+  /** A child-frame document navigation started: pause mocking on the owning tab until it is reconciled. */
+  private mark_child_frame_unchecked(tid: string, frame_id: string, url?: string): void {
+    let frames = this.unchecked_frames.get(tid);
+    if (!frames) {
+      frames = new Map();
+      this.unchecked_frames.set(tid, frames);
+    }
+    frames.set(frame_id, url || frames.get(frame_id) || "");
+    this.remember_child_frame_url(tid, frame_id, url);
+    this.mark_nav_privacy_pending(tid, url);
+  }
+
+  private clear_nav_privacy_state(tid: string): void {
+    this.nav_privacy_pending.delete(tid);
+    this.top_nav_loading.delete(tid);
+    this.unchecked_frames.delete(tid);
+    this.child_frame_urls.delete(tid);
+  }
+
   private async reconcilePrivacy(
     h: BrowserHandle,
     targetId: string,
@@ -1317,17 +1431,19 @@ export class Companion {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
     if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
     const pending_at_start = this.nav_privacy_pending.get(targetId);
-    const clear_nav_pending = () => {
-      if (pending_at_start && this.nav_privacy_pending.get(targetId) === pending_at_start) {
-        this.nav_privacy_pending.delete(targetId);
-      }
+    const clear_nav_pending = (force = false) => {
+      if (!pending_at_start || this.nav_privacy_pending.get(targetId) !== pending_at_start) return;
+      // A newer navigation or an unchecked child frame keeps mocking paused, unless the tab is locked.
+      if (!force && this.top_nav_loading.has(targetId)) return;
+      if (!force && (this.unchecked_frames.get(targetId)?.size ?? 0) > 0) return;
+      this.nav_privacy_pending.delete(targetId);
     };
     const url = await this.getTargetUrl(h, targetId);
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
     if (urlReason) {
-      clear_nav_pending();
+      clear_nav_pending(true);
       if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
       }
@@ -1374,8 +1490,20 @@ export class Companion {
       if (existing?.locked) return existing;
     }
 
+    if (!domReason) {
+      try {
+        const tree = await this.frameTree(h, sessionId);
+        for (const f of tree) {
+          if (f.depth > 0 && detectSensitiveUrl(f.url)) {
+            domReason = detectSensitiveUrl(f.url) ?? null;
+            break;
+          }
+        }
+      } catch { /* frame tree unavailable */ }
+    }
+
     if (domReason) {
-      clear_nav_pending();
+      clear_nav_pending(true);
       if (url) this.privacyCheckedUrl.set(targetId, url);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
@@ -2573,7 +2701,10 @@ export class Companion {
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
-    this.nav_privacy_pending.set(id, { url: safe, started_at: Date.now() });
+    this.unchecked_frames.delete(id);
+    this.child_frame_urls.delete(id);
+    this.top_nav_loading.add(id);
+    this.mark_nav_privacy_pending(id, safe);
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
       if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
@@ -2586,6 +2717,7 @@ export class Companion {
       await doNav();
     }
 
+    this.top_nav_loading.delete(id);
     const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true, navComplete: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;
@@ -2645,7 +2777,7 @@ export class Companion {
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
-        this.nav_privacy_pending.delete(id);
+        this.clear_nav_privacy_state(id);
       }
     }
     this.ownership.remove(ids);
@@ -4262,8 +4394,15 @@ export class Companion {
       sec_fetch_dest !== "iframe" &&
       (!params?.frameId || params.frameId === tid);
 
+    const request_frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
     if (is_top_level_document) {
-      this.nav_privacy_pending.set(tid, { url: req_url, started_at: Date.now() });
+      this.unchecked_frames.delete(tid);
+      this.child_frame_urls.delete(tid);
+      this.top_nav_loading.add(tid);
+      this.mark_nav_privacy_pending(tid, req_url);
+    } else if (is_document) {
+      // Child-frame document: pause mocking on the owning tab until that frame is reconciled.
+      this.mark_child_frame_unchecked(tid, request_frame_id ?? "child-frame", req_url);
     }
     if (is_document) {
       await continue_req();
@@ -4277,6 +4416,17 @@ export class Companion {
     const should_pass_through = (): boolean => {
       if (!this.ownership.isOwned(tid)) return true;
       if (this.nav_privacy_pending.has(tid)) return true;
+      if (this.top_nav_loading.has(tid)) return true;
+      const unchecked = this.unchecked_frames.get(tid);
+      if (unchecked && unchecked.size > 0) return true;
+      if (request_frame_id && unchecked?.has(request_frame_id)) return true;
+      const known_frames = this.child_frame_urls.get(tid);
+      if (request_frame_id && known_frames?.has(request_frame_id) && detectSensitiveUrl(known_frames.get(request_frame_id))) return true;
+      if (known_frames) {
+        for (const frame_url of known_frames.values()) {
+          if (detectSensitiveUrl(frame_url)) return true;
+        }
+      }
       if (this.privacyLocks.get(tid)?.locked) return true;
       if (detectSensitiveUrl(req_url)) return true;
       const checked_url = this.privacyCheckedUrl.get(tid);

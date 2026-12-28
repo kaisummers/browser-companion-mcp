@@ -38,6 +38,10 @@ interface LocalTestServer {
     app_js: number;
     login_doc: number;
     login_app_js: number;
+    frame_app_js: number;
+    frame_login_app_js: number;
+    frame_ok_js: number;
+    download: number;
   };
   close: () => Promise<void>;
 }
@@ -64,6 +68,10 @@ async function start_local_server(): Promise<LocalTestServer> {
     app_js: 0,
     login_doc: 0,
     login_app_js: 0,
+    frame_app_js: 0,
+    frame_login_app_js: 0,
+    frame_ok_js: 0,
+    download: 0,
   };
   const server = http.createServer((req, res) => {
     const req_url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -113,6 +121,64 @@ async function start_local_server(): Promise<LocalTestServer> {
         <h1>Sign in</h1>
         <form><input type="password" name="pw" /></form>
       </body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/frame-app.js") {
+      counts.frame_app_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_frame_app_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/frame-login-app.js") {
+      counts.frame_login_app_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_frame_login_app_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/frame-ok.js") {
+      counts.frame_ok_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_frame_ok_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/frame-vault") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Vault frame</title><script src="/frame-app.js"></script></head><body>
+        <form><input type="password" name="pw" /></form>
+      </body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/login/frame") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Login frame</title><script src="/frame-login-app.js"></script></head><body>
+        <p>frame login</p>
+      </body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/frame-ok") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>OK frame</title><script src="/frame-ok.js"></script></head><body><p>ok</p></body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/host-vault-frame") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host vault</title></head><body><iframe src="/frame-vault"></iframe></body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/host-login-frame") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host login</title></head><body><iframe src="/login/frame"></iframe></body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/download.bin") {
+      counts.download += 1;
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Disposition": "attachment; filename=download.bin" });
+      res.end("download-bytes");
+      return;
+    }
+    if (req_url.pathname === "/host-download") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Download host</title></head><body><a id="dl" download href="/download.bin">download</a></body></html>`);
       return;
     }
     if (req_url.pathname === "/vault-form") {
@@ -273,6 +339,91 @@ test("AG-CR-116 unit: NetworkMockRegistry caps rules, filters by method, tracks 
   assert.throws(() => create_network_mock_rule("m2", { url_pattern: "/x", delay_ms: 99_999 }), /delay_ms/i);
   assert.equal(http_status_phrase(418), "I'm a Teapot");
 });
+
+
+async function locked(companion: Companion, tid: string): Promise<boolean> {
+  try {
+    await companion.list_network_mocks(tid);
+    return false;
+  } catch (e) {
+    return e instanceof PrivacyStandOffError;
+  }
+}
+
+async function run_iframe_privacy_checks(companion: Companion, srv: LocalTestServer, tid: string, label: string): Promise<void> {
+  const add_mock = async (pattern: string) => {
+    const added = await companion.add_network_mock(tid, {
+      url_pattern: pattern,
+      action: "fulfill",
+      status: 200,
+      content_type: pattern.endsWith(".js") ? "application/javascript" : "application/json",
+      body: pattern.endsWith(".js") ? "window.__spoofed_frame = true;" : JSON.stringify({ source: "mocked" }),
+    });
+    return (added.rule as { rule_id: string }).rule_id;
+  };
+
+  await companion.navigateTab(tid, srv.url + "/");
+  const vault_rule = await add_mock("/frame-app.js");
+  const login_rule = await add_mock("/frame-login-app.js");
+  const api_rule = await add_mock("/api/items");
+
+  const cases: Array<{ name: string; initial?: string; insert?: string; counter: "frame_app_js" | "frame_login_app_js" }> = [
+    { name: "vault iframe loaded with host", initial: "/host-vault-frame", counter: "frame_app_js" },
+    { name: "vault iframe inserted later", insert: "/frame-vault", counter: "frame_app_js" },
+    { name: "login iframe loaded with host", initial: "/host-login-frame", counter: "frame_login_app_js" },
+    { name: "login iframe inserted later", insert: "/login/frame", counter: "frame_login_app_js" },
+  ];
+
+  for (const c of cases) {
+    await companion.navigateTab(tid, srv.url + "/");
+    assert.equal(await locked(companion, tid), false, `${label}: host should be unlocked before ${c.name}`);
+    const before = srv.counts[c.counter];
+    if (c.initial) {
+      await companion.navigateTab(tid, srv.url + c.initial);
+    } else {
+      await companion.evaluatePage(tid, `(() => { const f = document.createElement("iframe"); f.src = ${JSON.stringify(c.insert)}; document.body.appendChild(f); return true; })()`);
+    }
+    await wait_until(() => srv.counts[c.counter] > before, 8_000, `${label}: real ${c.counter} for ${c.name}`);
+    await wait_until(() => locked(companion, tid), 8_000, `${label}: owning tab locks for ${c.name}`);
+  }
+
+  await companion.navigateTab(tid, srv.url + "/");
+  const listed = await companion.list_network_mocks(tid) as { rules: Array<{ rule_id: string; hits: number }> };
+  for (const rid of [vault_rule, login_rule]) {
+    const rule = listed.rules.find((x) => x.rule_id === rid);
+    assert.equal(rule?.hits, 0, `${label}: sensitive iframe script rule ${rid} must have 0 mock hits`);
+  }
+
+  // Non-sensitive iframe on a non-sensitive host must release the navigation pause so mocking resumes.
+  await companion.evaluatePage(tid, `(() => { const f = document.createElement("iframe"); f.id = "ok-frame"; f.src = "/frame-ok"; document.body.appendChild(f); return true; })()`);
+  await wait_until(() => srv.counts.frame_ok_js > 0, 8_000, `${label}: normal iframe script loaded`);
+  const real_before = srv.counts.api;
+  let mocked = false;
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const res = await companion.evaluatePage(tid, `(async () => { const r = await fetch("/api/items?resume=" + Date.now()); return (await r.json()).source; })()`) as { value: string };
+    if (res.value === "mocked") { mocked = true; break; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(mocked, true, `${label}: mocking on the host must resume after a normal iframe loads`);
+  assert.equal(srv.counts.api, real_before, `${label}: resumed mock must not hit the real API`);
+  void api_rule;
+
+  // <a download> must not leave mocking paused on the tab.
+  await companion.navigateTab(tid, srv.url + "/host-download");
+  await companion.click(tid, { selector: "#dl" });
+  await wait_until(() => srv.counts.download > 0, 8_000, `${label}: download started`);
+  let resumed_after_download = false;
+  const dl_deadline = Date.now() + 8_000;
+  const real_before_dl = srv.counts.api;
+  while (Date.now() < dl_deadline) {
+    const res = await companion.evaluatePage(tid, `(async () => { const r = await fetch("/api/items?dl=" + Date.now()); return (await r.json()).source; })()`) as { value: string };
+    if (res.value === "mocked") { resumed_after_download = true; break; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(resumed_after_download, true, `${label}: mocking must resume after an <a download> click`);
+  assert.equal(srv.counts.api, real_before_dl, `${label}: download resume must not hit the real API`);
+}
 
 // ---------------------------------------------------------------------------
 // Live Chromium integration test: fulfill, block, isolation, clear, tab close, privacy lock
@@ -657,6 +808,37 @@ test("AG-CR-116 live Firefox BiDi: fulfill API, block image, clear rules, tab cl
     }
 
     await companion.closeTab(tid_a, { force: true });
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profile_dir]);
+  }
+});
+
+test("AG-CR-116 live Chromium: same-origin sensitive iframe subresources pass through and normal iframe resumes mocking", async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-chr-frame-"));
+  const companion = new Companion(loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_iframe_privacy_checks(companion, srv, String(tab.targetId), "Chromium");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-116 live Firefox BiDi: same-origin sensitive iframe subresources pass through and normal iframe resumes mocking", { skip: !FIREFOX_BIN && "Firefox not installed" }, async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-ff-frame-"));
+  const companion = new Companion(loadConfig({ browser: FIREFOX_BIN, profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_iframe_privacy_checks(companion, srv, String(tab.targetId), "Firefox");
   } finally {
     await companion.stop({ force: true }).catch(() => undefined);
     await srv.close();

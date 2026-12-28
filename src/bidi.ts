@@ -356,6 +356,7 @@ const BIDI_SUBSCRIBED_EVENTS = [
   "browsingContext.domContentLoaded",
   "browsingContext.load",
   "browsingContext.navigationStarted",
+  "browsingContext.navigationFailed",
   "browsingContext.fragmentNavigated",
   "log.entryAdded",
   "network.beforeRequestSent",
@@ -380,6 +381,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
   private browserClosed = false;
   private readonly holderBacked: boolean;
   private fetch_intercepts = new Map<string, string>();
+  /** Child browsing context -> its parent context, so frame events route to the owning tab. */
+  private child_parent = new Map<string, string>();
 
   private constructor(
     readonly raw: BidiClient,
@@ -468,31 +471,65 @@ export class BidiProtocolAdapter implements ProtocolClient {
     }
   }
 
+  /** Top-level browsing context that owns this context (itself when it is a tab). */
+  private root_context(context: string): string {
+    let cur = context;
+    const seen = new Set<string>();
+    while (this.child_parent.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.child_parent.get(cur)!;
+    }
+    return cur;
+  }
+
   private handleBidiEvent(method: string, params: any): void {
     // AG-CR-024: BiDi log entries carry their browsing context in source.context.
     const context = typeof params?.context === "string" ? params.context
       : typeof params?.source?.context === "string" ? params.source.context : undefined;
     if (!context) return;
 
+    if (method === "browsingContext.contextCreated") {
+      const parent = typeof params?.parent === "string" && params.parent ? params.parent : undefined;
+      if (parent && parent !== context) this.child_parent.set(context, parent);
+      else this.child_parent.delete(context);
+      return;
+    }
+
+    // Child-frame events are delivered on the owning top-level tab session, with the child
+    // context as frameId and parentId set, so the companion can pause mocking for that tab.
+    const owner = this.root_context(context);
+    const is_child = owner !== context;
+    const parent_id = is_child ? (this.child_parent.get(context) ?? owner) : undefined;
+
     if (method === "browsingContext.navigationStarted" || method === "browsingContext.fragmentNavigated") {
       const url = typeof params?.url === "string" ? params.url : "";
       if (method === "browsingContext.navigationStarted") {
-        this.emit("Page.frameStartedNavigating", { frameId: context, url }, context);
+        this.emit("Page.frameStartedNavigating", { frameId: context, url, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
       }
-      this.emit("Target.targetInfoChanged", {
-        targetInfo: { targetId: context, type: "page", url, title: "" },
-      });
-      this.emit("Page.frameNavigated", { frame: { url } }, context);
+      if (!is_child) {
+        this.emit("Target.targetInfoChanged", {
+          targetInfo: { targetId: context, type: "page", url, title: "" },
+        });
+      }
+      this.emit("Page.frameNavigated", { frame: { id: context, url, ...(parent_id ? { parentId: parent_id } : {}) } }, owner);
     } else if (method === "browsingContext.domContentLoaded") {
-      this.emit("Page.domContentEventFired", {}, context);
+      this.emit("Page.domContentEventFired", { frameId: context, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
     } else if (method === "browsingContext.load") {
-      this.emit("Page.loadEventFired", {}, context);
+      this.emit("Page.loadEventFired", { frameId: context, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
+    } else if (method === "browsingContext.navigationFailed") {
+      this.emit("Page.navigationFailed", { frameId: context, url: params?.url, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
     } else if (method === "browsingContext.contextDestroyed") {
       const intercept = context ? this.fetch_intercepts.get(context) : undefined;
       if (context && intercept) {
         this.fetch_intercepts.delete(context);
         this.raw.sendBestEffort("network.removeIntercept", { intercept });
       }
+      if (is_child) {
+        this.child_parent.delete(context);
+        this.emit("Page.frameDetached", { frameId: context, parentId: parent_id }, owner);
+        return;
+      }
+      this.child_parent.delete(context);
       this.emit("Target.targetDestroyed", { targetId: context });
     } else if (method === "log.entryAdded") {
       // Map BiDi log entries onto the CDP console / exception events used by the companion.
@@ -509,7 +546,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
         requestId: req_id,
         type: undefined,
         request: { url: params?.request?.url, method: params?.request?.method },
-      }, context);
+      }, owner);
       if (params?.isBlocked) {
         const req_headers: Record<string, string> = {};
         if (Array.isArray(params?.request?.headers)) {
@@ -537,21 +574,21 @@ export class BidiProtocolAdapter implements ProtocolClient {
             method: params?.request?.method,
             headers: req_headers,
           },
-        }, context);
+        }, owner);
       }
     } else if (method === "network.responseCompleted") {
       this.emit("Network.responseReceived", {
         requestId: String(params?.request?.request ?? ""),
         type: undefined,
         response: { url: params?.response?.url ?? params?.request?.url, status: params?.response?.status },
-      }, context);
-      this.emit("Network.loadingFinished", { requestId: String(params?.request?.request ?? "") }, context);
+      }, owner);
+      this.emit("Network.loadingFinished", { requestId: String(params?.request?.request ?? "") }, owner);
     } else if (method === "network.fetchError") {
-      this.emit("Network.loadingFailed", { requestId: String(params?.request?.request ?? ""), errorText: params?.errorText ?? "failed" }, context);
+      this.emit("Network.loadingFailed", { requestId: String(params?.request?.request ?? ""), errorText: params?.errorText ?? "failed" }, owner);
     } else if (method === "browsingContext.userPromptOpened") {
-      this.emit("Page.javascriptDialogOpening", { type: params?.type, message: params?.message ?? "", defaultPrompt: params?.defaultValue }, context);
+      this.emit("Page.javascriptDialogOpening", { type: params?.type, message: params?.message ?? "", defaultPrompt: params?.defaultValue }, owner);
     } else if (method === "browsingContext.downloadWillBegin") {
-      this.emit("Browser.downloadWillBegin", { frameId: context, guid: String(params?.download ?? ""), url: params?.url, suggestedFilename: params?.suggestedFilename });
+      this.emit("Browser.downloadWillBegin", { frameId: owner, guid: String(params?.download ?? ""), url: params?.url, suggestedFilename: params?.suggestedFilename });
     } else if (method === "browsingContext.downloadEnd") {
       this.emit("Browser.downloadProgress", {
         guid: String(params?.download ?? ""),
@@ -559,7 +596,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
         ...(typeof params?.filepath === "string" ? { filePath: params.filepath } : {}),
       });
     } else if (method === "browsingContext.userPromptClosed") {
-      this.emit("Page.javascriptDialogClosed", { accepted: params?.accepted }, context);
+      this.emit("Page.javascriptDialogClosed", { accepted: params?.accepted }, owner);
     }
   }
 
