@@ -9,6 +9,16 @@ import { isLoopbackHost } from "./http.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
+export const RELAY_DISPATCH_TIMEOUT_MS = 60_000;
+export const RELAY_WAIT_HEADROOM_MS = 10_000;
+
+/** Cap long-running tool waits below the relay dispatch timeout so callers get a clean reply instead of an orphaned browser wait. */
+export function relay_tool_wait_cap_ms(dispatch_timeout_ms = RELAY_DISPATCH_TIMEOUT_MS): number {
+  if (dispatch_timeout_ms > RELAY_WAIT_HEADROOM_MS) {
+    return dispatch_timeout_ms - RELAY_WAIT_HEADROOM_MS;
+  }
+  return Math.max(100, Math.floor(dispatch_timeout_ms * 0.6));
+}
 
 export interface RelayClientOptions {
   relayUrl: string;
@@ -127,7 +137,7 @@ class RelayMcpTransport implements Transport {
   }
 
   /** Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request). */
-  dispatch(message: JSONRPCMessage, timeoutMs = 60_000): Promise<JSONRPCMessage | null> {
+  dispatch(message: JSONRPCMessage, timeoutMs = RELAY_DISPATCH_TIMEOUT_MS): Promise<JSONRPCMessage | null> {
     const isRequest = "id" in message && message.id !== undefined && "method" in message;
     if (!isRequest) {
       this.onmessage?.(message);
@@ -137,6 +147,15 @@ class RelayMcpTransport implements Transport {
     return new Promise<JSONRPCMessage | null>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingResponses.delete(key);
+        try {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: message.id, reason: "Relay dispatch timeout" },
+          });
+        } catch {
+          // Best-effort cancellation notification; always report the timeout.
+        }
         reject(new Error(`Timed out waiting for MCP response to request ${key}`));
       }, timeoutMs);
       this.pendingResponses.set(key, (resp) => {
@@ -243,6 +262,7 @@ export async function startRelayClient(
   const relayAgentNames = new Map<string, string | undefined>();
   const { server, companion } = createServer(config, undefined, {
     getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relayAgentNames.get(String(requestId))),
+    max_tool_wait_ms: relay_tool_wait_cap_ms(RELAY_DISPATCH_TIMEOUT_MS),
   });
   const dispatchFrame = async (msg: JSONRPCMessage, name: string | undefined): Promise<JSONRPCMessage | null> => {
     const key = "id" in msg && msg.id !== undefined ? String(msg.id) : undefined;

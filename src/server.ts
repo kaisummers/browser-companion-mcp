@@ -33,6 +33,13 @@ const targetId = z.string().min(1).optional().describe("Owned tab targetId from 
 export interface ServerOptions {
   /** Supplies the relay-forwarded X-Agent-Name for the request currently being dispatched (relay mode). */
   getRelayAgentName?: (requestId: string | number | undefined) => string | undefined;
+  /** Optional upper bound on blocking tool waits (e.g. relay mode keeps waits below the 60 s relay timeout). */
+  max_tool_wait_ms?: number;
+}
+
+function effective_wait_ms(requested_ms: number | undefined, default_ms: number, cap_ms: number | undefined): number | undefined {
+  if (cap_ms === undefined) return requested_ms;
+  return Math.min(requested_ms ?? default_ms, cap_ms);
 }
 
 export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
@@ -206,7 +213,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       pollMs: z.number().int().min(100).max(5000).optional().describe("Metadata polling interval in ms (default 500)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, { timeoutMs, pollMs }))));
+  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 240_000, serverOptions.max_tool_wait_ms),
+    pollMs,
+  }))));
 
   // ---------- input ----------
   const point = {
@@ -336,7 +346,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       timeoutMs: z.number().int().min(100).max(120000).optional().describe("Default 15000."),
     },
     annotations: { readOnlyHint: true },
-  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, a))));
+  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, {
+    ...a,
+    timeoutMs: effective_wait_ms(a.timeoutMs, 15_000, serverOptions.max_tool_wait_ms),
+  }))));
 
   server.registerTool("set_handover", {
     title: "Show on-page handover signal",
@@ -349,7 +362,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "After handing over with set_handover, wait until the page URL changes (or contains urlContains), using URL metadata only. Default timeout 60000 ms.",
     inputSchema: { targetId, timeoutMs: z.number().int().min(100).max(120000).optional(), urlContains: z.string().optional() },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, { timeoutMs, urlContains }))));
+  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 60_000, serverOptions.max_tool_wait_ms),
+    urlContains,
+  }))));
 
   server.registerTool("fill_form", {
     title: "Fill form fields without submitting",
