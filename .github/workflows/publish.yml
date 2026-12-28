@@ -83,7 +83,8 @@ jobs:
       - name: Verify on npm
         shell: bash
         run: |
-          for attempt in 1 2 3 4 5 6; do
+          # 30 attempts x 10s = up to 5 minutes for the registry to show the new version.
+          for attempt in $(seq 1 30); do
             published="$(npm view "browser-companion-mcp@${{ steps.version.outputs.dist_tag }}" version 2>/dev/null || true)"
             if [ "$published" = "${{ steps.version.outputs.version }}" ]; then
               echo "npm ${{ steps.version.outputs.dist_tag }} -> $published"; exit 0

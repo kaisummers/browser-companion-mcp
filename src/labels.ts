@@ -174,9 +174,13 @@ export function workingIndicatorStopScript(label: string, tag?: string, previous
   return `(() => {
     const label = ${lbl};
     const tag = ${tg};
-    window.__bcmTitleStrip = ${stripReSrc};
-    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    const strip = (t) => { const stripRe = new RegExp(${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const st = window.__bcmWorking;
+    const had_bcm = Boolean(st) || window.__bcmTitlePrefix !== undefined || Boolean(window.__bcmTitleGuard) || Boolean(document.getElementById('__bcm-working-icon'));
+    const had_prefix = strip(document.title) !== (document.title || '');
+    // Leave a document BCM never labelled completely untouched, including window properties.
+    if (!had_bcm && !had_prefix) return document.title;
+    window.__bcmTitleStrip = ${stripReSrc};
     if (st) {
       st.active = false;
       if (st.timer) { clearInterval(st.timer); st.timer = null; }
@@ -189,6 +193,7 @@ export function workingIndicatorStopScript(label: string, tag?: string, previous
       delete window.__bcmWorking;
     }
     const clean = strip(document.title);
+    // AG-INC-046: only restore the idle prefix on a document that already carried BCM state.
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ']';
     window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;
@@ -275,6 +280,49 @@ export function privacyPadlockStopScript(label: string, tag?: string, previousLa
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ']';
     window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;
+    return document.title;
+  })()`;
+}
+
+/**
+ * AG-INC-046: in-page script run once when privacy stand-off engages on a tab that BCM previously
+ * labelled. It removes every BCM main-world artefact (title prefix + title MutationObserver,
+ * hourglass / padlock favicons and their timers, active border, bot cursor) and restores the
+ * page's own title and favicons, so a human-verification page is left exactly as the site rendered
+ * it. It adds nothing: no badge, no prefix, no observer.
+ */
+export function privacy_cleanup_script(label: string, previous_labels: readonly string[] = []): string {
+  const strip_re_src = JSON.stringify(prefixStripSource([label, ...previous_labels]));
+  return `(() => {
+    const w = window;
+    if (w.__bcmBorder && w.__bcmBorder.hideNow) w.__bcmBorder.hideNow();
+    if (w.__bcmCursor && w.__bcmCursor.hide) w.__bcmCursor.hide();
+    const guard = w.__bcmTitleGuard;
+    if (guard && guard.disconnect) guard.disconnect();
+    delete w.__bcmTitleGuard;
+    const saved = [];
+    for (const st of [w.__bcmWorking, w.__bcmPrivacy]) {
+      if (!st) continue;
+      if (st.timer) { clearInterval(st.timer); st.timer = null; }
+      st.active = false;
+      for (const item of st.savedIcons || []) saved.push(item);
+    }
+    delete w.__bcmWorking;
+    delete w.__bcmPrivacy;
+    for (const id of ['__bcm-working-icon', '__bcm-privacy-icon']) {
+      const link = document.getElementById(id);
+      if (link && link.parentNode) link.parentNode.removeChild(link);
+    }
+    for (const item of saved) {
+      if (item.el && item.rel) item.el.setAttribute('rel', item.rel);
+      if (item.el && item.href !== null) item.el.setAttribute('href', item.href);
+    }
+    const stripRe = new RegExp(${strip_re_src});
+    let clean = document.title || '';
+    while (stripRe.test(clean)) clean = clean.replace(stripRe, '');
+    if (document.title !== clean) document.title = clean;
+    delete w.__bcmTitlePrefix;
+    delete w.__bcmTitleStrip;
     return document.title;
   })()`;
 }

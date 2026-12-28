@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { collect_candidates, rank_candidates } from "./find_element.js";
+import { scale_png } from "./png_scale.js";
 import {
   BROWSER_KEYS,
   type BrowserKey,
@@ -11,6 +13,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
+import { active_upload_dir_path, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
 import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
@@ -32,13 +35,12 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
-import { apply_emulation, type EmulationInput, type EmulationResult } from "./emulation.js";
+import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport } from "./emulation.js";
 import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
   formatGroupTitle,
-  privacyPadlockStartScript,
-  privacyPadlockStopScript,
+  privacy_cleanup_script,
   stripCompanionPrefix,
   titlePrefixGuardScript,
   workingIndicatorStartScript,
@@ -46,6 +48,7 @@ import {
 } from "./labels.js";
 import { ensureBotCursorScript } from "./cursor.js";
 import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand } from "./agent-brand.js";
+import { agent_icon_script, agent_icon_status, load_agent_icon_override, resolve_agent_icon, type agent_icon_override } from "./agent_icon.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
@@ -67,6 +70,20 @@ import {
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
+import {
+  UserBrowserSessionManager,
+  UserBrowserSessionError,
+  type EndUserBrowserSessionResult,
+  type RequestUserBrowserSessionInput,
+  type RequestUserBrowserSessionResult,
+} from "./user_browser_session.js";
+import {
+  NativeIpcClient,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  write_deny_sites_for_native_host,
+} from "./native_messaging_host.js";
+import { resolve_configured_deny_sites } from "./user_browser_session.js";
 import { jsString, withHelpers } from "./page-helpers.js";
 import {
   consoleArgsText,
@@ -80,6 +97,12 @@ import {
   type RecordingState,
   type TabObservation,
 } from "./observe.js";
+import {
+  http_status_phrase,
+  NetworkMockRegistry,
+  summarize_mock_rule,
+  type NetworkMockInput,
+} from "./network_mock.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -277,6 +300,8 @@ export class Companion {
   readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  readonly user_browser_session: UserBrowserSessionManager;
+  private readonly user_session_ipc: NativeIpcClient;
   private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
@@ -298,14 +323,36 @@ export class Companion {
   private extWorkerSessions = new Map<BrowserKey, { targetId: string; sessionId: string }>();
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
+  private network_mocks = new NetworkMockRegistry();
+  private nav_privacy_pending = new Map<string, { url?: string; started_at: number }>();
+  /** Top-level navigations in flight, until their load has been reconciled. */
+  private top_nav_loading = new Set<string>();
+  /** Child frames whose document has started but whose load has not yet been reconciled. tab -> frame -> url. */
+  private unchecked_frames = new Map<string, Map<string, string>>();
+  /** Last known child-frame document URLs (URL metadata only). tab -> frame -> url. */
+  private child_frame_urls = new Map<string, Map<string, string>>();
   private privacyCheckedUrl = new Map<string, string>();
+  /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
+  private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
   private tabAgentNames = new Map<string, string>();
   /** Every companion label ever applied to a tab title in this process (so brand changes never stack prefixes). */
   private appliedTitleLabels = new Set<string>();
+  /** AG-INC-046: tabs whose current document carries BCM main-world label/indicator injections. */
+  private main_world_labelled = new Set<string>();
+  /** AG-INC-046: tabs on which CDP Runtime.enable is currently active (console capture is lazy). */
+  private runtime_console_enabled = new Set<string>();
+  /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
+  private console_seen_stamps = new Map<string, Set<string>>();
+  /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
+  private readonly agent_icon_override: agent_icon_override;
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
+    this.agent_icon_override = load_agent_icon_override(config.agent_icon, config.agent_icon_sha256);
+    if (this.agent_icon_override.state === "rejected") {
+      process.stderr.write("browser-companion-mcp: --agent-icon ignored, using the monogram: " + this.agent_icon_override.reason + "\n");
+    }
     this.browser = opts.primaryManager ?? new BrowserManager(config);
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
@@ -320,9 +367,25 @@ export class Companion {
     this.primaryKeyCache = opts.primaryBrowserKey;
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
+    // AG-CR-140: create the default upload directory at companion startup when --upload-dir is unset.
+    if (this.config.upload_dir_is_default || (!this.config.upload_dir && !(this.env.BCM_UPLOAD_DIR && this.env.BCM_UPLOAD_DIR !== ""))) {
+      validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+    }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
+    // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
+    const deny_sites = resolve_configured_deny_sites(process.argv.slice(2), this.env);
+    this.user_browser_session = new UserBrowserSessionManager({ deny_sites });
+    this.user_session_ipc = new NativeIpcClient({
+      runtime_dir: default_user_session_ipc_dir(this.env),
+      session_id: user_session_ipc_id(this.env),
+    });
+    try {
+      write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
+    } catch {
+      // Publishing deny-sites is best effort; the native host also reads env/argv.
+    }
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -438,6 +501,17 @@ export class Companion {
   /** Disconnect CDP sockets for primary and all secondary browser instances without killing detached browsers. */
   /** AG-CR-021/027: remove handover banners and recording indicators, stop recordings and timers. */
   private async clearAllSignals(): Promise<void> {
+    // Restore geolocation permissions granted by set_emulation before the browsers go away,
+    // because Chromium persists granted permissions in the profile.
+    for (const scope of this.geo_grants.scopes()) {
+      const mgr = this.getManagerForKey(scope as BrowserKey);
+      if (!mgr) continue;
+      const h = await mgr.connect().catch(() => undefined);
+      if (!h) continue;
+      for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+        await this.release_geo_grants_for_tab(h, scope, tid);
+      }
+    }
     for (const [tid, o] of this.observations) {
       if (o.recording?.timer) clearInterval(o.recording.timer);
       o.recording = undefined;
@@ -461,6 +535,7 @@ export class Companion {
   disconnectAll(): void {
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
+    void this.user_browser_session.end_user_browser_session().catch(() => {});
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
       mgr.disconnect();
@@ -491,10 +566,102 @@ export class Companion {
       ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
       staleOwnedTabs: anyRunning ? owned.filter((t) => !live.has(t.targetId)).length : 0,
       privacyLockedTabs: lockedCount,
+      agent_icon: agent_icon_status(this.agent_icon_override),
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
+      user_browser_session: this.user_browser_session.get_status(),
     };
+  }
+
+  /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
+  async request_user_browser_session(
+    input: RequestUserBrowserSessionInput = {},
+  ): Promise<RequestUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
+    if ((input.browser ?? "chromium") === "firefox") {
+      return this.user_browser_session.request_user_browser_session({ ...input, agent_id: active_agent });
+    }
+    // H5: forward to the --native-host process over the authenticated local IPC so the request reaches the extension.
+    try {
+      const reply = await this.user_session_ipc.request({
+        op: "request_user_browser_session",
+        ...input,
+        agent_id: active_agent,
+      });
+      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      throw new Error(String(reply.error ?? "native_host_request_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    // H5: fail closed — without the native host the request can never reach the extension.
+    return {
+      ok: false,
+      supported: true,
+      browser: "chromium",
+      status: "unsupported",
+      message:
+        "User Session Bridge native host is not running. Install it with `browser-companion-mcp install-native-host --extension-id <id>` and enable the User Session Bridge extension.",
+    };
+  }
+
+  /**
+   * AG-CR-131: Run a user-tab action (named read operation or allowlisted CDP method) on a granted tab.
+   * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
+   */
+  async user_browser_tab_action(input: {
+    tab_id: number;
+    operation?: string;
+    method?: string;
+    params?: Record<string, unknown>;
+    extra_args?: Record<string, unknown>;
+  }): Promise<unknown> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      if (reply.ok === true) return reply.result;
+      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    if (input.operation !== undefined) {
+      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+    }
+    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+  }
+
+  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
+      // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
+      return {
+        ok: false,
+        revoked_grant_ids: [],
+        detached_tab_ids: [],
+        cleared_pending_requests: 0,
+      };
+    } catch (err) {
+      // Low: fall back to the local manager only when the native host is actually unavailable.
+      if ((err as Error).message !== "native_host_unavailable") {
+        return {
+          ok: false,
+          revoked_grant_ids: [],
+          detached_tab_ids: [],
+          cleared_pending_requests: 0,
+        };
+      }
+    }
+    return this.user_browser_session.end_user_browser_session(grant_id);
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -789,6 +956,7 @@ export class Companion {
       this.sessions.delete(t.targetId);
       this.privacyLocks.delete(t.targetId);
       this.privacyCheckedUrl.delete(t.targetId);
+      this.clear_nav_privacy_state(t.targetId);
       this.workingTabs.delete(t.targetId);
     }
   }
@@ -997,6 +1165,11 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
+    this.nav_privacy_pending.clear();
+    this.top_nav_loading.clear();
+    this.unchecked_frames.clear();
+    this.child_frame_urls.clear();
+    this.network_mocks.clear_all();
     this.launchingBrowsers.clear();
 
     const stoppedAny = instances.some((i) => i.stopped);
@@ -1035,19 +1208,29 @@ export class Companion {
     }
     this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
+      if (method === "Fetch.requestPaused") {
+        void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
+        return;
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
         if (navTid) this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        void this.release_geo_grants_for_tab(h, browserKey, params.targetId);
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
+        this.network_mocks.clear_tab(params.targetId);
+        this.clear_nav_privacy_state(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
         if (tid && this.ownership.isOwned(tid)) {
           const url = typeof params.targetInfo.url === "string" ? params.targetInfo.url : undefined;
+          if (this.geo_grants.origins_of_tab(browserKey, tid).length > 0 || this.observations.get(tid)?.emulation?.location) {
+            void sync_tab_geo_origin(this.geo_transport(h, browserKey, tid), tid, this.observations.get(tid)?.emulation, url).catch(() => undefined);
+          }
           const prev = this.privacyLocks.get(tid);
           const urlReason = detectSensitiveUrl(url);
           if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
@@ -1057,21 +1240,118 @@ export class Companion {
           }
         }
       } else if (
-        (method === "Page.frameNavigated" && !params?.frame?.parentId) ||
+        method === "Page.frameStartedNavigating" ||
+        method === "Page.frameStartedLoading"
+      ) {
+        const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const is_child = Boolean(params?.parentId) || Boolean(frame_id && tid && frame_id !== tid);
+        if (tid && this.ownership.isOwned(tid)) {
+          const nav_url = typeof params?.url === "string" && params.url ? params.url : undefined;
+          if (is_child && frame_id) {
+            this.mark_child_frame_unchecked(tid, frame_id, nav_url);
+          } else if (!is_child && this.is_embedded_top_load(tid, nav_url)) {
+            // Phantom top-context event for an <object>/<embed> load already tracked by its request.
+          } else if (!is_child) {
+            // A new top-level document drops the previous document's child frames.
+            this.unchecked_frames.delete(tid);
+            this.child_frame_urls.delete(tid);
+            this.embedded_top_loads.delete(tid);
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, nav_url);
+          }
+        }
+      } else if (
+        method === "Page.frameNavigated" ||
         method === "Page.domContentEventFired" ||
-        method === "Page.loadEventFired"
+        method === "Page.loadEventFired" ||
+        method === "Page.frameStoppedLoading" ||
+        method === "Page.frameDetached" ||
+        method === "Page.navigationFailed" ||
+        method === "Page.downloadWillBegin"
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
+          const frame_id = typeof params?.frameId === "string" ? params.frameId
+            : typeof params?.frame?.id === "string" ? params.frame.id : undefined;
+          const is_child = Boolean(params?.parentId) || Boolean(params?.frame?.parentId) || Boolean(frame_id && frame_id !== tid);
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
-          if (frameUrl && frameUrl !== "about:blank") {
+          if (is_child && frame_id && frameUrl) this.remember_child_frame_url(tid, frame_id, frameUrl);
+          const phantom_embedded_top = !is_child && this.is_embedded_top_load(tid, frameUrl);
+          if (!is_child && !phantom_embedded_top && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
             this.ownership.update(tid, { url: frameUrl });
           }
-          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true })
+          const is_commit = method === "Page.frameNavigated";
+          if (is_child && is_commit && frame_id) {
+            // Child document committed; keep it unchecked until its load is reconciled.
+            this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
+          } else if (!is_child && is_commit && !phantom_embedded_top) {
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, frameUrl);
+          }
+          const child_done = is_child && (
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.frameDetached" ||
+            method === "Page.navigationFailed"
+          );
+          const top_done = !is_child && !phantom_embedded_top && (
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.navigationFailed" ||
+            method === "Page.downloadWillBegin"
+          );
+          if (child_done || top_done || (!is_child && is_commit)) {
+            const pending_before = this.nav_privacy_pending.get(tid);
+            this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: child_done || top_done })
+              .then((privacy) => {
+                if (child_done && frame_id) this.unchecked_frames.get(tid)?.delete(frame_id);
+                if (method === "Page.frameDetached" && frame_id) {
+                  const detached_url = this.child_frame_urls.get(tid)?.get(frame_id);
+                  this.child_frame_urls.get(tid)?.delete(frame_id);
+                  if (detached_url) this.embedded_top_loads.get(tid)?.delete(detached_url);
+                }
+                if (top_done) this.top_nav_loading.delete(tid);
+                if ((child_done || top_done) && !privacy.locked) {
+                  const still_unchecked = (this.unchecked_frames.get(tid)?.size ?? 0) > 0;
+                  if (
+                    pending_before &&
+                    this.nav_privacy_pending.get(tid) === pending_before &&
+                    !still_unchecked &&
+                    !this.top_nav_loading.has(tid)
+                  ) {
+                    this.nav_privacy_pending.delete(tid);
+                  }
+                }
+                if (!privacy.locked) {
+                  const owned = this.ownership.get(tid);
+                  return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+                }
+                return undefined;
+              })
+              .catch(() => undefined);
+          }
+        }
+      } else if (method === "Browser.downloadWillBegin") {
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const tid = frame_id && this.ownership.isOwned(frame_id)
+          ? frame_id
+          : (sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined);
+        const sid = tid ? this.sessions.get(tid) : undefined;
+        if (tid && sid && this.ownership.isOwned(tid) && (this.nav_privacy_pending.has(tid) || this.top_nav_loading.has(tid))) {
+          const pending_before = this.nav_privacy_pending.get(tid);
+          this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true, navComplete: true })
             .then((privacy) => {
-              if (!privacy.locked) {
-                const owned = this.ownership.get(tid);
-                return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+              this.top_nav_loading.delete(tid);
+              if (
+                !privacy.locked &&
+                pending_before &&
+                this.nav_privacy_pending.get(tid) === pending_before &&
+                (this.unchecked_frames.get(tid)?.size ?? 0) === 0
+              ) {
+                this.nav_privacy_pending.delete(tid);
               }
               return undefined;
             })
@@ -1171,8 +1451,14 @@ export class Companion {
     working: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<string | undefined> {
+    // AG-INC-046: never label a privacy-locked / verification page (a late label from an earlier
+    // about:blank or load event must not mutate the locked document).
+    if (ctx?.targetId && (this.is_privacy_sensitive(ctx.targetId) || Boolean(detectSensitiveUrl(await this.getTargetUrl(h, ctx.targetId).catch(() => undefined))))) {
+      return undefined;
+    }
     const titleLabel = this.tabLabel(ctx?.targetId);
     this.appliedTitleLabels.add(titleLabel);
+    if (ctx?.targetId && !this.is_privacy_sensitive(ctx.targetId)) this.main_world_labelled.add(ctx.targetId);
     const guarded = await this.evaluateOverlay<string>(
       h,
       sessionId,
@@ -1195,6 +1481,28 @@ export class Companion {
     try {
       const label = this.tabLabel(targetId);
       this.appliedTitleLabels.add(label);
+      // AG-INC-046: synchronous lock check for both start and stop, so stopping never yields across a navigation.
+      if (targetId && this.is_privacy_sensitive(targetId)) {
+        // A locked tab that was labelled earlier still needs its BCM artefacts removed; a clean locked page stays untouched.
+        if (!active && this.main_world_labelled.delete(targetId)) {
+          const cleanup_label = this.titleLabelFor(targetId);
+          await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+        }
+        return;
+      }
+      // Live URL check on both start and stop. The stored ownership URL can lag a script-driven navigation.
+      if (targetId) {
+        const live_url = await this.getTargetUrl(h, targetId).catch(() => undefined);
+        if (detectSensitiveUrl(live_url)) {
+          if (!active && this.main_world_labelled.delete(targetId)) {
+            const cleanup_label = this.titleLabelFor(targetId);
+            await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+          }
+          return;
+        }
+      }
+      // The start script writes the companion title prefix. The stop script restores it only when this document already has one.
+      if (active && targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
       const prev = this.previousTitleLabels(label);
       const script = active ? workingIndicatorStartScript(label, tag, prev) : workingIndicatorStopScript(label, tag, prev);
       await this.evaluate(h, sessionId, script);
@@ -1249,19 +1557,23 @@ export class Companion {
       if (o) { o.pendConsole = []; o.pendNetwork = []; }
     }
     this.workingTabs.delete(targetId);
-    const tag = this.ownership.get(targetId)?.tag;
-    try {
-      await this.evaluate(h, sessionId, privacyPadlockStartScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
-    } catch { /* page may be mid-navigation */ }
+    // AG-INC-046: Runtime.enable must never be active on a privacy-locked / verification page.
+    await this.disable_runtime_console(h, targetId, sessionId);
+    // AG-INC-046: no padlock badge, title prefix, or observer is injected while locked. If this
+    // document was labelled earlier, remove those BCM artefacts so the page is left as rendered.
+    if (this.main_world_labelled.delete(targetId)) {
+      const label = this.titleLabelFor(targetId);
+      try {
+        await this.evaluate(h, sessionId, privacy_cleanup_script(label, this.previousTitleLabels(label)));
+      } catch { /* page may be mid-navigation */ }
+    }
     return state;
   }
 
   private async releasePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string): Promise<PrivacyState> {
     this.privacyLocks.delete(targetId);
-    const tag = this.ownership.get(targetId)?.tag;
-    try {
-      await this.evaluate(h, sessionId, privacyPadlockStopScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
-    } catch { /* ignore */ }
+    // AG-INC-046: the lock no longer injects a padlock, so releasing it does not script the page either.
+    // The normal title label is re-applied by the next navigation/load handler or tool call.
     return { locked: false };
   }
 
@@ -1269,19 +1581,87 @@ export class Companion {
    * Check whether an owned tab is on a sensitive screen (URL metadata first, then strictly boolean-only DOM check).
    * When already locked on the same URL, stays locked with ZERO Runtime.evaluate calls on the page.
    */
+  private mark_nav_privacy_pending(tid: string, url?: string): void {
+    const prev = this.nav_privacy_pending.get(tid);
+    this.nav_privacy_pending.set(tid, { url: url || prev?.url, started_at: Date.now() });
+  }
+
+  private remember_child_frame_url(tid: string, frame_id: string, url?: string): void {
+    if (!url) return;
+    let urls = this.child_frame_urls.get(tid);
+    if (!urls) {
+      urls = new Map();
+      this.child_frame_urls.set(tid, urls);
+    }
+    urls.set(frame_id, url);
+  }
+
+  /** A child-frame document navigation started: pause mocking on the owning tab until it is reconciled. */
+  private mark_child_frame_unchecked(tid: string, frame_id: string, url?: string): void {
+    let frames = this.unchecked_frames.get(tid);
+    if (!frames) {
+      frames = new Map();
+      this.unchecked_frames.set(tid, frames);
+    }
+    frames.set(frame_id, url || frames.get(frame_id) || "");
+    this.remember_child_frame_url(tid, frame_id, url);
+    this.mark_nav_privacy_pending(tid, url);
+  }
+
+  private clear_nav_privacy_state(tid: string): void {
+    this.nav_privacy_pending.delete(tid);
+    this.top_nav_loading.delete(tid);
+    this.unchecked_frames.delete(tid);
+    this.child_frame_urls.delete(tid);
+    this.embedded_top_loads.delete(tid);
+  }
+
+  private is_embedded_top_load(tid: string, url: string | undefined): boolean {
+    if (!url) return false;
+    return this.embedded_top_loads.get(tid)?.has(url) ?? false;
+  }
+
+  /**
+   * Firefox BiDi attributes an <object>/<embed> navigation to the top-level context, and the
+   * intercepted request's frameId is that top context too. Undo that phantom top navigation so
+   * the real child context's load/detach can reconcile and release the mock pause.
+   */
+  private note_embedded_load_on_top(tid: string, url: string): void {
+    let urls = this.embedded_top_loads.get(tid);
+    if (!urls) {
+      urls = new Set();
+      this.embedded_top_loads.set(tid, urls);
+    }
+    urls.add(url);
+    const unchecked = this.unchecked_frames.get(tid);
+    if (unchecked && unchecked.get(tid) === url) unchecked.delete(tid);
+    const pending = this.nav_privacy_pending.get(tid);
+    if (this.top_nav_loading.has(tid) && pending?.url === url) this.top_nav_loading.delete(tid);
+    this.mark_nav_privacy_pending(tid, url);
+  }
+
   private async reconcilePrivacy(
     h: BrowserHandle,
     targetId: string,
     sessionId: string,
-    opts: { forceDomCheck?: boolean } = {},
+    opts: { forceDomCheck?: boolean; navComplete?: boolean } = {},
   ): Promise<PrivacyState> {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
     if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
+    const pending_at_start = this.nav_privacy_pending.get(targetId);
+    const clear_nav_pending = (force = false) => {
+      if (!pending_at_start || this.nav_privacy_pending.get(targetId) !== pending_at_start) return;
+      // A newer navigation or an unchecked child frame keeps mocking paused, unless the tab is locked.
+      if (!force && this.top_nav_loading.has(targetId)) return;
+      if (!force && (this.unchecked_frames.get(targetId)?.size ?? 0) > 0) return;
+      this.nav_privacy_pending.delete(targetId);
+    };
     const url = await this.getTargetUrl(h, targetId);
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
     if (urlReason) {
+      clear_nav_pending(true);
       if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
       }
@@ -1308,7 +1688,8 @@ export class Companion {
         if (!domReason && !this.isBidi(h)) {
           try {
             const tree = await this.frameTree(h, sessionId);
-            for (const f of tree.filter((n) => n.oopif)) {
+            // Same-process child frames are included too: Chromium <embed> documents are not readable from the parent.
+            for (const f of tree.filter((n) => n.oopif || n.depth > 0)) {
               const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sessionId, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000).catch(() => null);
               if (fr?.reason) { domReason = fr.reason; break; }
             }
@@ -1328,7 +1709,20 @@ export class Companion {
       if (existing?.locked) return existing;
     }
 
+    if (!domReason) {
+      try {
+        const tree = await this.frameTree(h, sessionId);
+        for (const f of tree) {
+          if (f.depth > 0 && detectSensitiveUrl(f.url)) {
+            domReason = detectSensitiveUrl(f.url) ?? null;
+            break;
+          }
+        }
+      } catch { /* frame tree unavailable */ }
+    }
+
     if (domReason) {
+      clear_nav_pending(true);
       if (url) this.privacyCheckedUrl.set(targetId, url);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
@@ -1337,6 +1731,7 @@ export class Companion {
     }
 
     if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (opts.navComplete) clear_nav_pending();
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
@@ -1447,7 +1842,9 @@ export class Companion {
     try {
       return await fn();
     } finally {
-      if (!persistent && !this.privacyLocks.get(targetId)?.locked && !this.dialogBlocking(sessionId, targetId)) {
+      // AG-INC-046: always run the stop path (unless persistent / dialog). setWorkingIndicator checks the
+      // live URL and lock, and the stop script never adds a prefix to a document BCM did not label.
+      if (!persistent && !this.dialogBlocking(sessionId, targetId)) {
         await this.setWorkingIndicator(h, sessionId, tag, false, targetId);
       }
     }
@@ -1481,6 +1878,16 @@ export class Companion {
     return this.cursorLabel(targetId);
   }
 
+  /**
+   * AG-CR-119: icon for a resolved agent label. The custom PNG applies only to the configured --agent-name
+   * brand, or, when no agent name is configured, to the fallback label ("Agent" or a custom --label).
+   */
+  private agent_icon_for(label: string) {
+    const configured = resolveAgentBrand(this.config.agentName);
+    const fallback = this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL;
+    return resolve_agent_icon(label, this.agent_icon_override, configured ?? fallback);
+  }
+
   /** Labels whose leading title prefix must be stripped: the current one, the configured one, and any applied earlier. */
   private stripLabels(current: string): string[] {
     return [...new Set([current, this.config.label, ...this.appliedTitleLabels])];
@@ -1510,7 +1917,8 @@ export class Companion {
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1522,7 +1930,8 @@ export class Companion {
     down: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
@@ -1967,7 +2376,7 @@ export class Companion {
 
       // Check privacy stand-off immediately after load before returning.
       didPrivacyAndLabel = true;
-      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
       if (!privacy.locked) {
         labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
       }
@@ -1985,7 +2394,7 @@ export class Companion {
       }
       if (!didPrivacyAndLabel && sessionId && !h.client.isClosed) {
         try {
-          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
           if (!privacy.locked) {
             labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
           }
@@ -2001,6 +2410,22 @@ export class Companion {
     if (info && !uncommitted) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    // AG-INC-047: on GNOME Wayland the browser's own activation request (Target.activateTarget /
+    // Page.bringToFront) is refused by focus-stealing prevention ("Window is ready" + dock shake),
+    // so a foreground open asks the GNOME helper to activate the window. Background opens never do.
+    let foreground_raise: OsRaiseResult | undefined;
+    if (wantForeground && isLinuxWayland(this.platform, this.env)) {
+      const is_locked = Boolean(privacy.locked);
+      foreground_raise = await this.raiseWindowOsFn({
+        pid: h.pid,
+        browserKey,
+        title: is_locked ? undefined : (labeledTitle ?? info?.title ?? undefined),
+        privacyLocked: is_locked,
+        skipNotify: true,
+        platform: this.platform,
+        env: this.env,
+      }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    }
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
     let windowBounds: Record<string, unknown> | undefined;
     if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
@@ -2041,6 +2466,7 @@ export class Companion {
       newWindow: Boolean(opts.newWindow),
       focusMode,
       window_placement,
+      ...(foreground_raise ? { window_raised: foreground_raise.raised, raise_method: foreground_raise.method } : {}),
       ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
       ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
@@ -2197,6 +2623,8 @@ export class Companion {
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.obs(targetId).enabled = false;
+    // A fresh session starts with every CDP domain disabled.
+    this.runtime_console_enabled.delete(targetId);
     await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
     return sessionId;
   }
@@ -2508,6 +2936,10 @@ export class Companion {
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
+    this.unchecked_frames.delete(id);
+    this.child_frame_urls.delete(id);
+    this.top_nav_loading.add(id);
+    this.mark_nav_privacy_pending(id, safe);
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
       if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
@@ -2520,7 +2952,8 @@ export class Companion {
       await doNav();
     }
 
-    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+    this.top_nav_loading.delete(id);
+    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true, navComplete: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;
       await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id), { browserKey, targetId: id });
@@ -2563,16 +2996,24 @@ export class Companion {
       this.ensureClientEventHooks(h, key);
       for (const id of groupIds) {
         this.ownership.assertOwned(id, "close");
+        const sid = this.sessions.get(id);
+        if (this.network_mocks.has_rules(id) || this.network_mocks.is_enabled(id)) {
+          this.network_mocks.clear_tab(id);
+          if (sid) {
+            try { await h.client.send("Fetch.disable", {}, sid); } catch { /* ignore */ }
+          }
+        }
         try {
           await h.client.send("Target.closeTarget", { targetId: id });
           closed.push(id);
         } catch { /* already gone */ }
-        const sid = this.sessions.get(id);
+        await this.release_geo_grants_for_tab(h, key, id);
         if (sid) this.sessionToTarget.delete(key + ":" + sid);
         this.sessions.delete(id);
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
+        this.clear_nav_privacy_state(id);
         const tab_obs = this.observations.get(id);
         if (tab_obs) tab_obs.emulation = undefined;
       }
@@ -3162,6 +3603,16 @@ export class Companion {
     });
   }
 
+  /** AG-CR-075 (1): find elements by plain description from extract_page data. Local matching only; never returns field values. */
+  async findElement(targetId: string | undefined, p: { description: string; maxResults?: number }): Promise<Record<string, unknown>> {
+    const description = String(p.description ?? "").trim().slice(0, 300);
+    if (!description) throw new Error("find_element needs a description.");
+    const data = await this.extractPage(targetId, { maxElements: 300 });
+    const matches = rank_candidates(description, collect_candidates(data), p.maxResults ?? 5);
+    if (!matches.length) return { targetId: data.targetId, description, matched: false, matches: [], message: "Nothing on this page matches that description." };
+    return { targetId: data.targetId, description, matched: true, matches };
+  }
+
   async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "extract content from");
     return this.withWorkingTitle(h, id, sessionId, async () => {
@@ -3174,12 +3625,30 @@ export class Companion {
     });
   }
 
-  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
+  async screenshot(targetId: string | undefined, opts: { format?: "png" | "webp"; fullPage?: boolean; savePath?: string; quality?: number; region?: { x: number; y: number; width: number; height: number }; scale?: number }): Promise<{ meta: Record<string, unknown>; base64: string; mimeType: string }> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "screenshot");
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const format = opts.format ?? "png";
       const params: Record<string, unknown> = { format, captureBeyondViewport: !!opts.fullPage };
       if (format === "webp" && opts.quality !== undefined) params.quality = opts.quality;
+      // AG-CR-075 (2): region zoom. Chromium renders the clip at the requested scale; Firefox BiDi clips only,
+      // so its PNG clip is scaled locally afterwards (no external program).
+      const region = opts.region;
+      const scale = opts.scale ?? (region ? 2 : 1);
+      if (region) {
+        for (const k of ["x", "y", "width", "height"] as const) if (!Number.isFinite(region[k])) throw new Error("region needs numeric x, y, width and height in CSS pixels.");
+        if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 || region.width > 10000 || region.height > 10000) throw new Error("region must have x, y >= 0 and width, height between 1 and 10000 CSS pixels.");
+      }
+      if (!Number.isFinite(scale) || scale < 0.1 || scale > 4) throw new Error("scale must be between 0.1 and 4.");
+      if (region && region.width * region.height * scale * scale > 40_000_000) throw new Error("region times scale is too large (over 40 megapixels).");
+      const bidi_zoom = !!region && this.isBidi(h) && scale !== 1;
+      if (bidi_zoom && format === "webp") throw new Error("region zoom with scale on Firefox returns PNG only; use format png.");
+      if (region) {
+        params.clip = { x: region.x, y: region.y, width: region.width, height: region.height, scale };
+        if (opts.fullPage) params.captureBeyondViewport = true;
+      } else if (opts.scale !== undefined && scale !== 1) {
+        throw new Error("scale needs a region.");
+      }
       let data: string;
       let minimizedWinId: number | undefined;
       if ((h.protocol ?? h.client.protocol) !== "bidi") {
@@ -3203,8 +3672,18 @@ export class Companion {
           }
         }
       } else {
-        ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        try {
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        } catch (err) {
+          // Firefox BiDi clips only inside the viewport unless the origin is the document (fullPage).
+          const message = (err as Error).message ?? "";
+          if (region && !opts.fullPage && this.isBidi(h) && /dimensions of requested screenshot are incorrect|outside the viewport/i.test(message)) {
+            throw new Error("Region is outside the current viewport on Firefox; pass fullPage: true or scroll the region into view.");
+          }
+          throw err;
+        }
       }
+      if (bidi_zoom) data = scale_png(Buffer.from(data, "base64"), scale).png.toString("base64");
       let savedTo: string | undefined;
       if (opts.savePath) {
         const screenshot_root = default_screenshot_dir(this.browser.profileDir, this.env);
@@ -3213,7 +3692,7 @@ export class Companion {
         fs.writeFileSync(savedTo, Buffer.from(data, "base64"), { mode: 0o600 });
       }
       return {
-        meta: { targetId: id, format, fullPage: !!opts.fullPage, bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
+        meta: { targetId: id, format, fullPage: !!opts.fullPage, ...(region ? { region, scale } : {}), bytes: Buffer.byteLength(data, "base64"), ...(savedTo ? { savedTo } : {}) },
         base64: data,
         mimeType: format === "webp" ? "image/webp" : "image/png",
       };
@@ -3226,6 +3705,8 @@ export class Companion {
   // ============================================================================================
 
   private observations = new Map<string, TabObservation>();
+  /** Geolocation permissions granted by set_emulation, refcounted per browser scope, origin and owned tab. */
+  private readonly geo_grants = new GeoGrantTracker();
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -3245,13 +3726,42 @@ export class Companion {
     return dir;
   }
 
-  /** Enable observers (console, network, dialogs, crashes) on an owned tab session. Idempotent. */
+  /**
+   * AG-INC-046: true when a tab is privacy-locked or sits on a sensitive (sign-in / verification) URL.
+   * Such tabs never get CDP Runtime.enable and never get main-world label injections.
+   */
+  private is_privacy_sensitive(targetId: string): boolean {
+    return Boolean(this.privacyLocks.get(targetId)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(targetId)?.url));
+  }
+
+  /**
+   * AG-INC-046: switch CDP console capture on for one tab, only when console logs are explicitly
+   * requested and the tab is not privacy-locked / on a verification page. Chromium replays console
+   * messages logged before Runtime.enable, so early page-load messages are still captured.
+   */
+  private async enable_runtime_console(h: BrowserHandle, targetId: string, sessionId: string): Promise<void> {
+    if (this.isBidi(h) || this.runtime_console_enabled.has(targetId)) return;
+    if (this.is_privacy_sensitive(targetId)) return;
+    this.runtime_console_enabled.add(targetId);
+    await h.client.send("Runtime.enable", {}, sessionId).catch(() => this.runtime_console_enabled.delete(targetId));
+  }
+
+  /** AG-INC-046: switch CDP Runtime off again (privacy lock engaged, or console read finished). */
+  private async disable_runtime_console(h: BrowserHandle, targetId: string, sessionId: string): Promise<void> {
+    if (this.isBidi(h) || !this.runtime_console_enabled.has(targetId)) return;
+    this.runtime_console_enabled.delete(targetId);
+    await h.client.send("Runtime.disable", {}, sessionId).catch(() => undefined);
+  }
+
+  /** Enable observers (network, dialogs, crashes) on an owned tab session. Idempotent. */
   private async enableObservers(h: BrowserHandle, browserKey: BrowserKey, targetId: string, sessionId: string): Promise<void> {
     const o = this.obs(targetId);
     if (o.enabled) return;
     o.enabled = true;
     if (!this.isBidi(h)) {
-      await h.client.send("Runtime.enable", {}, sessionId).catch(() => undefined);
+      // AG-INC-046: never enable the Runtime domain eagerly. Runtime.enable makes Chromium serialise
+      // console arguments (invoking getters / Error.stack), which human-verification widgets detect.
+      // Console capture is switched on lazily by get_console_logs on non-locked tabs only.
       await h.client.send("Network.enable", {}, sessionId).catch(() => undefined);
       await h.client.send("Inspector.enable", {}, sessionId).catch(() => undefined);
       if (!this.downloadConfigured.has(h.client)) {
@@ -3284,7 +3794,7 @@ export class Companion {
     }
     if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
-    if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; }
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; this.main_world_labelled.delete(tid); }
     // AG-CR-024: nothing is captured while the privacy lock is on.
     if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
@@ -3296,6 +3806,15 @@ export class Companion {
     const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
     if (!isLog) return;
     if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
+    if ((method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") && typeof params?.timestamp === "number") {
+      // AG-INC-046: Runtime.enable replays earlier console messages; skip ones already stored.
+      const stamp = method + ":" + params.timestamp;
+      let seen = this.console_seen_stamps.get(tid);
+      if (!seen) { seen = new Set(); this.console_seen_stamps.set(tid, seen); }
+      if (seen.has(stamp)) return;
+      seen.add(stamp);
+      if (seen.size > 4000) seen.delete(seen.values().next().value as string);
+    }
     if (method === "Runtime.consoleAPICalled") {
       o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
     } else if (method === "Runtime.exceptionThrown") {
@@ -3354,7 +3873,7 @@ export class Companion {
         for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
-          const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
+          const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
             const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
             if (fr?.reason) now = true;
@@ -3807,6 +4326,8 @@ export class Companion {
     const message = sanitizeText((p.message ?? (p.state === "working" ? "Please wait" : "Your turn")).trim(), 160);
     const label = this.tabLabel(id);
     await this.evaluate(h, sessionId, handoverShowScript(p.state, message, label));
+    // AG-CR-119: the controlling agent icon beside the banner caption (closed shadow root, canvas only).
+    await this.evaluate(h, sessionId, agent_icon_script(this.agent_icon_for(this.cursorLabel(id)), "handover")).catch(() => undefined);
     this.handoverTabs.add(id);
     this.ensureHandoverHeartbeat();
     return { targetId: id, state: p.state, message, advisoryOnly: true };
@@ -4105,7 +4626,19 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read console logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
-    await this.settleLogs(id);
+    // AG-INC-046: lazy console capture. Enable Runtime only for this explicit read on an unlocked tab,
+    // then disable it again so the domain is not left active (a later read gets the replay).
+    try {
+      if (!privacy.locked) {
+        await this.enable_runtime_console(h, id, sessionId);
+        // Give Chromium's replay of earlier console messages time to arrive before settling.
+        if (!this.isBidi(h)) await sleep(250);
+      }
+      await this.settleLogs(id);
+    } finally {
+      // Always switch Runtime off again, even if settling fails.
+      await this.disable_runtime_console(h, id, sessionId);
+    }
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.console;
@@ -4141,6 +4674,217 @@ export class Companion {
     return { targetId: id, total, returned: out.length, entries: out, note: "Headers, cookies and bodies are never captured." };
   }
 
+  // ---------- AG-CR-116: per-tab network request mocking & blocking ----------
+
+  private async handle_fetch_request_paused(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    params: any,
+    sessionId?: string,
+  ): Promise<void> {
+    const request_id = typeof params?.requestId === "string" ? params.requestId : "";
+    if (!request_id) return;
+    const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+    const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
+    const req_method = typeof params?.request?.method === "string" ? params.request.method : undefined;
+
+    const continue_req = async (): Promise<void> => {
+      try {
+        await h.client.send("Fetch.continueRequest", { requestId: request_id }, sessionId);
+      } catch { /* tab navigated or closed */ }
+    };
+
+    // Security: never intercept unowned tabs, document navigations, tabs mid-navigation
+    // awaiting reconcilePrivacy, privacy-locked tabs, or sensitive auth/MFA/captcha URLs.
+    if (!tid || !this.ownership.isOwned(tid)) {
+      await continue_req();
+      return;
+    }
+
+    const req_headers = (params?.request?.headers && typeof params.request.headers === "object")
+      ? (params.request.headers as Record<string, unknown>)
+      : undefined;
+    const header_ci = (name: string): string | undefined => {
+      if (!req_headers) return undefined;
+      for (const [k, v] of Object.entries(req_headers)) {
+        if (k.toLowerCase() === name && typeof v === "string") return v;
+      }
+      return undefined;
+    };
+
+    const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "";
+    const sec_fetch_dest = (header_ci("sec-fetch-dest") ?? "").toLowerCase();
+    const is_document =
+      resource_type === "Document" ||
+      Boolean(params?.navigation) ||
+      sec_fetch_dest === "document" ||
+      sec_fetch_dest === "iframe" ||
+      sec_fetch_dest === "object" ||
+      sec_fetch_dest === "embed";
+    // <object>/<embed> document loads are nested documents, never the top-level navigation.
+    const is_embedded_document = sec_fetch_dest === "object" || sec_fetch_dest === "embed";
+    const is_top_level_document =
+      is_document &&
+      !is_embedded_document &&
+      sec_fetch_dest !== "iframe" &&
+      (!params?.frameId || params.frameId === tid);
+
+    const request_frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+    if (is_top_level_document) {
+      this.unchecked_frames.delete(tid);
+      this.child_frame_urls.delete(tid);
+      this.embedded_top_loads.delete(tid);
+      this.top_nav_loading.add(tid);
+      this.mark_nav_privacy_pending(tid, req_url);
+    } else if (is_document && is_embedded_document && (!request_frame_id || request_frame_id === tid)) {
+      // Firefox reports the <object>/<embed> request against the top context, not the child context.
+      this.note_embedded_load_on_top(tid, req_url);
+    } else if (is_document) {
+      // Child-frame document: pause mocking on the owning tab until that frame is reconciled.
+      this.mark_child_frame_unchecked(tid, request_frame_id ?? "child-frame", req_url);
+    }
+    if (is_document) {
+      await continue_req();
+      return;
+    }
+
+    const referer_url = header_ci("referer");
+    const origin_url = header_ci("origin");
+    const document_url = typeof params?.documentURL === "string" ? params.documentURL : undefined;
+
+    const should_pass_through = (): boolean => {
+      if (!this.ownership.isOwned(tid)) return true;
+      if (this.nav_privacy_pending.has(tid)) return true;
+      if (this.top_nav_loading.has(tid)) return true;
+      const unchecked = this.unchecked_frames.get(tid);
+      if (unchecked && unchecked.size > 0) return true;
+      if (request_frame_id && unchecked?.has(request_frame_id)) return true;
+      const known_frames = this.child_frame_urls.get(tid);
+      if (request_frame_id && known_frames?.has(request_frame_id) && detectSensitiveUrl(known_frames.get(request_frame_id))) return true;
+      if (known_frames) {
+        for (const frame_url of known_frames.values()) {
+          if (detectSensitiveUrl(frame_url)) return true;
+        }
+      }
+      if (this.privacyLocks.get(tid)?.locked) return true;
+      if (detectSensitiveUrl(req_url)) return true;
+      const checked_url = this.privacyCheckedUrl.get(tid);
+      if (checked_url && detectSensitiveUrl(checked_url)) return true;
+      const owned_url = this.ownership.get(tid)?.url;
+      if (owned_url && detectSensitiveUrl(owned_url)) return true;
+      if (referer_url && detectSensitiveUrl(referer_url)) return true;
+      if (origin_url && detectSensitiveUrl(origin_url)) return true;
+      if (document_url && detectSensitiveUrl(document_url)) return true;
+      return false;
+    };
+
+    if (should_pass_through()) {
+      await continue_req();
+      return;
+    }
+
+    const rule = this.network_mocks.match_request(tid, req_url, req_method);
+    if (!rule) {
+      await continue_req();
+      return;
+    }
+
+    if (rule.delay_ms > 0) {
+      await sleep(rule.delay_ms);
+      if (should_pass_through()) {
+        await continue_req();
+        return;
+      }
+    }
+
+    try {
+      if (rule.action === "block") {
+        await h.client.send(
+          "Fetch.failRequest",
+          { requestId: request_id, errorReason: rule.error_reason },
+          sessionId,
+        );
+      } else {
+        await h.client.send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: request_id,
+            responseCode: rule.status,
+            responsePhrase: http_status_phrase(rule.status),
+            responseHeaders: rule.response_headers,
+            ...(rule.body_base64 ? { body: rule.body_base64 } : {}),
+          },
+          sessionId,
+        );
+      }
+    } catch { /* tab navigated or closed mid-request */ }
+  }
+
+  async add_network_mock(
+    targetId: string | undefined,
+    input: NetworkMockInput,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "add a network mock rule on");
+    const rule = this.network_mocks.add_rule(id, input);
+    if (!this.network_mocks.is_enabled(id)) {
+      try {
+        await h.client.send(
+          "Fetch.enable",
+          { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+          sessionId,
+        );
+        this.network_mocks.set_enabled(id, true);
+      } catch (err) {
+        this.network_mocks.remove_rule(id, rule.rule_id);
+        throw err;
+      }
+    }
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      added: true,
+      rule: summarize_mock_rule(rule),
+      active_rules: listed.rules.length,
+    };
+  }
+
+  async list_network_mocks(targetId: string | undefined): Promise<Record<string, unknown>> {
+    const { targetId: id } = await this.requireInteractiveOwned(targetId, "list network mock rules on");
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      enabled: listed.enabled,
+      count: listed.rules.length,
+      rules: listed.rules,
+    };
+  }
+
+  async clear_network_mocks(
+    targetId: string | undefined,
+    rule_id?: string,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "clear network mock rules on");
+    if (rule_id !== undefined) {
+      const res = this.network_mocks.remove_rule(id, rule_id);
+      if (res.remaining === 0) {
+        try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+      }
+      return {
+        target_id: id,
+        rule_id,
+        removed: res.removed,
+        remaining: res.remaining,
+      };
+    }
+    const res = this.network_mocks.clear_tab(id);
+    try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+    return {
+      target_id: id,
+      cleared: res.cleared,
+      remaining: 0,
+    };
+  }
+
   // ---------- AG-CR-025: dialogs, uploads, downloads ----------
 
   async handleDialog(
@@ -4157,28 +4901,38 @@ export class Companion {
     return { targetId: id, handled: true, action: p.action, dialog };
   }
 
-  private uploadAllowedDirs(): string[] {
-    const extra = (this.env.BCM_UPLOAD_DIRS ?? "").split(path.delimiter).map((s) => s.trim()).filter(Boolean);
-    return [this.companionDir("uploads"), ...extra].map((d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } });
+  /** AG-CR-140: the single directory upload_file may read from. */
+  active_upload_dir(): string {
+    const configured = this.config.upload_dir;
+    if (configured) return active_upload_dir_path(configured);
+    const checked = validate_upload_dir_config(
+      this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined,
+      { env: this.env, platform: this.platform, create_default: false },
+    );
+    return active_upload_dir_path(checked.upload_dir);
+  }
+
+  private prepare_upload_dir(): string {
+    if (this.config.upload_dir) {
+      if (this.config.upload_dir_is_default) {
+        validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+      }
+      return this.config.upload_dir;
+    }
+    const raw = this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined;
+    const checked = validate_upload_dir_config(raw, { env: this.env, platform: this.platform, create_default: true });
+    return checked.upload_dir;
   }
 
   async uploadFile(
     targetId: string | undefined,
     p: { selector: string; files: string[] },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     if (!p.selector) throw new Error("upload_file needs the selector of a file input.");
     if (!Array.isArray(p.files) || p.files.length === 0) throw new Error("upload_file needs at least one file path.");
-    const allowed = this.uploadAllowedDirs();
-    const resolved: string[] = [];
-    for (const f of p.files) {
-      let real: string;
-      try { real = fs.realpathSync(path.resolve(f)); } catch { throw new Error("Upload file not found: " + f); }
-      const ok = allowed.some((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
-      if (!ok) throw new Error("Refusing upload: " + f + " is outside the allowed upload folders (" + allowed.join(", ") + "). Set BCM_UPLOAD_DIRS to allow more folders.");
-      if (!fs.statSync(real).isFile()) throw new Error("Upload path is not a file: " + f);
-      resolved.push(real);
-    }
+    const upload_dir = this.prepare_upload_dir();
+    const resolved = validate_upload_file_paths(p.files, upload_dir);
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     let frameId: string | undefined;
     let local = p.selector;
     const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector);
@@ -4270,6 +5024,30 @@ export class Companion {
     return { targetId: id, requested: o.viewport, viewport: vp, ...(this.isBidi(h) && touch ? { note: "Touch emulation is not applied on Firefox." } : {}) };
   }
 
+
+  /** Transport for geolocation-grant bookkeeping on a tab that may already be closing. */
+  private geo_transport(h: BrowserHandle, browser_key: string, tab_id: string): EmulationTransport {
+    const sid = this.sessions.get(tab_id);
+    return {
+      is_bidi: this.isBidi(h),
+      send: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, sid),
+      send_browser: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression) => {
+        if (!sid) return undefined;
+        const val = await this.evaluate(h, sid, expression).catch(() => undefined);
+        return typeof val === "string" ? val : undefined;
+      },
+      browser_scope: browser_key,
+      geo_grants: this.geo_grants,
+      tab_id,
+    };
+  }
+
+  private async release_geo_grants_for_tab(h: BrowserHandle, browser_key: string, tab_id: string): Promise<void> {
+    if (this.geo_grants.origins_of_tab(browser_key, tab_id).length === 0) return;
+    await release_tab_geo_grants(this.geo_transport(h, browser_key, tab_id), tab_id).catch(() => undefined);
+  }
+
   /** AG-CR-115: Per-tab emulation overrides (location, timezone, language, color_scheme, reduced_motion, offline). */
   async set_emulation(
     targetId: string | undefined,
@@ -4288,6 +5066,10 @@ export class Companion {
         const val = await this.evaluate(h, sessionId, expression);
         return typeof val === "string" ? val : undefined;
       },
+      browser_scope: this.ownership.get(id)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom",
+
+      geo_grants: this.geo_grants,
+      tab_id: id,
     };
     const result = await apply_emulation(id, transport, tab_obs.emulation, input);
     if (Object.keys(result.active).length === 0 && !tab_obs.emulation.original_user_agent) {
@@ -4427,7 +5209,7 @@ export class Companion {
 }
 
 function extractScript(maxText: number, maxEls: number): string {
-  return `(() => {
+  return withHelpers(`
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const visible = (el) => {
     const s = getComputedStyle(el);
@@ -4454,14 +5236,28 @@ function extractScript(maxText: number, maxEls: number): string {
     return parts.join(" > ");
   };
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
-  const label = (el) => (el.getAttribute("aria-label") || (el.innerText || "").trim() || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  const label = (el) => {
+    const own = el.tagName === "LABEL" ? bcm_safe_label_text(el) : (el.innerText || "").trim();
+    return (el.getAttribute("aria-label") || own || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
+  // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
+  // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
+  const button_like_input = (el) => el.tagName === "INPUT" && ["submit", "button", "reset"].includes(String(el.type || "").toLowerCase());
+  const interactive_text = (el) => {
+    const tag = el.tagName;
+    const editable_field = (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like_input(el);
+    const editable_host = !!el.isContentEditable;
+    if (!editable_field && !editable_host) return label(el);
+    const associated_label = el.labels && el.labels[0] ? bcm_safe_label_text(el.labels[0]) : "";
+    return (el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
   const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
     .map((h) => ({ level: Number(h.tagName[1]), text: (h.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 200) }));
   const links = Array.from(document.querySelectorAll("a[href]")).filter(visible).slice(0, MAX_ELS)
     .map((a) => ({ text: label(a), href: a.href, selector: selectorFor(a), box: box(a) }));
   const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
     .map((e) => {
-      const lab = e.labels && e.labels[0] ? e.labels[0].innerText.trim() : (e.getAttribute("aria-label") || "");
+      const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
       const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
         placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
       if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
@@ -4471,7 +5267,7 @@ function extractScript(maxText: number, maxEls: number): string {
     });
   const interactiveSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [onclick], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
   const interactive = Array.from(document.querySelectorAll(interactiveSel)).filter(visible).slice(0, MAX_ELS)
-    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: label(e),
+    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: interactive_text(e),
       disabled: !!e.disabled, selector: selectorFor(e), box: box(e) }));
   const rawText = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
   return {
@@ -4480,7 +5276,7 @@ function extractScript(maxText: number, maxEls: number): string {
     text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
     headings, links, formFields: fields, interactive,
   };
-})()`;
+`);
 }
 
 const MAX_LOG_RETURN = 500;
@@ -4574,7 +5370,19 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     return o;
   };
   const interSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=option], [role=combobox], [role=checkbox], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
-  const interOf = (e, p, win) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, text: (e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) });
+  const interOf = (e, p, win) => {
+    const tag = e.tagName;
+    const button_like = tag === "INPUT" && ["submit", "button", "reset"].includes(String(e.type || "").toLowerCase());
+    const editable = ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like) || !!e.isContentEditable;
+    let text;
+    if (editable) {
+      const associated_label = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : "";
+      text = e.getAttribute("aria-label") || associated_label || e.getAttribute("placeholder") || e.getAttribute("title") || e.getAttribute("name") || "";
+    } else {
+      text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? e.value : "") || "";
+    }
+    return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: text.toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) };
+  };
   const shadowHosts = [];
   const scanShadow = (root, p) => {
     for (const el of root.querySelectorAll("*")) {

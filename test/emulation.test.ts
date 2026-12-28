@@ -52,6 +52,10 @@ describe("AG-CR-115 emulation unit validation & state", () => {
     assert.throws(() => validate_timezone(""), /non-empty/);
     assert.throws(() => validate_timezone("Europe / London"), /without spaces/);
     assert.throws(() => validate_timezone("Mars/Olympus_Mons"), /Invalid IANA time zone/);
+    assert.equal(validate_timezone("Etc/GMT+5"), "Etc/GMT+5");
+    for (const offset of ["+01:00", "-05:00", "+0100", "-05", "+01"]) {
+      assert.throws(() => validate_timezone(offset), /Invalid IANA time zone/, offset);
+    }
   });
 
   test("validate_language checks and canonicalizes BCP-47 tags", () => {
@@ -178,6 +182,7 @@ function create_test_server(): Promise<{ server: http.Server; base_url: string }
         { timeout: 4000, maximumAge: 0 }
       );
     });
+    window.read_geo_permission = () => navigator.permissions.query({ name: "geolocation" }).then((p) => p.state, () => "unknown");
     window.ping_server = async () => {
       try {
         const res = await fetch("/ping", { cache: "no-store" });
@@ -206,7 +211,7 @@ function create_test_server(): Promise<{ server: http.Server; base_url: string }
   });
 
   return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(0, () => {
       const addr = server.address() as AddressInfo;
       resolve({ server, base_url: `http://127.0.0.1:${addr.port}` });
     });
@@ -315,6 +320,102 @@ describe("AG-CR-115 live Chromium emulation", () => {
     await companion.closeTab(id_a);
   });
 
+
+  test("AG-CR-115 restores geolocation permission to prompt after location clear, reset, and tab close", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    assert.equal(await perm(id), "prompt");
+
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    assert.equal(await perm(id), "granted");
+    await companion.set_emulation(id, { location: null });
+    assert.equal(await perm(id), "prompt", "location: null must restore geolocation to prompt");
+
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    assert.equal(await perm(id), "granted");
+    await companion.set_emulation(id, { reset: true });
+    assert.equal(await perm(id), "prompt", "reset: true must restore geolocation to prompt");
+
+    // A new tab on the same origin must not inherit a grant.
+    await companion.set_emulation(id, { location: { latitude: 1, longitude: 2 } });
+    assert.equal(await perm(id), "granted");
+    await companion.set_emulation(id, { reset: true });
+    const fresh = await companion.openTab({ url: base_url });
+    const fresh_id = String(fresh.targetId);
+    assert.equal(await perm(fresh_id), "prompt", "new tab on same origin must see prompt");
+
+    // Closing an emulating tab releases its grant.
+    await companion.set_emulation(fresh_id, { location: { latitude: 1, longitude: 2 } });
+    assert.equal(await perm(fresh_id), "granted");
+    await companion.closeTab(fresh_id);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(await perm(id), "prompt", "closing the emulating tab must restore prompt");
+    await companion.closeTab(id);
+  });
+
+  test("AG-CR-115 keeps a shared geolocation grant until the last owned tab on that origin clears it", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab_a = await companion.openTab({ url: base_url });
+    const tab_b = await companion.openTab({ url: base_url });
+    const id_a = String(tab_a.targetId);
+    const id_b = String(tab_b.targetId);
+    await companion.set_emulation(id_a, { location: { latitude: 10, longitude: 10 } });
+    await companion.set_emulation(id_b, { location: { latitude: 20, longitude: 20 } });
+    assert.equal(await perm(id_a), "granted");
+
+    await companion.set_emulation(id_a, { location: null });
+    assert.equal(await perm(id_b), "granted", "tab_b still emulates location on this origin");
+    await companion.focusTab(id_b);
+    const geo_b = (await companion.evaluatePage(id_b, "window.read_geo()")).value as Record<string, unknown>;
+    assert.equal(geo_b.ok, true, JSON.stringify(geo_b));
+
+    await companion.closeTab(id_b);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(await perm(id_a), "prompt", "last holder closed, permission restored");
+    await companion.closeTab(id_a);
+  });
+
+  test("AG-CR-115 releases the geolocation grant when the emulating tab navigates to another origin", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    await companion.set_emulation(id, { location: { latitude: 3, longitude: 4 } });
+    assert.equal(await perm(id), "granted");
+    const other_origin = base_url.replace("127.0.0.1", "localhost");
+    await companion.navigateTab(id, other_origin + "/");
+    await new Promise((r) => setTimeout(r, 500));
+    // Navigation must not grant geolocation on the new origin, and must release the origin left behind.
+    assert.equal(await perm(id), "prompt", "new origin must not be auto-granted by navigation");
+    await companion.navigateTab(id, base_url + "/");
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(await perm(id), "prompt", "origin left while emulating must not stay granted");
+    await companion.set_emulation(id, { location: null });
+    assert.equal(await perm(id), "prompt");
+    await companion.closeTab(id);
+  });
+
+  test("AG-CR-115 rejects offset timezones up front without applying location", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    for (const timezone of ["+01:00", "-05:00"]) {
+      await assert.rejects(
+        () => companion.set_emulation(id, { location: { latitude: 48.85, longitude: 2.35 }, timezone }),
+        /Invalid IANA time zone/,
+      );
+      assert.equal(await perm(id), "prompt", `${timezone} must not grant geolocation`);
+      // A prompt permission means set_emulation did not grant geolocation; do not call
+      // getCurrentPosition here, because an unanswered prompt never settles in headless Chromium.
+      const tz = (await companion.evaluatePage(id, "Intl.DateTimeFormat().resolvedOptions().timeZone")).value;
+      assert.notEqual(tz, "+01:00");
+      assert.notEqual(tz, "-05:00");
+    }
+    const ok = await companion.set_emulation(id, { timezone: "Etc/GMT+5" });
+    assert.equal(ok.applied.timezone.status, "applied");
+    await companion.set_emulation(id, { reset: true });
+    await companion.closeTab(id);
+  });
   test("refuses unowned tabs and privacy-locked tabs", async () => {
     await assert.rejects(
       () => companion.set_emulation("not-an-owned-tab-id", { color_scheme: "dark" }),
@@ -412,5 +513,30 @@ describe("AG-CR-115 live Firefox BiDi emulation", { skip: !firefox_binary }, () 
 
     await companion.closeTab(id_a);
     await companion.closeTab(id_b);
+  });
+
+
+  test("Firefox: geolocation permission is not left granted after location emulation is cleared", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab = await companion.openTab({ url: base_url });
+    const id = String(tab.targetId);
+    const before_perm = await perm(id);
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    const during_perm = await perm(id);
+    await companion.set_emulation(id, { location: null });
+    const after_clear = await perm(id);
+    await companion.set_emulation(id, { location: { latitude: 51.5, longitude: -0.12 } });
+    await companion.set_emulation(id, { reset: true });
+    const after_reset = await perm(id);
+    assert.notEqual(after_clear, "granted", `Firefox permission after location: null (before=${before_perm}, during=${during_perm})`);
+    assert.notEqual(after_reset, "granted", `Firefox permission after reset (before=${before_perm}, during=${during_perm})`);
+
+    for (const timezone of ["+01:00", "-05:00"]) {
+      await assert.rejects(
+        () => companion.set_emulation(id, { location: { latitude: 48.85, longitude: 2.35 }, timezone }),
+        /Invalid IANA time zone/,
+      );
+    }
+    await companion.closeTab(id);
   });
 });

@@ -21,6 +21,8 @@ export interface EmulationState {
   reduced_motion?: ReducedMotion;
   offline?: boolean;
   original_user_agent?: string;
+  /** Origin whose geolocation permission set_emulation granted for this tab (Chromium only). */
+  geo_grant_origin?: string;
 }
 
 export interface EmulationInput {
@@ -61,12 +63,17 @@ export interface EmulationTransport {
   send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
   send_browser?: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
   evaluate_string: (expression: string) => Promise<string | undefined>;
+  /** Browser-profile scope so geolocation grants are refcounted per browser. */
+  browser_scope?: string;
+  geo_grants?: GeoGrantTracker;
+  tab_id?: string;
 }
 
 const DEFAULT_ACCURACY_METERS = 10;
 const MAX_ACCURACY_METERS = 1_000_000;
 const MAX_TIMEZONE_LENGTH = 100;
 const MAX_LANGUAGE_LENGTH = 35;
+const IANA_TIMEZONE_PATTERN = /^[A-Za-z][A-Za-z0-9_+\-/]*$/;
 const BCP47_TAG_PATTERN = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
 const VALID_COLOR_SCHEMES = new Set<string>(["dark", "light", "no-preference", "system"]);
 const VALID_REDUCED_MOTIONS = new Set<string>(["reduce", "no-preference", "system"]);
@@ -105,10 +112,19 @@ export function validate_timezone(raw: unknown): string | null {
   if (!trimmed || trimmed.length > MAX_TIMEZONE_LENGTH || /\s/.test(trimmed)) {
     throw new Error("timezone must be a non-empty IANA time zone identifier without spaces.");
   }
+  // Offset-style zones ("+01:00", "-05:00", "+0100") pass Intl but are rejected by
+  // Emulation.setTimezoneOverride, which would otherwise fail after earlier settings applied.
+  if (!IANA_TIMEZONE_PATTERN.test(trimmed)) {
+    throw new Error(`Invalid IANA time zone: "${trimmed}". Use a named zone such as "Europe/London" or "Etc/GMT+5", not a UTC offset.`);
+  }
+  let resolved: string;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    resolved = new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).resolvedOptions().timeZone;
   } catch {
     throw new Error(`Invalid IANA time zone: "${trimmed}".`);
+  }
+  if (/^[+-]\d/.test(resolved)) {
+    throw new Error(`Invalid IANA time zone: "${trimmed}". Use a named zone such as "Europe/London" or "Etc/GMT+5", not a UTC offset.`);
   }
   return trimmed;
 }
@@ -230,6 +246,158 @@ export function snapshot_active_emulation(state: EmulationState): ActiveEmulatio
   return active;
 }
 
+const HTTP_ORIGIN_PATTERN = /^https?:\/\/[^/\s]+$/;
+
+/**
+ * Tracks geolocation permissions that set_emulation granted, per browser profile scope,
+ * origin, and owned tab, so a grant is restored to "prompt" once no owned tab still
+ * emulates location on that origin.
+ */
+export class GeoGrantTracker {
+  private readonly grants = new Map<string, Map<string, Set<string>>>();
+
+  note_grant(scope: string, tab_id: string, origin: string): void {
+    let origins = this.grants.get(scope);
+    if (!origins) {
+      origins = new Map();
+      this.grants.set(scope, origins);
+    }
+    let tabs = origins.get(origin);
+    if (!tabs) {
+      tabs = new Set();
+      origins.set(origin, tabs);
+    }
+    tabs.add(tab_id);
+  }
+
+  holds_origin(scope: string, origin: string): boolean {
+    return (this.grants.get(scope)?.get(origin)?.size ?? 0) > 0;
+  }
+
+  origins_of_tab(scope: string, tab_id: string): string[] {
+    const out: string[] = [];
+    for (const [origin, tabs] of this.grants.get(scope) ?? []) {
+      if (tabs.has(tab_id)) out.push(origin);
+    }
+    return out;
+  }
+
+  tabs_in_scope(scope: string): string[] {
+    const tabs = new Set<string>();
+    for (const holders of this.grants.get(scope)?.values() ?? []) for (const tab_id of holders) tabs.add(tab_id);
+    return Array.from(tabs);
+  }
+
+  scopes(): string[] {
+    return Array.from(this.grants.keys());
+  }
+
+  /** Drop this tab's hold on origin. Returns true when the origin was ours and no owned tab holds it any more. */
+  drop(scope: string, tab_id: string, origin: string): boolean {
+    const origins = this.grants.get(scope);
+    const tabs = origins?.get(origin);
+    if (!origins || !tabs || !tabs.has(tab_id)) return false;
+    tabs.delete(tab_id);
+    if (tabs.size > 0) return false;
+    origins.delete(origin);
+    if (origins.size === 0) this.grants.delete(scope);
+    return true;
+  }
+}
+
+function browser_sender(transport: EmulationTransport) {
+  return transport.send_browser ?? transport.send;
+}
+
+async function restore_geo_prompt(transport: EmulationTransport, origin: string): Promise<void> {
+  if (transport.is_bidi) return;
+  await browser_sender(transport)("Browser.setPermission", {
+    origin,
+    permission: { name: "geolocation" },
+    setting: "prompt",
+  }).catch(() => undefined);
+}
+
+async function release_tab_origin(
+  transport: EmulationTransport,
+  tab_id: string,
+  origin: string,
+): Promise<void> {
+  const tracker = transport.geo_grants;
+  if (!tracker) return;
+  const scope = transport.browser_scope ?? "";
+  if (tracker.drop(scope, tab_id, origin)) await restore_geo_prompt(transport, origin);
+}
+
+/** Release every geolocation grant held by one owned tab (tab closed or emulation cleared). */
+export async function release_tab_geo_grants(
+  transport: EmulationTransport,
+  tab_id: string,
+): Promise<void> {
+  const tracker = transport.geo_grants;
+  if (!tracker) return;
+  const scope = transport.browser_scope ?? "";
+  for (const origin of tracker.origins_of_tab(scope, tab_id)) {
+    await release_tab_origin(transport, tab_id, origin);
+  }
+}
+
+/**
+ * Called after a top-level navigation of an owned tab. A grant belongs to the origin it was
+ * made for: when the tab leaves that origin the old grant is released (unless another owned
+ * tab still emulates location there). Navigation never grants geolocation on the new origin;
+ * only an explicit set_emulation call does.
+ */
+export async function sync_tab_geo_origin(
+  transport: EmulationTransport,
+  tab_id: string,
+  state: EmulationState | undefined,
+  url: string | undefined,
+): Promise<void> {
+  const tracker = transport.geo_grants;
+  if (!tracker || transport.is_bidi) return;
+  const scope = transport.browser_scope ?? "";
+  let origin: string | undefined;
+  try {
+    const parsed = url ? new URL(url) : undefined;
+    if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) origin = parsed.origin;
+  } catch {
+    origin = undefined;
+  }
+  for (const held of tracker.origins_of_tab(scope, tab_id)) {
+    if (held !== origin) await release_tab_origin(transport, tab_id, held);
+  }
+  if (state) state.geo_grant_origin = tracker.origins_of_tab(scope, tab_id)[0];
+}
+
+async function grant_geo_for_origin(
+  transport: EmulationTransport,
+  tab_id: string,
+  state: EmulationState,
+  origin: string,
+): Promise<void> {
+  if (transport.is_bidi || !HTTP_ORIGIN_PATTERN.test(origin)) return;
+  const tracker = transport.geo_grants;
+  const scope = transport.browser_scope ?? "";
+  // Only grants made by set_emulation are ever restored to "prompt". If the origin was already
+  // granted (by the user, or by another owned tab), do not take ownership of that grant unless
+  // another owned tab's set_emulation grant is what holds it.
+  const already_ours = tracker?.holds_origin(scope, origin) ?? false;
+  if (!already_ours) {
+    const current = await transport
+      .evaluate_string("navigator.permissions.query({ name: 'geolocation' }).then((p) => p.state, () => 'unknown')")
+      .catch(() => undefined);
+    if (current === "granted") return;
+  }
+  try {
+    await browser_sender(transport)("Browser.grantPermissions", { origin, permissions: ["geolocation"] });
+  } catch {
+    return;
+  }
+  tracker?.note_grant(scope, tab_id, origin);
+  state.geo_grant_origin = origin;
+}
+
 async function apply_location(
   transport: EmulationTransport,
   state: EmulationState,
@@ -240,6 +408,8 @@ async function apply_location(
     const check = is_unsupported_response(res);
     if (check.unsupported) return { status: "unsupported", reason: check.reason };
     state.location = undefined;
+    await release_tab_geo_grants(transport, tab_id_of(transport));
+    state.geo_grant_origin = undefined;
     return { status: "reset" };
   }
   const res = await transport.send("Emulation.setGeolocationOverride", {
@@ -249,15 +419,19 @@ async function apply_location(
   });
   const check = is_unsupported_response(res);
   if (check.unsupported) return { status: "unsupported", reason: check.reason };
+  state.location = value;
   if (!transport.is_bidi) {
     // Allow navigator.geolocation on the tab's current http(s) origin without blocking on a browser prompt.
     const origin = await transport.evaluate_string("location.origin").catch(() => undefined);
-    if (origin && /^https?:\/\//.test(origin)) {
-      await (transport.send_browser ?? transport.send)("Browser.grantPermissions", { origin, permissions: ["geolocation"] }).catch(() => undefined);
+    if (origin && HTTP_ORIGIN_PATTERN.test(origin)) {
+      await grant_geo_for_origin(transport, tab_id_of(transport), state, origin);
     }
   }
-  state.location = value;
   return { status: "applied", value };
+}
+
+function tab_id_of(transport: EmulationTransport): string {
+  return transport.tab_id ?? "";
 }
 
 async function apply_timezone(
@@ -351,7 +525,7 @@ async function apply_offline(
   return offline ? { status: "applied", value: true } : { status: "reset", value: false };
 }
 
-export async function apply_emulation(
+async function apply_emulation_steps(
   target_id: string,
   transport: EmulationTransport,
   state: EmulationState,
@@ -447,4 +621,84 @@ export async function apply_emulation(
     unsupported: Array.from(unsupported_set),
     active: snapshot_active_emulation(state),
   };
+}
+
+function clone_emulation_state(state: EmulationState): EmulationState {
+  return {
+    ...state,
+    location: state.location ? { ...state.location } : undefined,
+  };
+}
+
+async function restore_previous_emulation(
+  transport: EmulationTransport,
+  state: EmulationState,
+  previous: EmulationState,
+  grants_before: string[],
+  tab_id: string,
+): Promise<void> {
+  const ignore = () => undefined;
+  if (previous.location) {
+    await transport.send("Emulation.setGeolocationOverride", { ...previous.location }).catch(ignore);
+  } else {
+    await transport.send("Emulation.clearGeolocationOverride", {}).catch(ignore);
+  }
+  await transport.send("Emulation.setTimezoneOverride", { timezoneId: previous.timezone ?? "" }).catch(ignore);
+  if (!transport.is_bidi) {
+    await transport.send("Emulation.setLocaleOverride", { locale: "" }).catch(ignore);
+  }
+  await transport.send("Emulation.setLocaleOverride", { locale: previous.language ?? "" }).catch(ignore);
+  if (!transport.is_bidi && (previous.language !== undefined || previous.original_user_agent !== undefined || state.original_user_agent !== undefined)) {
+    await transport.send("Emulation.setUserAgentOverride", {
+      userAgent: previous.original_user_agent ?? state.original_user_agent ?? "",
+      acceptLanguage: previous.language ?? "",
+    }).catch(ignore);
+  }
+  await transport.send("Emulation.setEmulatedMedia", {
+    features: build_media_features(previous),
+  }).catch(ignore);
+  await transport.send("Network.emulateNetworkConditions", {
+    offline: Boolean(previous.offline),
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  }).catch(ignore);
+
+  const tracker = transport.geo_grants;
+  if (tracker && !transport.is_bidi) {
+    const scope = transport.browser_scope ?? "";
+    const grants_now = tracker.origins_of_tab(scope, tab_id);
+    for (const origin of grants_now) {
+      if (!grants_before.includes(origin)) await release_tab_origin(transport, tab_id, origin);
+    }
+    for (const origin of grants_before) {
+      if (!tracker.origins_of_tab(scope, tab_id).includes(origin)) {
+        await browser_sender(transport)("Browser.grantPermissions", { origin, permissions: ["geolocation"] }).catch(ignore);
+        tracker.note_grant(scope, tab_id, origin);
+      }
+    }
+  }
+
+  for (const key of Object.keys(state) as Array<keyof EmulationState>) delete state[key];
+  Object.assign(state, clone_emulation_state(previous));
+}
+
+export async function apply_emulation(
+  target_id: string,
+  transport: EmulationTransport,
+  state: EmulationState,
+  input: EmulationInput,
+): Promise<EmulationResult> {
+  // Validate everything before touching the browser, then roll back to the previous
+  // emulation state if any override fails partway, so a failed call leaves nothing half-applied.
+  parse_emulation_input(input);
+  const previous = clone_emulation_state(state);
+  const scope = transport.browser_scope ?? "";
+  const grants_before = transport.geo_grants?.origins_of_tab(scope, target_id) ?? [];
+  try {
+    return await apply_emulation_steps(target_id, transport, state, input);
+  } catch (err) {
+    await restore_previous_emulation(transport, state, previous, grants_before, target_id);
+    throw err;
+  }
 }
