@@ -20,6 +20,7 @@ import {
   install_native_host_manifest,
   type NativeHostBrowser,
 } from "./native_messaging_host.js";
+import { active_upload_dir_path, validate_upload_dir_config } from "./upload_guard.js";
 
 const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local browsers (Chromium-family via CDP, Firefox via WebDriver BiDi)
 
@@ -87,8 +88,11 @@ Transport Modes (default: stdio):
 Other environment variables:
   BROWSER_COMPANION_HOST       Must be 127.0.0.1, localhost or ::1; anything else is refused
   BROWSER_COMPANION_EXTRA_ARGS Extra browser flags (cannot override debugging or profile flags)
-  BCM_UPLOAD_DIRS              Extra folders upload_file may read from, separated by the path separator
-                               (default: only <profile>/companion-uploads)
+  --upload-dir <path>          Single directory upload_file may read from (env BCM_UPLOAD_DIR).
+                               Default: OS data directory browser-companion-mcp/uploads, created with mode 0700.
+                               Linux: $XDG_DATA_HOME/browser-companion-mcp/uploads (or ~/.local/share/...).
+                               macOS: ~/Library/Application Support/browser-companion-mcp/uploads.
+                               Windows: %LOCALAPPDATA%\\browser-companion-mcp\\uploads.
   BCM_SCREENSHOT_DIR           Dedicated folder for screenshot_tab savePath
                                (default: <profile>/screenshots; paths outside this folder are refused)
 
@@ -127,6 +131,7 @@ try {
     const manager = new UserBrowserSessionManager({ deny_sites });
     const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
     host.start();
+    host.set_policy_loaded(deny_sites_available);
     if (deny_sites_available) host.configure_deny_sites(deny_sites);
     else process.stderr.write("deny_sites_unavailable: published deny-sites file missing or unreadable; user-tab commands stay blocked.\n");
     const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
@@ -178,6 +183,11 @@ try {
     process.exit(0);
   }
   const config = loadConfig(args);
+  const upload_dir_ready = validate_upload_dir_config(
+    config.upload_dir_is_default ? undefined : config.upload_dir,
+    { create_default: true },
+  );
+  process.stderr.write("browser-companion-mcp: upload_file allowed directory: " + active_upload_dir_path(upload_dir_ready.upload_dir) + "\n");
   const transport = loadTransportConfig(args);
   // BCM-CR-013: when another live companion server holds this profile, lock the next free numbered slot.
   const instance_lock = acquireInstanceLock(config.profileDir, config.instance, { max_profile_slots: config.max_profile_slots });
