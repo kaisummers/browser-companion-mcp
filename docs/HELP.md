@@ -130,9 +130,7 @@ above always runs locally inside the companion process, whichever way you connec
 `browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
 privately with your own Cloudflare Tunnel or Tailscale Funnel.
 
-- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
-  if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
-  requires auth.
+- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`; `--http` refuses to start if no token is set (or if the token is shorter than 32 characters). Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
 - Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
   `--allowed-origins <csv>` only to allow specific extra origins.
 - `401 Unauthorized` means the Bearer token is missing or wrong.
@@ -302,6 +300,7 @@ The bot cursor badge and the hand-over banner (agent working / your turn) show a
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts regular files in the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default). Place or copy files there before uploading. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
+- `set_emulation` overrides per-tab `location` (`{ latitude, longitude, accuracy? }`), IANA `timezone`, BCP-47 `language`, `color_scheme` (`dark` / `light` / `no-preference` / `system`), `reduced_motion` (`reduce` / `no-preference` / `system`), and `offline` (`true` / `false`) on one owned tab, with `null` or `reset: true` to restore defaults. Chromium supports all six; Firefox WebDriver BiDi supports `location`, `timezone`, `language`, and `offline` and reports `color_scheme` and `reduced_motion` in `unsupported`. Refuses unowned and privacy-locked tabs.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked. `find_element` finds elements by plain description. `screenshot_tab` `region` (`x`, `y`, `width`, `height` in CSS pixels) with `scale` (default 2, up to 4) returns a close-up.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
