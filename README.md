@@ -211,6 +211,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
 | `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
+| `--e2ee-require-v2` | `BCM_E2EE_REQUIRE_V2=1` (`true`/`yes`) | off (P): require `e2ee_v2` on `--relay` and reject legacy `e2ee_v1` from the first frame. Even when off, a session that authenticates `e2ee_v2` is pinned to `e2ee_v2` and refuses later `e2ee_v1` frames, including after re-key |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
 | `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |

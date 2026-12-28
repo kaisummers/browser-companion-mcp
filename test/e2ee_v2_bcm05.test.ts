@@ -228,6 +228,21 @@ test("BCM-05 (3): encrypted agent_name helpers and e2ee_v2 relay ignore spoofed 
     assert.equal(kx.v, E2EE_V2_VERSION);
     client.setPeerPublicKey(kx.pubKey as string);
 
+    // Legacy e2ee_v1 client request still succeeds during transitional rollout, before any e2ee_v2 frame.
+    const v1_id = "r-v1-compat";
+    const v1_env = client.encrypt(
+      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+      v1_id,
+      E2EE_VERSION,
+    );
+    assert.equal(v1_env.v, E2EE_VERSION);
+    conn.send_text(JSON.stringify({ type: "mcp_request", id: v1_id, e2ee: v1_env }));
+    const v1_resp = await wait_frame(conn, (f) => (f.type === "mcp_response" || f.type === "error") && f.id === v1_id);
+    assert.equal(v1_resp.type, "mcp_response");
+    assert.equal((v1_resp.e2ee as { v: string }).v, E2EE_VERSION);
+    const v1_plain = JSON.parse(client.decrypt(v1_resp.e2ee as never, v1_id)) as { id: number };
+    assert.equal(v1_plain.id, 2);
+
     const corr_id = "r-v2-1";
     const req_aad = build_e2ee_v2_aad("c2s", "mcp_request", corr_id);
     const inner_req = pack_encrypted_mcp_request(
@@ -262,20 +277,15 @@ test("BCM-05 (3): encrypted agent_name helpers and e2ee_v2 relay ignore spoofed 
     const reflect_err = await wait_frame(conn, (f) => f.type === "error" && f.id === corr_id);
     assert.equal(reflect_err.code, "E2EE_DECRYPT_FAILED");
 
-    // Legacy e2ee_v1 client request still succeeds during transitional rollout.
-    const v1_id = "r-v1-compat";
-    const v1_env = client.encrypt(
-      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      v1_id,
-      E2EE_VERSION,
-    );
-    assert.equal(v1_env.v, E2EE_VERSION);
-    conn.send_text(JSON.stringify({ type: "mcp_request", id: v1_id, e2ee: v1_env }));
-    const v1_resp = await wait_frame(conn, (f) => (f.type === "mcp_response" || f.type === "error") && f.id === v1_id);
-    assert.equal(v1_resp.type, "mcp_response");
-    assert.equal((v1_resp.e2ee as { v: string }).v, E2EE_VERSION);
-    const v1_plain = JSON.parse(client.decrypt(v1_resp.e2ee as never, v1_id)) as { id: number };
-    assert.equal(v1_plain.id, 2);
+    // After e2ee_v2 authenticated, the session is pinned: a later e2ee_v1 request is rejected.
+    const v1_late_id = "r-v1-after-v2";
+    const legacy_sender = new E2eeSession({ keyPair: client.localKeyPair, role: "client", version: E2EE_V2_VERSION });
+    legacy_sender.setPeerPublicKey(client.peerPublicKeyBase64Url as string);
+    const v1_late_env = legacy_sender.encrypt({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }, v1_late_id, E2EE_VERSION);
+    conn.send_text(JSON.stringify({ type: "mcp_request", id: v1_late_id, e2ee: v1_late_env }));
+    const v1_late = await wait_frame(conn, (f) => (f.type === "mcp_response" || f.type === "error") && f.id === v1_late_id);
+    assert.equal(v1_late.type, "error");
+    assert.equal(v1_late.code, "E2EE_DECRYPT_FAILED");
   } finally {
     await handle.close();
     await relay.close();

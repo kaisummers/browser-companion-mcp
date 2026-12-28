@@ -414,7 +414,7 @@ export async function startRelayClient(
   transport.setFallbackSender((msg) => {
     if (e2ee) {
       if (!e2ee.isReady) return;
-      const env = active_e2ee_version === E2EE_V2_VERSION
+      const env = active_e2ee_version === E2EE_V2_VERSION || e2ee.seen_v2
         ? e2ee.encrypt(msg, build_e2ee_v2_aad("s2c", "mcp_notification", sessionId ?? "none"), E2EE_V2_VERSION)
         : e2ee.encrypt(msg, undefined, E2EE_VERSION);
       sendFrame({ type: "mcp_notification", e2ee: env });
@@ -511,9 +511,6 @@ export async function startRelayClient(
             e2ee.setPeerPublicKey(req.e2ee.senderPubKey);
           }
           const env_version = req.e2ee.v;
-          if (env_version === E2EE_V2_VERSION) {
-            active_e2ee_version = E2EE_V2_VERSION;
-          }
           const req_aad = env_version === E2EE_V2_VERSION
             ? build_e2ee_v2_aad("c2s", "mcp_request", aad)
             : aad;
@@ -521,6 +518,10 @@ export async function startRelayClient(
             ? build_e2ee_v2_aad("s2c", "mcp_response", aad)
             : aad;
           const plaintext = e2ee.decrypt(req.e2ee, req_aad);
+          // decrypt() ratchets the session to e2ee_v2 once a v2 envelope authenticates (seen_v2).
+          if (e2ee.seen_v2) {
+            active_e2ee_version = E2EE_V2_VERSION;
+          }
           const unpacked = unpack_encrypted_mcp_request(plaintext);
           const effective_agent_name = resolve_e2ee_request_agent_name(
             env_version,

@@ -151,6 +151,12 @@ stops at startup. With the client's key pinned, the companion only accepts that 
 ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
 of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
 
+The companion prefers `e2ee_v2` (separate keys per direction and an encrypted agent name). During the transition it
+still accepts legacy `e2ee_v1` until the session has authenticated an `e2ee_v2` message; after that the session is
+pinned to `e2ee_v2` and refuses `e2ee_v1`, including after the key exchange is repeated. Pass `--e2ee-require-v2`
+(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P); the
+`e2ee_v1` fallback sunset is aligned with the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month).
+
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
 These close codes are **permanent**: the companion stops reconnecting, logs `Relay closed permanently`, and exits with code 1.

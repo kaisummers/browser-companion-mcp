@@ -674,6 +674,7 @@
           <tr><td><code>--relay-token &lt;tok&gt;</code></td><td><code>BCM_RELAY_TOKEN</code></td><td>none</td></tr>
           <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
           <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
+          <tr><td><code>--e2ee-require-v2</code></td><td><code>BCM_E2EE_REQUIRE_V2=1</code></td><td>off (P); requires <code>e2ee_v2</code> on <code>--relay</code> and rejects legacy <code>e2ee_v1</code> from the first frame</td></tr>
           <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
           <tr><td><code>--upload-dir &lt;path&gt;</code></td><td><code>BCM_UPLOAD_DIR</code></td><td>OS default <code>browser-companion-mcp/uploads</code> directory; <code>upload_file</code> reads only from this one directory</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>

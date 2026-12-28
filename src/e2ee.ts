@@ -215,6 +215,8 @@ export class E2eeSession {
   private readonly noncePrefix: Buffer;
   private sendCounter = 1n;
   private readonly replay_windows = new Map<string, ReplayWindowState>();
+  // Session ratchet: set once any e2ee_v2 envelope authenticates; never cleared (not by re-key).
+  private seen_v2_pinned = false;
 
   constructor(options: E2eeSessionOptions = {}) {
     this.localKeyPair = options.keyPair ?? generateKeyPair();
@@ -242,6 +244,11 @@ export class E2eeSession {
 
   get isReady(): boolean {
     return this.sessionKey !== undefined || this.v2_send_key !== undefined;
+  }
+
+  /** True once this session has authenticated an e2ee_v2 envelope; e2ee_v1 is then refused for the session lifetime. */
+  get seen_v2(): boolean {
+    return this.seen_v2_pinned;
   }
 
   /** Complete X25519 key agreement with a peer's 32-byte base64url public key. */
@@ -274,6 +281,9 @@ export class E2eeSession {
   /** Encrypt a UTF-8 string or JSON-serializable payload into an E2EE envelope. */
   encrypt(payload: string | unknown, aad?: string, version_override?: E2eeVersion): E2eeEnvelope {
     const active_version = version_override ?? this.version;
+    if (active_version === E2EE_VERSION && this.seen_v2_pinned) {
+      throw new Error("Session is pinned to e2ee_v2; refusing to send a legacy e2ee_v1 envelope");
+    }
     const key = active_version === E2EE_V2_VERSION ? this.v2_send_key : this.sessionKey;
     if (!key) {
       throw new Error("E2EE session key not established (peer key exchange incomplete)");
@@ -312,6 +322,10 @@ export class E2eeSession {
     const env_version = envelope.v;
     if (env_version === E2EE_VERSION && this.version === E2EE_V2_VERSION && !this.allow_v1_fallback) {
       throw new Error("Legacy e2ee_v1 envelopes are disabled on this e2ee_v2-only session");
+    }
+    // Downgrade protection: once e2ee_v2 has authenticated on this session, never accept e2ee_v1 again.
+    if (env_version === E2EE_VERSION && this.seen_v2_pinned) {
+      throw new Error("Session is pinned to e2ee_v2; legacy e2ee_v1 envelope rejected (downgrade refused)");
     }
     if (env_version === E2EE_V2_VERSION && (typeof aad !== "string" || aad.length === 0)) {
       throw new Error("e2ee_v2 requires non-empty AAD on decrypt");
@@ -364,6 +378,7 @@ export class E2eeSession {
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
 
     // Advance replay state only after AEAD authentication succeeds.
+    if (env_version === E2EE_V2_VERSION) this.seen_v2_pinned = true;
     if (!existing_win) {
       this.replay_windows.set(window_key, {
         expected_prefix: env_version === E2EE_V2_VERSION ? prefix_hex : undefined,
