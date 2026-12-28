@@ -140,6 +140,50 @@ async function check_field_values_hidden(tab: string, engine: string): Promise<v
   }
 }
 
+
+const WRAPPED_SELECT_PAGE = "<title>Wrapped</title><form onsubmit='return false'>" +
+  "<label>Account <select id=tier><option value=s selected>SecretTier</option><option value=o>Other</option></select></label>" +
+  "<div id=shadowhost></div></form>" +
+  "<script>document.getElementById('shadowhost').attachShadow({mode:'open'}).innerHTML=" +
+  "'<label>ShadowAccount <select id=shadowtier><option value=s selected>ShadowSecretTier</option><option value=o>Other</option></select></label>';</script>";
+
+function field_label(fields: any[], id: string): string | undefined {
+  const hit = (fields ?? []).find((f: any) => String(f.selector ?? f.ref ?? "").endsWith("#" + id) || String(f.selector ?? f.ref ?? "") === "#" + id);
+  return hit ? String(hit.label ?? "") : undefined;
+}
+
+async function check_wrapped_select_label(tab: string, engine: string): Promise<void> {
+  const page = await call("extract_page", { targetId: tab });
+  assert.equal(page.isError, false, page.text);
+  const tier_label = field_label(page.json.formFields, "tier");
+  assert.ok(tier_label !== undefined, engine + ": #tier form field missing: " + page.text);
+  assert.ok(tier_label!.includes("Account"), engine + ": #tier label should contain Account: " + tier_label);
+  assert.ok(!tier_label!.includes("SecretTier"), engine + ": #tier label leaks selected option: " + tier_label);
+  for (const e of page.json.interactive ?? []) {
+    assert.ok(!String(e.text ?? "").includes("SecretTier"), engine + ": interactive " + e.selector + " leaks SecretTier");
+    assert.ok(!String(e.text ?? "").includes("ShadowSecretTier"), engine + ": interactive leaks ShadowSecretTier");
+  }
+  const shadows = page.json.shadowHosts ?? [];
+  const shadow_fields = shadows.flatMap((s: any) => s.formFields ?? []);
+  const shadow_label = field_label(shadow_fields, "shadowtier");
+  assert.ok(shadow_label !== undefined, engine + ": shadow #shadowtier missing: " + JSON.stringify(shadows));
+  assert.ok(shadow_label!.includes("ShadowAccount"), engine + ": shadow label should contain ShadowAccount: " + shadow_label);
+  assert.ok(!shadow_label!.includes("ShadowSecretTier"), engine + ": shadow label leaks selected option: " + shadow_label);
+  for (const s of shadows) for (const e of s.interactive ?? []) {
+    assert.ok(!String(e.text ?? "").includes("ShadowSecretTier"), engine + ": shadow interactive leaks ShadowSecretTier");
+  }
+  const account = await call("find_element", { targetId: tab, description: "Account" });
+  assert.equal(account.isError, false, account.text);
+  assert.ok(account.json.matches.length > 0, engine + ": Account matches: " + account.text);
+  assert.ok(account.json.matches.some((m: any) => m.selector === "#tier"), engine + ": Account should match #tier: " + account.text);
+  for (const m of account.json.matches) assert.ok(!String(m.label ?? "").includes("SecretTier"), engine + ": match label leaks SecretTier: " + account.text);
+  const secret = await call("find_element", { targetId: tab, description: "SecretTier" });
+  assert.equal(secret.isError, false, secret.text);
+  assert.equal(secret.json.matches.length, 0, engine + ": SecretTier must not match: " + secret.text);
+  const shadow_secret = await call("find_element", { targetId: tab, description: "ShadowSecretTier" });
+  assert.equal(shadow_secret.json.matches.length, 0, engine + ": ShadowSecretTier must not match: " + shadow_secret.text);
+}
+
 async function open(p: string): Promise<string> {
   const st = await call("browser_status");
   if (!st.json?.running) await call("launch_browser", { headless: true });
@@ -160,6 +204,7 @@ before(async () => {
     if (u.pathname === "/shop") return res.end(PAGE);
     if (u.pathname === "/locked") return res.end("<title>Locked</title><button id=submit>Sign up</button><input type=password>");
     if (u.pathname === "/fields") return res.end(FIELDS_PAGE);
+    if (u.pathname === "/wrapped-select") return res.end(WRAPPED_SELECT_PAGE);
     if (u.pathname === "/tall") return res.end("<title>tall</title><body style='margin:0'><div style='height:4000px'></div></body>");
     if (u.pathname === "/zoom") return res.end("<title>zoom</title><body style='margin:0'><div style='position:absolute;left:100px;top:50px;width:80px;height:40px;background:#000'></div></body>");
     res.end("<title>plain</title><h1>plain</h1>");
@@ -246,6 +291,12 @@ test("AG-CR-075 HOLD-2 Chromium: find_element never matches or returns filled-in
   await call("close_tab", { targetId: tab });
 });
 
+test("AG-CR-075 HOLD-2 Chromium: label-wrapped select does not leak the selected option", async () => {
+  const tab = await open("/wrapped-select");
+  await check_wrapped_select_label(tab, "Chromium");
+  await call("close_tab", { targetId: tab });
+});
+
 // Firefox for the BiDi check: BCM_TEST_FIREFOX if set, else a system firefox or the unpacked copy beside the checkouts.
 function find_firefox(): string | undefined {
   if (process.env.BCM_TEST_FIREFOX) return fs.existsSync(process.env.BCM_TEST_FIREFOX) ? process.env.BCM_TEST_FIREFOX : undefined;
@@ -294,6 +345,9 @@ test("AG-CR-075 (2) Firefox BiDi: region zoom returns a close-up at the requeste
     const fields = await open("/fields");
     await check_field_values_hidden(fields, "Firefox");
     await call("close_tab", { targetId: fields });
+    const wrapped = await open("/wrapped-select");
+    await check_wrapped_select_label(wrapped, "Firefox");
+    await call("close_tab", { targetId: wrapped });
     // Low nit: a region outside the viewport without fullPage gets a clear, actionable error.
     const tall = await open("/tall");
     const outside = await call("screenshot_tab", { targetId: tall, region: { x: 0, y: 3000, width: 100, height: 100 }, scale: 1 });

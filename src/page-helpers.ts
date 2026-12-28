@@ -94,12 +94,46 @@ export const PAGE_HELPERS_JS = String.raw`
     }
     return parts.join(" > ");
   };
+  // AG-CR-075 HOLD-2: Chromium's label.innerText includes a wrapped <select>'s selected option text.
+  // Collect only non-control descendant text so a field's label never carries a control's value or choice.
+  const bcm_safe_label_text = (el) => {
+    if (!el) return "";
+    const skip = { INPUT: 1, TEXTAREA: 1, SELECT: 1, BUTTON: 1, OPTION: 1, OPTGROUP: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1 };
+    const parts = [];
+    const skip_node = (node, is_root) => {
+      if (node.nodeType !== 1) return false;
+      if (skip[node.tagName] && (!is_root || node.tagName === "SELECT" || node.tagName === "TEXTAREA" || node.tagName === "OPTION" || node.tagName === "OPTGROUP")) return true;
+      const ce = node.getAttribute ? node.getAttribute("contenteditable") : null;
+      if (!is_root && (node.isContentEditable || (ce != null && ce !== "false"))) return true;
+      if (!is_root && node.hidden) return true;
+      if (!is_root) {
+        try {
+          const view = node.ownerDocument && node.ownerDocument.defaultView;
+          if (view) {
+            const s = view.getComputedStyle(node);
+            if (s && (s.display === "none" || s.visibility === "hidden")) return true;
+          }
+        } catch {}
+      }
+      return false;
+    };
+    const walk = (node, is_root) => {
+      if (!node) return;
+      if (node.nodeType === 3) { parts.push(node.nodeValue || ""); return; }
+      if (node.nodeType !== 1 && node.nodeType !== 11) return;
+      if (skip_node(node, is_root)) return;
+      const kids = node.childNodes;
+      for (let i = 0; i < kids.length; i++) walk(kids[i], false);
+    };
+    walk(el, true);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  };
   const bcmLabelText = (el) => {
-    if (el.labels && el.labels[0]) return (el.labels[0].innerText || el.labels[0].textContent || "").trim();
+    if (el.labels && el.labels[0]) return bcm_safe_label_text(el.labels[0]);
     const lb = el.getAttribute("aria-labelledby");
     const root = el.getRootNode();
-    if (lb && root.getElementById) { const t = lb.split(/\s+/).map((i) => root.getElementById(i)).filter(Boolean).map((n) => n.textContent.trim()).join(" "); if (t) return t; }
-    if (el.id && root.querySelector) { try { const l = root.querySelector('label[for="' + bcmCssEsc(el.id) + '"]'); if (l) return l.textContent.trim(); } catch {} }
+    if (lb && root.getElementById) { const t = lb.split(/\s+/).map((i) => root.getElementById(i)).filter(Boolean).map((n) => bcm_safe_label_text(n)).join(" "); if (t) return t; }
+    if (el.id && root.querySelector) { try { const l = root.querySelector('label[for="' + bcmCssEsc(el.id) + '"]'); if (l) return bcm_safe_label_text(l); } catch {} }
     return (el.getAttribute("aria-label") || "").trim();
   };
 `;

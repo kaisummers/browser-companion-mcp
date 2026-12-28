@@ -4470,7 +4470,7 @@ export class Companion {
 }
 
 function extractScript(maxText: number, maxEls: number): string {
-  return `(() => {
+  return withHelpers(`
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const visible = (el) => {
     const s = getComputedStyle(el);
@@ -4497,7 +4497,10 @@ function extractScript(maxText: number, maxEls: number): string {
     return parts.join(" > ");
   };
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
-  const label = (el) => (el.getAttribute("aria-label") || (el.innerText || "").trim() || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  const label = (el) => {
+    const own = el.tagName === "LABEL" ? bcm_safe_label_text(el) : (el.innerText || "").trim();
+    return (el.getAttribute("aria-label") || own || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
   // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
   // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
   const button_like_input = (el) => el.tagName === "INPUT" && ["submit", "button", "reset"].includes(String(el.type || "").toLowerCase());
@@ -4506,7 +4509,7 @@ function extractScript(maxText: number, maxEls: number): string {
     const editable_field = (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like_input(el);
     const editable_host = !!el.isContentEditable;
     if (!editable_field && !editable_host) return label(el);
-    const associated_label = el.labels && el.labels[0] ? (el.labels[0].innerText || "").trim() : "";
+    const associated_label = el.labels && el.labels[0] ? bcm_safe_label_text(el.labels[0]) : "";
     return (el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
   };
   const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
@@ -4515,7 +4518,7 @@ function extractScript(maxText: number, maxEls: number): string {
     .map((a) => ({ text: label(a), href: a.href, selector: selectorFor(a), box: box(a) }));
   const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
     .map((e) => {
-      const lab = e.labels && e.labels[0] ? e.labels[0].innerText.trim() : (e.getAttribute("aria-label") || "");
+      const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
       const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
         placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
       if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
@@ -4534,7 +4537,7 @@ function extractScript(maxText: number, maxEls: number): string {
     text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
     headings, links, formFields: fields, interactive,
   };
-})()`;
+`);
 }
 
 const MAX_LOG_RETURN = 500;
@@ -4634,10 +4637,10 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     const editable = ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like) || !!e.isContentEditable;
     let text;
     if (editable) {
-      const associated_label = e.labels && e.labels[0] ? (e.labels[0].innerText || "").trim() : "";
+      const associated_label = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : "";
       text = e.getAttribute("aria-label") || associated_label || e.getAttribute("placeholder") || e.getAttribute("title") || e.getAttribute("name") || "";
     } else {
-      text = e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || (button_like ? e.value : "") || "";
+      text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? e.value : "") || "";
     }
     return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: text.toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) };
   };
