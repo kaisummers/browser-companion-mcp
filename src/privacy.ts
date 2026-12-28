@@ -107,9 +107,9 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
   const checkDoc = (doc) => {
     const r = checkRoot(doc);
     if (r) return r;
-    for (const f of doc.querySelectorAll('iframe, frame')) {
+    for (const f of doc.querySelectorAll('iframe, frame, object, embed')) {
       let cd = null;
-      try { cd = f.contentDocument; } catch { cd = null; }
+      try { cd = f.contentDocument || (typeof f.getSVGDocument === 'function' ? f.getSVGDocument() : null); } catch { cd = null; }
       if (cd) { const rr = checkDoc(cd); if (rr) return rr; }
       else { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
     }
@@ -130,19 +130,100 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
   if (!w.__bcmPrivWatch) {
     const run_check = () => (${PRIVACY_BOOLEAN_CHECK_SCRIPT});
     const st = { seen: false, check: run_check, scan: null };
-    const scan = () => { try { if (!st.seen && run_check().reason) st.seen = true; } catch {} };
-    try {
-      const mo = new MutationObserver(scan);
-      mo.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src'] });
-    } catch {}
+    const observed_roots = new WeakSet();
+    const hooked_frames = new WeakSet();
+    const hooked_protos = new WeakSet();
+    const observer_opts = { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src', 'data'] };
+    // AG-CR-191: fail closed — if the boolean check throws, treat the interval as private.
+    const scan = () => { try { if (!st.seen && run_check().reason) st.seen = true; } catch { st.seen = true; } };
+    const frame_doc = (el) => {
+      try { return el.contentDocument || (typeof el.getSVGDocument === 'function' ? el.getSVGDocument() : null); } catch { return null; }
+    };
+    const is_frame_el = (el) => {
+      const tag = el && el.localName;
+      return tag === 'iframe' || tag === 'frame' || tag === 'object' || tag === 'embed';
+    };
+    let observe_root;
+    const observe_frame = (el) => {
+      try {
+        const cd = frame_doc(el);
+        if (!cd) return;
+        observe_root(cd);
+        try { if (cd.defaultView) hook_attach_shadow(cd.defaultView); } catch {}
+      } catch {}
+    };
+    const hook_frame = (el) => {
+      try {
+        if (!hooked_frames.has(el)) {
+          hooked_frames.add(el);
+          el.addEventListener('load', () => { observe_frame(el); scan(); }, true);
+        }
+      } catch {}
+      observe_frame(el);
+    };
+    const walk_root = (root) => {
+      try {
+        if (root.nodeType === 1) {
+          if (root.shadowRoot) observe_root(root.shadowRoot);
+          if (is_frame_el(root)) hook_frame(root);
+        }
+        const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of all) {
+          try { if (el.shadowRoot) observe_root(el.shadowRoot); } catch {}
+          if (is_frame_el(el)) hook_frame(el);
+        }
+      } catch {}
+    };
+    const on_mutation = (records) => {
+      try {
+        for (const rec of records || []) {
+          if (rec.type === 'childList') {
+            for (const n of rec.addedNodes || []) walk_root(n);
+          } else if (rec.type === 'attributes' && rec.target && is_frame_el(rec.target)) {
+            hook_frame(rec.target);
+          }
+        }
+      } catch { st.seen = true; }
+      scan();
+    };
+    const obs = new MutationObserver(on_mutation);
+    observe_root = (root) => {
+      if (!root || observed_roots.has(root)) return;
+      try {
+        obs.observe(root, observer_opts);
+        observed_roots.add(root);
+        walk_root(root);
+      } catch {}
+    };
+    function hook_attach_shadow(win) {
+      try {
+        const proto = win && win.Element && win.Element.prototype;
+        if (!proto || hooked_protos.has(proto)) return;
+        const orig = proto.attachShadow;
+        if (typeof orig !== 'function') return;
+        hooked_protos.add(proto);
+        proto.attachShadow = function (...args) {
+          const sr = orig.apply(this, args);
+          try {
+            if (sr && sr.mode === 'open') {
+              observe_root(sr);
+              scan();
+            }
+          } catch {}
+          return sr;
+        };
+      } catch {}
+    }
+    hook_attach_shadow(window);
+    observe_root(document);
     try { document.addEventListener('focusin', scan, true); } catch {}
     st.scan = scan;
     w.__bcmPrivWatch = st;
   }
   const st = w.__bcmPrivWatch;
+  try { if (st.scan) st.scan(); } catch { st.seen = true; }
   const res = st.check();
   const seen = st.seen || Boolean(res.reason);
   st.seen = Boolean(res.reason);
   return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen };
 })()`;
-

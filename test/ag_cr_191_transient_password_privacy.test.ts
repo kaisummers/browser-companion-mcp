@@ -242,3 +242,235 @@ test(
     await run_transient_password_e2e(firefox_bin!, "firefox");
   },
 );
+
+// AG-CR-191 review follow-up: transient private fields inside open shadow roots and same-origin
+// embedded documents (iframe/frame/object/embed) must also be caught between probes.
+async function run_nested_transient_password(browser_bin: string, label: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-ag-cr-191-nested-${label}-`));
+  const page = (body: string) =>
+    `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>AG-CR-191 nested</title></head><body>${body}</body></html>`;
+  const routes: Record<string, string> = {
+    "/": page(`
+      <div id="shadow-host"></div>
+      <div id="nested-host"></div>
+      <div id="late-host"></div>
+      <iframe id="frame-existing" src="/inner"></iframe>
+      <div id="frame-slot"></div>
+      <object id="object-existing" data="/inner" type="text/html"></object>
+      <embed id="embed-existing" src="/inner" type="text/html">
+    `),
+    "/inner": page('<div id="inner-host"></div><input id="inner-toggle" type="text">'),
+  };
+  const srv = http.createServer((req, res) => {
+    const url = (req.url ?? "/").split("?")[0];
+    if (url === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(routes[url] ?? routes["/"]);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
+
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
+  try {
+    await comp.launch({ headless: true });
+    const tab = (await comp.openTab({ url: base_url, tag: "ag-cr-191-nested", focus: true })) as { targetId: string };
+    const tid = tab.targetId;
+    await sleep(500);
+
+    const probe = `(${PRIVACY_WATCH_SCRIPT})`;
+    const script = `(async () => {
+      const tick = () => Promise.resolve();
+      const probe = () => ${probe};
+      const out = {};
+      const wait_load = (el) => new Promise((r) => { el.addEventListener("load", () => r(), { once: true }); setTimeout(r, 3000); });
+      // Build existing open shadow roots before the watcher is installed.
+      const sr = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+      const nested_outer = document.getElementById("nested-host").attachShadow({ mode: "open" });
+      const nested_inner_host = document.createElement("div");
+      nested_outer.appendChild(nested_inner_host);
+      const nested_inner = nested_inner_host.attachShadow({ mode: "open" });
+      await tick();
+      probe(); // install
+
+      // Stay within microtasks so the companion's own periodic privacy probe (a macrotask that reads
+      // and resets the sticky flag) cannot consume seen before this probe; MutationObserver callbacks
+      // run as microtasks before the awaited Promise.resolve() continuation.
+      const transient = async (name, parent, mode) => {
+        const inp = document.createElement("input");
+        if (mode === "toggle") {
+          inp.type = "text";
+          parent.appendChild(inp);
+          await tick();
+          probe();
+          inp.setAttribute("type", "password");
+          await tick();
+          inp.setAttribute("type", "text");
+          await tick();
+        } else {
+          inp.type = "password";
+          parent.appendChild(inp);
+          await tick();
+          inp.remove();
+          await tick();
+        }
+        const second = probe();
+        const third = probe();
+        out[name] = { seen: second.seen, reset: third.seen, reason: second.reason };
+        if (mode === "toggle") inp.remove();
+        await tick();
+        probe();
+      };
+      const benign = async (name, parent) => {
+        const d = document.createElement("div");
+        d.textContent = "benign";
+        parent.appendChild(d);
+        const inp = document.createElement("input");
+        inp.type = "text";
+        parent.appendChild(inp);
+        await tick();
+        inp.remove();
+        d.remove();
+        await tick();
+        const r = probe();
+        out[name] = { seen: r.seen };
+      };
+
+      await transient("shadow_existing", sr, "insert");
+      await transient("shadow_existing_toggle", sr, "toggle");
+      await benign("shadow_benign", sr);
+      await transient("shadow_nested", nested_inner, "insert");
+
+      const late = document.getElementById("late-host").attachShadow({ mode: "open" });
+      await tick();
+      await transient("shadow_late_attach", late, "insert");
+      // Shadow root attached to a dynamically inserted host.
+      const dyn_host = document.createElement("div");
+      document.body.appendChild(dyn_host);
+      const dyn_sr = dyn_host.attachShadow({ mode: "open" });
+      await tick();
+      await transient("shadow_dynamic_host", dyn_sr, "insert");
+
+      const frame_doc = (el) => { try { return el.contentDocument || (typeof el.getSVGDocument === "function" ? el.getSVGDocument() : null); } catch { return null; } };
+      const existing = document.getElementById("frame-existing");
+      const fdoc = frame_doc(existing);
+      out.frame_accessible = Boolean(fdoc);
+      if (fdoc) {
+        await transient("frame_existing", fdoc.body, "insert");
+        await transient("frame_existing_toggle", fdoc.body, "toggle");
+        await benign("frame_benign", fdoc.body);
+        // Same-origin iframe nested shadow root.
+        const fh = fdoc.getElementById("inner-host");
+        const fsr = fh.shadowRoot || fh.attachShadow({ mode: "open" });
+        await tick();
+        await transient("frame_shadow", fsr, "insert");
+      }
+
+      // Dynamically inserted same-origin iframe.
+      const dyn = document.createElement("iframe");
+      dyn.src = "/inner?dyn=1";
+      const dyn_loaded = wait_load(dyn);
+      document.getElementById("frame-slot").appendChild(dyn);
+      await dyn_loaded;
+      await tick();
+      const ddoc = frame_doc(dyn);
+      if (ddoc) await transient("frame_dynamic", ddoc.body, "insert");
+
+      // Reloaded same-origin iframe (new document must be observed).
+      const reloaded = wait_load(existing);
+      existing.src = "/inner?reload=1";
+      await reloaded;
+      await tick();
+      const rdoc = frame_doc(existing);
+      if (rdoc) await transient("frame_reloaded", rdoc.body, "insert");
+
+      // Same-origin <frame> inside a frameset-like insertion.
+      const fr = document.createElement("iframe");
+      fr.src = "/inner?nested=1";
+      const fr_loaded = wait_load(fr);
+      document.body.appendChild(fr);
+      await fr_loaded;
+      await tick();
+      const frdoc = frame_doc(fr);
+      if (frdoc) {
+        const nf = frdoc.createElement("iframe");
+        nf.src = "/inner?deep=1";
+        const nf_loaded = wait_load(nf);
+        frdoc.body.appendChild(nf);
+        await nf_loaded;
+        await tick();
+        const nfdoc = frame_doc(nf);
+        out.nested_frame_accessible = Boolean(nfdoc);
+        if (nfdoc) await transient("frame_nested", nfdoc.body, "insert");
+      }
+
+      out.embed_accessible = false;
+      for (const [name, id] of [["object_existing", "object-existing"], ["embed_existing", "embed-existing"]]) {
+        const el = document.getElementById(id);
+        const od = frame_doc(el);
+        out[name + "_accessible"] = Boolean(od && od.body);
+        if (name === "embed_existing") out.embed_accessible = Boolean(od && od.body);
+        if (od && od.body) await transient(name, od.body, "insert");
+      }
+      return out;
+    })()`;
+    const res = (await comp.evaluatePage(tid, script)) as { value?: Record<string, { seen?: boolean; reset?: boolean; reason?: string | null } | boolean> };
+    const v = (res.value ?? {}) as Record<string, any>;
+    console.log(`${label} nested results: ${JSON.stringify(v)}`);
+    assert.equal(v.frame_accessible, true, `${label}: same-origin iframe must be accessible`);
+    const expect_seen = [
+      "shadow_existing",
+      "shadow_existing_toggle",
+      "shadow_nested",
+      "shadow_late_attach",
+      "shadow_dynamic_host",
+      "frame_existing",
+      "frame_existing_toggle",
+      "frame_shadow",
+      "frame_dynamic",
+      "frame_reloaded",
+      "frame_nested",
+      "object_existing",
+    ];
+    if (v.embed_accessible) expect_seen.push("embed_existing");
+    const failures: string[] = [];
+    for (const name of expect_seen) {
+      const r = v[name];
+      if (!r) { failures.push(`${name}: no result`); continue; }
+      if (r.seen !== true) failures.push(`${name}: seen=${r.seen}`);
+      if (r.reset !== false) failures.push(`${name}: reset seen=${r.reset}`);
+    }
+    for (const name of ["shadow_benign", "frame_benign"]) {
+      if (v[name]?.seen !== false) failures.push(`${name}: false positive seen=${v[name]?.seen}`);
+    }
+    assert.deepEqual(failures, [], `${label}: nested transient privacy failures: ${failures.join("; ")}`);
+  } finally {
+    try {
+      await comp.stop();
+    } catch {
+      /* ignore */
+    }
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
+  }
+}
+
+test(
+  "AG-CR-191 (Chromium): transient password inside open shadow roots and same-origin frames sets seen=true",
+  { skip: !has_chrome && "Chrome not installed", timeout: 90_000 },
+  async () => {
+    await run_nested_transient_password("/usr/bin/google-chrome", "chrome");
+  },
+);
+
+test(
+  "AG-CR-191 (Firefox): transient password inside open shadow roots and same-origin frames sets seen=true",
+  { skip: !firefox_bin && "Firefox not installed", timeout: 90_000 },
+  async () => {
+    await run_nested_transient_password(firefox_bin!, "firefox");
+  },
+);
