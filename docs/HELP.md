@@ -44,7 +44,7 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 | **Fading colored viewport border** | The assistant is actively interacting with that specific tab right now (moving the mouse, clicking, dragging, typing, or running a working step). It fades in smoothly during actions and fades out automatically when idle. Each tab tracks its own border independently. |
 | **Colored Bot Mouse Cursor + pill badge** | Shows where the assistant is clicking or dragging inside the page without taking over your real OS mouse pointer. Automatically hides when typing or after 1.5 seconds of inactivity. |
 | **Flipping hourglass (`⏳` / `⌛`) in tab title & favicon** | The assistant is actively working on that tab. |
-| **Green padlock (`🔒`) in tab title & favicon (border faded out)** | **Privacy Stand-Off is active.** The assistant is hard-locked out of reading or interacting with this tab so you can safely enter passwords, 2FA/OTP codes, or pass a Turnstile/CAPTCHA check. |
+| **Privacy stand-off (border faded out; page title and favicon left unchanged)** | **Privacy Stand-Off is active.** The assistant is hard-locked out of reading or interacting with this tab so you can safely enter passwords, 2FA/OTP codes, or pass a Turnstile/CAPTCHA check. The page keeps its own title and favicon; BCM does not add a padlock. |
 
 ## Privacy Stand-Off: Why Can't the Assistant Read Login or MFA Screens?
 
@@ -58,7 +58,7 @@ Whenever an owned tab is on a sensitive screen — such as:
 the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 - **Zero visibility:** Screenshots, page text extraction, DOM evaluation, clicks, drags, and keystrokes are all refused by the server before reaching the browser.
 - **No snooping:** Detection uses only URL metadata and strictly boolean DOM presence checks (never reading input values, page text, or screenshots).
-- **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the padlock clears and the assistant can resume helping on that tab.
+- **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the privacy lock clears and the assistant can resume helping on that tab.
 
 ## Using multiple browsers (Chrome, Brave, Edge, Chromium, Firefox)
 

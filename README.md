@@ -447,8 +447,8 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   `innerHTML`, or screenshots) — the MCP server locks the tab (`privacyLocked: true`). While locked, all
   content-reading and input tools (`extract_page`, `screenshot_tab`, `evaluate_page`, `click`, `drag`,
   `move_mouse`, `scroll`, `type_text`, `press_key`) are hard-refused at the server layer. The active viewport
-  border fades out, the bot cursor hides, and the hourglass is replaced by a padlock (`🔒` title prefix +
-  SVG padlock favicon) so the user can type safely. Use `wait_for_privacy_release` (metadata-only polling) to
+  border fades out and the bot cursor hides. The locked or verification page is left as the site rendered it:
+  BCM does not add a padlock title prefix or favicon, and any earlier BCM title/favicon label is removed. Use `wait_for_privacy_release` (metadata-only polling) to
   resume automatically once the user navigates away.
 - **Active-action fading viewport border.** Whenever the assistant is actively interacting with an owned tab
   (mouse move, click, drag, typing, key press, or `set_tab_working`), a non-blocking (`pointer-events: none`)

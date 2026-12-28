@@ -174,9 +174,13 @@ export function workingIndicatorStopScript(label: string, tag?: string, previous
   return `(() => {
     const label = ${lbl};
     const tag = ${tg};
-    window.__bcmTitleStrip = ${stripReSrc};
-    const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
+    const strip = (t) => { const stripRe = new RegExp(${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const st = window.__bcmWorking;
+    const had_bcm = Boolean(st) || window.__bcmTitlePrefix !== undefined || Boolean(window.__bcmTitleGuard) || Boolean(document.getElementById('__bcm-working-icon'));
+    const had_prefix = strip(document.title) !== (document.title || '');
+    // Leave a document BCM never labelled completely untouched, including window properties.
+    if (!had_bcm && !had_prefix) return document.title;
+    window.__bcmTitleStrip = ${stripReSrc};
     if (st) {
       st.active = false;
       if (st.timer) { clearInterval(st.timer); st.timer = null; }
@@ -189,6 +193,7 @@ export function workingIndicatorStopScript(label: string, tag?: string, previous
       delete window.__bcmWorking;
     }
     const clean = strip(document.title);
+    // AG-INC-046: only restore the idle prefix on a document that already carried BCM state.
     const prefix = '[' + (tag ? label + ' \u00b7 ' + tag : label) + ']';
     window.__bcmTitlePrefix = prefix;
     document.title = clean ? prefix + ' ' + clean : prefix;

@@ -199,7 +199,7 @@ Use these patterns whenever an agent brings a browser task to the user's attenti
 When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloudflare Access gate, or Turnstile/CAPTCHA challenge:
 1. The server **automatically** engages privacy stand-off (`privacyLocked: true`):
    - The active viewport border fades out immediately and the bot cursor hides.
-   - The hourglass stops and is replaced by a **padlock** (`🔒` in the tab title and an SVG padlock favicon).
+   - The hourglass stops. The locked page keeps its own title and favicon: BCM does not add a padlock title or favicon, and removes any earlier BCM label.
    - Every content-reading and input tool (`extract_page`, `screenshot_tab`, `evaluate_page`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`) is **hard-blocked at the server layer**.
 2. Do **not** retry blocked read/input tools while locked. Instead, tell the user the tab is locked for their privacy and call:
    ```json
@@ -208,7 +208,7 @@ When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloud
      "arguments": { "targetId": "<targetId>", "timeoutMs": 240000 }
    }
    ```
-3. `wait_for_privacy_release` polls only safe URL metadata while the user types their credentials or completes MFA. The moment the user navigates away to a non-sensitive page, the padlock clears automatically, `wait_for_privacy_release` resolves with `{ "released": true }`, and normal automation resumes cleanly.
+3. `wait_for_privacy_release` polls only safe URL metadata while the user types their credentials or completes MFA. The moment the user navigates away to a non-sensitive page, the privacy lock clears automatically, `wait_for_privacy_release` resolves with `{ "released": true }`, and normal automation resumes cleanly.
 
 ## 4. Remote & Self-Hosted Transports (`--http` and `--relay`)
 

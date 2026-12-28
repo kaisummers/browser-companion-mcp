@@ -1211,10 +1211,27 @@ export class Companion {
       const label = this.tabLabel(targetId);
       this.appliedTitleLabels.add(label);
       // AG-INC-046: synchronous lock check for both start and stop, so stopping never yields across a navigation.
-      if (targetId && this.is_privacy_sensitive(targetId)) return;
-      if (active && targetId && Boolean(detectSensitiveUrl(await this.getTargetUrl(h, targetId).catch(() => undefined)))) return;
-      // Both the start and stop scripts write the companion title prefix into the current document.
-      if (targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
+      if (targetId && this.is_privacy_sensitive(targetId)) {
+        // A locked tab that was labelled earlier still needs its BCM artefacts removed; a clean locked page stays untouched.
+        if (!active && this.main_world_labelled.delete(targetId)) {
+          const cleanup_label = this.titleLabelFor(targetId);
+          await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+        }
+        return;
+      }
+      // Live URL check on both start and stop. The stored ownership URL can lag a script-driven navigation.
+      if (targetId) {
+        const live_url = await this.getTargetUrl(h, targetId).catch(() => undefined);
+        if (detectSensitiveUrl(live_url)) {
+          if (!active && this.main_world_labelled.delete(targetId)) {
+            const cleanup_label = this.titleLabelFor(targetId);
+            await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+          }
+          return;
+        }
+      }
+      // The start script writes the companion title prefix. The stop script restores it only when this document already has one.
+      if (active && targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
       const prev = this.previousTitleLabels(label);
       const script = active ? workingIndicatorStartScript(label, tag, prev) : workingIndicatorStopScript(label, tag, prev);
       await this.evaluate(h, sessionId, script);
@@ -1471,7 +1488,9 @@ export class Companion {
     try {
       return await fn();
     } finally {
-      if (!persistent && !this.privacyLocks.get(targetId)?.locked && !this.dialogBlocking(sessionId, targetId)) {
+      // AG-INC-046: always run the stop path (unless persistent / dialog). setWorkingIndicator checks the
+      // live URL and lock, and the stop script never adds a prefix to a document BCM did not label.
+      if (!persistent && !this.dialogBlocking(sessionId, targetId)) {
         await this.setWorkingIndicator(h, sessionId, tag, false, targetId);
       }
     }

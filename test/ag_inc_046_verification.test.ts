@@ -38,6 +38,7 @@ async function start_site(): Promise<{ base: string; close: () => void }> {
   const srv = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     const url = req.url ?? "/";
+    if (url.startsWith("/login")) return res.end(page("Login", "<h1>Login</h1><form><input name='user'><input type='password'></form>"));
     if (url.startsWith("/pw-page")) return res.end(page("Account Form", "<h1>Sign in</h1><form><input id='p' type='password' value='topsecret123'></form>"));
     if (url.startsWith("/turnstile-page")) return res.end(page("Check", "<h1>Verify</h1><div class='cf-turnstile' data-sitekey='demo'></div>"));
     if (url.startsWith("/cdn-cgi/challenge-platform")) return res.end(page("Just a moment", "<h1>Checking your browser</h1>"));
@@ -260,6 +261,55 @@ async function run_firefox(): Promise<void> {
   }
 }
 
+
+async function run_chromium_script_navigation(): Promise<void> {
+  const site = await start_site();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-046-script-nav-"));
+  const log_path = path.join(dir, "cdp-commands.log");
+  const port = 9800 + Math.floor(Math.random() * 150);
+  const wrapper = write_cdp_logging_wrapper(dir, chrome_bin!, log_path, port);
+  const env = { ...process.env };
+  delete env.BCM_CDP_PORT;
+  const comp = new Companion(loadConfig({ profileDir: path.join(dir, "profile"), headless: true, browser: wrapper, port: 0 }, env));
+  const cases: Array<[string, string]> = [
+    ["/turnstile-page", "Check"],
+    ["/pw-page", "Account Form"],
+    ["/login", "Login"],
+    ["/cdn-cgi/challenge-platform/h/b/orchestrate", "Just a moment"],
+  ];
+  try {
+    await comp.launch({ headless: true });
+    const opened = (await comp.openTab({ url: site.base + "/safe", tag: "inc-046" })) as any;
+    const target_id = opened.targetId as string;
+    for (const [route, title] of cases) {
+      const back = (await comp.navigateTab(target_id, site.base + "/safe")) as any;
+      assert.equal(back.privacyLocked, false, route + ": safe page unlocks before script navigation");
+      await sleep(400);
+      const before = await inspect_chromium(port, target_id, DOM_STATE);
+      assert.match(before.title, /^\[/, route + ": safe page is labelled before script navigation: " + before.title);
+      const dest = site.base + route;
+      await comp.evaluatePage(target_id, "location.href = " + JSON.stringify(dest));
+      let listed: any;
+      for (let i = 0; i < 20; i++) {
+        await sleep(250);
+        listed = ((await comp.listOwnedTabs()) as any).tabs.find((tab: any) => tab.targetId === target_id);
+        if (listed?.privacyLocked) break;
+      }
+      assert.equal(listed?.privacyLocked, true, route + ": privacyLocked after script navigation");
+      await sleep(500);
+      const dom = await inspect_chromium(port, target_id, DOM_STATE);
+      assert.equal(dom.title, title, route + ": document.title has no [Agent · ...] prefix: " + dom.title);
+      assert.doesNotMatch(String(dom.title), /\[Agent/);
+      assert_clean_locked_dom(dom, title, "script-nav " + route);
+    }
+    await comp.closeTab(target_id);
+  } finally {
+    try { await comp.stop(); } catch { /* ignore */ }
+    site.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("AG-INC-046: privacy cleanup script removes BCM artefacts without adding any", () => {
   const script = privacy_cleanup_script("Agent", ["Bot"]);
   assert.ok(script.includes("__bcmTitleGuard"));
@@ -269,6 +319,8 @@ test("AG-INC-046: privacy cleanup script removes BCM artefacts without adding an
 });
 
 test("AG-INC-046 (Chromium): no eager Runtime.enable, verification pages get no Runtime.enable or main-world labels, privacy lock still blocks AI tools", { skip: !chrome_bin && "Chrome not installed", timeout: 120_000 }, run_chromium);
+
+test("AG-INC-046 (Chromium): evaluatePage location.href to a sensitive page leaves no [Agent · tag] prefix and locks the tab", { skip: !chrome_bin && "Chrome not installed", timeout: 180_000 }, run_chromium_script_navigation);
 
 test("AG-INC-046 (Firefox BiDi): verification pages lock, stay unlabelled, and privacy lock still blocks AI tools", { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 }, run_firefox);
 
