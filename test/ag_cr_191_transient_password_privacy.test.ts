@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { findBrowserBinary } from "../src/discovery.js";
-import { PRIVACY_WATCH_SCRIPT } from "../src/privacy.js";
+import { PRIVACY_WATCH_SCRIPT, snapshot_has_private_field } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function find_firefox(): string | undefined {
@@ -1134,3 +1134,12 @@ test(
   { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 },
   async () => { await run_delta3_probe_token_privacy(firefox_bin!, "firefox"); },
 );
+
+test("AG-CR-191: snapshot_has_private_field fails closed when the 20,000-node cap is hit", () => {
+  const small = { nodeType: 9, children: [{ nodeType: 1, localName: "div", children: [{ nodeType: 1, localName: "p" }] }] };
+  assert.equal(snapshot_has_private_field(small), false, "small benign DOM stays not private");
+
+  const children = Array.from({ length: 20050 }, () => ({ nodeType: 1, localName: "div" }));
+  const large = { nodeType: 9, children };
+  assert.equal(snapshot_has_private_field(large), true, "benign DOM over the 20,000-node cap must fail closed");
+});

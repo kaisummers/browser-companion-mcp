@@ -496,5 +496,6 @@ export function snapshot_has_private_field(root: unknown): boolean {
     if (snapshot_node_private(node)) return true;
     for (const c of snapshot_children(node)) stack.push(c);
   }
-  return false;
+  // Fail closed: a DOM that exceeds the node cap cannot be proven free of a private field.
+  return stack.length > 0;
 }
