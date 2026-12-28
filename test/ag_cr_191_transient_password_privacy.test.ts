@@ -814,3 +814,202 @@ test(
     await run_shadow_tamper_and_clock_blinding(firefox_bin!, "firefox");
   },
 );
+
+// AG-CR-191 delta #2: Symbol.for pre-plant/override, declarative closed shadow roots,
+// pre-saved native attachShadow, and Firefox same-document fragment navigation.
+async function run_delta2_closed_shadow_privacy(browser_bin: string, label: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-ag-cr-191-delta2-${label}-`));
+  const pages: Record<string, string> = {
+    "/preplant": `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,">
+      <script>
+        try {
+          const state_slot = Symbol.for("bcm.priv.watch.state");
+          const brand = Symbol.for("bcm.priv.watch.brand");
+          Object.defineProperty(window, state_slot, {
+            value: Object.freeze({ [brand]: true, probe: () => ({ reason: null, crossOriginFrames: [], seen: false, private_until_ms: null }) }),
+            writable: false, configurable: false, enumerable: false,
+          });
+        } catch {}
+      </script></head><body><div id="host"></div></body></html>`,
+    "/override": `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body><div id="host"></div></body></html>`,
+    "/declarative": `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body>
+      <div id="decl"><template shadowrootmode="closed"><input type="password"></template></div>
+      <script>console.log("SECRET-declarative-closed");</script>
+    </body></html>`,
+    "/presaved": `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,">
+      <script>window.__native_attach = Element.prototype.attachShadow;</script>
+      </head><body><div id="host"></div><div id="persist"></div></body></html>`,
+    "/fragment": `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body><div id="host"></div></body></html>`,
+  };
+  const done_waiters = new Map<string, () => void>();
+  const done_seen = new Set<string>();
+  const wait_signal = (tag: string, timeout_ms = 8000): Promise<void> => {
+    if (done_seen.has(tag)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        done_waiters.delete(tag);
+        reject(new Error(`${label}: timed out waiting for signal ${tag}`));
+      }, timeout_ms);
+      done_waiters.set(tag, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+  const srv = http.createServer((req, res) => {
+    const url = (req.url ?? "/").split("?")[0];
+    if (url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+    if (url.startsWith("/done/")) {
+      const tag = url.slice("/done/".length);
+      done_seen.add(tag);
+      done_waiters.get(tag)?.();
+      done_waiters.delete(tag);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(pages[url] ?? pages["/fragment"]);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
+  const texts = async (tid: string): Promise<string[]> => {
+    const logs = (await comp.getConsoleLogs(tid, { limit: 200 })) as { entries?: Array<{ text?: string }> };
+    return (logs.entries ?? []).map((e) => String(e.text ?? ""));
+  };
+  const settle = async (tid: string) => {
+    await sleep(400);
+    await comp.getNetworkLogs(tid, { limit: 50 }).catch(() => undefined);
+    await sleep(200);
+  };
+  const transient_closed = (secret: string, tag: string, before: string) => `(() => {
+    ${before}
+    setTimeout(() => {
+      const host = document.createElement("div");
+      document.getElementById("host").appendChild(host);
+      const attach = window.__native_attach || host.attachShadow;
+      const sr = attach.call(host, { mode: "closed" });
+      const inp = document.createElement("input");
+      inp.type = "password";
+      sr.appendChild(inp);
+      console.log(${JSON.stringify(secret)});
+      setTimeout(() => {
+        inp.remove();
+        fetch("/done/" + ${JSON.stringify(tag)}).catch(() => {});
+      }, 40);
+    }, 40);
+    return true;
+  })()`;
+  try {
+    await comp.launch({ headless: true });
+
+    const pre = (await comp.openTab({ url: base_url + "/preplant", tag: "ag-cr-191-preplant", focus: true })) as { targetId: string };
+    await sleep(500);
+    await comp.getConsoleLogs(pre.targetId, { limit: 20 });
+    let done = wait_signal("preplant");
+    await comp.evaluatePage(pre.targetId, transient_closed("SECRET-preplant-symbol", "preplant", ""));
+    await done;
+    await settle(pre.targetId);
+    let got = await texts(pre.targetId);
+    assert.ok(!got.some((t) => t.includes("SECRET-preplant-symbol")), `${label}: pre-planted Symbol.for watcher must not leak closed-shadow transient secret, got ${JSON.stringify(got)}`);
+    const ov = pre;
+    await comp.navigateTab(ov.targetId, base_url + "/override");
+    await sleep(500);
+    await comp.getConsoleLogs(ov.targetId, { limit: 20 });
+    done = wait_signal("override");
+    await comp.evaluatePage(ov.targetId, transient_closed("SECRET-override-symbol", "override", `
+      try {
+        const orig = Symbol.for;
+        Symbol.for = function (key) {
+          if (String(key).startsWith("bcm.priv.watch.")) return Symbol(String(key) + Math.random());
+          return orig.call(Symbol, key);
+        };
+      } catch {}
+    `));
+    await done;
+    await settle(ov.targetId);
+    got = await texts(ov.targetId);
+    assert.ok(!got.some((t) => t.includes("SECRET-override-symbol")), `${label}: overriding Symbol.for must not leak closed-shadow transient secret, got ${JSON.stringify(got)}`);
+    const decl = ov;
+    await comp.navigateTab(decl.targetId, base_url + "/declarative");
+    await sleep(700);
+    await settle(decl.targetId);
+    got = await texts(decl.targetId);
+    assert.ok(!got.some((t) => t.includes("SECRET-declarative-closed")), `${label}: declarative closed shadow password must drop console secret, got ${JSON.stringify(got)}`);
+    const pre_saved = decl;
+    await comp.navigateTab(pre_saved.targetId, base_url + "/presaved");
+    await sleep(500);
+    await comp.getConsoleLogs(pre_saved.targetId, { limit: 20 });
+    await comp.evaluatePage(pre_saved.targetId, `(() => {
+      const host = document.getElementById("persist");
+      const sr = window.__native_attach.call(host, { mode: "closed" });
+      const inp = document.createElement("input");
+      inp.type = "password";
+      sr.appendChild(inp);
+      console.log("SECRET-presaved-persistent");
+      return true;
+    })()`);
+    await settle(pre_saved.targetId);
+    got = await texts(pre_saved.targetId);
+    assert.ok(!got.some((t) => t.includes("SECRET-presaved-persistent")), `${label}: persistent closed shadow via pre-saved attachShadow must drop console secret, got ${JSON.stringify(got)}`);
+
+    done = wait_signal("presaved-transient");
+    await comp.evaluatePage(pre_saved.targetId, `(() => {
+      const host = document.getElementById("persist");
+      while (host.firstChild) host.removeChild(host.firstChild);
+      return true;
+    })()`);
+    // The persistent field lives in a closed root; remove the host instead.
+    await comp.evaluatePage(pre_saved.targetId, 'document.getElementById("persist").remove(); true');
+    await sleep(400);
+    await comp.evaluatePage(pre_saved.targetId, transient_closed("SECRET-presaved-transient", "presaved-transient", ""));
+    await done;
+    await settle(pre_saved.targetId);
+    got = await texts(pre_saved.targetId);
+    assert.ok(!got.some((t) => t.includes("SECRET-presaved-transient")), `${label}: transient closed shadow via pre-saved attachShadow must drop console secret, got ${JSON.stringify(got)}`);
+    if (label === "firefox") {
+      const frag = pre_saved;
+      await comp.navigateTab(frag.targetId, base_url + "/fragment");
+      await sleep(500);
+      await comp.getConsoleLogs(frag.targetId, { limit: 20 });
+      done = wait_signal("fragment");
+      await comp.evaluatePage(frag.targetId, `(() => {
+        setTimeout(() => {
+          const inp = document.createElement("input");
+          inp.type = "password";
+          document.getElementById("host").appendChild(inp);
+          console.log("SECRET-fragment-cutoff");
+          setTimeout(() => {
+            inp.remove();
+            location.hash = "#x";
+            fetch("/done/fragment").catch(() => {});
+          }, 40);
+        }, 40);
+        return true;
+      })()`);
+      await done;
+      await settle(frag.targetId);
+      await sleep(400);
+      got = await texts(frag.targetId);
+      assert.ok(!got.some((t) => t.includes("SECRET-fragment-cutoff")), `${label}: fragment navigation must not clear an active privacy cutoff, got ${JSON.stringify(got)}`);
+          }
+  } finally {
+    try { await comp.stop(); } catch { /* ignore */ }
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
+  }
+}
+
+test(
+  "AG-CR-191 (Chromium): Symbol.for tampering and declarative or pre-saved closed shadow roots cannot leak console secrets",
+  { skip: !has_chrome && "Chrome not installed", timeout: 120_000 },
+  async () => { await run_delta2_closed_shadow_privacy("/usr/bin/google-chrome", "chrome"); },
+);
+
+test(
+  "AG-CR-191 (Firefox): Symbol.for tampering, closed shadow roots, and fragment navigation cannot leak console secrets",
+  { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 },
+  async () => { await run_delta2_closed_shadow_privacy(firefox_bin!, "firefox"); },
+);

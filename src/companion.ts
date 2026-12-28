@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -64,7 +65,8 @@ import {
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
-  PRIVACY_WATCH_SCRIPT,
+  privacy_watch_script,
+  snapshot_has_private_field,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -351,6 +353,14 @@ export class Companion {
    * before this time are dropped even when the later probe reports seen=false.
    */
   private private_until_ms = new Map<string, number>();
+  /** AG-CR-191 delta #2: per-session random slot/brand for the main-world privacy watcher (never Symbol.for). */
+  private readonly privacy_watch_slot = "bcm_" + randomBytes(16).toString("hex");
+  private readonly privacy_watch_brand = "bcm_" + randomBytes(16).toString("hex");
+  /** Top-level targets whose current document has already installed the main-world watcher. */
+  private privacy_watch_installed = new Set<string>();
+  /** Browser handles that already have the document-start privacy watcher preload. */
+  private privacy_preload_handles = new WeakSet<object>();
+  private privacy_preload_sessions = new Set<string>();
   /** Emission timestamps for pending console entries (not returned to callers). */
   private log_emitted_at_ms = new WeakMap<object, number>();
   /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
@@ -2615,6 +2625,7 @@ export class Companion {
     // network events arriving during observer setup are never dropped by handleObservationEvent.
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+    await this.ensure_privacy_preload(h, sessionId).catch(() => undefined);
     this.obs(targetId).enabled = false;
     // A fresh session starts with every CDP domain disabled.
     this.runtime_console_enabled.delete(targetId);
@@ -3785,14 +3796,16 @@ export class Companion {
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; this.main_world_labelled.delete(tid); }
     // AG-CR-024: nothing is captured while the privacy lock is on.
     if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
-    if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId && !params?.sameDocument && !params?.frame?.sameDocument) {
       // A main-frame navigation: entries still waiting for their privacy check cannot be attributed safely.
       o.navSeq++;
       o.pendConsole = [];
       o.pendNetwork = [];
       // AG-CR-191: the previous document's private-interval cutoff does not carry into the new document.
       // Its pending entries were just dropped, and already-delivered console events are de-duplicated by stamp.
+      // A same-document fragment navigation keeps the same document, so its cutoff and watcher stay.
       this.private_until_ms.delete(tid);
+      this.privacy_watch_installed.delete(tid);
     }
     const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
     if (!isLog) return;
@@ -3908,7 +3921,7 @@ export class Companion {
   private async eval_privacy_watch_isolated<T>(h: BrowserHandle, sessionId: string): Promise<T> {
     if (this.isBidi(h)) {
       const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
-        "Runtime.evaluate", { expression: PRIVACY_WATCH_SCRIPT, sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
+        "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
       return r.result.value as T;
     }
@@ -3916,7 +3929,7 @@ export class Companion {
     const world = await h.client.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: "bcm_priv" }, sessionId);
     const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
-      "Runtime.evaluate", { expression: PRIVACY_WATCH_SCRIPT, contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
+      "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
     return r.result.value as T;
   }
@@ -3935,7 +3948,10 @@ export class Companion {
     let now = false, seen = false;
     try {
       type watch_result = { reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null };
-      const res = await this.evaluate<watch_result>(h, sessionId, PRIVACY_WATCH_SCRIPT);
+      await this.ensure_privacy_preload(h, sessionId);
+      const expect_installed = this.privacy_watch_installed.has(targetId);
+      const res = await this.evaluate<watch_result>(h, sessionId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, expect_installed));
+      this.privacy_watch_installed.add(targetId);
       // AG-CR-191: the same watcher also runs in an isolated world (Chromium) / BiDi sandbox (Firefox), whose
       // globals and Date the page cannot reach. It catches light-DOM transients even if the page deletes or
       // rewrites the main-world watcher state. The main-world watcher stays authoritative for late
@@ -3952,7 +3968,7 @@ export class Companion {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
           const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
-            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), 5000).catch(() => null);
             if (fr?.reason) now = true;
             if (fr?.reason || fr?.seen) seen = true;
             if (fr) this.record_private_until(targetId, fr, Boolean(fr.reason || fr.seen));
@@ -3962,8 +3978,55 @@ export class Companion {
     } catch {
       return { now, seen, failed: true };
     }
-    void targetId;
+    const snap = await this.closed_shadow_snapshot_private(h, sessionId).catch(() => false);
+    if (snap) {
+      now = true;
+      seen = true;
+      this.note_private_until(targetId, Date.now());
+    }
     return { now, seen, failed: false };
+  }
+
+  /** Install the privacy watcher at document start so attachShadow is hooked before page scripts run. */
+  private async ensure_privacy_preload(h: BrowserHandle, sessionId: string): Promise<void> {
+    const source = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand);
+    if (this.isBidi(h)) {
+      if (this.privacy_preload_handles.has(h)) return;
+      this.privacy_preload_handles.add(h);
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId).catch(() => undefined);
+      return;
+    }
+    if (this.privacy_preload_sessions.has(sessionId)) return;
+    this.privacy_preload_sessions.add(sessionId);
+    await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId).catch(() => undefined);
+  }
+
+  /**
+   * AG-CR-191 delta #2: browser-side view of closed shadow roots, including declarative
+   * closed shadow roots and roots created by a pre-saved attachShadow.
+   * Does not enable Runtime and does not run page JavaScript.
+   */
+  private async closed_shadow_snapshot_private(h: BrowserHandle, sessionId: string): Promise<boolean> {
+    if (this.isBidi(h)) {
+      const tree = await this.frameTree(h, sessionId).catch(() => []);
+      const ids = tree.length ? tree.map((n) => n.frameId) : [sessionId];
+      for (const frame_id of ids) {
+        const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, sessionId).catch(() => null);
+        if (snapshot_has_private_field(hit?.tree)) return true;
+      }
+      return false;
+    }
+    const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
+    if (snapshot_has_private_field(doc?.root)) return true;
+    const tree = await this.frameTree(h, sessionId).catch(() => []);
+    for (const f of tree) {
+      if (!f.oopif) continue;
+      const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
+      if (!fsid) continue;
+      const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid).catch(() => null);
+      if (snapshot_has_private_field(child?.root)) return true;
+    }
+    return false;
   }
 
   private async flushPendingLogs(tid: string, attempt = 0): Promise<void> {

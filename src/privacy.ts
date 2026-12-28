@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 export type PrivacyReason =
   | "cloudflare-access"
   | "turnstile"
@@ -142,17 +144,22 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
  * appeared can be discarded even if it is gone again by the time the check runs.
  * SECURITY INVARIANT: returns booleans only; never reads input .value or page text.
  */
-export const PRIVACY_WATCH_SCRIPT = `(() => {
+export function privacy_watch_script(state_slot: string, brand: string, expect_installed = false): string {
+  return `(() => {
   const w = window;
-  // AG-CR-191 review follow-up: the watcher state lives in a closure reachable only through a
-  // non-configurable, non-writable, non-enumerable symbol slot, so delete/overwrite of the legacy
-  // window.__bcmPrivWatch property cannot reset the sticky seen flag or the observed shadow roots.
-  const state_slot = Symbol.for('bcm.priv.watch.state');
-  const brand = Symbol.for('bcm.priv.watch.brand');
+  // AG-CR-191 delta #2: the watcher state lives in a closure reachable only through a
+  // non-configurable, non-writable, non-enumerable slot named with a per-companion-session random key.
+  // Symbol.for is global, so a page could pre-plant or override it; a random key cannot be guessed,
+  // and the companion passes expect_installed once this document has been probed, so a slot that is
+  // later missing fails closed instead of silently installing a fresh watcher.
+  const state_slot = ${JSON.stringify(state_slot)};
+  const brand = ${JSON.stringify(brand)};
+  const expect_installed = ${expect_installed ? "true" : "false"};
   const fail_closed = { reason: 'password-field', crossOriginFrames: [], seen: true, private_until_ms: null };
   let api = null;
   try { api = w[state_slot]; } catch { return fail_closed; }
   if (api !== undefined && api !== null && api[brand] !== true) return fail_closed;
+  if (!api && expect_installed) return fail_closed;
   if (!api) {
     const run_check = () => (${PRIVACY_BOOLEAN_CHECK_SCRIPT});
     const st = { seen: false, check: run_check, scan: null, had_private: false, cleared_at: null };
@@ -316,3 +323,77 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
   }
   try { return api.probe(); } catch { return fail_closed; }
 })()`;
+}
+
+const module_watch_slot = "bcm_" + randomBytes(16).toString("hex");
+const module_watch_brand = "bcm_" + randomBytes(16).toString("hex");
+export const PRIVACY_WATCH_SCRIPT = privacy_watch_script(module_watch_slot, module_watch_brand);
+
+/**
+ * AG-CR-191 delta #2: boolean-only scan of a browser-side DOM snapshot that includes closed shadow roots
+ * (CDP DOM.getDocument pierce, or BiDi serialization with includeShadowTree "all"). Page script cannot
+ * hide declarative or pre-saved-attachShadow closed roots from this view.
+ * SECURITY INVARIANT: inspects tag names and attributes only; never reads input values or text.
+ */
+const snapshot_otp_re = /(^|[-_.\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\s])/i;
+const snapshot_card_re = /(^|[-_.\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\s])(cvv|cvc|csc)($|[-_.\s])/i;
+
+function snapshot_attrs(node: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = node?.attributes;
+  if (Array.isArray(raw)) {
+    for (let i = 0; i + 1 < raw.length; i += 2) out[String(raw[i]).toLowerCase()] = String(raw[i + 1] ?? "");
+  } else if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      const val = v && typeof v === "object" && "value" in (v as object) ? (v as { value?: unknown }).value : v;
+      out[String(k).toLowerCase()] = String(val ?? "");
+    }
+  }
+  return out;
+}
+
+function snapshot_children(node: any): any[] {
+  const kids: any[] = [];
+  const push = (n: any) => { if (n) kids.push(n.value && n.type === "node" ? n.value : n); };
+  for (const c of node?.children ?? []) push(c);
+  for (const s of node?.shadowRoots ?? []) push(s);
+  if (node?.shadowRoot) push(node.shadowRoot);
+  if (node?.contentDocument) push(node.contentDocument);
+  return kids;
+}
+
+function snapshot_node_private(node: any): boolean {
+  const name = String(node?.localName ?? node?.nodeName ?? "").toLowerCase();
+  const attrs = snapshot_attrs(node);
+  const cls = attrs.class ?? "";
+  if (name === "iframe" && /challenges\.cloudflare\.com|hcaptcha\.com|recaptcha/i.test(attrs.src ?? "")) return true;
+  if (/\bcf-turnstile\b/.test(cls) || (attrs["data-sitekey"] !== undefined && /turnstile/i.test(cls))) return true;
+  if (name === "input" && (attrs.name ?? "") === "cf-turnstile-response") return true;
+  if (/\bh-captcha\b|\bg-recaptcha\b/.test(cls)) return true;
+  if (attrs.disabled !== undefined) return false;
+  if (name !== "input" && name !== "textarea") return false;
+  const type = (attrs.type ?? "text").toLowerCase();
+  if (name === "input" && type === "password") return true;
+  if (["hidden", "submit", "button", "checkbox", "radio", "file"].includes(type)) return false;
+  const ac = (attrs.autocomplete ?? "").toLowerCase();
+  if (ac === "one-time-code") return true;
+  const id = attrs.id ?? "";
+  const nm = attrs.name ?? "";
+  if (snapshot_otp_re.test(nm) || snapshot_otp_re.test(id) || snapshot_otp_re.test(ac)) return true;
+  const ac_last = ac.split(/\s+/).pop() || "";
+  if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last) || snapshot_card_re.test(nm) || snapshot_card_re.test(id)) return true;
+  return false;
+}
+
+export function snapshot_has_private_field(root: unknown): boolean {
+  const start = root && typeof root === "object" && (root as any).value && (root as any).type === "node" ? (root as any).value : root;
+  const stack = [start];
+  let guard = 0;
+  while (stack.length && guard++ < 20000) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (snapshot_node_private(node)) return true;
+    for (const c of snapshot_children(node)) stack.push(c);
+  }
+  return false;
+}
