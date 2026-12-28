@@ -476,6 +476,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
 
     if (method === "browsingContext.navigationStarted" || method === "browsingContext.fragmentNavigated") {
       const url = typeof params?.url === "string" ? params.url : "";
+      if (method === "browsingContext.navigationStarted") {
+        this.emit("Page.frameStartedNavigating", { frameId: context, url }, context);
+      }
       this.emit("Target.targetInfoChanged", {
         targetInfo: { targetId: context, type: "page", url, title: "" },
       });
@@ -508,9 +511,32 @@ export class BidiProtocolAdapter implements ProtocolClient {
         request: { url: params?.request?.url, method: params?.request?.method },
       }, context);
       if (params?.isBlocked) {
+        const req_headers: Record<string, string> = {};
+        if (Array.isArray(params?.request?.headers)) {
+          for (const hdr of params.request.headers) {
+            if (hdr && typeof hdr.name === "string" && typeof hdr.value?.value === "string") {
+              req_headers[hdr.name.toLowerCase()] = hdr.value.value;
+            }
+          }
+        }
+        const destination = typeof params?.request?.destination === "string" ? params.request.destination.toLowerCase() : "";
+        const sec_fetch_dest = (req_headers["sec-fetch-dest"] ?? "").toLowerCase();
+        const is_doc =
+          Boolean(params?.navigation) ||
+          destination === "document" ||
+          destination === "iframe" ||
+          sec_fetch_dest === "document" ||
+          sec_fetch_dest === "iframe";
         this.emit("Fetch.requestPaused", {
           requestId: req_id,
-          request: { url: params?.request?.url, method: params?.request?.method },
+          resourceType: is_doc ? "Document" : undefined,
+          frameId: context,
+          navigation: params?.navigation ?? null,
+          request: {
+            url: params?.request?.url,
+            method: params?.request?.method,
+            headers: req_headers,
+          },
         }, context);
       }
     } else if (method === "network.responseCompleted") {

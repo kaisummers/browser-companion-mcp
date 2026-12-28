@@ -11,6 +11,7 @@ import {
   resolveAllowedBrowsers,
   secondaryProfileDir,
 } from "./config.js";
+import { active_upload_dir_path, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
 import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
@@ -304,6 +305,7 @@ export class Companion {
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
   private network_mocks = new NetworkMockRegistry();
+  private nav_privacy_pending = new Map<string, { url?: string; started_at: number }>();
   private privacyCheckedUrl = new Map<string, string>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
@@ -326,6 +328,10 @@ export class Companion {
     this.primaryKeyCache = opts.primaryBrowserKey;
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
+    // AG-CR-140: create the default upload directory at companion startup when --upload-dir is unset.
+    if (this.config.upload_dir_is_default || (!this.config.upload_dir && !(this.env.BCM_UPLOAD_DIR && this.env.BCM_UPLOAD_DIR !== ""))) {
+      validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+    }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
@@ -795,6 +801,7 @@ export class Companion {
       this.sessions.delete(t.targetId);
       this.privacyLocks.delete(t.targetId);
       this.privacyCheckedUrl.delete(t.targetId);
+      this.nav_privacy_pending.delete(t.targetId);
       this.workingTabs.delete(t.targetId);
     }
   }
@@ -1003,6 +1010,7 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
+    this.nav_privacy_pending.clear();
     this.network_mocks.clear_all();
     this.launchingBrowsers.clear();
 
@@ -1055,6 +1063,7 @@ export class Companion {
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
         this.network_mocks.clear_tab(params.targetId);
+        this.nav_privacy_pending.delete(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -1069,9 +1078,20 @@ export class Companion {
           }
         }
       } else if (
+        method === "Page.frameStartedNavigating" ||
+        method === "Page.frameStartedLoading"
+      ) {
+        const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+        const is_top = !params?.parentId && (!params?.frameId || params.frameId === tid);
+        if (tid && is_top && this.ownership.isOwned(tid)) {
+          const nav_url = typeof params?.url === "string" && params.url ? params.url : this.nav_privacy_pending.get(tid)?.url;
+          this.nav_privacy_pending.set(tid, { url: nav_url, started_at: Date.now() });
+        }
+      } else if (
         (method === "Page.frameNavigated" && !params?.frame?.parentId) ||
         method === "Page.domContentEventFired" ||
-        method === "Page.loadEventFired"
+        method === "Page.loadEventFired" ||
+        (method === "Page.frameStoppedLoading" && (!params?.frameId || params.frameId === (sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined)))
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
@@ -1079,7 +1099,14 @@ export class Companion {
           if (frameUrl && frameUrl !== "about:blank") {
             this.ownership.update(tid, { url: frameUrl });
           }
-          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true })
+          const is_nav_complete =
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading";
+          if (!is_nav_complete) {
+            this.nav_privacy_pending.set(tid, { url: frameUrl ?? this.nav_privacy_pending.get(tid)?.url, started_at: Date.now() });
+          }
+          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: is_nav_complete })
             .then((privacy) => {
               if (!privacy.locked) {
                 const owned = this.ownership.get(tid);
@@ -1285,15 +1312,22 @@ export class Companion {
     h: BrowserHandle,
     targetId: string,
     sessionId: string,
-    opts: { forceDomCheck?: boolean } = {},
+    opts: { forceDomCheck?: boolean; navComplete?: boolean } = {},
   ): Promise<PrivacyState> {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
     if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
+    const pending_at_start = this.nav_privacy_pending.get(targetId);
+    const clear_nav_pending = () => {
+      if (pending_at_start && this.nav_privacy_pending.get(targetId) === pending_at_start) {
+        this.nav_privacy_pending.delete(targetId);
+      }
+    };
     const url = await this.getTargetUrl(h, targetId);
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
     if (urlReason) {
+      clear_nav_pending();
       if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
       }
@@ -1341,6 +1375,7 @@ export class Companion {
     }
 
     if (domReason) {
+      clear_nav_pending();
       if (url) this.privacyCheckedUrl.set(targetId, url);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
@@ -1349,6 +1384,7 @@ export class Companion {
     }
 
     if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (opts.navComplete) clear_nav_pending();
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
@@ -1979,7 +2015,7 @@ export class Companion {
 
       // Check privacy stand-off immediately after load before returning.
       didPrivacyAndLabel = true;
-      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
       if (!privacy.locked) {
         labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
       }
@@ -1997,7 +2033,7 @@ export class Companion {
       }
       if (!didPrivacyAndLabel && sessionId && !h.client.isClosed) {
         try {
-          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
           if (!privacy.locked) {
             labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
           }
@@ -2013,6 +2049,22 @@ export class Companion {
     if (info && !uncommitted) this.ownership.update(targetId, { url: finalUrl });
     const tabGroup = await this.assignTabGroup(h, browserKey, { tabId: extTabId, url: finalUrl, title: labeledTitle ?? info?.title, tag: opts.tag, targetId });
     const cleanTitle = stripCompanionPrefix(labeledTitle ?? info?.title ?? "", this.stripLabels(this.tabLabel(targetId)));
+    // AG-INC-047: on GNOME Wayland the browser's own activation request (Target.activateTarget /
+    // Page.bringToFront) is refused by focus-stealing prevention ("Window is ready" + dock shake),
+    // so a foreground open asks the GNOME helper to activate the window. Background opens never do.
+    let foreground_raise: OsRaiseResult | undefined;
+    if (wantForeground && isLinuxWayland(this.platform, this.env)) {
+      const is_locked = Boolean(privacy.locked);
+      foreground_raise = await this.raiseWindowOsFn({
+        pid: h.pid,
+        browserKey,
+        title: is_locked ? undefined : (labeledTitle ?? info?.title ?? undefined),
+        privacyLocked: is_locked,
+        skipNotify: true,
+        platform: this.platform,
+        env: this.env,
+      }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    }
     const confirmation = await this.confirmOpened(h, targetId, Boolean(newWindow), beforeIdsForWindow);
     let windowBounds: Record<string, unknown> | undefined;
     if (opts.width !== undefined || opts.height !== undefined || opts.windowState !== undefined) {
@@ -2053,6 +2105,7 @@ export class Companion {
       newWindow: Boolean(opts.newWindow),
       focusMode,
       window_placement,
+      ...(foreground_raise ? { window_raised: foreground_raise.raised, raise_method: foreground_raise.method } : {}),
       ...(!wantForeground && Boolean(opts.newWindow) ? { background_fallback } : {}),
       ...(background_fallback_reason ? { background_fallback_reason } : {}),
       windowId: extWindowId ?? cdpWindowId ?? tabGroup.windowId,
@@ -2520,6 +2573,7 @@ export class Companion {
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
+    this.nav_privacy_pending.set(id, { url: safe, started_at: Date.now() });
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
       if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
@@ -2532,7 +2586,7 @@ export class Companion {
       await doNav();
     }
 
-    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true, navComplete: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;
       await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id), { browserKey, targetId: id });
@@ -2591,6 +2645,7 @@ export class Companion {
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
+        this.nav_privacy_pending.delete(id);
       }
     }
     this.ownership.remove(ids);
@@ -4177,17 +4232,64 @@ export class Companion {
       } catch { /* tab navigated or closed */ }
     };
 
-    // Security: never intercept unowned tabs, privacy-locked tabs, or sensitive auth/MFA/captcha URLs.
+    // Security: never intercept unowned tabs, document navigations, tabs mid-navigation
+    // awaiting reconcilePrivacy, privacy-locked tabs, or sensitive auth/MFA/captcha URLs.
     if (!tid || !this.ownership.isOwned(tid)) {
       await continue_req();
       return;
     }
-    if (this.privacyLocks.get(tid)?.locked || detectSensitiveUrl(req_url)) {
+
+    const req_headers = (params?.request?.headers && typeof params.request.headers === "object")
+      ? (params.request.headers as Record<string, unknown>)
+      : undefined;
+    const header_ci = (name: string): string | undefined => {
+      if (!req_headers) return undefined;
+      for (const [k, v] of Object.entries(req_headers)) {
+        if (k.toLowerCase() === name && typeof v === "string") return v;
+      }
+      return undefined;
+    };
+
+    const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "";
+    const sec_fetch_dest = (header_ci("sec-fetch-dest") ?? "").toLowerCase();
+    const is_document =
+      resource_type === "Document" ||
+      Boolean(params?.navigation) ||
+      sec_fetch_dest === "document" ||
+      sec_fetch_dest === "iframe";
+    const is_top_level_document =
+      is_document &&
+      sec_fetch_dest !== "iframe" &&
+      (!params?.frameId || params.frameId === tid);
+
+    if (is_top_level_document) {
+      this.nav_privacy_pending.set(tid, { url: req_url, started_at: Date.now() });
+    }
+    if (is_document) {
       await continue_req();
       return;
     }
-    const checked_url = this.privacyCheckedUrl.get(tid);
-    if (checked_url && detectSensitiveUrl(checked_url)) {
+
+    const referer_url = header_ci("referer");
+    const origin_url = header_ci("origin");
+    const document_url = typeof params?.documentURL === "string" ? params.documentURL : undefined;
+
+    const should_pass_through = (): boolean => {
+      if (!this.ownership.isOwned(tid)) return true;
+      if (this.nav_privacy_pending.has(tid)) return true;
+      if (this.privacyLocks.get(tid)?.locked) return true;
+      if (detectSensitiveUrl(req_url)) return true;
+      const checked_url = this.privacyCheckedUrl.get(tid);
+      if (checked_url && detectSensitiveUrl(checked_url)) return true;
+      const owned_url = this.ownership.get(tid)?.url;
+      if (owned_url && detectSensitiveUrl(owned_url)) return true;
+      if (referer_url && detectSensitiveUrl(referer_url)) return true;
+      if (origin_url && detectSensitiveUrl(origin_url)) return true;
+      if (document_url && detectSensitiveUrl(document_url)) return true;
+      return false;
+    };
+
+    if (should_pass_through()) {
       await continue_req();
       return;
     }
@@ -4200,7 +4302,7 @@ export class Companion {
 
     if (rule.delay_ms > 0) {
       await sleep(rule.delay_ms);
-      if (!this.ownership.isOwned(tid) || this.privacyLocks.get(tid)?.locked) {
+      if (should_pass_through()) {
         await continue_req();
         return;
       }
@@ -4310,28 +4412,38 @@ export class Companion {
     return { targetId: id, handled: true, action: p.action, dialog };
   }
 
-  private uploadAllowedDirs(): string[] {
-    const extra = (this.env.BCM_UPLOAD_DIRS ?? "").split(path.delimiter).map((s) => s.trim()).filter(Boolean);
-    return [this.companionDir("uploads"), ...extra].map((d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } });
+  /** AG-CR-140: the single directory upload_file may read from. */
+  active_upload_dir(): string {
+    const configured = this.config.upload_dir;
+    if (configured) return active_upload_dir_path(configured);
+    const checked = validate_upload_dir_config(
+      this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined,
+      { env: this.env, platform: this.platform, create_default: false },
+    );
+    return active_upload_dir_path(checked.upload_dir);
+  }
+
+  private prepare_upload_dir(): string {
+    if (this.config.upload_dir) {
+      if (this.config.upload_dir_is_default) {
+        validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
+      }
+      return this.config.upload_dir;
+    }
+    const raw = this.env.BCM_UPLOAD_DIR !== undefined && this.env.BCM_UPLOAD_DIR !== "" ? this.env.BCM_UPLOAD_DIR : undefined;
+    const checked = validate_upload_dir_config(raw, { env: this.env, platform: this.platform, create_default: true });
+    return checked.upload_dir;
   }
 
   async uploadFile(
     targetId: string | undefined,
     p: { selector: string; files: string[] },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     if (!p.selector) throw new Error("upload_file needs the selector of a file input.");
     if (!Array.isArray(p.files) || p.files.length === 0) throw new Error("upload_file needs at least one file path.");
-    const allowed = this.uploadAllowedDirs();
-    const resolved: string[] = [];
-    for (const f of p.files) {
-      let real: string;
-      try { real = fs.realpathSync(path.resolve(f)); } catch { throw new Error("Upload file not found: " + f); }
-      const ok = allowed.some((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
-      if (!ok) throw new Error("Refusing upload: " + f + " is outside the allowed upload folders (" + allowed.join(", ") + "). Set BCM_UPLOAD_DIRS to allow more folders.");
-      if (!fs.statSync(real).isFile()) throw new Error("Upload path is not a file: " + f);
-      resolved.push(real);
-    }
+    const upload_dir = this.prepare_upload_dir();
+    const resolved = validate_upload_file_paths(p.files, upload_dir);
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "upload a file in");
     let frameId: string | undefined;
     let local = p.selector;
     const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector);

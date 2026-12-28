@@ -1,8 +1,20 @@
 # Integration Guide
 
+Brand: the locked Browser Companion MCP logo is Variant 2 · Guided Cursor, signed `by rippleweave.com`. Specification: [BRAND.md](BRAND.md); human-readable guide: [brand.html](brand.html).
+
 `browser-companion-mcp` drives dedicated local Chromium-family browsers (Brave, Google Chrome, Chromium, Microsoft Edge) over the Chrome DevTools Protocol (CDP) and Firefox over native WebDriver BiDi (no `geckodriver`, no extra npm dependencies), always on loopback with an isolated companion profile.
 
 This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
+
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
 
 ## 0.5.0-rc.2 (release candidate)
 
@@ -30,7 +42,7 @@ On Windows the Unix-socket holder is not available, so Chromium-family browsers 
 
 ### Option A: Zero-install via `npx`
 ```bash
-npx -y browser-companion-mcp
+npx -y browser-companion-mcp@beta
 ```
 
 ### Option B: Single-approval local install + companion launch
@@ -39,7 +51,7 @@ When integrating with a local assistant or harness that asks the user to approve
 ```bash
 APP="$HOME/.local/share/browser-companion-mcp/app" && \
 mkdir -p "$APP" && \
-npm --prefix "$APP" install --omit=dev browser-companion-mcp && \
+npm --prefix "$APP" install --omit=dev browser-companion-mcp@beta && \
 "$APP/node_modules/.bin/browser-companion-launch" --label "Agent" --group-color blue
 ```
 
@@ -62,7 +74,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"],
+      "args": ["-y", "browser-companion-mcp@beta"],
       "env": {
         "BROWSER_COMPANION_LABEL": "Agent",
         "BROWSER_COMPANION_GROUP_COLOR": "blue"
@@ -78,7 +90,7 @@ tar -xzf browser-companion-mcp.tar.gz -C "$APP" && \
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"],
+      "args": ["-y", "browser-companion-mcp@beta"],
       "env": {
         "BROWSER_COMPANION_LABEL": "Claude",
         "BROWSER_COMPANION_GROUP_COLOR": "orange"
@@ -175,11 +187,11 @@ Use these patterns whenever an agent brings a browser task to the user's attenti
 ### Foreground vs. Background Windows & Tabs
 - **Background work (`focusMode: "background"`, default):** New background windows are placed at the bottom of the desktop window stack and kept there when GNOME Shell Focus Helper v3+ is active (`window_placement: "bottom_of_stack"`, `background_fallback: false`), without being minimised. When the helper is unavailable or on other platforms, they fall back to minimising (`window_placement: "minimized_fallback"`, `background_fallback: true`, `background_fallback_reason`).
 - **Explicit stack depth (`set_window_stack`):** Move an exclusively companion-owned window to `"top"` (or `0`), `"bottom"` (pinned to the bottom of the stack), or any 0-based numeric depth from the top (`1` = behind the frontmost window, etc.). Enforces the same ownership rules as `set_window_bounds` and never leaks privacy-locked tab titles to D-Bus.
-- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step.
+- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step. On GNOME Wayland, a foreground `open_tab` (new window, or a new tab in an existing window) also calls the GNOME Shell Focus Helper `ActivateWindow`, because GNOME refuses the browser's own activation request and only shows "Window is ready" (AG-INC-047). The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
 - **Zero stray windows:** Fresh launches automatically clean up the browser's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
 
 ### Signaling Active Work Clearly
-1. **Group related tabs with `tag`:** Pass `tag: "checkout-review"` (or a task slug) to `open_tab`. On Chromium-family browsers, tabs are automatically placed into a native colored Tab Group (`Label · tag`) when the bundled extension is available; Firefox tabs carry the same label and tag as a title prefix and can be cleaned up together via `close_tabs_by_tag`.
+1. **Group related tabs with `tag`:** Pass `tag: "checkout-review"` (or a task slug) to `open_tab`. On Chromium-family browsers, tabs are automatically placed into a native colored Tab Group (`Label · tag`) when the bundled extension is available; Firefox tabs carry the same label and tag as a title prefix and can be cleaned up together via `close_tabs_by_tag`. A shared `tag` does not put tabs in the same window; see [Multi-tab workflow (Chromium)](#multi-tab-workflow-chromium).
 2. **Enable persistent working state for multi-step flows:** Call `set_tab_working({ targetId, active: true })` at the start of a multi-step sequence and `active: false` when done. This keeps the animated flipping hourglass (`⏳`/`⌛`) and the fading active viewport border smoothly lit across steps without flickering.
 3. **Move visibly, not telepathically:** When demonstrating UI navigation to a user, use `move_mouse` / `click` / `drag` so the non-blocking colored Bot Cursor and active viewport border show exactly where the assistant is pointing. The cursor automatically hides when typing (`type_text` / `press_key`) or after 1.5s of idle time.
 
@@ -293,7 +305,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default `browser-companion-mcp/uploads` directory). Paths are canonicalised before the browser sees them. Traversal, escaping symlinks, and non-regular files are refused, and the error names the active upload directory.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 
@@ -369,11 +381,25 @@ When a companion daemon restarts while an older companion-launched browser proce
 
 ## 6. GNOME Wayland Cross-Browser Focus Helper
 
-On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` auto-detects the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`).
+On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` and foreground `open_tab` auto-detect the bundled scoped D-Bus helper (`org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow`, no `Shell.Eval`). Helper v6 first matches the companion browser PID (or its process group). If the PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (for example `brave`), and `ActivateWindow` may activate a window whose WM_CLASS exactly matches that browser, preferring the window that is asking for attention, unless matching windows belong to more than one process, in which case it refuses. A non-zero PID that matches no window never falls back to WM_CLASS and is not retried with PID 0. Page titles are never sent to `ActivateWindow`, replies never include window titles, it never matches by title, and `SetWindowStack` stays PID-only. The companion retries a missed activation briefly while a new window maps, and calls `/usr/bin/gdbus` directly.
 
-- Install: `npx browser-companion-mcp install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
-- Uninstall: `npx browser-companion-mcp uninstall-gnome-helper`.
+- Install: `npx browser-companion-mcp@beta install-gnome-helper` (requires a one-time desktop log out and log back in because GNOME Shell on Wayland only scans newly installed local extensions at Wayland session start — **no reboot or computer restart is required**).
+- Uninstall: `npx browser-companion-mcp@beta uninstall-gnome-helper`.
 - Background windows & stack depth (helper v4): PID-only matching, click/focus unpins background windows, and `KeepBehind` disarms after 1 window. `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+---
+
+## 5. RippleWeave Family Target Architecture & Security Net v1.1
+
+> **Live vs Target distinction:** Section 4 above documents the **live `v0.5.0`** `mcp-relay-v1` / `e2ee_v1` wire protocol. The requirements below define the **locked RippleWeave / `a.genticly.com` family target architecture** for staging-gated suite integration (tracked in `AG-CR-169`, `AG-CR-170`, and `AG-CR-177`).
+
+- **Option B + `rippleweave_app_base`:** Browser Companion MCP declares closed-enum `required_capabilities` (unknown values fail closed), a canonical-origin path-only `web_fallback` that full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (Rule 21 `\A`/`\z`, never a bare `$`; rejects bare `/`, `..`, `//`, query strings `?`, and fragments `#`), and a client-compiled native hand-off map — never server-supplied URI schemes or OS intents. Module icons are sanitised outlined-path SVG (32 KB cap; ban `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=`) with an `icon_sha256` digest.
+- **Shared host runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.
+- **API Scoping & Transport Headers:** Server-enforced per-module DPoP tokens (RFC 9449 + RFC 8693 `app_id` claim + audience `aud`), mandatory `X-Org-Id` request header with response `Vary: X-Org-Id` and `Cache-Control: private, no-store`, `X-RW-Client` + `min_client_version` negotiation, strict `additionalProperties: false` JSON schemas, and uniform RFC 9457 Problem Details errors.
+- **Target Key Exchange & Push Wakes:** **Per-app and per-user** notify keypairs using **RFC 9180 HPKE Base (P-256)** + pinned canonical / length-prefixed AAD (explicit uint32 length-prefixed `purpose`, `org_id`, `device_id`, `version`; not delimiter concatenation). Emitter authenticity requires a **sender signature or HPKE Auth**, and each key enforces a **`2^32` cap on random 96-bit GCM nonces**, failing closed and rotating before `2^32`. Opaque 128-bit `wake_id` push wakes are **single-use**, **consumed atomically on resolution** (transactional `DELETE ... RETURNING`), and zero-plaintext (zero sensitive metadata, zero gated feature IDs). `device_install_id` and `hosted_app_ids` are separate identifiers. Agent/companion keys are published and verified in a hash-chained **key transparency log** with client-side pinning.
+- **Security Net v1.1 Process Gate:** Every staging MR passes the mandatory **24-point Pre-Review Self-Check** (`security-standard` Section 9) followed by `Web Security SME Bot` review before staging merge. Feature branches target `staging` only; `main` merges and releases require explicit owner approval.
+
+See `docs/API.md` (`docs/api.html`), `docs/SECURITY.md` (`docs/security.html`), and `docs/LLM_TLDR.md` for full schemas and protocol details.

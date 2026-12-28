@@ -11,6 +11,7 @@ export const MAX_MOCK_BODY_BYTES = 1_048_576; // 1 MiB
 export const MAX_MOCK_HEADERS = 64;
 export const MAX_MOCK_HEADER_VALUE_BYTES = 8_192;
 export const MAX_MOCK_PATTERN_LENGTH = 2_048;
+export const MAX_MATCH_URL_LENGTH = 8_192;
 export const MAX_MOCK_WILDCARDS = 16;
 export const MAX_MOCK_DELAY_MS = 30_000;
 
@@ -132,8 +133,37 @@ export function http_status_phrase(status: number): string {
   return "OK";
 }
 
-function escape_regex(text: string): string {
-  return text.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+/**
+ * Non-backtracking iterative wildcard matcher (* matches any sequence, ? matches one char).
+ * Avoids RegExp catastrophic backtracking on patterns with multiple * wildcards.
+ */
+function match_glob(pattern: string, text: string): boolean {
+  let p_idx = 0;
+  let t_idx = 0;
+  let star_idx = -1;
+  let match_idx = 0;
+
+  while (t_idx < text.length) {
+    if (p_idx < pattern.length && (pattern[p_idx] === "?" || pattern[p_idx] === text[t_idx])) {
+      p_idx += 1;
+      t_idx += 1;
+    } else if (p_idx < pattern.length && pattern[p_idx] === "*") {
+      star_idx = p_idx;
+      match_idx = t_idx;
+      p_idx += 1;
+    } else if (star_idx !== -1) {
+      p_idx = star_idx + 1;
+      match_idx += 1;
+      t_idx = match_idx;
+    } else {
+      return false;
+    }
+  }
+
+  while (p_idx < pattern.length && pattern[p_idx] === "*") {
+    p_idx += 1;
+  }
+  return p_idx === pattern.length;
 }
 
 export function validate_url_pattern(raw: string): string {
@@ -170,28 +200,22 @@ export function compile_url_matcher(pattern: string): (url: string) => boolean {
   const has_wildcards = normalized.includes("*") || normalized.includes("?");
 
   if (has_wildcards) {
-    let re_src = "^";
-    for (const ch of normalized) {
-      if (ch === "*") re_src += ".*";
-      else if (ch === "?") re_src += ".";
-      else re_src += escape_regex(ch);
-    }
-    re_src += "$";
-    const regex = new RegExp(re_src);
     const is_path_pattern = normalized.startsWith("/");
     return (url: string): boolean => {
+      if (url.length > MAX_MATCH_URL_LENGTH) return false;
       let parsed: URL;
       try { parsed = new URL(url); } catch { return false; }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
       if (is_path_pattern) {
-        return regex.test(parsed.pathname + parsed.search) || regex.test(parsed.pathname);
+        return match_glob(normalized, parsed.pathname + parsed.search) || match_glob(normalized, parsed.pathname);
       }
-      return regex.test(url);
+      return match_glob(normalized, url);
     };
   }
 
   if (HTTP_SCHEME_RE.test(normalized)) {
     return (url: string): boolean => {
+      if (url.length > MAX_MATCH_URL_LENGTH) return false;
       let parsed: URL;
       try { parsed = new URL(url); } catch { return false; }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -201,6 +225,7 @@ export function compile_url_matcher(pattern: string): (url: string) => boolean {
 
   if (normalized.startsWith("/")) {
     return (url: string): boolean => {
+      if (url.length > MAX_MATCH_URL_LENGTH) return false;
       let parsed: URL;
       try { parsed = new URL(url); } catch { return false; }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -209,6 +234,7 @@ export function compile_url_matcher(pattern: string): (url: string) => boolean {
   }
 
   return (url: string): boolean => {
+    if (url.length > MAX_MATCH_URL_LENGTH) return false;
     let parsed: URL;
     try { parsed = new URL(url); } catch { return false; }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;

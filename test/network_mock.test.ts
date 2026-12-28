@@ -10,6 +10,7 @@ import {
   compile_url_matcher,
   create_network_mock_rule,
   http_status_phrase,
+  MAX_MATCH_URL_LENGTH,
   MAX_MOCK_BODY_BYTES,
   MAX_MOCK_HEADERS,
   MAX_MOCK_RULES_PER_TAB,
@@ -29,12 +30,41 @@ const TINY_PNG = Buffer.from(
 
 interface LocalTestServer {
   url: string;
-  counts: { api: number; img: number; secret: number };
+  counts: {
+    api: number;
+    img: number;
+    secret: number;
+    account_doc: number;
+    app_js: number;
+    login_doc: number;
+    login_app_js: number;
+  };
   close: () => Promise<void>;
 }
 
+async function wait_until(
+  predicate: () => boolean | Promise<boolean>,
+  timeout_ms: number,
+  label: string,
+): Promise<void> {
+  const deadline = Date.now() + timeout_ms;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.fail(`Timed out after ${timeout_ms}ms waiting for: ${label}`);
+}
+
 async function start_local_server(): Promise<LocalTestServer> {
-  const counts = { api: 0, img: 0, secret: 0 };
+  const counts = {
+    api: 0,
+    img: 0,
+    secret: 0,
+    account_doc: 0,
+    app_js: 0,
+    login_doc: 0,
+    login_app_js: 0,
+  };
   const server = http.createServer((req, res) => {
     const req_url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req_url.pathname === "/api/items") {
@@ -55,9 +85,31 @@ async function start_local_server(): Promise<LocalTestServer> {
       res.end(JSON.stringify({ source: "real-secret", hits: counts.secret }));
       return;
     }
-    if (req_url.pathname === "/login") {
+    if (req_url.pathname === "/app.js") {
+      counts.app_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_app_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/login-app.js") {
+      counts.login_app_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_login_app_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/account") {
+      counts.account_doc += 1;
       res.writeHead(200, { "Content-Type": "text/html" });
-      res.end(`<!doctype html><html><head><title>Login</title></head><body>
+      res.end(`<!doctype html><html><head><title>Account</title><script src="/app.js"></script></head><body>
+        <h1>Account Settings</h1>
+        <form><input type="password" name="pw" /></form>
+      </body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/login") {
+      counts.login_doc += 1;
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Login</title><script src="/login-app.js"></script></head><body>
         <h1>Sign in</h1>
         <form><input type="password" name="pw" /></form>
       </body></html>`);
@@ -79,6 +131,7 @@ async function start_local_server(): Promise<LocalTestServer> {
     res.end(`<!doctype html><html><head><title>Mock Test</title></head><body>
       <h1>Network Mock Test Page</h1>
       <div id="status">ready</div>
+      <a id="to-account" href="/account">Account</a>
     </body></html>`);
   });
 
@@ -95,6 +148,25 @@ async function start_local_server(): Promise<LocalTestServer> {
 // ---------------------------------------------------------------------------
 // Unit tests: pattern validation, matching, header/body caps, registry
 // ---------------------------------------------------------------------------
+
+test("AG-CR-116 unit: compile_url_matcher is linear-time (no ReDoS) and caps checked URL length", () => {
+  const adversarial_16 = compile_url_matcher("*a".repeat(16) + "b");
+  const adversarial_8 = compile_url_matcher("*a".repeat(8) + "b");
+  const url_100 = "http://example.com/" + "a".repeat(100);
+  const url_4000 = "http://example.com/" + "a".repeat(4000);
+
+  const t0 = performance.now();
+  assert.equal(adversarial_8(url_100), false);
+  assert.equal(adversarial_16(url_100), false);
+  assert.equal(adversarial_16(url_4000), false);
+  const elapsed_ms = performance.now() - t0;
+  assert.ok(elapsed_ms < 50, `expected linear-time glob match (<50ms), got ${elapsed_ms.toFixed(2)}ms`);
+
+  const star_all = compile_url_matcher("*");
+  const oversized = "http://example.com/" + "x".repeat(MAX_MATCH_URL_LENGTH);
+  assert.equal(star_all(oversized), false, "URLs exceeding MAX_MATCH_URL_LENGTH must not match");
+  assert.equal(star_all("http://example.com/ok"), true);
+});
 
 test("AG-CR-116 unit: url_pattern validation rejects unsafe schemes, control chars, and excessive wildcards", () => {
   assert.equal(validate_url_pattern("https://example.com/api/*"), "https://example.com/api/*");
@@ -360,8 +432,83 @@ test("AG-CR-116 live Chromium: fulfill API, block image, per-tab isolation, clea
       () => companion.list_network_mocks(tid_priv),
       (e: unknown) => e instanceof PrivacyStandOffError,
     );
-    await new Promise((r) => setTimeout(r, 600));
-    assert.ok(srv.counts.secret >= 1, "privacy-locked page requests must pass through to real server, not be mocked");
+    await wait_until(() => srv.counts.secret >= 1, 5_000, "real /api/secret hit on /vault-form");
+
+    // 11. HOLD-2 regression: content-only sensitive page (/account with <input type="password">)
+    // and URL-sensitive /login script (/login-app.js) must NEVER be mocked via navigate_tab,
+    // location.href, or link click.
+    await companion.navigateTab(tid_priv, srv.url + "/");
+    const acc_doc_rule = await companion.add_network_mock(tid_priv, {
+      url_pattern: "/account",
+      action: "fulfill",
+      status: 200,
+      content_type: "text/html",
+      body: "<html><body><h1>SPOOFED ACCOUNT</h1></body></html>",
+    });
+    const app_js_rule = await companion.add_network_mock(tid_priv, {
+      url_pattern: "/app.js",
+      action: "fulfill",
+      status: 200,
+      content_type: "application/javascript",
+      body: "window.__spoofed_app_js = true;",
+    });
+    const login_js_rule = await companion.add_network_mock(tid_priv, {
+      url_pattern: "/login-app.js",
+      action: "fulfill",
+      status: 200,
+      content_type: "application/javascript",
+      body: "window.__spoofed_login_app_js = true;",
+    });
+    const acc_doc_id = (acc_doc_rule.rule as { rule_id: string }).rule_id;
+    const app_js_id = (app_js_rule.rule as { rule_id: string }).rule_id;
+    const login_js_id = (login_js_rule.rule as { rule_id: string }).rule_id;
+
+    // 11a. navigate_tab to /account
+    const before_a_doc = srv.counts.account_doc;
+    const before_a_js = srv.counts.app_js;
+    await companion.navigateTab(tid_priv, srv.url + "/account");
+    await wait_until(() => srv.counts.account_doc > before_a_doc && srv.counts.app_js > before_a_js, 5_000, "Chromium navigate_tab /account + /app.js real hits");
+    await assert.rejects(
+      () => companion.list_network_mocks(tid_priv),
+      (e: unknown) => e instanceof PrivacyStandOffError,
+    );
+
+    // 11b. location.href to /account
+    await companion.navigateTab(tid_priv, srv.url + "/");
+    const before_b_doc = srv.counts.account_doc;
+    const before_b_js = srv.counts.app_js;
+    await companion.evaluatePage(tid_priv, `location.href = "/account"; "navigating"`);
+    await wait_until(() => srv.counts.account_doc > before_b_doc && srv.counts.app_js > before_b_js, 5_000, "Chromium location.href /account + /app.js real hits");
+    await wait_until(async () => {
+      try { await companion.list_network_mocks(tid_priv); return false; } catch (e) { return e instanceof PrivacyStandOffError; }
+    }, 5_000, "Chromium privacy lock after location.href /account");
+
+    // 11c. link click to /account
+    await companion.navigateTab(tid_priv, srv.url + "/");
+    const before_c_doc = srv.counts.account_doc;
+    const before_c_js = srv.counts.app_js;
+    await companion.click(tid_priv, { selector: "#to-account" });
+    await wait_until(() => srv.counts.account_doc > before_c_doc && srv.counts.app_js > before_c_js, 5_000, "Chromium link click /account + /app.js real hits");
+    await wait_until(async () => {
+      try { await companion.list_network_mocks(tid_priv); return false; } catch (e) { return e instanceof PrivacyStandOffError; }
+    }, 5_000, "Chromium privacy lock after link click /account");
+
+    // 11d. /login with /login-app.js
+    const before_l_js = srv.counts.login_app_js;
+    await companion.navigateTab(tid_priv, srv.url + "/login");
+    await wait_until(() => srv.counts.login_app_js > before_l_js, 5_000, "Chromium /login-app.js real hit");
+    await assert.rejects(
+      () => companion.list_network_mocks(tid_priv),
+      (e: unknown) => e instanceof PrivacyStandOffError,
+    );
+
+    // Confirm 0 mock hits for all three sensitive rules after returning to unlocked page
+    await companion.navigateTab(tid_priv, srv.url + "/");
+    const priv_listed = await companion.list_network_mocks(tid_priv) as { rules: Array<{ rule_id: string; hits: number }> };
+    for (const rid of [acc_doc_id, app_js_id, login_js_id]) {
+      const r = priv_listed.rules.find((x) => x.rule_id === rid);
+      assert.equal(r?.hits, 0, `sensitive rule ${rid} must have 0 mock hits on Chromium`);
+    }
 
     await companion.closeTab(tid_b, { force: true });
     await companion.closeTab(tid_priv, { force: true });
@@ -435,12 +582,79 @@ test("AG-CR-116 live Firefox BiDi: fulfill API, block image, clear rules, tab cl
     assert.equal(real_res.value.body.source, "real");
     assert.equal(srv.counts.api, 1);
 
-    // 5. Privacy lock honoured on Firefox
+    // 5. HOLD-2 regression on Firefox: content-only sensitive page (/account + /app.js) via
+    // navigate_tab, location.href, link click, and URL-sensitive /login + /login-app.js
+    const ff_acc_doc = await companion.add_network_mock(tid_a, {
+      url_pattern: "/account",
+      action: "fulfill",
+      status: 200,
+      content_type: "text/html",
+      body: "<html><body><h1>SPOOFED FF ACCOUNT</h1></body></html>",
+    });
+    const ff_app_js = await companion.add_network_mock(tid_a, {
+      url_pattern: "/app.js",
+      action: "fulfill",
+      status: 200,
+      content_type: "application/javascript",
+      body: "window.__spoofed_ff_app_js = true;",
+    });
+    const ff_login_js = await companion.add_network_mock(tid_a, {
+      url_pattern: "/login-app.js",
+      action: "fulfill",
+      status: 200,
+      content_type: "application/javascript",
+      body: "window.__spoofed_ff_login_app_js = true;",
+    });
+    const ff_acc_doc_id = (ff_acc_doc.rule as { rule_id: string }).rule_id;
+    const ff_app_js_id = (ff_app_js.rule as { rule_id: string }).rule_id;
+    const ff_login_js_id = (ff_login_js.rule as { rule_id: string }).rule_id;
+
+    // 5a. navigate_tab to /account
+    const ff_a_doc = srv.counts.account_doc;
+    const ff_a_js = srv.counts.app_js;
+    await companion.navigateTab(tid_a, srv.url + "/account");
+    await wait_until(() => srv.counts.account_doc > ff_a_doc && srv.counts.app_js > ff_a_js, 5_000, "Firefox navigate_tab /account + /app.js real hits");
+    await assert.rejects(
+      () => companion.list_network_mocks(tid_a),
+      (e: unknown) => e instanceof PrivacyStandOffError,
+    );
+
+    // 5b. location.href to /account
+    await companion.navigateTab(tid_a, srv.url + "/");
+    const ff_b_doc = srv.counts.account_doc;
+    const ff_b_js = srv.counts.app_js;
+    await companion.evaluatePage(tid_a, `location.href = "/account"; "navigating"`);
+    await wait_until(() => srv.counts.account_doc > ff_b_doc && srv.counts.app_js > ff_b_js, 5_000, "Firefox location.href /account + /app.js real hits");
+    await wait_until(async () => {
+      try { await companion.list_network_mocks(tid_a); return false; } catch (e) { return e instanceof PrivacyStandOffError; }
+    }, 5_000, "Firefox privacy lock after location.href /account");
+
+    // 5c. link click to /account
+    await companion.navigateTab(tid_a, srv.url + "/");
+    const ff_c_doc = srv.counts.account_doc;
+    const ff_c_js = srv.counts.app_js;
+    await companion.click(tid_a, { selector: "#to-account" });
+    await wait_until(() => srv.counts.account_doc > ff_c_doc && srv.counts.app_js > ff_c_js, 5_000, "Firefox link click /account + /app.js real hits");
+    await wait_until(async () => {
+      try { await companion.list_network_mocks(tid_a); return false; } catch (e) { return e instanceof PrivacyStandOffError; }
+    }, 5_000, "Firefox privacy lock after link click /account");
+
+    // 5d. /login loading /login-app.js
+    const ff_l_js = srv.counts.login_app_js;
     await companion.navigateTab(tid_a, srv.url + "/login");
+    await wait_until(() => srv.counts.login_app_js > ff_l_js, 5_000, "Firefox /login-app.js real hit");
     await assert.rejects(
       () => companion.add_network_mock(tid_a, { url_pattern: "/api/items" }),
       (e: unknown) => e instanceof PrivacyStandOffError,
     );
+
+    // Confirm 0 mock hits on Firefox for all three sensitive rules
+    await companion.navigateTab(tid_a, srv.url + "/");
+    const ff_listed = await companion.list_network_mocks(tid_a) as { rules: Array<{ rule_id: string; hits: number }> };
+    for (const rid of [ff_acc_doc_id, ff_app_js_id, ff_login_js_id]) {
+      const r = ff_listed.rules.find((x) => x.rule_id === rid);
+      assert.equal(r?.hits, 0, `sensitive rule ${rid} must have 0 mock hits on Firefox`);
+    }
 
     await companion.closeTab(tid_a, { force: true });
   } finally {
