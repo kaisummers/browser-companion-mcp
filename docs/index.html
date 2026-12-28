@@ -704,6 +704,19 @@
       </ul>
     </section>
 
+    <section id="user-browser-session">
+      <h2>Opt-in User-Browser Session Mode (Runtime Join)</h2>
+      <p><strong>Isolated companion mode remains the secure default.</strong> At rest, your personal browser tabs are never visible, listed, or controllable.</p>
+      <p>To let an AI join selected tab(s) in your running Chromium-family browser (Chrome, Brave, Edge, Chromium) at runtime without restarting:</p>
+      <ol>
+        <li>Load the opt-in MV3 extension from <code>extension/user-session-bridge/</code> and register the Native Messaging host (zero open TCP ports): <code>browser-companion-mcp install-native-host --extension-id &lt;32-char-id&gt;</code>.</li>
+        <li>Ask the AI to call <code>request_user_browser_session</code>. It displays a <strong>6-digit visual confirmation code</strong> (90s expiry, 3-failure lockout).</li>
+        <li>In the extension popup, check the requested site origin (punycode-safe), <strong>type the 6-digit code the AI showed you</strong>, and click <strong>Accept AI into browser session</strong> (default: <em>This tab only</em>, 15m TTL). Expired requests are refused.</li>
+      </ol>
+      <p>Granted tabs are <strong>origin-locked</strong> (auto-revoked on cross-origin or internal-scheme navigation), restricted to a static deny-by-default CDP allowlist, protected by the full <strong>privacy lock</strong> on login/MFA/CAPTCHA/payment pages, and instantly revocable via <code>end_user_browser_session</code>, the popup <strong>Revoke / Disconnect</strong> button, tab close, or Chrome's debugger infobar. <strong>Firefox:</strong> returns <code>"not supported yet"</code> (use the isolated companion Firefox window instead).</p>
+      <p>Arbitrary <code>Runtime.evaluate</code> is hard-denied on granted user tabs. The AI reads pages only through named, fixed operations (<code>read_page_summary</code>, <code>read_visible_text</code>, <code>read_safe_elements</code>) via <code>user_browser_tab_action</code>; these never read cookies, storage, or form-field values. The extension itself enforces the privacy lock and <code>--deny-sites</code> before every command and fails closed, checks <code>pendingUrl</code> and re-checks the origin after each command (discarding the result on mismatch), refuses all <code>DOM.*</code> commands (which could expose hidden input values), and refuses screenshots and frame-tree reads on pages with cross-origin subframes. After the extension sleeps, grants are reloaded from <code>chrome.storage.session</code> and expired or detached grants are cleaned up.</p>
+    </section>
+
     <section id="privacy-security">
       <h2>Privacy and Security in Local Mode and Relay Mode</h2>
       <p>The same local protections apply in every transport, because they run inside the companion on your machine before any data is returned.</p>
@@ -714,6 +727,7 @@
         <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
+        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in <code>0.5.0</code>.</li>
         <li><strong>Firefox BiDi holder.</strong> Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</li>
         <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads regular files inside one allowed upload directory (<code>--upload-dir</code> / <code>BCM_UPLOAD_DIR</code>, or the OS default). The active directory is named in the startup log, the tool description, and every rejection.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>

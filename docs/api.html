@@ -121,7 +121,7 @@
     <section id="live-mcp-tools">
       <h2>2. Live MCP Tool Surface (v0.5.0)</h2>
       <p>
-        The live MCP server registers <strong>39 tools</strong> over the Model Context Protocol. All browser control
+        The live MCP server registers <strong>42 tools</strong> over the Model Context Protocol. All browser control
         uses an isolated profile directory and strict tab ownership (the assistant can only read, drive, or close
         tabs it created with <code>open_tab</code>).
       </p>
@@ -130,7 +130,7 @@
           <thead>
             <tr>
               <th>Group</th>
-              <th>Tools (39 total)</th>
+              <th>Tools (42 total)</th>
               <th>Notes</th>
             </tr>
           </thead>
@@ -164,6 +164,11 @@
               <td>Network Mocking (3)</td>
               <td><code>add_network_mock</code>, <code>list_network_mocks</code>, <code>clear_network_mocks</code></td>
               <td>Per-tab request mocking and blocking; paused while the privacy stand-off applies (<code>AG-CR-116</code>).</td>
+            </tr>
+            <tr>
+              <td>User Browser Session (3)</td>
+              <td><code>request_user_browser_session</code>, <code>user_browser_tab_action</code>, <code>end_user_browser_session</code></td>
+              <td>Opt-in, user-approved access to the user's own browser session.</td>
             </tr>
           </tbody>
         </table>

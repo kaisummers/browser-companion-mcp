@@ -97,9 +97,9 @@ test("MCP server exposes the expected tools", async () => {
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
-    "add_network_mock", "browser_status", "clear_network_mocks", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
+    "add_network_mock", "browser_status", "clear_network_mocks", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "end_user_browser_session", "evaluate_page", "extract_page", "fill_form", "focus_tab", "get_console_logs",
     "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers", "list_network_mocks", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key",
-    "recording", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "wait_for", "wait_for_privacy_release",
+    "recording", "request_user_browser_session", "screenshot_tab", "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "user_browser_tab_action", "wait_for", "wait_for_privacy_release",
     "wait_for_user",
   ]);
 });
@@ -462,13 +462,13 @@ test("privacy stand-off locks password, MFA/OTP, Turnstile, and Cloudflare Acces
     assert.ok(!res.text.includes("topsecret123"), `${tool} must never leak password value`);
   }
 
-  // Verify visual cues directly via CDP: padlock title + padlock favicon, no hourglass, no active border
+  // AG-INC-046: locked pages get zero main-world injection: no padlock title/favicon, no hourglass, no active border
   const cues = await inspectDomDirectly(
     pwId,
     "({ title: document.title, hasLockIcon: !!document.getElementById('__bcm-privacy-icon'), hasWorkIcon: !!document.getElementById('__bcm-working-icon'), borderVisible: !!(window.__bcmBorder && window.__bcmBorder.isVisible()) })"
   );
-  assert.ok(cues.title.includes("\u{1f512}"), `title has padlock: ${cues.title}`);
-  assert.equal(cues.hasLockIcon, true, "SVG padlock favicon installed");
+  assert.equal(cues.title, "Account Form", `no companion title prefix or padlock on locked page: ${cues.title}`);
+  assert.equal(cues.hasLockIcon, false, "no padlock favicon injected into locked page");
   assert.equal(cues.hasWorkIcon, false, "hourglass favicon not active");
   assert.equal(cues.borderVisible, false, "active border hidden during privacy stand-off");
 
@@ -526,11 +526,11 @@ test("eager page-load privacy detection locks link-navigated password pages befo
   assert.equal(clk.isError, false, clk.text);
   await sleep(600);
 
-  // BEFORE calling extract_page or any other read/input tool, list_owned_tabs must already report privacyLocked: true and padlock title
+  // BEFORE calling extract_page or any other read/input tool, list_owned_tabs must already report privacyLocked: true
   const listed = (await call("list_owned_tabs")).json.tabs.find((t: any) => t.targetId === id);
   assert.equal(listed.privacyLocked, true, "list_owned_tabs reports privacyLocked: true eagerly on link navigation");
   assert.equal(listed.privacyReason, "password-field");
-  assert.ok(listed.labeledTitle.includes("\u{1f512}"), `padlock already in title: ${listed.labeledTitle}`);
+  assert.ok(!String(listed.labeledTitle ?? "").includes("\u{1f512}") && !String(listed.labeledTitle ?? "").startsWith("["), `no padlock or label prefix injected into locked page title: ${listed.labeledTitle}`);
 
   // Confirm extract_page is hard-refused
   const blocked = await call("extract_page", { targetId: id });

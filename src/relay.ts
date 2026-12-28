@@ -9,6 +9,16 @@ import { isLoopbackHost } from "./http.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
+export const RELAY_DISPATCH_TIMEOUT_MS = 60_000;
+export const RELAY_WAIT_HEADROOM_MS = 10_000;
+
+/** Cap long-running tool waits below the relay dispatch timeout so callers get a clean reply instead of an orphaned browser wait. */
+export function relay_tool_wait_cap_ms(dispatch_timeout_ms = RELAY_DISPATCH_TIMEOUT_MS): number {
+  if (dispatch_timeout_ms > RELAY_WAIT_HEADROOM_MS) {
+    return dispatch_timeout_ms - RELAY_WAIT_HEADROOM_MS;
+  }
+  return Math.max(100, Math.floor(dispatch_timeout_ms * 0.6));
+}
 
 export interface RelayClientOptions {
   relayUrl: string;
@@ -92,12 +102,23 @@ export function validateRelayUrl(rawUrl: string): URL {
  * In-process MCP Transport bridging the local McpServer to outbound relay frames.
  * Every relayed call passes through the exact same McpServer + Companion + src/privacy.ts stand-off.
  */
+const INTERNAL_REQUEST_ID_PREFIX = "bcm_relay_req_";
+
+interface PendingRelayRequest {
+  original_id: string | number;
+  resolve: (msg: JSONRPCMessage) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+  cleanup?: () => void;
+}
+
 class RelayMcpTransport implements Transport {
   onmessage?: (message: JSONRPCMessage) => void;
   onclose?: () => void;
   onerror?: (error: Error) => void;
 
-  private readonly pendingResponses = new Map<string, (msg: JSONRPCMessage) => void>();
+  private next_internal_id = 0;
+  private readonly pending_responses = new Map<string, PendingRelayRequest>();
   private fallbackSend?: (msg: JSONRPCMessage) => void;
 
   setFallbackSender(fn: (msg: JSONRPCMessage) => void): void {
@@ -111,10 +132,17 @@ class RelayMcpTransport implements Transport {
   async send(message: JSONRPCMessage): Promise<void> {
     const id = "id" in message && message.id !== undefined ? String(message.id) : undefined;
     if (id !== undefined) {
-      const resolver = this.pendingResponses.get(id);
-      if (resolver) {
-        this.pendingResponses.delete(id);
-        resolver(message);
+      const entry = this.pending_responses.get(id);
+      if (entry) {
+        this.pending_responses.delete(id);
+        clearTimeout(entry.timer);
+        entry.cleanup?.();
+        const restored = { ...message, id: entry.original_id } as JSONRPCMessage;
+        entry.resolve(restored);
+        return;
+      }
+      // Never leak a late/orphaned JSON-RPC response (e.g. after timeout) via mcp_notification.
+      if (!("method" in message)) {
         return;
       }
     }
@@ -122,32 +150,62 @@ class RelayMcpTransport implements Transport {
   }
 
   async close(): Promise<void> {
-    this.pendingResponses.clear();
+    for (const entry of this.pending_responses.values()) {
+      clearTimeout(entry.timer);
+      entry.cleanup?.();
+      entry.reject(new Error("Relay transport closed"));
+    }
+    this.pending_responses.clear();
     this.onclose?.();
   }
 
-  /** Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request). */
-  dispatch(message: JSONRPCMessage, timeoutMs = 60_000): Promise<JSONRPCMessage | null> {
-    const isRequest = "id" in message && message.id !== undefined && "method" in message;
-    if (!isRequest) {
+  /**
+   * Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request).
+   * AG-CR-190: assign a unique internal request id per dispatch so concurrent callers sharing the same
+   * caller JSON-RPC id (e.g. id: 1) never overwrite each other's pending response or receive another
+   * agent's page data, then restore the caller's exact original id on the reply.
+   */
+  dispatch(
+    message: JSONRPCMessage,
+    timeoutMs = RELAY_DISPATCH_TIMEOUT_MS,
+    on_request_id?: (internal_id: string) => (() => void) | void,
+  ): Promise<JSONRPCMessage | null> {
+    const is_request = "id" in message && message.id !== undefined && "method" in message;
+    if (!is_request) {
       this.onmessage?.(message);
       return Promise.resolve(null);
     }
-    const key = String(message.id);
+    const original_id = message.id;
+    const internal_id = `${INTERNAL_REQUEST_ID_PREFIX}${++this.next_internal_id}`;
+    const rewritten_message = { ...message, id: internal_id } as JSONRPCMessage;
     return new Promise<JSONRPCMessage | null>((resolve, reject) => {
+      const cleanup = on_request_id?.(internal_id) ?? undefined;
       const timer = setTimeout(() => {
-        this.pendingResponses.delete(key);
-        reject(new Error(`Timed out waiting for MCP response to request ${key}`));
+        const entry = this.pending_responses.get(internal_id);
+        if (entry) {
+          this.pending_responses.delete(internal_id);
+          entry.cleanup?.();
+        }
+        try {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            // AG-CR-190 rewrites the request id before McpServer sees it, so cancel the internal id.
+            params: { requestId: internal_id, reason: "Relay dispatch timeout" },
+          });
+        } catch {
+          // Best-effort cancellation notification; always report the timeout.
+        }
+        reject(new Error(`Timed out waiting for MCP response to request ${String(original_id)}`));
       }, timeoutMs);
-      this.pendingResponses.set(key, (resp) => {
-        clearTimeout(timer);
-        resolve(resp);
-      });
+      timer.unref?.();
+      this.pending_responses.set(internal_id, { original_id, resolve, reject, timer, cleanup });
       try {
-        this.onmessage?.(message);
+        this.onmessage?.(rewritten_message);
       } catch (err) {
         clearTimeout(timer);
-        this.pendingResponses.delete(key);
+        this.pending_responses.delete(internal_id);
+        cleanup?.();
         reject(err as Error);
       }
     });
@@ -240,18 +298,16 @@ export async function startRelayClient(
     ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })
     : undefined;
 
-  const relayAgentNames = new Map<string, string | undefined>();
+  const relay_agent_names = new Map<string, string | undefined>();
   const { server, companion } = createServer(config, undefined, {
-    getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relayAgentNames.get(String(requestId))),
+    getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relay_agent_names.get(String(requestId))),
+    max_tool_wait_ms: relay_tool_wait_cap_ms(RELAY_DISPATCH_TIMEOUT_MS),
   });
   const dispatchFrame = async (msg: JSONRPCMessage, name: string | undefined): Promise<JSONRPCMessage | null> => {
-    const key = "id" in msg && msg.id !== undefined ? String(msg.id) : undefined;
-    if (key !== undefined) relayAgentNames.set(key, name);
-    try {
-      return await transport.dispatch(msg);
-    } finally {
-      if (key !== undefined) relayAgentNames.delete(key);
-    }
+    return await transport.dispatch(msg, RELAY_DISPATCH_TIMEOUT_MS, (internal_id) => {
+      relay_agent_names.set(internal_id, name);
+      return () => { relay_agent_names.delete(internal_id); };
+    });
   };
   const transport = new RelayMcpTransport();
   await server.connect(transport);

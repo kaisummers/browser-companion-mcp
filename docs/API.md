@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Live MCP Tool Surface (`v0.5.0`, 39 Tools)
+## 2. Live MCP Tool Surface (`v0.5.0`, 42 Tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 
@@ -26,6 +26,8 @@ All tools operate inside an isolated browser profile with strict tab ownership (
 - **Interaction & Extraction (12):** `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `fill_form`, `evaluate_page`, `extract_page`, `screenshot_tab`, `wait_for`, `hide_cursor`
 - **Privacy, Handover & Files (7):** `wait_for_privacy_release`, `set_handover`, `wait_for_user`, `set_tab_working`, `upload_file` (single allowlisted dir, `AG-CR-140`), `get_downloads`, `handle_dialog`
 - **Diagnostics & Recording (4):** `get_console_logs`, `get_network_logs`, `set_viewport`, `recording`
+- **Network Mocking (3):** `add_network_mock`, `list_network_mocks`, `clear_network_mocks`
+- **User Browser Session (3):** `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session`
 
 ---
 
