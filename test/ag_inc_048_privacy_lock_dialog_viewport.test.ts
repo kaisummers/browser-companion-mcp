@@ -32,6 +32,11 @@ const routes: Record<string, string> = {
   "/acct-sync": page(`<h1>Account sync</h1><input type="password" id="pw"><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
   "/login-sync": page(`<h1>Login sync</h1><input type="password" id="pw"><script>alert("${DIALOG_MESSAGE_TEXT}");</script>`),
   "/login-load": page(`<h1>Sign in</h1><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
+  // Clean host page whose iframe loads a password page that opens prompt() immediately.
+  "/host-frame": page(`<p>clean host</p><iframe src="/frame-sync"></iframe>`),
+  "/frame-sync": page(`<h1>Frame sync</h1><input type="password" id="pw"><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
+  // Clean page that later injects a password field and opens prompt() without changing the URL.
+  "/inject-later": page(`<p>clean page</p><script>setTimeout(() => { const i = document.createElement("input"); i.type = "password"; document.body.appendChild(i); prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"); }, 800);</script>`),
 };
 
 async function with_timeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -185,6 +190,58 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
     check(login_bounds_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a privacy-locked /login tab; got ${login_bounds_err === undefined ? "success" : String(login_bounds_err)}`);
     const acct_bounds_err = await error_of(() => with_timeout(comp.setWindowBounds(acct, { width: 810, height: 620 }), 10000, "locked account set_window_bounds"));
     check(acct_bounds_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a privacy-locked password tab; got ${acct_bounds_err === undefined ? "success" : String(acct_bounds_err)}`);
+
+    // ---- Subframe load-time dialog on a clean host page: fail closed ----
+    {
+      const tab = await open("/");
+      const nav_pending = comp.navigateTab(tab, base_url + "/host-frame").catch((e) => ({ error: String(e) }));
+      const meta = await wait_for_dialog(comp, tab, `${label} host-frame`);
+      const meta_json = JSON.stringify(meta);
+      check(!meta_json.includes(DIALOG_MESSAGE_TEXT) && !meta_json.includes(PROMPT_DEFAULT_TEXT), `host-frame handle_dialog metadata leaked dialog text: ${meta_json}`);
+      const waited = await with_timeout(comp.waitFor(tab, { urlContains: "host-frame", timeoutMs: 1500 }), 10000, "wait_for host-frame");
+      check(!JSON.stringify(waited).includes(DIALOG_MESSAGE_TEXT) && !JSON.stringify(waited).includes(PROMPT_DEFAULT_TEXT), `host-frame wait_for leaked dialog text: ${JSON.stringify(waited)}`);
+      for (const action of ["dismiss", "accept"] as const) {
+        const err = await error_of(() => with_timeout(comp.handleDialog(tab, { action, promptText: "x" }), 10000, `host-frame ${action}`));
+        check(err instanceof PrivacyStandOffError, `handle_dialog ${action} must refuse a subframe load-time dialog on a password frame; got ${err === undefined ? "success" : String(err)}`);
+      }
+      const wb_err = await error_of(() => with_timeout(comp.setWindowBounds(tab, { width: 800, height: 600 }), 10000, "host-frame set_window_bounds"));
+      check(wb_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a subframe load-time password dialog; got ${wb_err === undefined ? "success" : String(wb_err)}`);
+      const vp_err = await error_of(() => with_timeout(comp.setViewport(tab, { width: 390, height: 844 }), 10000, "host-frame set_viewport"));
+      check(vp_err instanceof PrivacyStandOffError, `set_viewport must refuse a subframe load-time password dialog; got ${vp_err === undefined ? "success" : String(vp_err)}`);
+      const still = (await with_timeout(comp.handleDialog(tab, {}), 5000, "host-frame still open")) as { dialogOpen?: unknown };
+      check(Boolean(still.dialogOpen), "host-frame dialog must still be open after refused actions");
+      check(!JSON.stringify(still).includes(DIALOG_MESSAGE_TEXT), "host-frame metadata leaked after refused actions");
+      await with_timeout(nav_pending, 90000, "navigate host-frame").catch(() => undefined);
+    }
+
+    // ---- Password field injected after a clean check, same URL, then prompt(): fail closed ----
+    {
+      const tab = await open("/inject-later");
+      await sleep(300);
+      const meta = await wait_for_dialog(comp, tab, `${label} inject-later`);
+      const meta_json = JSON.stringify(meta);
+      check(!meta_json.includes(DIALOG_MESSAGE_TEXT) && !meta_json.includes(PROMPT_DEFAULT_TEXT), `inject-later handle_dialog metadata leaked dialog text: ${meta_json}`);
+      const waited = await with_timeout(comp.waitFor(tab, { urlContains: "inject-later", timeoutMs: 1500 }), 10000, "wait_for inject-later");
+      check(!JSON.stringify(waited).includes(DIALOG_MESSAGE_TEXT) && !JSON.stringify(waited).includes(PROMPT_DEFAULT_TEXT), `inject-later wait_for leaked dialog text: ${JSON.stringify(waited)}`);
+      for (const action of ["dismiss", "accept"] as const) {
+        const err = await error_of(() => with_timeout(comp.handleDialog(tab, { action, promptText: "x" }), 10000, `inject-later ${action}`));
+        check(err instanceof PrivacyStandOffError, `handle_dialog ${action} must refuse a dialog opened right after a password field was injected; got ${err === undefined ? "success" : String(err)}`);
+      }
+      const wb_err = await error_of(() => with_timeout(comp.setWindowBounds(tab, { width: 800, height: 600 }), 10000, "inject-later set_window_bounds"));
+      check(wb_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a dialog opened right after a password field was injected; got ${wb_err === undefined ? "success" : String(wb_err)}`);
+      const vp_err = await error_of(() => with_timeout(comp.setViewport(tab, { width: 390, height: 844 }), 10000, "inject-later set_viewport"));
+      check(vp_err instanceof PrivacyStandOffError, `set_viewport must refuse a dialog opened right after a password field was injected; got ${vp_err === undefined ? "success" : String(vp_err)}`);
+      const stack_err = await error_of(() => with_timeout(comp.set_window_stack(tab, { depth: "bottom" }), 10000, "inject-later set_window_stack"));
+      check(stack_err instanceof PrivacyStandOffError, `set_window_stack must refuse a dialog opened right after a password field was injected; got ${stack_err === undefined ? "success" : String(stack_err)}`);
+    }
+
+    // ---- set_window_stack refused on a privacy-locked tab; unlocked tab still works ----
+    const stack_ok_err = await error_of(() => with_timeout(comp.set_window_stack(normal, { depth: "bottom" }), 15000, "unlocked set_window_stack"));
+    check(!(stack_ok_err instanceof PrivacyStandOffError), `set_window_stack must not privacy-refuse an unlocked tab; got ${String(stack_ok_err)}`);
+    const login_stack = await open("/login");
+    await sleep(1200);
+    const login_stack_err = await error_of(() => with_timeout(comp.set_window_stack(login_stack, { depth: "bottom" }), 15000, "locked set_window_stack"));
+    check(login_stack_err instanceof PrivacyStandOffError, `set_window_stack must refuse a privacy-locked /login tab; got ${login_stack_err === undefined ? "success" : String(login_stack_err)}`);
 
     assert.deepEqual(failures, [], failures.join("\n"));
   } finally {

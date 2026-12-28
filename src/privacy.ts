@@ -244,3 +244,108 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
   st.seen = Boolean(res.reason);
   return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen };
 })()`;
+
+/**
+ * AG-INC-048: host of the marker request a document-start dialog hook sends right before alert/confirm/prompt.
+ * Chromium blocks every DOM command while a JavaScript dialog is open, so the hook reports the boolean-only
+ * privacy result through this request instead. The companion reads it from Network.requestWillBeSent and
+ * never lets it reach the network logs.
+ */
+export const DIALOG_PROBE_HOST = "bcm-dialog-probe.invalid";
+
+/**
+ * AG-INC-048: document-start hook (Chromium). Wraps alert/confirm/prompt with non-configurable properties and,
+ * just before the native dialog opens, runs the boolean-only privacy check over this document, its same-origin
+ * ancestors and its same-origin descendant frames. Result: "clean", "sensitive", or "unverified" (a
+ * cross-origin ancestor or frame could not be inspected). Never reads input values or page text.
+ */
+/**
+ * Per-session script: the random token is closed over, so page script cannot read it and cannot forge a report.
+ * Synchronous XHR is deliberate: it is the only transport whose Network.requestWillBeSent is still emitted
+ * before the dialog opens when the page CSP blocks connect-src/img-src (sendBeacon and fetch are dropped).
+ */
+export function dialog_privacy_probe_script(probe_token: string): string {
+  return `(() => {
+  const probe_token = ${JSON.stringify(probe_token)};
+  const otp_re = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
+  const card_re = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
+  let saw_unverified = false;
+  const check_root = (root) => {
+    if (root.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')) return 'turnstile';
+    if (root.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')) return 'captcha';
+    if (root.querySelector('input[type="password"]:not([disabled])')) return 'password-field';
+    for (const inp of root.querySelectorAll('input:not([disabled])')) {
+      const t = (inp.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
+      const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac === 'one-time-code') return 'mfa-otp';
+      const name = inp.getAttribute('name') || '';
+      const id = inp.getAttribute('id') || '';
+      if (otp_re.test(name) || otp_re.test(id) || otp_re.test(ac)) return 'mfa-otp';
+      const ac_last = ac.split(/\\s+/).pop() || '';
+      if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last) || card_re.test(name) || card_re.test(id)) return 'payment-card';
+    }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) { const r = check_root(el.shadowRoot); if (r) return r; }
+    }
+    return null;
+  };
+  const check_doc = (doc, depth) => {
+    const r = check_root(doc);
+    if (r) return r;
+    if (depth > 8) { saw_unverified = true; return null; }
+    for (const f of doc.querySelectorAll('iframe, frame, object, embed')) {
+      let cd = null;
+      try { cd = f.contentDocument || (typeof f.getSVGDocument === 'function' ? f.getSVGDocument() : null); } catch (e) { cd = null; }
+      if (cd) {
+        const rr = check_doc(cd, depth + 1);
+        if (rr) return rr;
+      } else {
+        const tag = (f.tagName || '').toLowerCase();
+        if (tag === 'object' || tag === 'embed') {
+          let src = '';
+          try { src = String((tag === 'object' ? (f.getAttribute('data') || f.data) : (f.getAttribute('src') || f.src)) || ''); } catch (e) { src = ''; }
+          if (!src) continue;
+        }
+        saw_unverified = true;
+      }
+    }
+    return null;
+  };
+  const inspect = () => {
+    let top = window;
+    try {
+      while (top.parent && top.parent !== top) {
+        if (!top.parent.document) return 'unverified';
+        top = top.parent;
+      }
+    } catch (e) {
+      return 'unverified';
+    }
+    saw_unverified = false;
+    const reason = check_doc(top.document, 0);
+    if (reason) return 'sensitive';
+    return saw_unverified ? 'unverified' : 'clean';
+  };
+  const before_dialog = () => {
+    let state = 'unverified';
+    try { state = inspect(); } catch (e) { state = 'unverified'; }
+    try {
+      const x = new XMLHttpRequest();
+      x.open('GET', 'https://${DIALOG_PROBE_HOST}/' + probe_token + '/' + state, false);
+      x.send();
+    } catch (e) {}
+  };
+  for (const name of ['alert', 'confirm', 'prompt']) {
+    try {
+      const native = window[name];
+      if (typeof native !== 'function') continue;
+      const wrapped = function (...args) {
+        before_dialog();
+        return native.apply(this, args);
+      };
+      Object.defineProperty(window, name, { value: wrapped, writable: false, configurable: false, enumerable: true });
+    } catch (e) {}
+  }
+})()`;
+}

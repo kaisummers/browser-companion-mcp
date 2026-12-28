@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +66,8 @@ import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
   PRIVACY_WATCH_SCRIPT,
+  dialog_privacy_probe_script,
+  DIALOG_PROBE_HOST,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -334,6 +337,14 @@ export class Companion {
   /** AG-INC-048: main-frame navigation generation. A DOM privacy check records the generation it started in. */
   private privacy_doc_seq = new Map<string, number>();
   private privacy_checked_seq = new Map<string, number>();
+  /** AG-INC-048: latest pre-dialog privacy report from the Chromium document-start dialog hook. */
+  private dialog_probe = new Map<string, "clean" | "sensitive" | "unverified">();
+  /** AG-INC-048: fresh privacy result for the dialog currently open (clean only when verified while it is open). */
+  private dialog_fresh = new Map<string, "clean" | "sensitive" | "unverified">();
+  /** AG-INC-048: original dialog text, kept so a dialog redacted at capture can be shown once freshly verified clean. */
+  private dialog_original = new Map<string, DialogInfo>();
+  /** AG-INC-048: per-companion-session secret authenticating Chromium pre-dialog probe requests. */
+  private readonly dialog_probe_token = crypto.randomBytes(16).toString("hex");
   /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
   private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
@@ -1203,6 +1214,21 @@ export class Companion {
         void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
         return;
       }
+      if (method === "Network.requestWillBeSent" && sessionId) {
+        const probe_tid = this.sessionToTarget.get(browserKey + ":" + sessionId);
+        const probe_url = typeof params?.request?.url === "string" ? params.request.url : "";
+        const probe_prefix = `https://${DIALOG_PROBE_HOST}/`;
+        if (probe_tid && probe_url.startsWith(probe_prefix)) {
+          // Only a request carrying this session's secret token is a genuine hook report; page-forged ones are ignored.
+          const parts = probe_url.slice(probe_prefix.length).split(/[?#]/)[0].split("/");
+          const state = parts.length === 2 && parts[0] === this.dialog_probe_token ? parts[1] : "";
+          if (state === "clean" || state === "sensitive" || state === "unverified") {
+            this.dialog_probe.set(probe_tid, state);
+            if (this.observations.get(probe_tid)?.dialog) this.dialog_fresh.set(probe_tid, state);
+          }
+          return;
+        }
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
@@ -1639,6 +1665,8 @@ export class Companion {
 
   /** AG-INC-048: true only when a real DOM privacy check finished for this tab's current document and URL. */
   private privacy_dom_checked(target_id: string, current_url: string | undefined): boolean {
+    // AG-INC-048: a child frame that has not been reconciled leaves the tab unverified.
+    if ((this.unchecked_frames.get(target_id)?.size ?? 0) > 0) return false;
     const checked_url = this.privacyCheckedUrl.get(target_id);
     if (!checked_url) return false;
     if ((this.privacy_checked_seq.get(target_id) ?? 0) !== (this.privacy_doc_seq.get(target_id) ?? 0)) return false;
@@ -1659,7 +1687,12 @@ export class Companion {
     if (this.privacyLocks.get(target_id)?.locked) return true;
     const url = await this.getTargetUrl(h, target_id);
     if (detectSensitiveUrl(url)) return true;
-    if (this.observations.get(target_id)?.dialog && !this.privacy_dom_checked(target_id, url)) return true;
+    if (this.observations.get(target_id)?.dialog) {
+      // AG-INC-048: show dialog text only when this document already passed a clean DOM check (no unchecked
+      // child frames) AND the fresh dialog-time check is clean. A fresh result never overrides an unverified document.
+      if (this.privacy_dom_checked(target_id, url) && this.dialog_fresh.get(target_id) === "clean") return false;
+      return true;
+    }
     return false;
   }
 
@@ -1670,8 +1703,59 @@ export class Companion {
 
   private redact_stored_dialog(target_id: string, hidden: boolean): void {
     const o = this.observations.get(target_id);
-    if (!o?.dialog || !hidden) return;
-    o.dialog = this.redact_dialog_info(o.dialog, true);
+    if (!o?.dialog) return;
+    if (hidden) {
+      o.dialog = this.redact_dialog_info(o.dialog, true);
+      return;
+    }
+    const original = this.dialog_original.get(target_id);
+    if (original) o.dialog = { ...original };
+  }
+
+  /**
+   * AG-INC-048: fresh boolean-only privacy result for the dialog currently open.
+   * Firefox BiDi still answers script evaluation while a dialog is open. Chromium does not, so it relies on
+   * the report the document-start hook sent just before the dialog opened. Missing reports are unverified.
+   */
+  private async fresh_dialog_privacy(h: BrowserHandle, target_id: string, session_id: string): Promise<"clean" | "sensitive" | "unverified"> {
+    if (!this.observations.get(target_id)?.dialog) return "unverified";
+    if (this.isBidi(h)) {
+      const live = await this.live_dialog_dom_check(h, target_id, session_id);
+      this.dialog_fresh.set(target_id, live);
+      return live;
+    }
+    return this.dialog_fresh.get(target_id) ?? "unverified";
+  }
+
+  private async live_dialog_dom_check(h: BrowserHandle, target_id: string, session_id: string): Promise<"clean" | "sensitive" | "unverified"> {
+    const timeout_ms = 1500;
+    try {
+      const r = await h.client.send<{ result?: { value?: { reason?: PrivacyReason | null; crossOriginFrames?: string[] } }; exceptionDetails?: unknown }>(
+        "Runtime.evaluate",
+        { expression: PRIVACY_BOOLEAN_CHECK_SCRIPT, returnByValue: true },
+        session_id,
+        timeout_ms,
+      );
+      if (r.exceptionDetails || !r.result?.value) return "unverified";
+      const res = r.result.value;
+      if (res.reason) return "sensitive";
+      const tree = await this.frameTree(h, session_id).catch(() => null);
+      if (!tree) return "unverified";
+      for (const f of tree) {
+        if (f.depth > 0 && detectSensitiveUrl(f.url)) return "sensitive";
+      }
+      const children = tree.filter((n) => n.depth > 0);
+      if ((res.crossOriginFrames?.length ?? 0) > 0 || children.length > 0) {
+        for (const f of children) {
+          const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, session_id, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, timeout_ms).catch(() => null);
+          if (!fr) return "unverified";
+          if (fr.reason) return "sensitive";
+        }
+      }
+      return "clean";
+    } catch {
+      return "unverified";
+    }
   }
 
   private async reconcilePrivacy(
@@ -1700,12 +1784,16 @@ export class Companion {
         await this.disable_runtime_console(h, targetId, sessionId);
         return state;
       }
-      // AG-INC-048: a dialog that opened before this document passed a clean DOM privacy check fails closed.
-      // The stand-off is not stored, so a clean page is usable again once the dialog is gone and the DOM check runs.
-      if (!this.privacy_dom_checked(targetId, dialog_url)) {
+      // AG-INC-048: a blocking dialog stops later DOM checks on Chromium, so verify freshly for this dialog:
+      // Firefox can still run the boolean check; Chromium uses the document-start hook's pre-dialog report.
+      // Anything not freshly verified clean fails closed. The stand-off is not stored, so the tab is usable
+      // again once the dialog is gone and the DOM check runs.
+      const fresh = await this.fresh_dialog_privacy(h, targetId, sessionId);
+      if (fresh !== "clean" || !this.privacy_dom_checked(targetId, dialog_url)) {
         this.redact_stored_dialog(targetId, true);
-        return { locked: true, reason: "auth-url", lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
+        return { locked: true, reason: fresh === "sensitive" ? "password-field" : "auth-url", lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
       }
+      this.redact_stored_dialog(targetId, false);
       return dialog_existing ?? { locked: false };
     }
     const pending_at_start = this.nav_privacy_pending.get(targetId);
@@ -2683,6 +2771,11 @@ export class Companion {
     // network events arriving during observer setup are never dropped by handleObservationEvent.
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+    // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so install the
+    // document-start hook that reports the boolean privacy result just before a dialog opens.
+    if (!this.isBidi(h)) {
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: dialog_privacy_probe_script(this.dialog_probe_token) }, sessionId).catch(() => undefined);
+    }
     this.obs(targetId).enabled = false;
     // A fresh session starts with every CDP domain disabled.
     this.runtime_console_enabled.delete(targetId);
@@ -3180,7 +3273,7 @@ export class Companion {
       throw new Error('depth must be "top", "bottom", or a non-negative integer (0 = top).');
     }
 
-    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "change the stack depth of");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "change the stack depth of");
     const windowId = await this.windowIdOf(h, id);
     if (windowId === undefined) throw new Error("Could not find the window of this tab.");
     for (const t of await this.liveTargets(h)) {
@@ -3842,17 +3935,36 @@ export class Companion {
     const locked = Boolean(this.privacyLocks.get(tid)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(tid)?.url));
     if (method === "Page.javascriptDialogOpening") {
       const dialog_url = this.ownership.get(tid)?.url;
-      // AG-INC-048: redact at capture when locked, or when this document has not passed a clean DOM privacy check.
-      const hide_dialog = locked || !this.privacy_dom_checked(tid, dialog_url) || Boolean(detectSensitiveUrl(dialog_url));
-      o.dialog = {
+      // AG-INC-048: the pre-dialog report belongs to this dialog only.
+      const probe = this.dialog_probe.get(tid);
+      this.dialog_probe.delete(tid);
+      this.dialog_fresh.set(tid, probe ?? "unverified");
+      // AG-INC-048: keep the text only while it is unverified; output paths redact unless freshly verified clean.
+      const original: DialogInfo = {
         type: String(params?.type ?? "alert"),
-        message: hide_dialog ? "[hidden while privacy lock is on]" : sanitizeText(String(params?.message ?? ""), 500),
-        ...(params?.defaultPrompt && !hide_dialog ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
+        message: sanitizeText(String(params?.message ?? ""), 500),
+        ...(params?.defaultPrompt ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
         openedAt: new Date().toISOString(),
       };
+      // Redact at capture unless the document had already passed a clean DOM check; never keep text of a locked tab.
+      if (locked || detectSensitiveUrl(dialog_url)) {
+        this.dialog_original.delete(tid);
+        o.dialog = this.redact_dialog_info(original, true);
+      } else {
+        // Keep the original privately; store it in the clear only when already verified clean for this dialog.
+        this.dialog_original.set(tid, original);
+        const verified_clean = this.privacy_dom_checked(tid, dialog_url) && this.dialog_fresh.get(tid) === "clean";
+        o.dialog = verified_clean ? { ...original } : this.redact_dialog_info(original, true);
+      }
       return;
     }
-    if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
+    if (method === "Page.javascriptDialogClosed") {
+      o.dialog = undefined;
+      this.dialog_fresh.delete(tid);
+      this.dialog_probe.delete(tid);
+      this.dialog_original.delete(tid);
+      return;
+    }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; this.main_world_labelled.delete(tid); }
     // AG-CR-024: nothing is captured while the privacy lock is on.
@@ -4978,7 +5090,8 @@ export class Companion {
           privacyLocked: true,
         };
       }
-      return { targetId: id, dialogOpen: this.redact_dialog_info(dialog, false) };
+      // Use the stored dialog: a dialog redacted at capture is restored above once freshly verified clean.
+      return { targetId: id, dialogOpen: this.redact_dialog_info(o.dialog ?? dialog, false) };
     }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
