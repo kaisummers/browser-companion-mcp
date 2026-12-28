@@ -11,6 +11,7 @@ import {
   PERSON_ENTERS_NOTE,
   RUN_SCRIPT_SCHEMA_VERSION,
   default_script_dir,
+  build_sensitive_target_check_script,
   is_sensitive_field_hint,
   list_run_scripts,
   load_run_script,
@@ -100,6 +101,66 @@ describe("AG-CR-112 run_script unit tests", () => {
     assert.equal(listed[0].name, "demo.json");
   });
 
+
+  test("generated sensitivity script splits autocomplete on whitespace and classifies secret fields", () => {
+    const generated = build_sensitive_target_check_script("#field");
+    assert.equal(generated.includes("ac.split(/\\s+/)"), true, "generated JS must split on whitespace");
+    assert.equal(generated.includes("ac.split(/s+/)"), false, "template literal must not drop the backslash");
+
+    const classify = (attrs: Record<string, string>) => {
+      const el = {
+        tagName: "INPUT",
+        getAttribute(name: string) { return attrs[name] ?? null; },
+      };
+      const document = {
+        body: {},
+        documentElement: {},
+        activeElement: el,
+        querySelector() { return el; },
+      };
+      const bcmFind = () => ({ el });
+      return new Function("document", "bcmFind", `return ${generated};`)(document, bcmFind) as { sensitive: boolean; reason: string | null };
+    };
+
+    for (const ac of ["current-password", "new-password", "section-login current-password"]) {
+      const got = classify({ type: "text", autocomplete: ac });
+      assert.equal(got.sensitive, true, ac);
+      assert.equal(got.reason, "password-field", ac);
+    }
+    assert.equal(classify({ type: "text", autocomplete: "one-time-code" }).sensitive, true);
+    assert.equal(classify({ type: "text", autocomplete: "cc-number" }).sensitive, true);
+    assert.equal(classify({ type: "password" }).sensitive, true);
+    assert.equal(classify({ type: "text", name: "user_password" }).sensitive, true);
+    assert.equal(classify({ type: "text", name: "nickname" }).sensitive, false);
+  });
+
+  test("save and load refuse symlink and hard-link script files", () => {
+    if (process.platform === "win32") return;
+    const root = make_temp_dir("bcm-script-link-");
+    const outside = make_temp_dir("bcm-script-link-out-");
+    dirs.push(root, outside);
+    const scripts_dir = path.join(root, "scripts");
+    const script: RunScript = {
+      schema_version: RUN_SCRIPT_SCHEMA_VERSION,
+      recorded_at: "2026-12-26T00:00:00.000Z",
+      steps: [{ step: 1, action: "click", selector: "#go" }],
+    };
+    save_run_script(script, "plain.json", scripts_dir);
+    const outside_file = path.join(outside, "outside.json");
+    fs.writeFileSync(outside_file, JSON.stringify(script), "utf8");
+    const sym = path.join(scripts_dir, "sym.json");
+    fs.symlinkSync(outside_file, sym);
+    assert.throws(() => save_run_script(script, "sym.json", scripts_dir), /symbolic link|escapes scripts directory/);
+    assert.throws(() => load_run_script("sym.json", scripts_dir), /symbolic link|escapes scripts directory/);
+    assert.equal(fs.readFileSync(outside_file, "utf8"), JSON.stringify(script));
+
+    const hard = path.join(scripts_dir, "hard.json");
+    fs.linkSync(path.join(scripts_dir, "plain.json"), hard);
+    assert.throws(() => save_run_script(script, "hard.json", scripts_dir), /single-link/);
+    assert.throws(() => load_run_script("hard.json", scripts_dir), /single-link/);
+    assert.throws(() => load_run_script("plain.json", scripts_dir), /single-link/);
+  });
+
   test("validate_run_script rejects unsafe URLs, unknown actions, and malformed steps", () => {
     assert.throws(() => validate_run_script({ schema_version: 2, steps: [] }), /schema_version/);
     assert.throws(
@@ -161,6 +222,18 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
         </body></html>`);
         return;
       }
+
+      if (url.pathname === "/shown") {
+        res.end(`<!doctype html><html><head><title>Profile</title></head><body>
+          <label for="shown">Shown password</label>
+          <input id="shown" type="text" autocomplete="current-password" />
+          <label for="named">Named password</label>
+          <input id="named" name="user_password" type="text" />
+          <label for="nick">Nickname</label>
+          <input id="nick" name="nickname" type="text" />
+        </body></html>`);
+        return;
+      }
       res.end("<!doctype html><html><head><title>Home</title></head><body><p>OK</p></body></html>");
     });
     server.listen(0, "127.0.0.1", () => {
@@ -168,6 +241,107 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
       resolve({ server, base_url: `http://127.0.0.1:${addr.port}` });
     });
   });
+}
+
+
+async function assert_secret_fields_are_not_recorded_or_replayed(
+  companion: Companion,
+  base_url: string,
+  browser?: "firefox",
+): Promise<void> {
+  const opened = await companion.openTab({ url: `${base_url}/shown`, ...(browser ? { browser } : {}), tag: "secret-fields" });
+  const tab_id = String(opened.targetId);
+  const secrets = ["ShownSecret-AAA", "NamedSecret-BBB", "PressSecretQ", "FillShown-CCC", "FillNamed-DDD"];
+
+  await companion.record_script(tab_id, { action: "start", name: "secret-fields" });
+  const typed_shown = await companion.typeText(tab_id, { selector: "#shown", text: "ShownSecret-AAA", clear: true });
+  const typed_named = await companion.typeText(tab_id, { selector: "#named", text: "NamedSecret-BBB", clear: true });
+  await companion.click(tab_id, { selector: "#shown" });
+  const pressed = await companion.pressKey(tab_id, "Q");
+  const filled = await companion.fillForm(tab_id, [
+    { selector: "#shown", value: "FillShown-CCC" },
+    { selector: "#named", value: "FillNamed-DDD" },
+    { selector: "#nick", value: "plain-nick" },
+  ]);
+  const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "secret-fields.json" });
+  const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+  const responses = JSON.stringify({ typed_shown, typed_named, pressed, filled, stopped });
+  for (const secret of secrets) {
+    assert.equal(saved.includes(secret), false, `saved script leaked ${secret}`);
+    assert.equal(responses.includes(secret), false, `MCP response leaked ${secret}`);
+  }
+  const parsed = JSON.parse(saved) as RunScript;
+  const actions = parsed.steps.map((step) => step.action);
+  assert.ok(actions.includes("type_text"));
+  assert.ok(actions.includes("press_key"));
+  assert.ok(actions.includes("fill_form"));
+  for (const step of parsed.steps) {
+    if (step.action === "type_text" || step.action === "press_key" || step.action === "fill_form") {
+      if (step.action === "fill_form") {
+        const fields = step.fields ?? [];
+        const nick = fields.find((f) => f.selector === "#nick");
+        if (nick) assert.equal(nick.value, "plain-nick");
+        for (const field of fields) {
+          if (field.selector === "#shown" || field.selector === "#named") {
+            assert.equal(field.person_enters, true);
+            assert.equal(field.value, undefined);
+          }
+        }
+      } else {
+        assert.equal("person_enters" in step && step.person_enters === true, true, `${step.action} must be person enters`);
+        assert.equal("text" in step ? step.text : undefined, undefined);
+        assert.equal("key" in step ? step.key : undefined, undefined);
+      }
+    }
+  }
+
+  const replay_type = await companion.replay_script(tab_id, {
+    script: {
+      schema_version: 1,
+      recorded_at: new Date().toISOString(),
+      steps: [{ step: 1, action: "type_text", selector: "#shown", text: "ReplayShown-EEE" }],
+    },
+  });
+  assert.equal(replay_type.status, "paused_for_person", replay_type.message);
+  assert.notEqual(replay_type.status, "completed");
+
+  const replay_named = await companion.replay_script(tab_id, {
+    script: {
+      schema_version: 1,
+      recorded_at: new Date().toISOString(),
+      steps: [{ step: 1, action: "type_text", selector: "#named", text: "ReplayNamed-FFF" }],
+    },
+  });
+  assert.equal(replay_named.status, "paused_for_person", replay_named.message);
+
+  await companion.click(tab_id, { selector: "#named" });
+  const replay_press = await companion.replay_script(tab_id, {
+    script: {
+      schema_version: 1,
+      recorded_at: new Date().toISOString(),
+      steps: [{ step: 1, action: "press_key", key: "Z" }],
+    },
+  });
+  assert.equal(replay_press.status, "paused_for_person", replay_press.message);
+
+  const replay_fill = await companion.replay_script(tab_id, {
+    script: {
+      schema_version: 1,
+      recorded_at: new Date().toISOString(),
+      steps: [{
+        step: 1,
+        action: "fill_form",
+        fields: [
+          { selector: "#shown", value: "ReplayFillShown-GGG" },
+          { selector: "#named", value: "ReplayFillNamed-HHH" },
+        ],
+      }],
+    },
+  });
+  assert.equal(replay_fill.status, "paused_for_person", replay_fill.message);
+  assert.equal(JSON.stringify(replay_fill).includes("ReplayFillShown-GGG"), false);
+
+  await companion.closeTab(tab_id);
 }
 
 describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () => {
@@ -303,6 +477,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     await companion.closeTab(tab_id);
   });
 
+  test("never records or replays shown-password and password-named text fields", async () => {
+    await assert_secret_fields_are_not_recorded_or_replayed(companion, base_url);
+  });
+
   test("refuses non-owned tab IDs for record_script and replay_script", async () => {
     await assert.rejects(() => companion.record_script("NOT-OWNED-TAB", { action: "start" }), /not owned|owned/i);
     await assert.rejects(
@@ -331,6 +509,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Firefox)", { ski
     try { await companion?.stop({ force: true }); } catch {}
     try { server?.close(); } catch {}
     if (profile_dir) { remove_snap_safe_firefox_profiles([profile_dir]); fs.rmSync(profile_dir, { recursive: true, force: true }); }
+  });
+
+  test("never records or replays shown-password and password-named text fields on Firefox", async () => {
+    await assert_secret_fields_are_not_recorded_or_replayed(companion, base_url, "firefox");
   });
 
   test("records and replays a three-step flow on Firefox and stops cleanly when step 2 fails", async () => {

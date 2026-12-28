@@ -1,0 +1,69 @@
+# Browser Companion MCP — Security & Key-Exchange Specification (AI-Optimised)
+
+> **Human HTML edition:** `docs/security.html`  
+> **Truthfulness notice:** Clearly distinguishes the **live `v0.5.0` runtime (`e2ee_v1`)** from the **locked RippleWeave family target key-exchange & hardening specification** (staging-gated, tracked in `AG-CR-169`).
+
+---
+
+## 1. Live Runtime Security & `e2ee_v1` Relay (`v0.5.0`)
+
+What the `v0.5.0` local companion enforces today:
+
+- **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
+- **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.
+- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (`AG-INC-006` hardening heritage).
+- **Single allowlisted upload directory:** `upload_file` accepts files only inside one configured upload directory and rejects filesystem root resolution (`AG-CR-140`).
+- **Outbound `wss://` relay + `e2ee_v1`:**
+  - Cleartext `ws://` is refused off loopback.
+  - Relay auth token is read from `BCM_RELAY_TOKEN` (never CLI arguments).
+  - `--e2ee --e2ee-peer-pubkey <key>` runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces and replay-nonce tracking (`MAX_SEEN_NONCES = 10_000`).
+  - `--e2ee` without a pinned peer public key is refused so a relay cannot MITM the key exchange.
+
+---
+
+## 2. Locked RippleWeave Family Target Key-Exchange Protocol (Suite Integration)
+
+Pre-release / staging-gated target architecture for suite-level notifications, key distribution, and `e2ee_v2` hardening (`AG-CR-169`):
+
+1. **Per-App and Per-User Notify Keypairs — RFC 9180 HPKE Base (P-256):**
+   - Suite: `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM` (HPKE Base mode).
+   - Notify keypairs are **per-app and per-user**, not per-app only, so key compromise or rotation for one user or module does not expose another.
+   - Validate curve points (on-curve, non-identity) and pin exact shared-secret byte encoding across WebCrypto and native clients.
+   - **Emitter authenticity (Rule 15):** automated emitters prove sender authenticity with a **sender signature or HPKE Auth**. Base mode alone is not treated as sender authentication.
+   - **Nonce cap (Rule 15):** each key enforces a **`2^32` cap on random 96-bit GCM nonces**. The sender fails closed and rotates the key before the count reaches `2^32`.
+2. **Pinned Canonical / Length-Prefixed AAD (Rule 14):**
+   - Every HPKE seal and AEAD payload binds pinned canonical AAD built from **explicit uint32 length-prefixed fields** in fixed order: `purpose`, `org_id`, `device_id`, `version`.
+   - AAD is **not** delimiter concatenation (`purpose|org_id|device_id|version` is not used), so field boundaries cannot collide.
+3. **Opaque 128-Bit `wake_id` Push Wakes:**
+   - Push notifications carry ONLY a 128-bit random opaque `wake_id`.
+   - The `wake_id` is **single-use** and **consumed atomically on resolution** (transactional `DELETE ... RETURNING`). A second resolution of the same `wake_id` fails closed.
+   - Zero plaintext content, zero sensitive user/org metadata, and zero gated feature IDs in push payloads.
+   - `device_install_id` and `hosted_app_ids` are **separate identifiers** and are never conflated: device installation identity is not a hosted module ID.
+   - Client fetches the encrypted payload over an authenticated, DPoP-scoped (`app_id` + audience `aud`), `X-Org-Id`-bound channel with `Vary: X-Org-Id` and `Cache-Control: private, no-store`.
+4. **Hash-Chained Key Transparency Log & Pinning:**
+   - Agent and companion public keys are published to a hash-chained transparency log and verified alongside client-side key pinning, proof-of-possession on upload, and authorising-device endorsement signatures to defeat server-MITM key swaps.
+5. **Real-Time Socket Revocation & CSWSH Defence:**
+   - Strict `Origin` allowlist on WebSocket upgrade (omitted `Origin` allowed only for native DPoP-issued tickets consumed atomically).
+   - Sockets tagged by verified `user:<id>`, `device:<id>`, `session:<id>`; actively closed (`4001`) on revocation; max connection TTL 12–24 h.
+
+6. **Shared Host Runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.
+7. **Module Icons and Hand-Off (Rule 21):** Module icons are sanitised **outlined-path SVG**, capped at **32 KB**. Banned: `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=` event handlers. Descriptors carry an `icon_sha256` integrity digest. `web_fallback` is a canonical-origin path that full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (never a bare `$`). It rejects bare `/`, `..`, `//`, query strings (`?`), and fragments (`#`). Native hand-off uses a client-compiled map — never server-supplied URI schemes or intents.
+
+---
+
+## 3. Security Net v1.1 & Engineering Process Alignment
+
+- **Mandatory 24-Point Pre-Review Self-Check (`security-standard` Section 9 / Security Net v1.1):** Run by the authoring SME before every `Web Security SME Bot` pre-staging review (covering auth/DPoP/CSRF, RBAC/IDOR & RFC 9457 errors, WS/SSE/push hygiene, E2EE key authenticity & AAD, fail-closed environment/lifecycle gates, strict schemas & path-only deep-link regexes, strict CSP & safe DOM, and native secure storage where applicable).
+- **Pre-Release Visibility Gates:** Unreleased features remain hidden across REST routes, OpenAPI enums, WS/SSE fan-out, push wakes, and CI release bundles.
+- **Staging-Only Target:** Feature branches target `staging` only. Merges to `main`, git tags, and `npm publish` require explicit owner approval.
+- **Strict CSP & Safe DOM:** Served HTML docs use external same-origin CSS/JS (`style-src 'self'; script-src 'self'`), zero inline styles/scripts/event handlers, and safe DOM APIs (`textContent`, `replaceChildren`, `setAttribute`; no dynamic `innerHTML`).
+
+---
+
+## 4. Project Tracking References
+
+- `AG-INC-006`: Privacy stand-off and browser isolation hardening heritage.
+- `AG-CR-140`: Single allowlisted upload directory boundary for `upload_file`.
+- `AG-CR-169`: `e2ee_v1` → `e2ee_v2` cryptographic hardening roadmap.
+- `AG-CR-170`: Strict MCP tool input schemas (`additionalProperties: false`).
+- `AG-CR-171`: Externalise inline CSS/JS in legacy docs pages for strict CSP parity.

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeUrl } from "./observe.js";
@@ -163,13 +164,54 @@ export function is_sensitive_field_hint(selector?: string, label?: string): bool
 /**
  * Boolean-only in-page check for whether the targeted element (or activeElement) is a password,
  * OTP/MFA, or payment-card input. SECURITY INVARIANT: never reads .value or page text.
+ * Runs in the page world, so it only classifies; callers fail closed when the probe cannot run.
  */
-export function build_sensitive_target_check_script(selector?: string): string {
+export function build_sensitive_target_check_script(selector?: string, label?: string): string {
   return `(() => {
     const otp_re = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
     const card_re = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
-    const pw_re = /(^|[-_.\\s])(password|passwd|passphrase)($|[-_.\\s])/i;
+    const pw_re = /(^|[-_.\\s])(password|passwd|passphrase|passcode|pwd|secret|token|pin)($|[-_.\\s])/i;
     const sel = ${JSON.stringify(selector ?? null)};
+    const want_label = ${JSON.stringify((label ?? "").trim().toLowerCase() || null)};
+    const classify = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return { sensitive: false, reason: null };
+      const type = String(el.getAttribute?.("type") || "").toLowerCase();
+      if (type === "password") return { sensitive: true, reason: "password-field" };
+      const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
+      const ac_last = ac.split(/\\s+/).pop() || "";
+      if (ac_last === "current-password" || ac_last === "new-password") return { sensitive: true, reason: "password-field" };
+      if (ac_last === "one-time-code") return { sensitive: true, reason: "mfa-otp" };
+      if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last)) return { sensitive: true, reason: "payment-card" };
+      const name = String(el.getAttribute?.("name") || "");
+      const id = String(el.getAttribute?.("id") || "");
+      const aria = String(el.getAttribute?.("aria-label") || "");
+      const ph = String(el.getAttribute?.("placeholder") || "");
+      const hay = [name, id, aria, ph].join(" ");
+      if (pw_re.test(hay)) return { sensitive: true, reason: "password-field" };
+      if (otp_re.test(hay)) return { sensitive: true, reason: "mfa-otp" };
+      if (card_re.test(hay)) return { sensitive: true, reason: "payment-card" };
+      return { sensitive: false, reason: null };
+    };
+    const deep_active = () => {
+      let el = document.activeElement;
+      const seen = new Set();
+      while (el && !seen.has(el)) {
+        seen.add(el);
+        if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+        const tag = String(el.tagName || "").toLowerCase();
+        if (tag === "iframe" || tag === "frame") {
+          let cd = null;
+          try { cd = el.contentDocument; } catch { cd = null; }
+          if (!cd) return { blocked: true, el };
+          const inner = cd.activeElement;
+          if (!inner || inner === cd.body || inner === cd.documentElement) break;
+          el = inner;
+          continue;
+        }
+        break;
+      }
+      return { blocked: false, el };
+    };
     let el = null;
     if (sel) {
       try {
@@ -179,26 +221,46 @@ export function build_sensitive_target_check_script(selector?: string): string {
         } else {
           el = document.querySelector(sel);
         }
-      } catch { el = null; }
+      } catch { return { sensitive: true, reason: "sensitivity-check-failed" }; }
+      if (!el) return { sensitive: true, reason: "target-not-found" };
+      return classify(el);
     }
-    if (!el) el = document.activeElement;
-    if (!el || el === document.body || el === document.documentElement) return { sensitive: false, reason: null };
-    const type = String(el.getAttribute?.("type") || "").toLowerCase();
-    if (type === "password") return { sensitive: true, reason: "password-field" };
-    const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
-    const ac_last = ac.split(/\s+/).pop() || "";
-    if (ac_last === "current-password" || ac_last === "new-password") return { sensitive: true, reason: "password-field" };
-    if (ac_last === "one-time-code") return { sensitive: true, reason: "mfa-otp" };
-    if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last)) return { sensitive: true, reason: "payment-card" };
-    const name = String(el.getAttribute?.("name") || "");
-    const id = String(el.getAttribute?.("id") || "");
-    const aria = String(el.getAttribute?.("aria-label") || "");
-    const ph = String(el.getAttribute?.("placeholder") || "");
-    const hay = [name, id, aria, ph].join(" ");
-    if (pw_re.test(hay)) return { sensitive: true, reason: "password-field" };
-    if (otp_re.test(hay)) return { sensitive: true, reason: "mfa-otp" };
-    if (card_re.test(hay)) return { sensitive: true, reason: "payment-card" };
-    return { sensitive: false, reason: null };
+    if (want_label) {
+      const norm = (v) => String(v || "").trim().replace(/\\s+/g, " ").toLowerCase();
+      const cands = [];
+      const collect = (root) => {
+        for (const node of root.querySelectorAll("input, textarea, select, [contenteditable=true]")) cands.push(node);
+        for (const node of root.querySelectorAll("*")) if (node.shadowRoot) collect(node.shadowRoot);
+      };
+      collect(document);
+      const frames = (doc) => {
+        for (const fr of doc.querySelectorAll("iframe, frame")) {
+          let cd = null;
+          try { cd = fr.contentDocument; } catch { cd = null; }
+          if (!cd) continue;
+          collect(cd);
+          frames(cd);
+        }
+      };
+      frames(document);
+      const score = (node) => {
+        const lab = typeof bcmLabelText === "function" ? norm(bcmLabelText(node)) : "";
+        if (lab === want_label) return 3;
+        if (norm(node.getAttribute("placeholder")) === want_label || norm(node.getAttribute("name")) === want_label || norm(node.id) === want_label) return 2;
+        if (lab && lab.includes(want_label)) return 1;
+        return 0;
+      };
+      let best = 0;
+      for (const node of cands) {
+        const sc = score(node);
+        if (sc > best) { best = sc; el = node; }
+      }
+      if (!el) return { sensitive: true, reason: "target-not-found" };
+      return classify(el);
+    }
+    const active = deep_active();
+    if (active.blocked) return { sensitive: true, reason: "cross-origin-frame" };
+    return classify(active.el);
   })()`;
 }
 
@@ -602,6 +664,19 @@ export function validate_run_script(raw: unknown): RunScript {
   };
 }
 
+function nofollow_flag(): number {
+  return typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+}
+
+function assert_plain_script_file(st: fs.Stats, dest: string, action: "save" | "load"): void {
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to ${action} symbolic link script: ${dest}`);
+  }
+  if (!st.isFile() || st.nlink > 1) {
+    throw new Error(`Refusing to ${action} script that is not a single-link regular file: ${dest}`);
+  }
+}
+
 export function save_run_script(
   script: RunScript,
   file_path: string,
@@ -609,24 +684,49 @@ export function save_run_script(
 ): { saved_to: string; bytes: number } {
   const validated = validate_run_script(script);
   const dest = resolve_safe_script_path(file_path, allowed_root);
-  fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+  const dir = path.dirname(dest);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    const existing = fs.lstatSync(dest);
+    assert_plain_script_file(existing, dest, "save");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
   const payload = JSON.stringify(validated, null, 2) + "\n";
   const buf = Buffer.from(payload, "utf8");
+  const tmp = path.join(dir, `.bcm-script-${randomBytes(6).toString("hex")}.tmp`);
   const flags =
     fs.constants.O_WRONLY |
     fs.constants.O_CREAT |
-    fs.constants.O_TRUNC |
-    (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
-  const fd = fs.openSync(dest, flags, 0o600);
+    fs.constants.O_EXCL |
+    nofollow_flag();
+  let fd: number | undefined;
   try {
+    fd = fs.openSync(tmp, flags, 0o600);
     fs.writeSync(fd, buf, 0, buf.length, 0);
+    try { fs.fchmodSync(fd, 0o600); } catch { /* Windows does not enforce POSIX mode bits */ }
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+      fd = undefined;
+    }
+    try { fs.unlinkSync(tmp); } catch { /* temp may not exist */ }
+    throw err;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== undefined) fs.closeSync(fd);
   }
   try {
-    fs.chmodSync(dest, 0o600);
-  } catch {
-    /* Windows does not enforce POSIX mode bits */
+    // Re-check immediately before rename so a symlink or hard link swapped in is still refused.
+    try {
+      const existing = fs.lstatSync(dest);
+      assert_plain_script_file(existing, dest, "save");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or removed */ }
+    throw err;
   }
   return { saved_to: dest, bytes: buf.length };
 }
@@ -636,29 +736,32 @@ export function load_run_script(
   allowed_root: string,
 ): { script_path: string; script: RunScript } {
   const dest = resolve_safe_script_path(file_path, allowed_root);
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(dest);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(`Run script not found: ${dest}`);
-    }
-    throw err;
-  }
-  if (st.isSymbolicLink()) {
-    throw new Error(`Refusing to read symbolic link script: ${dest}`);
-  }
-  if (!st.isFile()) {
-    throw new Error(`Run script path is not a regular file: ${dest}`);
-  }
-  if (st.size > MAX_SCRIPT_BYTES) {
-    throw new Error(`Run script exceeds maximum size (${MAX_SCRIPT_BYTES} bytes): ${dest}`);
-  }
+  let fd: number | undefined;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(fs.readFileSync(dest, "utf8"));
-  } catch (err) {
-    throw new Error(`Failed to parse run script JSON (${dest}): ${(err as Error).message}`);
+    try {
+      fd = fs.openSync(dest, fs.constants.O_RDONLY | nofollow_flag());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") throw new Error(`Run script not found: ${dest}`);
+      if (code === "ELOOP") throw new Error(`Refusing to read symbolic link script: ${dest}`);
+      throw err;
+    }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) {
+      throw new Error(`Refusing to read script that is not a single-link regular file: ${dest}`);
+    }
+    if (st.size > MAX_SCRIPT_BYTES) {
+      throw new Error(`Run script exceeds maximum size (${MAX_SCRIPT_BYTES} bytes): ${dest}`);
+    }
+    const raw = fs.readFileSync(fd, "utf8");
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Failed to parse run script JSON (${dest}): ${(err as Error).message}`);
+    }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
   return { script_path: dest, script: validate_run_script(parsed) };
 }

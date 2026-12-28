@@ -5,6 +5,7 @@ import path from "node:path";
 import type { BrowserProtocol } from "./cdp.js";
 import type { BrowserKey } from "./config.js";
 import { check_process_start_time, get_process_start_time, verify_process_start_time } from "./companion-identity.js";
+import { windows_system_binary } from "./platform_parity.js";
 
 export const OWNED_BROWSERS_FILE = "owned-browsers.json";
 
@@ -147,7 +148,7 @@ export function defaultGetCmdline(pid: number): string {
     }
     if (process.platform === "win32") {
       return execFileSync(
-        "powershell.exe",
+        windows_system_binary("powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
         { encoding: "utf8", timeout: 3000, windowsHide: true },
       ).trim();
