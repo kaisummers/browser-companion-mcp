@@ -3790,6 +3790,9 @@ export class Companion {
       o.navSeq++;
       o.pendConsole = [];
       o.pendNetwork = [];
+      // AG-CR-191: the previous document's private-interval cutoff does not carry into the new document.
+      // Its pending entries were just dropped, and already-delivered console events are de-duplicated by stamp.
+      this.private_until_ms.delete(tid);
     }
     const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
     if (!isLog) return;
@@ -3885,15 +3888,20 @@ export class Companion {
     const page_until = res?.private_until_ms;
     const supplied = page_until !== null && page_until !== undefined;
     const positive_finite = typeof page_until === "number" && Number.isFinite(page_until) && page_until > 0;
+    // AG-CR-191 review follow-up: a page-supplied time is capped near the companion clock, so a page that
+    // sets Date.now to a huge value cannot push the cutoff into the far future and blind capture.
+    const capped_page_until = positive_finite ? Math.min(page_until, companion_now + MAX_PAGE_CLOCK_SKEW_MS) : null;
     if (seen_or_now) {
-      this.note_private_until(targetId, positive_finite ? Math.max(companion_now, page_until) : companion_now);
+      this.note_private_until(targetId, capped_page_until !== null ? Math.max(companion_now, capped_page_until) : companion_now);
       return;
     }
     if (supplied && !positive_finite) {
       if (!this.private_until_ms.has(targetId)) this.note_private_until(targetId, companion_now);
       return;
     }
-    if (positive_finite) this.note_private_until(targetId, page_until);
+    // A clean probe never extends the cutoff into the future: otherwise repeated clean probes while the
+    // page keeps a huge clock would keep pushing the cutoff forward.
+    if (typeof page_until === "number" && capped_page_until !== null && page_until <= companion_now + MAX_PAGE_CLOCK_SKEW_MS) this.note_private_until(targetId, capped_page_until);
   }
 
   /** Evaluate PRIVACY_WATCH_SCRIPT outside the page's main world. Never enables the CDP Runtime domain. */
@@ -5313,6 +5321,8 @@ function extractScript(maxText: number, maxEls: number): string {
 }
 
 const MAX_LOG_RETURN = 500;
+/** AG-CR-191: largest amount a page-supplied private-interval time may lead the companion clock. */
+const MAX_PAGE_CLOCK_SKEW_MS = 1000;
 
 interface FrameNode { frameId: string; parentId?: string; url: string; depth: number; oopif?: boolean }
 

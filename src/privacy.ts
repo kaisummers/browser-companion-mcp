@@ -144,17 +144,57 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
  */
 export const PRIVACY_WATCH_SCRIPT = `(() => {
   const w = window;
-  if (!w.__bcmPrivWatch) {
+  // AG-CR-191 review follow-up: the watcher state lives in a closure reachable only through a
+  // non-configurable, non-writable, non-enumerable symbol slot, so delete/overwrite of the legacy
+  // window.__bcmPrivWatch property cannot reset the sticky seen flag or the observed shadow roots.
+  const state_slot = Symbol.for('bcm.priv.watch.state');
+  const brand = Symbol.for('bcm.priv.watch.brand');
+  const fail_closed = { reason: 'password-field', crossOriginFrames: [], seen: true, private_until_ms: null };
+  let api = null;
+  try { api = w[state_slot]; } catch { return fail_closed; }
+  if (api !== undefined && api !== null && api[brand] !== true) return fail_closed;
+  if (!api) {
     const run_check = () => (${PRIVACY_BOOLEAN_CHECK_SCRIPT});
     const st = { seen: false, check: run_check, scan: null, had_private: false, cleared_at: null };
     const observed_roots = new WeakSet();
     const hooked_frames = new WeakSet();
     const hooked_protos = new WeakSet();
+    // Shadow roots returned by attachShadow, including closed ones that el.shadowRoot never exposes.
+    const shadow_roots = [];
     const observer_opts = { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src', 'data'] };
+    const otp_re = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
+    const card_re = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
+    // Boolean-only mirror of the privacy check for shadow roots observed through the attachShadow hook.
+    const shadow_private = (root) => {
+      if (root.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')) return true;
+      if (root.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')) return true;
+      if (root.querySelector('input[type="password"]:not([disabled])')) return true;
+      for (const inp of root.querySelectorAll('input:not([disabled])')) {
+        const t = (inp.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
+        const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+        if (ac === 'one-time-code') return true;
+        const name = inp.getAttribute('name') || '';
+        const id = inp.getAttribute('id') || '';
+        if (otp_re.test(name) || otp_re.test(id) || otp_re.test(ac)) return true;
+        const ac_last = ac.split(/\\s+/).pop() || '';
+        if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last) || card_re.test(name) || card_re.test(id)) return true;
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot && shadow_private(el.shadowRoot)) return true;
+      }
+      return false;
+    };
+    const any_shadow_private = () => {
+      for (const root of shadow_roots) {
+        try { if (shadow_private(root)) return true; } catch { return true; }
+      }
+      return false;
+    };
     // AG-CR-191: fail closed — if the boolean check throws, treat the interval as private.
     const scan = () => {
       try {
-        if (run_check().reason) {
+        if (run_check().reason || any_shadow_private()) {
           st.seen = true;
           st.had_private = true;
           st.cleared_at = null;
@@ -220,6 +260,7 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
       try {
         obs.observe(root, observer_opts);
         observed_roots.add(root);
+        if (root.nodeType === 11 && root.host) shadow_roots.push(root);
         walk_root(root);
       } catch {}
     };
@@ -233,7 +274,8 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
         proto.attachShadow = function (...args) {
           const sr = orig.apply(this, args);
           try {
-            if (sr && sr.mode === 'open') {
+            // attachShadow returns the ShadowRoot for open and closed mode alike.
+            if (sr) {
               observe_root(sr);
               scan();
             }
@@ -246,20 +288,31 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
     observe_root(document);
     try { document.addEventListener('focusin', scan, true); } catch {}
     st.scan = scan;
-    w.__bcmPrivWatch = st;
+    const probe = () => {
+      try { scan(); } catch { st.seen = true; }
+      const res = st.check();
+      let shadow_now = false;
+      try { shadow_now = any_shadow_private(); } catch { shadow_now = true; }
+      const now_reason = res.reason || (shadow_now ? 'password-field' : null);
+      const seen = st.seen || Boolean(now_reason);
+      if (now_reason) {
+        st.had_private = true;
+        st.cleared_at = null;
+      } else if ((seen || st.had_private) && st.cleared_at == null) {
+        st.cleared_at = Date.now();
+      }
+      st.seen = Boolean(now_reason);
+      // private_until_ms: epoch ms while a private field is showing, else when the last private interval ended.
+      const private_until_ms = now_reason ? Date.now() : (st.had_private ? st.cleared_at : null);
+      return { reason: now_reason, crossOriginFrames: res.crossOriginFrames, seen, private_until_ms };
+    };
+    api = Object.freeze({ [brand]: true, probe });
+    try {
+      Object.defineProperty(w, state_slot, { value: api, writable: false, configurable: false, enumerable: false });
+    } catch { return fail_closed; }
+    if (w[state_slot] !== api) return fail_closed;
+    // Legacy mirror for compatibility only; never read back as the source of truth.
+    try { if (!w.__bcmPrivWatch) w.__bcmPrivWatch = { seen: false }; } catch {}
   }
-  const st = w.__bcmPrivWatch;
-  try { if (st.scan) st.scan(); } catch { st.seen = true; }
-  const res = st.check();
-  const seen = st.seen || Boolean(res.reason);
-  if (res.reason) {
-    st.had_private = true;
-    st.cleared_at = null;
-  } else if ((seen || st.had_private) && st.cleared_at == null) {
-    st.cleared_at = Date.now();
-  }
-  st.seen = Boolean(res.reason);
-  // private_until_ms: epoch ms while a private field is showing, else when the last private interval ended.
-  const private_until_ms = res.reason ? Date.now() : (st.had_private ? st.cleared_at : null);
-  return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen, private_until_ms };
+  try { return api.probe(); } catch { return fail_closed; }
 })()`;

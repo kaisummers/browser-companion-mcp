@@ -650,3 +650,167 @@ test(
     await run_tampered_clock_privacy(firefox_bin!, "firefox");
   },
 );
+
+// AG-CR-191 delta review follow-up: late shadow roots (open or closed) plus watcher tampering, and
+// uncapped future page timestamps that must not blind console capture.
+async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-ag-cr-191-shadow-${label}-`));
+  const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>AG-CR-191 shadow</title></head><body><div id="host"></div></body></html>`;
+  const done_waiters = new Map<string, () => void>();
+  const done_seen = new Set<string>();
+  const wait_signal = (tag: string, timeout_ms = 8000): Promise<void> => {
+    if (done_seen.has(tag)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        done_waiters.delete(tag);
+        reject(new Error(`${label}: timed out waiting for signal ${tag}`));
+      }, timeout_ms);
+      done_waiters.set(tag, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url?.startsWith("/done/")) {
+      const tag = req.url.slice("/done/".length);
+      done_seen.add(tag);
+      done_waiters.get(tag)?.();
+      done_waiters.delete(tag);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
+  const tid_ref = { value: "" };
+  const texts = async (): Promise<string[]> => {
+    const logs = (await comp.getConsoleLogs(tid_ref.value, { limit: 200 })) as { entries?: Array<{ text?: string }> };
+    return (logs.entries ?? []).map((e) => String(e.text ?? ""));
+  };
+  // Transient password inside a shadow root attached after the watcher was installed, then tamper.
+  const shadow_case = (mode: "open" | "closed", tag: string, secret: string, tamper: string) => `(() => {
+    setTimeout(() => {
+      const host = document.createElement("div");
+      document.getElementById("host").appendChild(host);
+      const sr = host.attachShadow({ mode: ${JSON.stringify(mode)} });
+      const inp = document.createElement("input");
+      inp.type = "password";
+      sr.appendChild(inp);
+      console.log(${JSON.stringify(secret)});
+      setTimeout(() => {
+        inp.remove();
+        ${tamper}
+        fetch("/done/" + ${JSON.stringify(tag)}).catch(() => {});
+      }, 30);
+    }, 50);
+    return true;
+  })()`;
+  const settle_and_flush = async () => {
+    await sleep(400);
+    await comp.getNetworkLogs(tid_ref.value, { limit: 50 });
+    await sleep(200);
+  };
+  try {
+    await comp.launch({ headless: true });
+    const tab = (await comp.openTab({ url: base_url, tag: "ag-cr-191-shadow", focus: true })) as { targetId: string };
+    tid_ref.value = tab.targetId;
+    const tid = tab.targetId;
+
+    await comp.evaluatePage(tid, 'console.log("before-shadow-191"); true');
+    await sleep(300);
+    const baseline = await texts();
+    assert.ok(baseline.some((t) => t.includes("before-shadow-191")), `${label}: baseline log should be captured, got ${JSON.stringify(baseline)}`);
+
+    const cases: Array<["open" | "closed", string, string, string]> = [
+      ["open", "late-open-delete", "SECRET-late_shadow_tamper", 'try { Date.now = () => 0; } catch {} try { delete window.__bcmPrivWatch; } catch {}'],
+      ["open", "late-open-overwrite", "SECRET-open_shadow_tamper", 'try { Date.now = () => 0; } catch {} try { window.__bcmPrivWatch = { seen: false, cleared_at: 0 }; } catch {}'],
+      ["closed", "closed-shadow", "SECRET-closed_shadow", ""],
+    ];
+    for (const [mode, tag, secret, tamper] of cases) {
+      const done = wait_signal(tag);
+      await comp.evaluatePage(tid, shadow_case(mode, tag, secret, tamper));
+      await done;
+      await settle_and_flush();
+      const got = await texts();
+      assert.ok(!got.some((t) => t.includes(secret)), `${label}: ${secret} logged while a transient ${mode} shadow password field was present must be dropped, got ${JSON.stringify(got)}`);
+    }
+
+    await sleep(300);
+    await comp.evaluatePage(tid, 'console.log("after-shadow-clean-191"); true');
+    await sleep(300);
+    const clean = await texts();
+    assert.ok(clean.some((t) => t.includes("after-shadow-clean-191")), `${label}: benign log after the shadow cases must be captured, got ${JSON.stringify(clean)}`);
+
+    // Uncapped future page timestamp: transient light-DOM password field, then Date.now and cleared_at set to MAX_SAFE_INTEGER.
+    const future_done = wait_signal("future");
+    await comp.evaluatePage(
+      tid,
+      `(() => {
+        setTimeout(() => {
+          const inp = document.createElement("input");
+          inp.type = "password";
+          document.getElementById("host").appendChild(inp);
+          console.log("SECRET-future-clock");
+          setTimeout(() => {
+            inp.remove();
+            try { Date.now = () => Number.MAX_SAFE_INTEGER; } catch {}
+            try { if (window.__bcmPrivWatch) window.__bcmPrivWatch.cleared_at = Number.MAX_SAFE_INTEGER; } catch {}
+            fetch("/done/future").catch(() => {});
+          }, 30);
+        }, 50);
+        return true;
+      })()`,
+    );
+    await future_done;
+    await settle_and_flush();
+    await sleep(1500);
+    await comp.evaluatePage(tid, 'console.log("after-future-clock-191"); true');
+    await sleep(400);
+    const after_future = await texts();
+    assert.ok(!after_future.some((t) => t.includes("SECRET-future-clock")), `${label}: secret logged during transient password field must stay dropped, got ${JSON.stringify(after_future)}`);
+    assert.ok(after_future.some((t) => t.includes("after-future-clock-191")), `${label}: benign log after a huge page timestamp must be captured, got ${JSON.stringify(after_future)}`);
+
+    // A fresh document on the same tab must not stay blinded by the previous document's cutoff.
+    await comp.navigateTab(tid, base_url + "?fresh=1");
+    await sleep(800);
+    await comp.evaluatePage(tid, 'console.log("after-future-nav-191"); true');
+    await sleep(400);
+    const after_nav = await texts();
+    assert.ok(after_nav.some((t) => t.includes("after-future-nav-191")), `${label}: benign log after navigating to a new document must be captured, got ${JSON.stringify(after_nav)}`);
+  } finally {
+    try {
+      await comp.stop();
+    } catch {
+      /* ignore */
+    }
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
+  }
+}
+
+test(
+  "AG-CR-191 (Chromium): late open/closed shadow password fields and huge page timestamps cannot leak or blind console capture",
+  { skip: !has_chrome && "Chrome not installed", timeout: 90_000 },
+  async () => {
+    await run_shadow_tamper_and_clock_blinding("/usr/bin/google-chrome", "chrome");
+  },
+);
+
+test(
+  "AG-CR-191 (Firefox): late open/closed shadow password fields and huge page timestamps cannot leak or blind console capture",
+  { skip: !firefox_bin && "Firefox not installed", timeout: 90_000 },
+  async () => {
+    await run_shadow_tamper_and_clock_blinding(firefox_bin!, "firefox");
+  },
+);
