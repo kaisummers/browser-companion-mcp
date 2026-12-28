@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -823,10 +824,13 @@ export class Companion {
     const prev_geo_file = this.geo_grants_file();
     this.ownership.setProfileDir(profileDir);
     const next_geo_file = this.geo_grants_file();
-    if (prev_geo_file !== next_geo_file && fs.existsSync(prev_geo_file) && !fs.existsSync(next_geo_file)) {
-      try { fs.renameSync(prev_geo_file, next_geo_file); } catch { /* keep going; load below is best-effort */ }
+    if (prev_geo_file !== next_geo_file && fs.existsSync(prev_geo_file)) {
+      try {
+        if (fs.existsSync(next_geo_file)) fs.rmSync(prev_geo_file, { force: true });
+        else fs.renameSync(prev_geo_file, next_geo_file);
+      } catch { /* keep going; load below is best-effort */ }
     }
-    this.load_persisted_geo_grants();
+    if (this.geo_grants_loaded_path !== next_geo_file) this.load_persisted_geo_grants();
     if (!this.custom_owned_browsers) {
       this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
     }
@@ -3725,6 +3729,8 @@ export class Companion {
   private readonly stale_geo_grants = new Set<string>();
   private stale_geo_reconcile: Promise<void> = Promise.resolve();
   private geo_grants_loading = false;
+  /** Grants file already loaded by this process; a later launch_browser on the same profile must not reload it over live state. */
+  private geo_grants_loaded_path: string | null = null;
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -5062,10 +5068,21 @@ export class Companion {
         return;
       }
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      const tmp = `${file}.${process.pid}.tmp`;
+      const tmp = `${file}.${crypto.randomBytes(6).toString("hex")}.tmp`;
       const payload = { version: 1, companionId: this.companion_id, grants: records };
-      fs.writeFileSync(tmp, JSON.stringify(payload) + "\n", { mode: 0o600 });
-      fs.renameSync(tmp, file);
+      // Unpredictable name plus O_EXCL | O_NOFOLLOW: never write through a pre-planted file or symlink.
+      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(payload) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
     } catch {
       /* persistence is best-effort; in-memory tracking still drives revocation */
     }
@@ -5073,11 +5090,18 @@ export class Companion {
 
   /** Load grants persisted by a previous process so a crash/kill cannot orphan them. */
   private load_persisted_geo_grants(): void {
+    const file = this.geo_grants_file();
+    this.geo_grants_loaded_path = file;
     let parsed: { companionId?: string; grants?: GeoGrantRecord[] } | undefined;
+    let fd: number | undefined;
     try {
-      parsed = JSON.parse(fs.readFileSync(this.geo_grants_file(), "utf8")) as { companionId?: string; grants?: GeoGrantRecord[] };
+      if (!fs.lstatSync(file).isFile()) return; // refuse symlinks and non-regular files
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      parsed = JSON.parse(fs.readFileSync(fd, "utf8")) as { companionId?: string; grants?: GeoGrantRecord[] };
     } catch {
       return;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
     if (!parsed || !Array.isArray(parsed.grants)) return;
     if (parsed.companionId && parsed.companionId !== this.companion_id) return;

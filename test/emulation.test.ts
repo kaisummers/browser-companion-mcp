@@ -497,6 +497,28 @@ describe("AG-CR-115 live Chromium emulation", () => {
     }
   });
 
+  test("AG-CR-115 does not resurrect a released shared-origin holder when launch_browser runs again", async () => {
+    const perm = async (id: string) => (await companion.evaluatePage(id, "window.read_geo_permission()")).value;
+    const tab_a = await companion.openTab({ url: base_url });
+    const tab_b = await companion.openTab({ url: base_url });
+    const id_a = String(tab_a.targetId);
+    const id_b = String(tab_b.targetId);
+    await companion.set_emulation(id_a, { location: { latitude: 10, longitude: 10 } });
+    await companion.set_emulation(id_b, { location: { latitude: 20, longitude: 20 } });
+    assert.equal(await perm(id_b), "granted");
+
+    // Partial release: tab_a stops holding the shared origin while tab_b still does.
+    await companion.set_emulation(id_a, { location: null });
+    assert.equal(await perm(id_b), "granted", "tab_b still emulates location on this origin");
+
+    await companion.launch();
+
+    await companion.set_emulation(id_b, { location: null });
+    assert.equal(await perm(id_b), "prompt", "last live holder cleared after launch_browser, permission must return to prompt");
+    await companion.closeTab(id_a);
+    await companion.closeTab(id_b);
+  });
+
   test("refuses unowned tabs and privacy-locked tabs", async () => {
     await assert.rejects(
       () => companion.set_emulation("not-an-owned-tab-id", { color_scheme: "dark" }),

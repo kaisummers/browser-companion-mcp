@@ -317,7 +317,11 @@ export class GeoGrantTracker {
     const tabs = origins?.get(origin);
     if (!origins || !tabs || !tabs.has(tab_id)) return false;
     tabs.delete(tab_id);
-    if (tabs.size > 0) return false;
+    if (tabs.size > 0) {
+      // Partial release (1 of N tabs): still a state change, so the persisted grants file must follow it.
+      this.on_change?.();
+      return false;
+    }
     origins.delete(origin);
     if (origins.size === 0) this.grants.delete(scope);
     this.on_change?.();
