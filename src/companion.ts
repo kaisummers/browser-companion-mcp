@@ -420,7 +420,6 @@ export class Companion {
     this.user_session_ipc = new NativeIpcClient({
       runtime_dir: default_user_session_ipc_dir(this.env),
       session_id: user_session_ipc_id(this.env),
-      companion_id: this.companion_id,
     });
     try {
       write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
@@ -700,7 +699,7 @@ export class Companion {
       // Fall through to local status with native_host_connected: false on IPC errors/unavailability.
     }
     return {
-      ...this.user_browser_session.get_status({ companion_id: this.companion_id }, { include_raw_tab_ids: false }),
+      ...this.user_browser_session.get_status({ companion_id: this.user_session_ipc.companion_id }, { include_raw_tab_ids: false }),
       native_host_connected: false,
     };
   }
@@ -731,7 +730,7 @@ export class Companion {
     }
     return this.user_browser_session.wait_for_approval(
       request_id,
-      { companion_id: this.companion_id, agent_id: active_agent },
+      { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent },
       clamped,
     );
   }
@@ -852,7 +851,7 @@ export class Companion {
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
     }
-    const caller = { companion_id: this.companion_id, agent_id: active_agent, grant_id: input.grant_id };
+    const caller = { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent, grant_id: input.grant_id };
     if (input.operation !== undefined) {
       return this.user_browser_session.run_named_read_on_granted_handle(input.tab_handle, input.operation, input.extra_args, caller);
     }
@@ -867,15 +866,24 @@ export class Companion {
 
   /** AG-CR-131 + AG-INC-049: Immediately revoke this companion's active user-browser session grant (or all of its own grants). */
   async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
     try {
-      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id, agent_id: active_agent });
       if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
       // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
       return {
         ok: false,
         error: typeof reply.error === "string" ? reply.error : "end_user_browser_session_failed",
         revoked_grant_ids: [],
-        detached_tab_ids: [],
+        detached_tab_handles: [],
+        detached_tab_count: 0,
         cleared_pending_requests: 0,
       };
     } catch (err) {
@@ -885,12 +893,16 @@ export class Companion {
           ok: false,
           error: (err as Error).message,
           revoked_grant_ids: [],
-          detached_tab_ids: [],
+          detached_tab_handles: [],
+          detached_tab_count: 0,
           cleared_pending_requests: 0,
         };
       }
     }
-    return this.user_browser_session.end_user_browser_session(grant_id, { companion_id: this.companion_id });
+    return this.user_browser_session.end_user_browser_session(grant_id, {
+      companion_id: this.user_session_ipc.companion_id,
+      agent_id: active_agent,
+    });
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -3745,12 +3757,12 @@ export class Companion {
       const starters = new Set(mgr.getStarterTargetIds());
       // AG-INC-050: Firefox WebDriver BiDi refuses to close the last browsingContext in a browser, leaving
       // that just-closed owned tab in getTree(). Treat targets we just closed as leftover when 0 owned tabs remain.
-      const leftoverOnly = pages.every(
+      const leftover_only = pages.every(
         (t) =>
           !this.ownership.isOwned(t.targetId) &&
           (just_closed.has(t.targetId) || starters.has(t.targetId) || is_starter_url(t.url)),
       );
-      if (!leftoverOnly) continue;
+      if (!leftover_only) continue;
       const r = await mgr.stop();
       if (r.stopped) {
         for (const t of this.ownership.list()) {

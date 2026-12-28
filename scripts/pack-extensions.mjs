@@ -161,6 +161,15 @@ const summary = {
 
 const summary_path = path.join(out_dir, "extensions-manifest.json");
 fs.writeFileSync(summary_path, JSON.stringify(summary, null, 2) + "\n", "utf8");
+
+// Self-verify each written archive on disk against the checksums recorded in extensions-manifest.json.
+const written_manifest = JSON.parse(fs.readFileSync(summary_path, "utf8"));
+for (const ext of written_manifest.extensions) {
+  const actual = sha256_file(path.join(out_dir, ext.file));
+  if (actual !== ext.sha256) {
+    throw new Error(`Checksum self-verification failed for ${ext.file}: manifest ${ext.sha256} !== disk ${actual}`);
+  }
+}
 process.stdout.write(`Packaged 3 extensions into ${out_dir}:\n`);
 for (const ext of summary.extensions) {
   process.stdout.write(`  - ${ext.file} (v${ext.version}, sha256=${ext.sha256.slice(0, 12)}...)\n`);

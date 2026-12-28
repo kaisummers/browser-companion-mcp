@@ -21,6 +21,11 @@ import {
   encode_native_message,
   install_native_host_manifest,
   uninstall_native_host_manifest,
+  derive_companion_id,
+  get_native_host_manifest_paths,
+  get_native_host_wrapper_path,
+  is_user_private_group,
+  write_native_host_wrapper,
 } from "../src/native_messaging_host.js";
 import {
   UserBrowserSessionError,
@@ -195,7 +200,7 @@ test("AG-INC-049 (BCM-UBS-1): two companions on the same IPC host cannot hijack,
     });
     await assert.rejects(
       () => spoof_client.request({ op: "user_tab_action", tab_handle: handle_a, operation: "read_page_summary" }),
-      /companion_identity_mismatch/,
+      /companion_auth_failed/,
     );
 
     // 12. Raw socket claiming companion_id without a valid 64-hex companion_secret is rejected!
@@ -210,7 +215,7 @@ test("AG-INC-049 (BCM-UBS-1): two companions on the same IPC host cannot hijack,
       s.on("end", () => resolve(out.trim()));
       s.on("error", reject);
     });
-    assert.ok(missing_secret_reply.includes("companion_secret_required"), missing_secret_reply);
+    assert.ok(missing_secret_reply.includes("companion_auth_failed"), missing_secret_reply);
 
     // 13. Companion B cannot call wait_for_user_browser_session on Companion A's request_id.
     await assert.rejects(
@@ -222,6 +227,9 @@ test("AG-INC-049 (BCM-UBS-1): two companions on the same IPC host cannot hijack,
     const own_revoke = await comp_a.end_user_browser_session(grant_id_a);
     assert.equal(own_revoke.ok, true);
     assert.deepEqual(own_revoke.revoked_grant_ids, [grant_id_a]);
+    assert.deepEqual(own_revoke.detached_tab_handles, [handle_a]);
+    assert.equal(own_revoke.detached_tab_count, 1);
+    assert.equal("detached_tab_ids" in own_revoke, false, "end_user_browser_session must never leak raw detached_tab_ids");
     await assert.rejects(
       () => comp_a.user_browser_tab_action({ tab_handle: handle_a, operation: "read_page_summary" }),
       (err: unknown) => err instanceof UserBrowserSessionError && err.code === "tab_not_granted",
@@ -295,8 +303,12 @@ test("AG-CR-202 (BCM-UBS-3) + AG-CR-204: install-native-host wraps 0775 npm bina
     const pkg_dir = path.join(tmp, "npm-pkg");
     const dist_dir = path.join(pkg_dir, "dist", "src");
     const bin_dir = path.join(pkg_dir, "bin");
-    fs.mkdirSync(dist_dir, { recursive: true, mode: 0o775 });
-    fs.mkdirSync(bin_dir, { recursive: true, mode: 0o775 });
+    fs.mkdirSync(dist_dir, { recursive: true, mode: 0o755 });
+    fs.mkdirSync(bin_dir, { recursive: true, mode: 0o755 });
+    fs.chmodSync(pkg_dir, 0o755);
+    fs.chmodSync(path.join(pkg_dir, "dist"), 0o755);
+    fs.chmodSync(dist_dir, 0o755);
+    fs.chmodSync(bin_dir, 0o755);
 
     const real_entry = path.join(dist_dir, "index.js");
     fs.writeFileSync(real_entry, "#!/usr/bin/env node\nconsole.log('ok');\n", { mode: 0o775 });
@@ -313,6 +325,7 @@ test("AG-CR-202 (BCM-UBS-3) + AG-CR-204: install-native-host wraps 0775 npm bina
       platform: "linux",
       home_dir: tmp,
       write_wrapper: true,
+      is_private_group_fn: () => true,
     });
     assert.equal(installed.written.length, 2);
     assert.ok(installed.wrapper_path, "wrapper_path returned");
@@ -386,6 +399,275 @@ test("AG-CR-202 (BCM-UBS-3) + AG-CR-204: install-native-host wraps 0775 npm bina
         }),
       /broken symlink|does not exist/i,
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("MR !34 delta [Findings 1-3]: restart rebind succeeds, squat is refused, and claimed vs unclaimed probe responses are uniform", async () => {
+  const ipc_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-delta-auth-"));
+  const shared_profile = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-delta-prof-"));
+  const ext_in = new PassThrough();
+  const ext_out = new PassThrough();
+  const manager = new UserBrowserSessionManager({ deny_sites: [] });
+  const host = new NativeMessagingHost({ input: ext_in, output: ext_out, manager });
+  host.start();
+  host.configure_deny_sites([]);
+  const ipc = new NativeIpcServer(ipc_dir, "default");
+  await ipc.start((msg, auth_ctx) => host.handle_mcp_ipc_request(msg, auth_ctx));
+
+  const env = { ...process.env, BCM_USER_SESSION_IPC_DIR: ipc_dir };
+  const host_token = fs.readFileSync(ipc.get_endpoint().token_path, "utf8").trim();
+  const socket_path = ipc.get_endpoint().socket_path;
+
+  const raw_auth = (payload: Record<string, unknown>): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const s = net.createConnection(socket_path, () => {
+        s.write(JSON.stringify(payload) + "\n");
+      });
+      let out = "";
+      s.on("data", (c) => (out += c.toString("utf8")));
+      s.on("close", () => resolve(out.trim()));
+      s.on("error", reject);
+    });
+
+  // 1. Companion A connects and gets an approved grant.
+  const comp_a1 = new Companion(loadConfig({ profileDir: shared_profile, agentName: "AgentA" }), { env });
+  const req_a = await comp_a1.request_user_browser_session({ reason: "restart test" });
+  const tok_a = manager.get_challenge_token_internal(req_a.request_id!)!;
+  const approved = await manager.approve_challenge_from_extension({
+    request_id: req_a.request_id!,
+    confirmation_code: req_a.confirmation_code!,
+    session_token: tok_a,
+    user_clicked_accept: true,
+    tabs: [{ tab_id: 55, url: "https://example.org/a" }],
+  });
+  assert.equal(approved.ok, true);
+  const st_a1 = await comp_a1.get_user_browser_session_status();
+  assert.equal(st_a1.active, true);
+  const claimed_id = derive_companion_id("1".repeat(64));
+  const unclaimed_id = derive_companion_id("2".repeat(64));
+
+  // Establish claimed_id with its real secret first.
+  const legitimate = new NativeIpcClient({
+    runtime_dir: ipc_dir,
+    session_id: "default",
+    companion_secret: "1".repeat(64),
+  });
+  assert.equal(legitimate.companion_id, claimed_id);
+  assert.equal((await legitimate.request({ op: "get_status" })).ok, true);
+
+  // 2. Uniform probe response (Finding 3): wrong secret for claimed ID vs unclaimed ID returns IDENTICAL error
+  //    and does NOT claim/mutate the unclaimed ID.
+  const probe_claimed = await raw_auth({
+    type: "auth",
+    token: host_token,
+    companion_id: claimed_id,
+    companion_secret: "9".repeat(64),
+  });
+  const probe_unclaimed = await raw_auth({
+    type: "auth",
+    token: host_token,
+    companion_id: unclaimed_id,
+    companion_secret: "9".repeat(64),
+  });
+  assert.equal(probe_claimed, probe_unclaimed, "claimed vs unclaimed wrong-secret probe must be byte-identical");
+  assert.ok(probe_claimed.includes("companion_auth_failed"), probe_claimed);
+
+  // Legitimate owner of unclaimed_id can still connect cleanly afterwards (probe did not squat it!).
+  const owner_unclaimed = new NativeIpcClient({
+    runtime_dir: ipc_dir,
+    session_id: "default",
+    companion_secret: "2".repeat(64),
+  });
+  assert.equal((await owner_unclaimed.request({ op: "get_status" })).ok, true);
+
+  // 3. Squat refusal (Finding 2): attacker reading persistent browser-companion-id.json cannot squat Companion A.
+  const persistent_id = comp_a1.companion_id;
+  const squat_reply = await raw_auth({
+    type: "auth",
+    token: host_token,
+    companion_id: persistent_id,
+    companion_secret: "8".repeat(64),
+  });
+  assert.ok(squat_reply.includes("companion_auth_failed"), squat_reply);
+
+  // 4. Restart rebind (Finding 1): Companion A restarts on the SAME profileDir (same browser-companion-id.json)
+  //    -> gets a fresh 256-bit secret and fresh derived IPC companion_id -> connects cleanly with ZERO lockout!
+  await comp_a1.disconnectAll();
+  const comp_a2 = new Companion(loadConfig({ profileDir: shared_profile, agentName: "AgentA" }), { env });
+  assert.equal(comp_a2.companion_id, persistent_id, "same persistent browser-companion-id.json");
+  const st_a2 = await comp_a2.get_user_browser_session_status();
+  assert.equal(st_a2.native_host_connected, true, "restarted companion must connect cleanly with no lockout");
+  assert.equal(st_a2.active, false, "restarted companion with new secret does not inherit old process grants");
+
+  // Same client reconnecting with the same in-memory secret keeps its grants cleanly.
+  assert.equal((await legitimate.request({ op: "get_status" })).ok, true);
+
+  await comp_a2.disconnectAll();
+  await ipc.stop();
+  await host.close();
+  fs.rmSync(ipc_dir, { recursive: true, force: true });
+  fs.rmSync(shared_profile, { recursive: true, force: true });
+});
+
+test("MR !34 delta [Findings 4 & 5]: omitted agent_id is denied on grants with agent_id, and end_user_browser_session returns opaque handles only", async () => {
+  const manager = new UserBrowserSessionManager({ deny_sites: [] });
+  const req = await manager.request_user_browser_session({
+    reason: "agent enforcement",
+    agent_id: "AgentStrict",
+    companion_id: "cmp_" + "a".repeat(32),
+  });
+  const tok = manager.get_challenge_token_internal(req.request_id!)!;
+  const approved = await manager.approve_challenge_from_extension({
+    request_id: req.request_id!,
+    confirmation_code: req.confirmation_code!,
+    session_token: tok,
+    user_clicked_accept: true,
+    tabs: [{ tab_id: 77, url: "https://example.org/strict" }],
+  });
+  assert.equal(approved.ok, true);
+  const handle = approved.grant!.tab_handles[0];
+  const cid = "cmp_" + "a".repeat(32);
+
+  // Finding 4: omitting agent_id MUST be denied!
+  assert.throws(
+    () => manager.resolve_tab_handle(handle, { companion_id: cid }),
+    (err: unknown) => (err as { code?: string }).code === "grant_owner_mismatch",
+    "omitted agent_id must be denied when grant has agent_id",
+  );
+  assert.throws(
+    () => manager.resolve_tab_handle(handle, { companion_id: cid, agent_id: "WrongAgent" }),
+    (err: unknown) => (err as { code?: string }).code === "grant_owner_mismatch",
+  );
+  assert.throws(
+    () => manager.resolve_tab_handle(handle),
+    (err: unknown) => (err as { code?: string }).code === "grant_owner_mismatch",
+  );
+  // Matching agent_id succeeds.
+  assert.equal(manager.resolve_tab_handle(handle, { companion_id: cid, agent_id: "AgentStrict" }).tab_id, 77);
+
+  // wait_for_approval with omitted/wrong agent_id is denied.
+  await assert.rejects(
+    () => manager.wait_for_approval(req.request_id!, { companion_id: cid }),
+    (err: unknown) => (err as { code?: string }).code === "grant_owner_mismatch",
+  );
+
+  // end_user_browser_session with omitted agent_id on specific grant_id is denied.
+  await assert.rejects(
+    () => manager.end_user_browser_session(approved.grant!.grant_id, { companion_id: cid }),
+    (err: unknown) => (err as { code?: string }).code === "grant_owner_mismatch",
+  );
+
+  // Finding 5: end_user_browser_session with matching caller returns detached_tab_handles + detached_tab_count and NO detached_tab_ids.
+  const ended = await manager.end_user_browser_session(approved.grant!.grant_id, {
+    companion_id: cid,
+    agent_id: "AgentStrict",
+  });
+  assert.equal(ended.ok, true);
+  assert.deepEqual(ended.detached_tab_handles, [handle]);
+  assert.equal(ended.detached_tab_count, 1);
+  assert.equal("detached_tab_ids" in ended, false);
+});
+
+test("MR !34 delta [Findings 6, 7 & 8]: symlink wrapper refused, group-writable parent & shared-group target refused, uninstall skips foreign manifests", () => {
+  if (process.platform === "win32") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-delta-fs-"));
+  try {
+    const ext_id = "p".repeat(32);
+
+    // Finding 7a: is_user_private_group unit checks (private vs shared group).
+    assert.equal(
+      is_user_private_group(1000, 1000, {
+        etc_passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        etc_group: "alice:x:1000:\n",
+        username: "alice",
+      }),
+      true,
+    );
+    assert.equal(
+      is_user_private_group(1000, 1000, {
+        etc_passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        etc_group: "alice:x:1000:bob\n",
+        username: "alice",
+      }),
+      false,
+      "group with another member must NOT be treated as private user group",
+    );
+
+    // Finding 7b: group-writable parent directory is refused unconditionally.
+    const gw_parent = path.join(tmp, "gw-parent");
+    fs.mkdirSync(gw_parent, { recursive: true, mode: 0o775 });
+    fs.chmodSync(gw_parent, 0o775);
+    const target_in_gw = path.join(gw_parent, "index.js");
+    fs.writeFileSync(target_in_gw, "#!/usr/bin/env node\n", { mode: 0o755 });
+    fs.chmodSync(target_in_gw, 0o755);
+    assert.throws(
+      () =>
+        install_native_host_manifest({
+          host_path: target_in_gw,
+          extension_ids: [ext_id],
+          browsers: ["chrome"],
+          platform: "linux",
+          home_dir: tmp,
+          write_wrapper: true,
+          is_private_group_fn: () => true,
+        }),
+      /group-writable directory/,
+    );
+
+    // Finding 7c: group-writable target binary outside a private user group is refused!
+    const safe_dir = path.join(tmp, "safe-parent");
+    fs.mkdirSync(safe_dir, { recursive: true, mode: 0o755 });
+    fs.chmodSync(safe_dir, 0o755);
+    const shared_target = path.join(safe_dir, "index.js");
+    fs.writeFileSync(shared_target, "#!/usr/bin/env node\n", { mode: 0o775 });
+    fs.chmodSync(shared_target, 0o775);
+    assert.throws(
+      () =>
+        install_native_host_manifest({
+          host_path: shared_target,
+          extension_ids: [ext_id],
+          browsers: ["chrome"],
+          platform: "linux",
+          home_dir: tmp,
+          write_wrapper: true,
+          is_private_group_fn: () => false,
+        }),
+      /outside a private user group/,
+    );
+
+    // Finding 6: symlink at wrapper path or wrapper dir is REFUSED (never followed or silently overwritten).
+    const sym_home = path.join(tmp, "sym-home");
+    fs.mkdirSync(sym_home, { recursive: true, mode: 0o700 });
+    const wrapper_path = get_native_host_wrapper_path("linux", sym_home);
+    fs.mkdirSync(path.dirname(wrapper_path), { recursive: true, mode: 0o700 });
+    const decoy = path.join(tmp, "decoy.txt");
+    fs.writeFileSync(decoy, "DO_NOT_OVERWRITE", "utf8");
+    fs.symlinkSync(decoy, wrapper_path);
+    const clean_target = path.join(safe_dir, "clean.js");
+    fs.writeFileSync(clean_target, "#!/usr/bin/env node\n", { mode: 0o755 });
+    fs.chmodSync(clean_target, 0o755);
+    assert.throws(
+      () => write_native_host_wrapper({ target_path: clean_target, platform: "linux", home_dir: sym_home }),
+      /Refusing symlink/,
+    );
+    assert.equal(fs.readFileSync(decoy, "utf8"), "DO_NOT_OVERWRITE", "symlink target must remain untouched");
+
+    // Finding 8: uninstall refuses to delete a foreign manifest (wrong name or foreign path).
+    const foreign_home = path.join(tmp, "foreign-home");
+    const chrome_manifest_path = get_native_host_manifest_paths("linux", ["chrome"], foreign_home)[0].manifest_path;
+    fs.mkdirSync(path.dirname(chrome_manifest_path), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      chrome_manifest_path,
+      JSON.stringify({ name: "com.other.app", path: "/usr/local/bin/other-host", type: "stdio", allowed_origins: [] }),
+      "utf8",
+    );
+    const un = uninstall_native_host_manifest({ browsers: ["chrome"], platform: "linux", home_dir: foreign_home });
+    assert.equal(un.removed.length, 0);
+    assert.deepEqual(un.skipped_foreign, [chrome_manifest_path]);
+    assert.equal(fs.existsSync(chrome_manifest_path), true, "foreign manifest must not be unlinked");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

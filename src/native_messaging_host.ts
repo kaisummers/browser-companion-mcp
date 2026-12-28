@@ -217,14 +217,75 @@ function shell_single_quote(value: string): string {
 }
 
 /**
+ * Finding 7 (BCM-UBS-3): Verify that (uid, gid) is a private single-user group on POSIX.
+ * Fails closed (returns false) if /etc/group or /etc/passwd cannot be read or if any other user
+ * belongs to gid (either as primary gid in /etc/passwd or as a member in /etc/group).
+ */
+export function is_user_private_group(
+  uid: number,
+  gid: number,
+  options?: { etc_group?: string; etc_passwd?: string; username?: string },
+): boolean {
+  try {
+    const passwd_raw = options?.etc_passwd ?? fs.readFileSync("/etc/passwd", "utf8");
+    const group_raw = options?.etc_group ?? fs.readFileSync("/etc/group", "utf8");
+    let username = options?.username;
+    const primary_gid_users: string[] = [];
+
+    for (const raw_line of passwd_raw.split(/\r?\n/)) {
+      const line = raw_line.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length < 4) continue;
+      const uname = parts[0];
+      const u_uid = Number(parts[2]);
+      const u_gid = Number(parts[3]);
+      if (Number.isInteger(u_uid) && u_uid === uid && !username) {
+        username = uname;
+      }
+      if (Number.isInteger(u_gid) && u_gid === gid) {
+        primary_gid_users.push(uname);
+      }
+    }
+    if (!username) return false;
+    if (primary_gid_users.some((u) => u !== username)) return false;
+
+    let group_entry: { name: string; members: string[] } | null = null;
+    for (const raw_line of group_raw.split(/\r?\n/)) {
+      const line = raw_line.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length < 4) continue;
+      const g_gid = Number(parts[2]);
+      if (Number.isInteger(g_gid) && g_gid === gid) {
+        const members = parts[3]
+          .split(",")
+          .map((m) => m.trim())
+          .filter((m) => m.length > 0);
+        group_entry = { name: parts[0], members };
+        break;
+      }
+    }
+    if (!group_entry) return false;
+    if (group_entry.members.some((m) => m !== username)) return false;
+    return gid === uid || group_entry.name === username;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * BCM-UBS-3: Validate the real host target and its parent directories safely on POSIX.
- * Always refuses world-writable targets or world-writable non-sticky ancestor directories,
- * and returns actionable chmod remediation commands on failure.
+ * Always refuses world-writable targets, non-sticky group/world-writable parent directories,
+ * and group-writable targets unless owned by the current user's private single-user group.
  */
 export function validate_native_host_target_permissions(
   host_path: string,
   platform: NodeJS.Platform = process.platform,
-  options?: { allow_group_writable_target?: boolean },
+  options?: {
+    allow_group_writable_target?: boolean;
+    is_private_group_fn?: (uid: number, gid: number) => boolean;
+  },
 ): string {
   if (platform === "win32") return path.resolve(host_path);
   let real_path: string;
@@ -242,25 +303,38 @@ export function validate_native_host_target_permissions(
   }
 
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const gid = typeof process.getgid === "function" ? process.getgid() : undefined;
   if ((stat.mode & 0o002) !== 0) {
     throw new Error(
       `Refusing world-writable Native Messaging host binary: ${real_path}. Fix with: chmod 755 ${shell_single_quote(real_path)}`,
     );
   }
 
-  if (!options?.allow_group_writable_target) {
-    if ((stat.mode & 0o022) !== 0) {
+  if ((stat.mode & 0o020) !== 0) {
+    if (!options?.allow_group_writable_target) {
       throw new Error(
         `Refusing group- or world-writable Native Messaging host binary: ${host_path}. Fix with: chmod 755 ${shell_single_quote(real_path)}`,
       );
     }
-  } else if (uid !== undefined && stat.uid !== uid && stat.uid !== 0) {
+    const check_private = options.is_private_group_fn ?? is_user_private_group;
+    const is_own_private_group =
+      uid !== undefined &&
+      gid !== undefined &&
+      stat.uid === uid &&
+      stat.gid === gid &&
+      check_private(stat.uid, stat.gid);
+    if (!is_own_private_group) {
+      throw new Error(
+        `Refusing group-writable Native Messaging host binary outside a private user group (uid ${stat.uid}, gid ${stat.gid}): ${real_path}. Fix with: chmod 755 ${shell_single_quote(real_path)}`,
+      );
+    }
+  } else if (options?.allow_group_writable_target && uid !== undefined && stat.uid !== uid && stat.uid !== 0) {
     throw new Error(
       `Refusing Native Messaging host binary owned by another user (uid ${stat.uid}): ${real_path}. Reinstall under your user account or root.`,
     );
   }
 
-  // Walk parent directories and refuse world-writable non-sticky directories.
+  // Walk parent directories: refuse non-sticky world-writable and non-sticky group-writable directories unconditionally.
   let dir = path.dirname(real_path);
   const visited = new Set<string>();
   while (!visited.has(dir)) {
@@ -268,10 +342,16 @@ export function validate_native_host_target_permissions(
     try {
       const dir_stat = fs.statSync(dir);
       const is_world_writable = (dir_stat.mode & 0o002) !== 0;
+      const is_group_writable = (dir_stat.mode & 0o020) !== 0;
       const is_sticky = (dir_stat.mode & 0o1000) !== 0;
       if (is_world_writable && !is_sticky) {
         throw new Error(
           `Refusing Native Messaging host inside world-writable directory: ${dir}. Fix with: chmod o-w ${shell_single_quote(dir)}`,
+        );
+      }
+      if (is_group_writable && !(is_sticky && dir_stat.uid === 0)) {
+        throw new Error(
+          `Refusing Native Messaging host inside group-writable directory: ${dir}. Fix with: chmod g-w ${shell_single_quote(dir)}`,
         );
       }
     } catch (err) {
@@ -286,9 +366,34 @@ export function validate_native_host_target_permissions(
   return real_path;
 }
 
+/** Reject any symlink along dir and its existing parent chain up to stop_at (inclusive of dir). */
+function assert_no_symlinks_in_dir_chain(target_dir: string, stop_at: string): void {
+  const resolved_stop = path.resolve(stop_at);
+  let cur = path.resolve(target_dir);
+  const seen = new Set<string>();
+  while (!seen.has(cur)) {
+    seen.add(cur);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in Native Messaging host wrapper directory path: ${cur}`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`Refusing non-directory in Native Messaging host wrapper path: ${cur}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    if (cur === resolved_stop) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * BCM-UBS-3: Write an owner-only writable (0755) wrapper script inside a 0700 directory
- * so npm installs under umask 002 (0775) still yield a hardened manifest target.
+ * without following symlinks (O_NOFOLLOW + fstat + fchmod).
  */
 export function write_native_host_wrapper(input: {
   target_path: string;
@@ -302,23 +407,64 @@ export function write_native_host_wrapper(input: {
   const wrapper_dir = path.dirname(wrapper_path);
   const node_bin = input.node_path ?? process.execPath;
 
-  fs.mkdirSync(wrapper_dir, { recursive: true, mode: 0o700 });
   if (effective_platform !== "win32") {
+    // Reject symlinked or non-regular target path before writing wrapper.
+    const tstat = fs.lstatSync(input.target_path);
+    if (tstat.isSymbolicLink() || !tstat.isFile()) {
+      throw new Error(`Refusing symlinked or non-regular Native Messaging host target: ${input.target_path}`);
+    }
+    // lstat wrapper_dir and all its parent directories up to home_dir to reject any symlinks.
+    assert_no_symlinks_in_dir_chain(wrapper_dir, home_dir);
+    fs.mkdirSync(wrapper_dir, { recursive: true, mode: 0o700 });
+    assert_no_symlinks_in_dir_chain(wrapper_dir, home_dir);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const dstat = fs.lstatSync(wrapper_dir);
+    if (dstat.isSymbolicLink() || !dstat.isDirectory()) {
+      throw new Error(`Refusing unsafe Native Messaging host wrapper directory: ${wrapper_dir}`);
+    }
+    if (uid !== undefined && dstat.uid !== uid) {
+      throw new Error(`Refusing Native Messaging host wrapper directory owned by another user: ${wrapper_dir}`);
+    }
     fs.chmodSync(wrapper_dir, 0o700);
-    // Remove any pre-existing symlink at wrapper_path before writing.
+
+    // Refuse pre-existing symlink at wrapper_path explicitly (never follow or silently unlink).
     try {
-      if (fs.lstatSync(wrapper_path).isSymbolicLink()) fs.unlinkSync(wrapper_path);
-    } catch { /* ignore if missing */ }
+      const existing = fs.lstatSync(wrapper_path);
+      if (existing.isSymbolicLink()) {
+        throw new Error(`Refusing symlink at Native Messaging host wrapper path: ${wrapper_path}`);
+      }
+      if (!existing.isFile()) {
+        throw new Error(`Refusing non-regular file at Native Messaging host wrapper path: ${wrapper_path}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+
     const script = `#!/bin/sh\nexec ${shell_single_quote(node_bin)} ${shell_single_quote(input.target_path)} "$@"\n`;
-    fs.writeFileSync(wrapper_path, script, { encoding: "utf8", mode: 0o755 });
-    fs.chmodSync(wrapper_path, 0o755);
-    const wstat = fs.statSync(wrapper_path);
-    if ((wstat.mode & 0o022) !== 0) {
-      throw new Error(
-        `Failed to secure Native Messaging host wrapper permissions: ${wrapper_path}. Fix with: chmod 755 ${shell_single_quote(wrapper_path)}`,
-      );
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(wrapper_path, flags, 0o755);
+    try {
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile() || fstat.nlink !== 1 || (uid !== undefined && fstat.uid !== uid)) {
+        throw new Error(`Refusing unsafe Native Messaging host wrapper file descriptor: ${wrapper_path}`);
+      }
+      fs.writeFileSync(fd, script, "utf8");
+      fs.fchmodSync(fd, 0o755);
+      const after = fs.fstatSync(fd);
+      if ((after.mode & 0o022) !== 0) {
+        throw new Error(
+          `Failed to secure Native Messaging host wrapper permissions: ${wrapper_path}. Fix with: chmod 755 ${shell_single_quote(wrapper_path)}`,
+        );
+      }
+    } finally {
+      fs.closeSync(fd);
     }
   } else {
+    fs.mkdirSync(wrapper_dir, { recursive: true, mode: 0o700 });
     const script = `@echo off\r\n"${node_bin}" "${input.target_path}" %*\r\n`;
     fs.writeFileSync(wrapper_path, script, { encoding: "utf8" });
   }
@@ -328,7 +474,7 @@ export function write_native_host_wrapper(input: {
 /**
  * H3 + BCM-UBS-3: Write the Native Messaging host manifest with strict 0700 dir / 0600 file permissions.
  * When write_wrapper is true (default for CLI install-native-host), writes a 0755 owner-only wrapper
- * pointing at the validated entrypoint so standard umask-002 npm installs (0775) succeed securely.
+ * pointing at the validated entrypoint so standard umask-002 npm installs (0775) under a private user group succeed securely.
  */
 export function install_native_host_manifest(input: {
   host_path: string;
@@ -338,6 +484,7 @@ export function install_native_host_manifest(input: {
   home_dir?: string;
   write_wrapper?: boolean;
   node_path?: string;
+  is_private_group_fn?: (uid: number, gid: number) => boolean;
 }): { written: string[]; manifest: NativeHostManifest; wrapper_path?: string; windows_registry_hints: string[] } {
   const effective_platform = input.platform ?? process.platform;
   let manifest_host_path = input.host_path;
@@ -346,6 +493,7 @@ export function install_native_host_manifest(input: {
   if (input.write_wrapper) {
     const real_target = validate_native_host_target_permissions(input.host_path, effective_platform, {
       allow_group_writable_target: true,
+      is_private_group_fn: input.is_private_group_fn,
     });
     wrapper_path = write_native_host_wrapper({
       target_path: real_target,
@@ -357,6 +505,7 @@ export function install_native_host_manifest(input: {
   } else if (effective_platform !== "win32" && fs.existsSync(input.host_path)) {
     validate_native_host_target_permissions(input.host_path, effective_platform, {
       allow_group_writable_target: false,
+      is_private_group_fn: input.is_private_group_fn,
     });
   }
 
@@ -390,47 +539,100 @@ export function install_native_host_manifest(input: {
   return { written, manifest, ...(wrapper_path ? { wrapper_path } : {}), windows_registry_hints };
 }
 
+function is_own_native_host_manifest_path(manifest_host_path: string, expected_wrapper_path: string): boolean {
+  const normalized = path.resolve(manifest_host_path);
+  const expected_wrapper = path.resolve(expected_wrapper_path);
+  if (normalized === expected_wrapper) return true;
+  const base = path.basename(normalized);
+  const lower = normalized.toLowerCase();
+  if (base === "bcm-native-host" || base === "bcm-native-host.cmd" || base === "browser-companion-mcp") {
+    return lower.includes("browser-companion-mcp");
+  }
+  if (base === "index.js" && lower.includes("browser-companion-mcp")) {
+    return true;
+  }
+  return false;
+}
+
+function read_and_validate_own_manifest(manifest_path: string, expected_wrapper_path: string, platform: NodeJS.Platform): "own" | "missing" | "foreign" {
+  let fd: number;
+  try {
+    const flags = fs.constants.O_RDONLY | (platform !== "win32" ? (fs.constants.O_NOFOLLOW ?? 0) : 0);
+    fd = fs.openSync(manifest_path, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return "missing";
+    return "foreign";
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 65_536) return "foreign";
+    const raw = fs.readFileSync(fd, "utf8");
+    const parsed = JSON.parse(raw) as { name?: unknown; path?: unknown };
+    if (parsed?.name !== NATIVE_HOST_NAME) return "foreign";
+    if (typeof parsed.path !== "string" || !parsed.path.trim()) return "foreign";
+    return is_own_native_host_manifest_path(parsed.path, expected_wrapper_path) ? "own" : "foreign";
+  } catch {
+    return "foreign";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * AG-CR-204 / BCM-UBS-3: Uninstall Native Messaging host manifests for selected browser(s)
- * and remove the wrapper script once no browser manifests remain.
+ * after validating each manifest belongs to this host, and remove the wrapper once none remain.
  */
 export function uninstall_native_host_manifest(input: {
   browsers?: NativeHostBrowser[];
   platform?: NodeJS.Platform;
   home_dir?: string;
-} = {}): { removed: string[]; not_found: string[]; wrapper_removed: string | null; windows_registry_hints: string[] } {
+} = {}): {
+  removed: string[];
+  not_found: string[];
+  skipped_foreign: string[];
+  wrapper_removed: string | null;
+  windows_registry_hints: string[];
+} {
   const effective_platform = input.platform ?? process.platform;
   const home_dir = input.home_dir ?? os.homedir();
+  const wrapper_path = get_native_host_wrapper_path(effective_platform, home_dir);
   const targets = get_native_host_manifest_paths(effective_platform, input.browsers, home_dir);
   const removed: string[] = [];
   const not_found: string[] = [];
+  const skipped_foreign: string[] = [];
   const windows_registry_hints: string[] = [];
 
   for (const target of targets) {
-    if (fs.existsSync(target.manifest_path)) {
+    const kind = read_and_validate_own_manifest(target.manifest_path, wrapper_path, effective_platform);
+    if (kind === "own") {
       fs.unlinkSync(target.manifest_path);
       if (!removed.includes(target.manifest_path)) removed.push(target.manifest_path);
-    } else if (!not_found.includes(target.manifest_path)) {
-      not_found.push(target.manifest_path);
+    } else if (kind === "missing") {
+      if (!not_found.includes(target.manifest_path)) not_found.push(target.manifest_path);
+    } else {
+      if (!skipped_foreign.includes(target.manifest_path)) skipped_foreign.push(target.manifest_path);
     }
     if (target.registry_key) {
       windows_registry_hints.push(`reg delete "${target.registry_key}" /f`);
     }
   }
 
-  // Remove wrapper if no manifests remain for any supported browser.
+  // Remove wrapper only if no manifests remain for any supported browser and wrapper is a regular file (not symlink).
   const all_targets = get_native_host_manifest_paths(effective_platform, ["chrome", "brave", "edge", "chromium"], home_dir);
   const any_remaining = all_targets.some((t) => fs.existsSync(t.manifest_path));
   let wrapper_removed: string | null = null;
   if (!any_remaining) {
-    const wrapper_path = get_native_host_wrapper_path(effective_platform, home_dir);
-    if (fs.existsSync(wrapper_path)) {
-      fs.unlinkSync(wrapper_path);
-      wrapper_removed = wrapper_path;
-    }
+    try {
+      const wst = fs.lstatSync(wrapper_path);
+      if (!wst.isSymbolicLink() && wst.isFile()) {
+        fs.unlinkSync(wrapper_path);
+        wrapper_removed = wrapper_path;
+      }
+    } catch { /* ignore if missing */ }
   }
 
-  return { removed, not_found, wrapper_removed, windows_registry_hints };
+  return { removed, not_found, skipped_foreign, wrapper_removed, windows_registry_hints };
 }
 
 /**
@@ -450,8 +652,15 @@ export interface NativeIpcAuthContext {
   companion_id: string;
 }
 
-const COMPANION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
-const COMPANION_SECRET_RE = /^[0-9a-f]{64}$/;
+export const COMPANION_SECRET_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Derive an unforgeable IPC companion_id from an in-memory 256-bit companion_secret.
+ * Eliminates restart lockout, pre-claim squatting, and claimed-ID probing oracles.
+ */
+export function derive_companion_id(companion_secret: string): string {
+  return "cmp_" + crypto.createHash("sha256").update(`bcm-ipc-companion-v1:${companion_secret}`).digest("hex").slice(0, 32);
+}
 
 export class NativeIpcServer {
   private readonly socket_path: string;
@@ -460,7 +669,6 @@ export class NativeIpcServer {
   private server: net.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   /** AG-INC-049: Bind each companion_id to its 256-bit in-memory secret on first connect. */
-  private readonly companion_secrets = new Map<string, string>();
 
   constructor(private readonly runtime_dir: string, session_id: string) {
     fs.mkdirSync(runtime_dir, { recursive: true, mode: 0o700 });
@@ -541,29 +749,23 @@ export class NativeIpcServer {
               reject_and_close("unauthorized_ipc_token");
               return;
             }
-            // AG-INC-049: Bind and verify per-companion identity + 256-bit secret so another companion
-            // running as the same OS user cannot impersonate an existing companion's ID or grants.
+            // AG-INC-049 (Findings 1-3): Stateless cryptographic companion identity derived from 256-bit
+            // in-memory companion_secret. Uniform failure error with zero state mutation prevents restart
+            // lockout, pre-claim squatting, and claimed-ID probing oracles.
+            const csecret = typeof parsed.companion_secret === "string" ? parsed.companion_secret.trim() : "";
+            if (!COMPANION_SECRET_RE.test(csecret)) {
+              reject_and_close("companion_auth_failed");
+              return;
+            }
+            const expected_id = derive_companion_id(csecret);
             if (parsed.companion_id !== undefined) {
               const cid = typeof parsed.companion_id === "string" ? parsed.companion_id.trim() : "";
-              const csecret = typeof parsed.companion_secret === "string" ? parsed.companion_secret.trim() : "";
-              if (!COMPANION_ID_RE.test(cid) || !COMPANION_SECRET_RE.test(csecret)) {
-                reject_and_close("companion_secret_required");
+              if (!cid || !constant_time_equal(cid, expected_id)) {
+                reject_and_close("companion_auth_failed");
                 return;
               }
-              const existing = this.companion_secrets.get(cid);
-              if (existing !== undefined) {
-                if (!constant_time_equal(csecret, existing)) {
-                  reject_and_close("companion_identity_mismatch");
-                  return;
-                }
-              } else {
-                this.companion_secrets.set(cid, csecret);
-              }
-              auth_ctx = { companion_id: cid };
-            } else {
-              // Anonymous raw socket gets a single-connection ephemeral ID that owns no companion's grants.
-              auth_ctx = { companion_id: `ephemeral:${crypto.randomBytes(16).toString("hex")}` };
             }
+            auth_ctx = { companion_id: expected_id };
             authenticated = true;
             socket.write(JSON.stringify({ ok: true, type: "auth_ok" }) + "\n");
             continue;
@@ -753,7 +955,7 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
       if (op === "end_user_browser_session") {
         const result = await this.manager.end_user_browser_session(
           typeof msg.grant_id === "string" ? msg.grant_id : undefined,
-          verified_companion_id ? { companion_id: verified_companion_id } : undefined,
+          verified_companion_id ? { companion_id: verified_companion_id, agent_id: caller_agent_id } : undefined,
         );
         return { ok: true, result };
       }
@@ -1008,8 +1210,8 @@ export class NativeIpcClient {
     const safe_id = options.session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
     this.token_path = path.join(options.runtime_dir, `ubs-${safe_id}.token`);
     this.timeout_ms = options.timeout_ms ?? 20_000;
-    this.companion_id = options.companion_id?.trim() || crypto.randomUUID();
     this.companion_secret = options.companion_secret?.trim() || crypto.randomBytes(32).toString("hex");
+    this.companion_id = options.companion_id?.trim() || derive_companion_id(this.companion_secret);
   }
 
   request(message: Record<string, unknown>, timeout_override_ms?: number): Promise<Record<string, unknown>> {

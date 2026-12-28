@@ -644,7 +644,7 @@ test("AG-CR-131 [H3 & M1 & M3]: MV3 manifest pinning, chrome.storage.session onl
       // Valid token authenticates and exchanges message.
       const good_reply = await new Promise<string>((resolve, reject) => {
         const s = net.createConnection(socket_path, () => {
-          s.write(JSON.stringify({ type: "auth", token: real_token }) + "\n");
+          s.write(JSON.stringify({ type: "auth", token: real_token, companion_secret: "a".repeat(64) }) + "\n");
         });
         let out = "";
         let sent_ping = false;

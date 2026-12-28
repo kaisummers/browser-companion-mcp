@@ -628,7 +628,7 @@ test("re-audit [Low]: group-writable host binary rejected, IPC line cap, permiss
       const token = fs.readFileSync(token_path, "utf8").trim();
       const reply = await new Promise<string>((resolve, reject) => {
         const s = net.createConnection(socket_path, () => {
-          s.write(JSON.stringify({ type: "auth", token }) + "\n");
+          s.write(JSON.stringify({ type: "auth", token, companion_secret: "b".repeat(64) }) + "\n");
           s.write("x".repeat(MAX_IPC_LINE_BYTES + 10));
         });
         let out = "";
@@ -641,7 +641,7 @@ test("re-audit [Low]: group-writable host binary rejected, IPC line cap, permiss
       // Loosened runtime dir permissions -> connection refused by best-effort peer check.
       fs.chmodSync(ipc_dir, 0o755);
       const insecure = await new Promise<string>((resolve, reject) => {
-        const s = net.createConnection(socket_path, () => s.write(JSON.stringify({ type: "auth", token }) + "\n"));
+        const s = net.createConnection(socket_path, () => s.write(JSON.stringify({ type: "auth", token, companion_secret: "b".repeat(64) }) + "\n"));
         let out = "";
         s.on("data", (c) => (out += c.toString("utf8")));
         s.on("close", () => resolve(out));

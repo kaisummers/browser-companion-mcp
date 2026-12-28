@@ -252,7 +252,8 @@ export interface EndUserBrowserSessionResult {
   ok: boolean;
   error?: string;
   revoked_grant_ids: string[];
-  detached_tab_ids: number[];
+  detached_tab_handles: string[];
+  detached_tab_count: number;
   cleared_pending_requests: number;
 }
 
@@ -428,7 +429,7 @@ export class UserBrowserSessionManager {
   private readonly active_grants = new Map<string, UserSessionGrant>();
   private readonly grant_tokens = new Map<string, string>();
   private readonly approval_waiters = new Map<string, Array<(res: WaitForApprovalResult) => void>>();
-  private readonly recent_resolutions = new Map<string, { companion_id?: string; recorded_at: number; result: WaitForApprovalResult }>();
+  private readonly recent_resolutions = new Map<string, { companion_id?: string; agent_id?: string; recorded_at: number; result: WaitForApprovalResult }>();
 
   constructor(options: UserBrowserSessionManagerOptions = {}) {
     this.clock = options.clock ?? (() => Date.now());
@@ -445,9 +446,9 @@ export class UserBrowserSessionManager {
     return this.bridge;
   }
 
-  private notify_approval_waiters(request_id: string, companion_id: string | undefined, result: WaitForApprovalResult): void {
+  private notify_approval_waiters(request_id: string, companion_id: string | undefined, result: WaitForApprovalResult, agent_id?: string): void {
     const now = this.clock();
-    this.recent_resolutions.set(request_id, { companion_id, recorded_at: now, result });
+    this.recent_resolutions.set(request_id, { companion_id, agent_id, recorded_at: now, result });
     if (this.recent_resolutions.size > 128) {
       for (const [k, v] of this.recent_resolutions.entries()) {
         if (now - v.recorded_at > 5 * 60_000) this.recent_resolutions.delete(k);
@@ -472,7 +473,7 @@ export class UserBrowserSessionManager {
           ok: false,
           status: "expired",
           request_id: req_id,
-        });
+        }, challenge.agent_id);
       }
     }
     for (const [grant_id, grant] of this.active_grants.entries()) {
@@ -733,7 +734,7 @@ export class UserBrowserSessionManager {
       expires_at: expires_iso,
       granted_tab_handles: [...tab_handles],
       granted_tabs,
-    });
+    }, challenge.agent_id);
 
     return {
       ok: true,
@@ -763,7 +764,7 @@ export class UserBrowserSessionManager {
         ok: false,
         status: "denied",
         request_id,
-      });
+      }, challenge?.agent_id);
     }
     return deleted;
   }
@@ -783,6 +784,12 @@ export class UserBrowserSessionManager {
           "Refusing wait_for_approval: caller companion does not own this session request.",
         );
       }
+      if (recent.agent_id && (caller !== undefined || Boolean(recent.companion_id)) && (!caller?.agent_id || !constant_time_equal(caller.agent_id, recent.agent_id))) {
+        throw new UserBrowserSessionError(
+          "grant_owner_mismatch",
+          "Refusing wait_for_approval: caller agent does not own this session request.",
+        );
+      }
       return recent.result;
     }
 
@@ -794,6 +801,12 @@ export class UserBrowserSessionManager {
       throw new UserBrowserSessionError(
         "grant_owner_mismatch",
         "Refusing wait_for_approval: caller companion does not own this session request.",
+      );
+    }
+    if (challenge.agent_id && (caller !== undefined || Boolean(challenge.companion_id)) && (!caller?.agent_id || !constant_time_equal(caller.agent_id, challenge.agent_id))) {
+      throw new UserBrowserSessionError(
+        "grant_owner_mismatch",
+        "Refusing wait_for_approval: caller agent does not own this session request.",
       );
     }
 
@@ -863,8 +876,10 @@ export class UserBrowserSessionManager {
     const now = this.clock();
     const revoked_grant_ids: string[] = [];
     const detached_tab_ids = new Set<number>();
+    const detached_tab_handles = new Set<string>();
     let cleared_pending_requests = 0;
     const caller_cid = caller?.companion_id;
+    const caller_agent = caller?.agent_id;
 
     if (grant_id) {
       const grant = this.active_grants.get(grant_id);
@@ -875,6 +890,12 @@ export class UserBrowserSessionManager {
             "Refusing to revoke user-browser session grant owned by another companion.",
           );
         }
+        if (grant.agent_id && (caller !== undefined || Boolean(grant.companion_id)) && (!caller_agent || !constant_time_equal(caller_agent, grant.agent_id))) {
+          throw new UserBrowserSessionError(
+            "grant_owner_mismatch",
+            "Refusing to revoke user-browser session grant owned by another agent.",
+          );
+        }
         grant.revoked_at = now;
         this.active_grants.delete(grant_id);
         this.grant_tokens.delete(grant_id);
@@ -883,20 +904,24 @@ export class UserBrowserSessionManager {
           detached_tab_ids.add(tab_id);
           const entry = this.tab_grants.get(tab_id);
           if (entry?.grant_id === grant_id) {
+            detached_tab_handles.add(entry.tab_handle);
             this.tab_grants.delete(tab_id);
             this.handle_grants.delete(entry.tab_handle);
           }
         }
         for (const tab_handle of grant.tab_handles) {
+          detached_tab_handles.add(tab_handle);
           if (this.handle_grants.get(tab_handle)?.grant_id === grant_id) {
             this.handle_grants.delete(tab_handle);
           }
         }
       }
     } else if (caller_cid) {
-      // AG-INC-049: When a companion revokes without a grant_id, only revoke its own grants & pending challenges.
+      // AG-INC-049: When a companion revokes without a grant_id, only revoke its own grants & pending challenges
+      // (and when caller_agent is supplied or grant has agent_id, enforce matching agent_id).
       for (const [id, grant] of [...this.active_grants.entries()]) {
         if (!grant.companion_id || !constant_time_equal(caller_cid, grant.companion_id)) continue;
+        if (grant.agent_id && (!caller_agent || !constant_time_equal(caller_agent, grant.agent_id))) continue;
         grant.revoked_at = now;
         this.active_grants.delete(id);
         this.grant_tokens.delete(id);
@@ -905,26 +930,28 @@ export class UserBrowserSessionManager {
           detached_tab_ids.add(tab_id);
           const entry = this.tab_grants.get(tab_id);
           if (entry?.grant_id === id) {
+            detached_tab_handles.add(entry.tab_handle);
             this.tab_grants.delete(tab_id);
             this.handle_grants.delete(entry.tab_handle);
           }
         }
         for (const tab_handle of grant.tab_handles) {
+          detached_tab_handles.add(tab_handle);
           if (this.handle_grants.get(tab_handle)?.grant_id === id) {
             this.handle_grants.delete(tab_handle);
           }
         }
       }
       for (const [req_id, challenge] of [...this.pending_challenges.entries()]) {
-        if (challenge.companion_id && constant_time_equal(caller_cid, challenge.companion_id)) {
-          this.pending_challenges.delete(req_id);
-          cleared_pending_requests += 1;
-          this.notify_approval_waiters(req_id, challenge.companion_id, {
-            ok: false,
-            status: "denied",
-            request_id: req_id,
-          });
-        }
+        if (!challenge.companion_id || !constant_time_equal(caller_cid, challenge.companion_id)) continue;
+        if (challenge.agent_id && (!caller_agent || !constant_time_equal(caller_agent, challenge.agent_id))) continue;
+        this.pending_challenges.delete(req_id);
+        cleared_pending_requests += 1;
+        this.notify_approval_waiters(req_id, challenge.companion_id, {
+          ok: false,
+          status: "denied",
+          request_id: req_id,
+        }, challenge.agent_id);
       }
     } else {
       for (const [id, grant] of this.active_grants.entries()) {
@@ -932,6 +959,9 @@ export class UserBrowserSessionManager {
         revoked_grant_ids.push(id);
         for (const tab_id of grant.tab_ids) {
           detached_tab_ids.add(tab_id);
+        }
+        for (const tab_handle of grant.tab_handles) {
+          detached_tab_handles.add(tab_handle);
         }
       }
       this.active_grants.clear();
@@ -944,7 +974,7 @@ export class UserBrowserSessionManager {
           ok: false,
           status: "denied",
           request_id: req_id,
-        });
+        }, challenge.agent_id);
       }
       this.pending_challenges.clear();
     }
@@ -955,10 +985,12 @@ export class UserBrowserSessionManager {
       }
     }
 
+    const handles = [...detached_tab_handles];
     return {
       ok: true,
       revoked_grant_ids,
-      detached_tab_ids: [...detached_tab_ids],
+      detached_tab_handles: handles,
+      detached_tab_count: detached_tab_ids.size,
       cleared_pending_requests,
     };
   }
@@ -1031,8 +1063,8 @@ export class UserBrowserSessionManager {
     return { allowed: true };
   }
 
-  /** AG-INC-049: Enforce that the authenticated caller matches the grant's owning companion and agent. */
-  private assert_caller_owns_entry(entry: TabGrantEntry, caller?: UserSessionCallerIdentity): void {
+  /** AG-INC-049 (Finding 4): Enforce that the authenticated caller matches the grant's owning companion and agent. */
+  private assert_caller_owns_entry(entry: TabGrantEntry, caller?: UserSessionCallerIdentity, require_agent = false): void {
     if (entry.companion_id) {
       if (!caller?.companion_id || !constant_time_equal(caller.companion_id, entry.companion_id)) {
         throw new UserBrowserSessionError(
@@ -1041,11 +1073,13 @@ export class UserBrowserSessionManager {
         );
       }
     }
-    if (caller?.agent_id !== undefined && entry.agent_id && caller.agent_id !== entry.agent_id) {
-      throw new UserBrowserSessionError(
-        "grant_owner_mismatch",
-        "Refusing command: caller agent does not match the approved user-browser session grant.",
-      );
+    if (entry.agent_id && (require_agent || caller !== undefined || Boolean(entry.companion_id))) {
+      if (!caller?.agent_id || !constant_time_equal(caller.agent_id, entry.agent_id)) {
+        throw new UserBrowserSessionError(
+          "grant_owner_mismatch",
+          "Refusing command: caller agent does not match the approved user-browser session grant.",
+        );
+      }
     }
     if (caller?.grant_id && entry.grant_id !== caller.grant_id) {
       throw new UserBrowserSessionError(
@@ -1073,7 +1107,7 @@ export class UserBrowserSessionManager {
         "Refusing command: tab handle is not covered by any active user-browser session grant.",
       );
     }
-    this.assert_caller_owns_entry(entry, caller);
+    this.assert_caller_owns_entry(entry, caller, true);
     return entry;
   }
 
