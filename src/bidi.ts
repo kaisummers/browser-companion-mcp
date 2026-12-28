@@ -497,6 +497,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
       this.emit("Network.requestWillBeSent", {
         requestId: String(params?.request?.request ?? ""),
         type: undefined,
+        timestamp: params?.timestamp,
         request: { url: params?.request?.url, method: params?.request?.method },
       }, context);
     } else if (method === "network.responseCompleted") {

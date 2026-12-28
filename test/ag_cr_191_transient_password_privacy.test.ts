@@ -215,6 +215,23 @@ async function run_transient_password_e2e(browser_bin: string, label: string): P
       clean_texts.some((t) => t.includes("after-transient-clean-191")),
       `${label}: clean log after transient password window must be captured, got ${JSON.stringify(clean_texts)}`,
     );
+
+    // 6. A fresh top-level navigation starts a clean document: later benign logs must still be captured,
+    //    and the earlier transient secret must not reappear from a Chromium console replay.
+    await comp.navigateTab(tid, base_url + "?fresh=1");
+    await sleep(300);
+    await comp.evaluatePage(tid, 'console.log("after-fresh-navigation-191"); true');
+    await sleep(300);
+    const fresh_logs = (await comp.getConsoleLogs(tid, { limit: 100 })) as { entries?: Array<{ text?: string }> };
+    const fresh_texts = (fresh_logs.entries ?? []).map((e) => String(e.text ?? ""));
+    assert.ok(
+      fresh_texts.some((t) => t.includes("after-fresh-navigation-191")),
+      `${label}: benign log after fresh navigation must be captured, got ${JSON.stringify(fresh_texts)}`,
+    );
+    assert.ok(
+      !fresh_texts.some((t) => t.includes("secret-while-password-present-191") || t.includes("secret-during-type-toggle-191")),
+      `${label}: transient secret must stay dropped after fresh navigation, got ${JSON.stringify(fresh_texts)}`,
+    );
   } finally {
     try {
       await comp.stop();

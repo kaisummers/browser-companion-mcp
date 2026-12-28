@@ -129,13 +129,24 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
   const w = window;
   if (!w.__bcmPrivWatch) {
     const run_check = () => (${PRIVACY_BOOLEAN_CHECK_SCRIPT});
-    const st = { seen: false, check: run_check, scan: null };
+    const st = { seen: false, check: run_check, scan: null, had_private: false, cleared_at: null };
     const observed_roots = new WeakSet();
     const hooked_frames = new WeakSet();
     const hooked_protos = new WeakSet();
     const observer_opts = { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src', 'data'] };
     // AG-CR-191: fail closed — if the boolean check throws, treat the interval as private.
-    const scan = () => { try { if (!st.seen && run_check().reason) st.seen = true; } catch { st.seen = true; } };
+    const scan = () => {
+      try {
+        if (run_check().reason) {
+          st.seen = true;
+          st.had_private = true;
+          st.cleared_at = null;
+        } else if (st.had_private && st.cleared_at == null) {
+          // Private field is gone: remember when this document last left a private interval.
+          st.cleared_at = Date.now();
+        }
+      } catch { st.seen = true; st.had_private = true; st.cleared_at = null; }
+    };
     const frame_doc = (el) => {
       try { return el.contentDocument || (typeof el.getSVGDocument === 'function' ? el.getSVGDocument() : null); } catch { return null; }
     };
@@ -224,6 +235,14 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
   try { if (st.scan) st.scan(); } catch { st.seen = true; }
   const res = st.check();
   const seen = st.seen || Boolean(res.reason);
+  if (res.reason) {
+    st.had_private = true;
+    st.cleared_at = null;
+  } else if ((seen || st.had_private) && st.cleared_at == null) {
+    st.cleared_at = Date.now();
+  }
   st.seen = Boolean(res.reason);
-  return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen };
+  // private_until_ms: epoch ms while a private field is showing, else when the last private interval ended.
+  const private_until_ms = res.reason ? Date.now() : (st.had_private ? st.cleared_at : null);
+  return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen, private_until_ms };
 })()`;

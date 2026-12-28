@@ -328,6 +328,15 @@ export class Companion {
   private runtime_console_enabled = new Set<string>();
   /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
   private console_seen_stamps = new Map<string, Set<string>>();
+  /**
+   * AG-CR-191: epoch ms through which console entries on a tab may have been emitted while a private
+   * field was showing. Lazy Chromium Runtime.enable replays earlier console messages after an
+   * intervening privacy probe has already consumed the sticky seen flag, so replayed entries at or
+   * before this time are dropped even when the later probe reports seen=false.
+   */
+  private private_until_ms = new Map<string, number>();
+  /** Emission timestamps for pending console entries (not returned to callers). */
+  private log_emitted_at_ms = new WeakMap<object, number>();
   /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
   private readonly agent_icon_override: agent_icon_override;
 
@@ -3574,27 +3583,40 @@ export class Companion {
       seen.add(stamp);
       if (seen.size > 4000) seen.delete(seen.values().next().value as string);
     }
+    const note_console_time = (entry: object, ts: unknown) => {
+      if (typeof ts === "number" && Number.isFinite(ts)) this.log_emitted_at_ms.set(entry, ts);
+    };
     if (method === "Runtime.consoleAPICalled") {
-      o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
+      const entry = { at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) };
+      note_console_time(entry, params?.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Runtime.exceptionThrown") {
       const d = params?.exceptionDetails ?? {};
-      o.pendConsole.push({
+      const entry = {
         at: new Date().toISOString(), level: "pageerror",
         text: sanitizeText(String(d.exception?.description ?? d.text ?? "Uncaught error")),
         ...(d.url ? { url: sanitizeUrl(d.url) } : {}),
         ...(typeof d.lineNumber === "number" ? { line: d.lineNumber + 1 } : {}),
-      });
+      };
+      note_console_time(entry, params?.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Log.entryAdded") {
       const e = params?.entry ?? {};
-      o.pendConsole.push({ at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
+      const entry = { at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) };
+      note_console_time(entry, e.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Network.requestWillBeSent") {
-      o.pendNetwork.push({
+      const entry = {
         id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(),
         method: String(params?.request?.method ?? "GET"),
         url: sanitizeUrl(params?.request?.url),
         ...(params?.type ? { type: String(params.type) } : {}),
         ...(params?.redirectResponse ? { status: params.redirectResponse.status } : {}),
-      });
+      };
+      // CDP wallTime is epoch seconds; BiDi timestamp is epoch milliseconds.
+      if (typeof params?.wallTime === "number" && Number.isFinite(params.wallTime)) this.log_emitted_at_ms.set(entry, params.wallTime * 1000);
+      else if (typeof params?.timestamp === "number" && Number.isFinite(params.timestamp)) this.log_emitted_at_ms.set(entry, params.timestamp);
+      o.pendNetwork.push(entry);
     } else {
       o.pendNetwork.push({ id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(), method: "", url: "", failed: "__update__:" + method + ":" + JSON.stringify({ s: params?.response?.status, t: params?.type, e: params?.errorText }) });
     }
@@ -3618,25 +3640,43 @@ export class Companion {
    * AG-CR-024: boolean-only privacy probe that also reports whether a private field was present at any
    * moment since the previous probe (sticky page watch), including cross-site frames.
    */
+  private note_private_until(targetId: string, until: unknown): void {
+    if (typeof until !== "number" || !Number.isFinite(until)) return;
+    const prev = this.private_until_ms.get(targetId) ?? 0;
+    if (until > prev) this.private_until_ms.set(targetId, until);
+  }
+
   private async probePrivate(h: BrowserHandle, targetId: string, sessionId: string): Promise<{ now: boolean; seen: boolean; failed: boolean }> {
-    if (this.privacyLocks.get(targetId)?.locked) return { now: true, seen: true, failed: false };
+    if (this.privacyLocks.get(targetId)?.locked) {
+      this.note_private_until(targetId, Date.now());
+      return { now: true, seen: true, failed: false };
+    }
     if (this.observations.get(targetId)?.dialog) return { now: false, seen: false, failed: true };
     const url = await this.getTargetUrl(h, targetId).catch(() => undefined);
-    if (detectSensitiveUrl(url)) return { now: true, seen: true, failed: false };
+    if (detectSensitiveUrl(url)) {
+      this.note_private_until(targetId, Date.now());
+      return { now: true, seen: true, failed: false };
+    }
     let now = false, seen = false;
     try {
-      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
+      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
       now = Boolean(res?.reason);
       seen = Boolean(res?.seen) || now;
+      this.note_private_until(targetId, res?.private_until_ms);
+      if ((seen || now) && typeof res?.private_until_ms !== "number") this.note_private_until(targetId, Date.now());
       if (res?.crossOriginFrames?.length) {
-        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
+        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; this.note_private_until(targetId, Date.now()); }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
           const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
           for (const f of kids) {
-            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
             if (fr?.reason) now = true;
-            if (fr?.reason || fr?.seen) seen = true;
+            if (fr?.reason || fr?.seen) {
+              seen = true;
+              if (typeof fr?.private_until_ms === "number") this.note_private_until(targetId, fr.private_until_ms);
+              else this.note_private_until(targetId, Date.now());
+            }
           }
         }
       }
@@ -3667,8 +3707,25 @@ export class Companion {
       drop(); return;
     }
     if (pr.failed || pr.now || pr.seen) { drop(); return; }
-    for (const e of pc) pushConsole(o, e);
+    const private_until = this.private_until_ms.get(tid);
+    for (const e of pc) {
+      if (private_until !== undefined) {
+        const emitted = this.log_emitted_at_ms.get(e);
+        // Fail closed: a console entry with no emission time cannot be proven to be after the private interval.
+        if (emitted === undefined || emitted <= private_until) continue;
+      }
+      pushConsole(o, e);
+    }
     for (const n of pn) {
+      if (n.method !== "" && private_until !== undefined) {
+        const emitted = this.log_emitted_at_ms.get(n);
+        // Fail closed: a request that may have started during a private interval is dropped even if
+        // an earlier flush already consumed the sticky seen flag before this event arrived.
+        if (emitted === undefined || emitted <= private_until) {
+          o.droppedRequests.add(n.id);
+          continue;
+        }
+      }
       if (n.method !== "") {
         const { failed, ...rest } = n;
         const existing = o.network.find((x) => x.id === n.id);
