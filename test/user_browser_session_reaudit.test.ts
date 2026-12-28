@@ -343,14 +343,28 @@ test("re-audit [H5]: --deny-sites reaches both managers; MCP <-> NativeIpcServer
       }
     }, 5);
     try {
-      const read = await companion.user_browser_tab_action({ tab_id: 6, operation: "read_page_summary" });
+      // AG-INC-049 + BCM-UBS-2: Companion learns its opaque tab_handle via live host status; raw tab_id is refused.
+      const live_status = await companion.get_user_browser_session_status();
+      assert.equal(live_status.active, true);
+      assert.equal(live_status.native_host_connected, true);
+      assert.equal(live_status.granted_tab_handles.length, 1);
+      const tab_handle = live_status.granted_tab_handles[0];
+      assert.match(tab_handle, /^utab_[0-9a-f]{32}$/);
+      assert.deepEqual(live_status.granted_tab_ids, []);
+
+      await assert.rejects(
+        () => companion.user_browser_tab_action({ tab_id: 6, operation: "read_page_summary" }),
+        (err: unknown) => err instanceof UserBrowserSessionError && err.code === "opaque_tab_handle_required",
+      );
+
+      const read = await companion.user_browser_tab_action({ tab_handle, operation: "read_page_summary" });
       assert.deepEqual(read, { title: "Example" });
       await assert.rejects(
-        () => companion.user_browser_tab_action({ tab_id: 6, method: "Runtime.evaluate", params: { expression: "document.cookie" } }),
+        () => companion.user_browser_tab_action({ tab_handle, method: "Runtime.evaluate", params: { expression: "document.cookie" } }),
         (err: unknown) => err instanceof UserBrowserSessionError && err.code === "cdp_method_not_allowed",
       );
       await assert.rejects(
-        () => companion.user_browser_tab_action({ tab_id: 99, operation: "read_page_summary" }),
+        () => companion.user_browser_tab_action({ tab_handle: "utab_" + "0".repeat(32), operation: "read_page_summary" }),
         (err: unknown) => err instanceof UserBrowserSessionError && err.code === "tab_not_granted",
       );
     } finally {

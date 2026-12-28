@@ -20,6 +20,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   constant_time_equal,
+  is_opaque_tab_handle,
   type ApprovedTabDescriptor,
   type UserBrowserSessionManager,
   type UserSessionBridgeAdapter,
@@ -196,8 +197,137 @@ export function get_native_host_manifest_paths(
 }
 
 /**
- * H3: Write the Native Messaging host manifest with strict 0700 dir / 0600 file permissions.
- * Refuses world-writable host binaries on POSIX if the path exists locally.
+ * BCM-UBS-3 / AG-CR-204: Resolve the owner-only writable (0755) wrapper path for Native Messaging manifests.
+ */
+export function get_native_host_wrapper_path(
+  platform: NodeJS.Platform = process.platform,
+  home_dir: string = os.homedir(),
+): string {
+  if (platform === "win32") {
+    const local_app_data = process.env.LOCALAPPDATA || path.join(home_dir, "AppData", "Local");
+    return path.join(local_app_data, "browser-companion-mcp", "native-host", "bcm-native-host.cmd");
+  }
+  const data_root = process.env.XDG_DATA_HOME || path.join(home_dir, ".local", "share");
+  return path.join(data_root, "browser-companion-mcp", "native-host", "bcm-native-host");
+}
+
+function shell_single_quote(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * BCM-UBS-3: Validate the real host target and its parent directories safely on POSIX.
+ * Always refuses world-writable targets or world-writable non-sticky ancestor directories,
+ * and returns actionable chmod remediation commands on failure.
+ */
+export function validate_native_host_target_permissions(
+  host_path: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: { allow_group_writable_target?: boolean },
+): string {
+  if (platform === "win32") return path.resolve(host_path);
+  let real_path: string;
+  try {
+    real_path = fs.realpathSync(host_path);
+  } catch {
+    throw new Error(
+      `Native Messaging host target does not exist or has a broken symlink: ${host_path}. Reinstall browser-companion-mcp and re-run install-native-host.`,
+    );
+  }
+
+  const stat = fs.statSync(real_path);
+  if (!stat.isFile()) {
+    throw new Error(`Native Messaging host target is not a regular file: ${real_path}`);
+  }
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if ((stat.mode & 0o002) !== 0) {
+    throw new Error(
+      `Refusing world-writable Native Messaging host binary: ${real_path}. Fix with: chmod 755 ${shell_single_quote(real_path)}`,
+    );
+  }
+
+  if (!options?.allow_group_writable_target) {
+    if ((stat.mode & 0o022) !== 0) {
+      throw new Error(
+        `Refusing group- or world-writable Native Messaging host binary: ${host_path}. Fix with: chmod 755 ${shell_single_quote(real_path)}`,
+      );
+    }
+  } else if (uid !== undefined && stat.uid !== uid && stat.uid !== 0) {
+    throw new Error(
+      `Refusing Native Messaging host binary owned by another user (uid ${stat.uid}): ${real_path}. Reinstall under your user account or root.`,
+    );
+  }
+
+  // Walk parent directories and refuse world-writable non-sticky directories.
+  let dir = path.dirname(real_path);
+  const visited = new Set<string>();
+  while (!visited.has(dir)) {
+    visited.add(dir);
+    try {
+      const dir_stat = fs.statSync(dir);
+      const is_world_writable = (dir_stat.mode & 0o002) !== 0;
+      const is_sticky = (dir_stat.mode & 0o1000) !== 0;
+      if (is_world_writable && !is_sticky) {
+        throw new Error(
+          `Refusing Native Messaging host inside world-writable directory: ${dir}. Fix with: chmod o-w ${shell_single_quote(dir)}`,
+        );
+      }
+    } catch (err) {
+      if ((err as Error).message.startsWith("Refusing ")) throw err;
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  return real_path;
+}
+
+/**
+ * BCM-UBS-3: Write an owner-only writable (0755) wrapper script inside a 0700 directory
+ * so npm installs under umask 002 (0775) still yield a hardened manifest target.
+ */
+export function write_native_host_wrapper(input: {
+  target_path: string;
+  platform?: NodeJS.Platform;
+  home_dir?: string;
+  node_path?: string;
+}): string {
+  const effective_platform = input.platform ?? process.platform;
+  const home_dir = input.home_dir ?? os.homedir();
+  const wrapper_path = get_native_host_wrapper_path(effective_platform, home_dir);
+  const wrapper_dir = path.dirname(wrapper_path);
+  const node_bin = input.node_path ?? process.execPath;
+
+  fs.mkdirSync(wrapper_dir, { recursive: true, mode: 0o700 });
+  if (effective_platform !== "win32") {
+    fs.chmodSync(wrapper_dir, 0o700);
+    // Remove any pre-existing symlink at wrapper_path before writing.
+    try {
+      if (fs.lstatSync(wrapper_path).isSymbolicLink()) fs.unlinkSync(wrapper_path);
+    } catch { /* ignore if missing */ }
+    const script = `#!/bin/sh\nexec ${shell_single_quote(node_bin)} ${shell_single_quote(input.target_path)} "$@"\n`;
+    fs.writeFileSync(wrapper_path, script, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(wrapper_path, 0o755);
+    const wstat = fs.statSync(wrapper_path);
+    if ((wstat.mode & 0o022) !== 0) {
+      throw new Error(
+        `Failed to secure Native Messaging host wrapper permissions: ${wrapper_path}. Fix with: chmod 755 ${shell_single_quote(wrapper_path)}`,
+      );
+    }
+  } else {
+    const script = `@echo off\r\n"${node_bin}" "${input.target_path}" %*\r\n`;
+    fs.writeFileSync(wrapper_path, script, { encoding: "utf8" });
+  }
+  return wrapper_path;
+}
+
+/**
+ * H3 + BCM-UBS-3: Write the Native Messaging host manifest with strict 0700 dir / 0600 file permissions.
+ * When write_wrapper is true (default for CLI install-native-host), writes a 0755 owner-only wrapper
+ * pointing at the validated entrypoint so standard umask-002 npm installs (0775) succeed securely.
  */
 export function install_native_host_manifest(input: {
   host_path: string;
@@ -205,17 +335,32 @@ export function install_native_host_manifest(input: {
   browsers?: NativeHostBrowser[];
   platform?: NodeJS.Platform;
   home_dir?: string;
-}): { written: string[]; manifest: NativeHostManifest; windows_registry_hints: string[] } {
+  write_wrapper?: boolean;
+  node_path?: string;
+}): { written: string[]; manifest: NativeHostManifest; wrapper_path?: string; windows_registry_hints: string[] } {
   const effective_platform = input.platform ?? process.platform;
-  if (effective_platform !== "win32" && fs.existsSync(input.host_path)) {
-    const stat = fs.statSync(input.host_path);
-    if ((stat.mode & 0o022) !== 0) {
-      throw new Error(`Refusing group- or world-writable Native Messaging host binary: ${input.host_path}`);
-    }
+  let manifest_host_path = input.host_path;
+  let wrapper_path: string | undefined;
+
+  if (input.write_wrapper) {
+    const real_target = validate_native_host_target_permissions(input.host_path, effective_platform, {
+      allow_group_writable_target: true,
+    });
+    wrapper_path = write_native_host_wrapper({
+      target_path: real_target,
+      platform: effective_platform,
+      home_dir: input.home_dir,
+      node_path: input.node_path,
+    });
+    manifest_host_path = wrapper_path;
+  } else if (effective_platform !== "win32" && fs.existsSync(input.host_path)) {
+    validate_native_host_target_permissions(input.host_path, effective_platform, {
+      allow_group_writable_target: false,
+    });
   }
 
   const manifest = build_native_host_manifest({
-    host_path: input.host_path,
+    host_path: manifest_host_path,
     extension_ids: input.extension_ids,
   });
   const targets = get_native_host_manifest_paths(effective_platform, input.browsers, input.home_dir);
@@ -241,7 +386,50 @@ export function install_native_host_manifest(input: {
     }
   }
 
-  return { written, manifest, windows_registry_hints };
+  return { written, manifest, ...(wrapper_path ? { wrapper_path } : {}), windows_registry_hints };
+}
+
+/**
+ * AG-CR-204 / BCM-UBS-3: Uninstall Native Messaging host manifests for selected browser(s)
+ * and remove the wrapper script once no browser manifests remain.
+ */
+export function uninstall_native_host_manifest(input: {
+  browsers?: NativeHostBrowser[];
+  platform?: NodeJS.Platform;
+  home_dir?: string;
+} = {}): { removed: string[]; not_found: string[]; wrapper_removed: string | null; windows_registry_hints: string[] } {
+  const effective_platform = input.platform ?? process.platform;
+  const home_dir = input.home_dir ?? os.homedir();
+  const targets = get_native_host_manifest_paths(effective_platform, input.browsers, home_dir);
+  const removed: string[] = [];
+  const not_found: string[] = [];
+  const windows_registry_hints: string[] = [];
+
+  for (const target of targets) {
+    if (fs.existsSync(target.manifest_path)) {
+      fs.unlinkSync(target.manifest_path);
+      if (!removed.includes(target.manifest_path)) removed.push(target.manifest_path);
+    } else if (!not_found.includes(target.manifest_path)) {
+      not_found.push(target.manifest_path);
+    }
+    if (target.registry_key) {
+      windows_registry_hints.push(`reg delete "${target.registry_key}" /f`);
+    }
+  }
+
+  // Remove wrapper if no manifests remain for any supported browser.
+  const all_targets = get_native_host_manifest_paths(effective_platform, ["chrome", "brave", "edge", "chromium"], home_dir);
+  const any_remaining = all_targets.some((t) => fs.existsSync(t.manifest_path));
+  let wrapper_removed: string | null = null;
+  if (!any_remaining) {
+    const wrapper_path = get_native_host_wrapper_path(effective_platform, home_dir);
+    if (fs.existsSync(wrapper_path)) {
+      fs.unlinkSync(wrapper_path);
+      wrapper_removed = wrapper_path;
+    }
+  }
+
+  return { removed, not_found, wrapper_removed, windows_registry_hints };
 }
 
 /**
@@ -257,12 +445,21 @@ export function resolve_native_ipc_endpoint(runtime_dir: string, session_id: str
   return path.join(runtime_dir, `ubs-${safe_id}.sock`);
 }
 
+export interface NativeIpcAuthContext {
+  companion_id: string;
+}
+
+const COMPANION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const COMPANION_SECRET_RE = /^[0-9a-f]{64}$/;
+
 export class NativeIpcServer {
   private readonly socket_path: string;
   private readonly token_path: string;
   private readonly token: string;
   private server: net.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
+  /** AG-INC-049: Bind each companion_id to its 256-bit in-memory secret on first connect. */
+  private readonly companion_secrets = new Map<string, string>();
 
   constructor(private readonly runtime_dir: string, session_id: string) {
     fs.mkdirSync(runtime_dir, { recursive: true, mode: 0o700 });
@@ -282,7 +479,9 @@ export class NativeIpcServer {
     return { socket_path: this.socket_path, token_path: this.token_path };
   }
 
-  async start(on_message: (msg: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<void> {
+  async start(
+    on_message: (msg: Record<string, unknown>, auth_ctx: NativeIpcAuthContext) => Promise<Record<string, unknown>> | Record<string, unknown>,
+  ): Promise<void> {
     if (process.platform !== "win32" && fs.existsSync(this.socket_path)) {
       fs.unlinkSync(this.socket_path);
     }
@@ -295,6 +494,7 @@ export class NativeIpcServer {
         socket.end(JSON.stringify({ ok: false, error }) + "\n");
       };
       let authenticated = false;
+      let auth_ctx: NativeIpcAuthContext = { companion_id: "" };
       let buf: Buffer = Buffer.alloc(0);
       // Low: best-effort peer check. Node has no native getsockopt(SO_PEERCRED) binding, so the peer UID
       // cannot be read portably; instead require the 0700 runtime dir and 0600 socket to be owned by our UID.
@@ -340,11 +540,34 @@ export class NativeIpcServer {
               reject_and_close("unauthorized_ipc_token");
               return;
             }
+            // AG-INC-049: Bind and verify per-companion identity + 256-bit secret so another companion
+            // running as the same OS user cannot impersonate an existing companion's ID or grants.
+            if (parsed.companion_id !== undefined) {
+              const cid = typeof parsed.companion_id === "string" ? parsed.companion_id.trim() : "";
+              const csecret = typeof parsed.companion_secret === "string" ? parsed.companion_secret.trim() : "";
+              if (!COMPANION_ID_RE.test(cid) || !COMPANION_SECRET_RE.test(csecret)) {
+                reject_and_close("companion_secret_required");
+                return;
+              }
+              const existing = this.companion_secrets.get(cid);
+              if (existing !== undefined) {
+                if (!constant_time_equal(csecret, existing)) {
+                  reject_and_close("companion_identity_mismatch");
+                  return;
+                }
+              } else {
+                this.companion_secrets.set(cid, csecret);
+              }
+              auth_ctx = { companion_id: cid };
+            } else {
+              // Anonymous raw socket gets a single-connection ephemeral ID that owns no companion's grants.
+              auth_ctx = { companion_id: `ephemeral:${crypto.randomBytes(16).toString("hex")}` };
+            }
             authenticated = true;
             socket.write(JSON.stringify({ ok: true, type: "auth_ok" }) + "\n");
             continue;
           }
-          void Promise.resolve(on_message(parsed))
+          void Promise.resolve(on_message(parsed, auth_ctx))
             .then((reply) => socket.write(JSON.stringify(reply) + "\n"))
             .catch((err: Error) => socket.write(JSON.stringify({ ok: false, error: err.message }) + "\n"));
         }
@@ -492,8 +715,13 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
    * H5: Handle one authenticated MCP -> native-host IPC request. Every user-tab action is routed through
    * UserBrowserSessionManager.execute_on_granted_tab / run_named_read_on_granted_tab.
    */
-  async handle_mcp_ipc_request(msg: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async handle_mcp_ipc_request(
+    msg: Record<string, unknown>,
+    auth_ctx?: NativeIpcAuthContext,
+  ): Promise<Record<string, unknown>> {
     const op = typeof msg.op === "string" ? msg.op : "";
+    const verified_companion_id = auth_ctx?.companion_id || undefined;
+    const caller_agent_id = typeof msg.agent_id === "string" ? msg.agent_id : undefined;
     try {
       if (op === "request_user_browser_session") {
         const result = await this.manager.request_user_browser_session({
@@ -501,27 +729,59 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
           scope: msg.scope === "selected_tabs" ? "selected_tabs" : "active_tab",
           ttl_seconds: typeof msg.ttl_seconds === "number" ? msg.ttl_seconds : undefined,
           browser: msg.browser === "firefox" ? "firefox" : "chromium",
-          agent_id: typeof msg.agent_id === "string" ? msg.agent_id : undefined,
+          agent_id: caller_agent_id,
+          companion_id: verified_companion_id,
         });
         return { ok: true, result };
       }
+      if (op === "wait_for_approval") {
+        const request_id = typeof msg.request_id === "string" ? msg.request_id : "";
+        const timeout_ms = typeof msg.timeout_ms === "number" ? msg.timeout_ms : 90_000;
+        const result = await this.manager.wait_for_approval(
+          request_id,
+          { companion_id: verified_companion_id, agent_id: caller_agent_id },
+          timeout_ms,
+        );
+        return { ok: true, result };
+      }
       if (op === "end_user_browser_session") {
-        const result = await this.manager.end_user_browser_session(typeof msg.grant_id === "string" ? msg.grant_id : undefined);
+        const result = await this.manager.end_user_browser_session(
+          typeof msg.grant_id === "string" ? msg.grant_id : undefined,
+          verified_companion_id ? { companion_id: verified_companion_id } : undefined,
+        );
         return { ok: true, result };
       }
       if (op === "get_status") {
-        return { ok: true, result: this.manager.get_status(), deny_sites: this.manager.get_deny_sites() };
+        // AG-INC-049 + BCM-UBS-2: Scope status strictly to calling companion and omit raw sequential tab IDs.
+        const status = this.manager.get_status(
+          verified_companion_id ? { companion_id: verified_companion_id } : undefined,
+          { include_raw_tab_ids: false },
+        );
+        return { ok: true, result: status, deny_sites: this.manager.get_deny_sites() };
       }
       if (op === "user_tab_action") {
-        const tab_id = Number(msg.tab_id);
+        // AG-INC-049: Require opaque tab_handle (utab_...) and verify owning companion_id + agent_id.
+        const tab_handle = typeof msg.tab_handle === "string" ? msg.tab_handle : "";
+        if (!is_opaque_tab_handle(tab_handle)) {
+          return {
+            ok: false,
+            error: "opaque_tab_handle_required",
+            message: "Refusing user_tab_action: an opaque tab_handle (utab_...) from your approved grant is required; raw numeric tab_id is not accepted.",
+          };
+        }
+        const caller = {
+          companion_id: verified_companion_id,
+          agent_id: caller_agent_id,
+          grant_id: typeof msg.grant_id === "string" ? msg.grant_id : undefined,
+        };
         if (typeof msg.operation === "string") {
           const extra = msg.extra_args && typeof msg.extra_args === "object" ? (msg.extra_args as Record<string, unknown>) : undefined;
-          const result = await this.manager.run_named_read_on_granted_tab(tab_id, msg.operation, extra);
+          const result = await this.manager.run_named_read_on_granted_handle(tab_handle, msg.operation, extra, caller);
           return { ok: true, result };
         }
         const method = typeof msg.method === "string" ? msg.method : "";
         const params = msg.params && typeof msg.params === "object" ? (msg.params as Record<string, unknown>) : undefined;
-        const result = await this.manager.execute_on_granted_tab(tab_id, `mcp:${method}`, method, params);
+        const result = await this.manager.execute_on_granted_handle(tab_handle, `mcp:${method}`, method, params, caller);
         return { ok: true, result };
       }
       return { ok: false, error: "unknown_ipc_op" };
@@ -701,26 +961,33 @@ export function read_deny_sites_for_native_host(runtime_dir: string, session_id:
 export interface NativeIpcClientOptions {
   runtime_dir: string;
   session_id: string;
+  companion_id?: string;
+  companion_secret?: string;
   timeout_ms?: number;
 }
 
 /**
- * H5: MCP-side client for the authenticated NativeIpcServer hosted by the --native-host process.
- * Reads the 256-bit token from the 0600 token file, authenticates, sends one request, returns the reply.
+ * H5 + AG-INC-049: MCP-side client for the authenticated NativeIpcServer hosted by the --native-host process.
+ * Reads the 256-bit host token from the 0600 token file and authenticates with a per-companion identity and
+ * in-memory 256-bit CSPRNG companion_secret so no other companion can impersonate this client's grants.
  */
 export class NativeIpcClient {
   private readonly socket_path: string;
   private readonly token_path: string;
   private readonly timeout_ms: number;
+  readonly companion_id: string;
+  private readonly companion_secret: string;
 
   constructor(options: NativeIpcClientOptions) {
     this.socket_path = resolve_native_ipc_endpoint(options.runtime_dir, options.session_id);
     const safe_id = options.session_id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
     this.token_path = path.join(options.runtime_dir, `ubs-${safe_id}.token`);
     this.timeout_ms = options.timeout_ms ?? 20_000;
+    this.companion_id = options.companion_id?.trim() || crypto.randomUUID();
+    this.companion_secret = options.companion_secret?.trim() || crypto.randomBytes(32).toString("hex");
   }
 
-  request(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+  request(message: Record<string, unknown>, timeout_override_ms?: number): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       let token: string;
       try {
@@ -741,9 +1008,17 @@ export class NativeIpcClient {
         if (err) reject(err);
         else resolve(value ?? {});
       };
-      const timer = setTimeout(() => finish(new Error("native_host_ipc_timeout")), this.timeout_ms);
+      const effective_timeout = timeout_override_ms ?? this.timeout_ms;
+      const timer = setTimeout(() => finish(new Error("native_host_ipc_timeout")), effective_timeout);
       socket.on("connect", () => {
-        socket.write(JSON.stringify({ type: "auth", token }) + "\n");
+        socket.write(
+          JSON.stringify({
+            type: "auth",
+            token,
+            companion_id: this.companion_id,
+            companion_secret: this.companion_secret,
+          }) + "\n",
+        );
       });
       socket.on("data", (chunk) => {
         buf += chunk.toString("utf8");

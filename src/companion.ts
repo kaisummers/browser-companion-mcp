@@ -76,9 +76,12 @@ import {
 import {
   UserBrowserSessionManager,
   UserBrowserSessionError,
+  is_opaque_tab_handle,
   type EndUserBrowserSessionResult,
   type RequestUserBrowserSessionInput,
   type RequestUserBrowserSessionResult,
+  type UserBrowserSessionStatus,
+  type WaitForApprovalResult,
 } from "./user_browser_session.js";
 import {
   NativeIpcClient,
@@ -395,6 +398,7 @@ export class Companion {
     this.user_session_ipc = new NativeIpcClient({
       runtime_dir: default_user_session_ipc_dir(this.env),
       session_id: user_session_ipc_id(this.env),
+      companion_id: this.companion_id,
     });
     try {
       write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
@@ -590,8 +594,58 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
-      user_browser_session: this.user_browser_session.get_status(),
+      user_browser_session: await this.get_user_browser_session_status(),
     };
+  }
+
+  /** BCM-UBS-2 + AG-INC-049: Query live user-browser session status from the native host (scoped to this companion). */
+  async get_user_browser_session_status(): Promise<UserBrowserSessionStatus> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "get_status" }, 2_000);
+      if (reply.ok === true && reply.result && typeof reply.result === "object") {
+        return {
+          ...(reply.result as UserBrowserSessionStatus),
+          native_host_connected: true,
+        };
+      }
+    } catch {
+      // Fall through to local status with native_host_connected: false on IPC errors/unavailability.
+    }
+    return {
+      ...this.user_browser_session.get_status({ companion_id: this.companion_id }, { include_raw_tab_ids: false }),
+      native_host_connected: false,
+    };
+  }
+
+  /** BCM-UBS-2: Wait for the user to approve or deny a pending user-browser session request. */
+  async wait_for_user_browser_session(request_id: string, timeout_ms = 90_000): Promise<WaitForApprovalResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
+    const clamped = Math.min(Math.max(Math.floor(timeout_ms), 50), 95_000);
+    try {
+      const reply = await this.user_session_ipc.request(
+        { op: "wait_for_approval", request_id, agent_id: active_agent, timeout_ms: clamped },
+        clamped + 5_000,
+      );
+      if (reply.ok === true && reply.result) return reply.result as WaitForApprovalResult;
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "wait_for_approval_failed"),
+        String(reply.message ?? reply.error ?? "wait_for_approval_failed"),
+      );
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    return this.user_browser_session.wait_for_approval(
+      request_id,
+      { companion_id: this.companion_id, agent_id: active_agent },
+      clamped,
+    );
   }
 
   /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
@@ -618,7 +672,34 @@ export class Companion {
         ...input,
         agent_id: active_agent,
       });
-      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      if (reply.ok === true && reply.result) {
+        const req_result = reply.result as RequestUserBrowserSessionResult;
+        if (input.wait_for_approval && req_result.status === "pending_user_approval" && req_result.request_id) {
+          const wait_ms = (input.wait_timeout_seconds ?? 90) * 1000;
+          const waited = await this.wait_for_user_browser_session(req_result.request_id, wait_ms);
+          if (waited.status === "approved") {
+            return {
+              ...req_result,
+              ok: true,
+              status: "approved",
+              grant_id: waited.grant_id,
+              expires_at: waited.expires_at,
+              granted_tab_handles: waited.granted_tab_handles,
+              granted_tabs: waited.granted_tabs,
+              message: "User approved the browser session. Use the returned opaque tab_handle values with user_browser_tab_action.",
+            };
+          }
+          if (waited.status === "denied" || waited.status === "expired") {
+            return {
+              ...req_result,
+              ok: false,
+              status: waited.status,
+              message: waited.status === "denied" ? "User denied the browser session request." : "Browser session approval request expired.",
+            };
+          }
+        }
+        return req_result;
+      }
       throw new Error(String(reply.error ?? "native_host_request_failed"));
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
@@ -639,26 +720,64 @@ export class Companion {
    * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
    */
   async user_browser_tab_action(input: {
-    tab_id: number;
+    tab_handle?: string;
+    tab_id?: number;
     operation?: string;
     method?: string;
     params?: Record<string, unknown>;
     extra_args?: Record<string, unknown>;
+    grant_id?: string;
+    agent_id?: string;
   }): Promise<unknown> {
+    if (!is_opaque_tab_handle(input.tab_handle)) {
+      throw new UserBrowserSessionError(
+        "opaque_tab_handle_required",
+        "Refusing user_browser_tab_action: an opaque tab_handle (utab_...) from browser_status or approval is required; raw numeric tab_id is not accepted.",
+      );
+    }
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
     try {
-      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      const reply = await this.user_session_ipc.request({
+        op: "user_tab_action",
+        tab_handle: input.tab_handle,
+        operation: input.operation,
+        method: input.method,
+        params: input.params,
+        extra_args: input.extra_args,
+        grant_id: input.grant_id,
+        agent_id: active_agent,
+      });
       if (reply.ok === true) return reply.result;
-      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "user_tab_action_failed"),
+        String(reply.message ?? reply.error ?? "user_tab_action_failed"),
+      );
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
     }
+    const caller = { companion_id: this.companion_id, agent_id: active_agent, grant_id: input.grant_id };
     if (input.operation !== undefined) {
-      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+      return this.user_browser_session.run_named_read_on_granted_handle(input.tab_handle, input.operation, input.extra_args, caller);
     }
-    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+    return this.user_browser_session.execute_on_granted_handle(
+      input.tab_handle,
+      `mcp:${input.method ?? ""}`,
+      input.method ?? "",
+      input.params,
+      caller,
+    );
   }
 
-  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  /** AG-CR-131 + AG-INC-049: Immediately revoke this companion's active user-browser session grant (or all of its own grants). */
   async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
     try {
       const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
@@ -666,6 +785,7 @@ export class Companion {
       // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
       return {
         ok: false,
+        error: typeof reply.error === "string" ? reply.error : "end_user_browser_session_failed",
         revoked_grant_ids: [],
         detached_tab_ids: [],
         cleared_pending_requests: 0,
@@ -675,13 +795,14 @@ export class Companion {
       if ((err as Error).message !== "native_host_unavailable") {
         return {
           ok: false,
+          error: (err as Error).message,
           revoked_grant_ids: [],
           detached_tab_ids: [],
           cleared_pending_requests: 0,
         };
       }
     }
-    return this.user_browser_session.end_user_browser_session(grant_id);
+    return this.user_browser_session.end_user_browser_session(grant_id, { companion_id: this.companion_id });
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {

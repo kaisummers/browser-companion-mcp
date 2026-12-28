@@ -516,28 +516,31 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
   server.registerTool("request_user_browser_session", {
     title: "Request opt-in access to the user's running browser",
     description:
-      "Ask the user at runtime to grant temporary access to selected tab(s) in their personal Chromium browser via the opt-in User Session Bridge extension (no restart required). Issues a 6-digit visual confirmation code and waits for the user to click 'Accept AI into browser session'. Isolated companion mode remains the default; Firefox returns 'not supported yet'.",
+      "Ask the user at runtime to grant temporary access to selected tab(s) in their personal Chromium browser via the opt-in User Session Bridge extension (no restart required). Issues a 6-digit visual confirmation code and waits for the user to click 'Accept AI into browser session'. Once approved, call browser_status (or pass wait_for_approval: true) to receive the grant_id and opaque tab_handle values. Isolated companion mode remains the default; Firefox returns 'not supported yet'.",
     inputSchema: {
       reason: z.string().max(240).optional(),
       scope: z.enum(["active_tab", "selected_tabs"]).optional(),
       ttl_seconds: z.number().int().min(60).max(3600).optional(),
       browser: z.enum(["chromium", "firefox"]).optional(),
+      wait_for_approval: z.boolean().optional(),
+      wait_timeout_seconds: z.number().int().min(1).max(95).optional(),
     },
-  }, async ({ reason, scope, ttl_seconds, browser }) =>
-    run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser }))));
+  }, async ({ reason, scope, ttl_seconds, browser, wait_for_approval, wait_timeout_seconds }) =>
+    run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser, wait_for_approval, wait_timeout_seconds }))));
 
   server.registerTool("user_browser_tab_action", {
     title: "Act on a granted user-browser tab",
     description:
-      "Run a named, fixed read operation (read_page_summary, read_visible_text, read_safe_elements) or an allowlisted CDP method on a tab the user granted in the opt-in User Session Bridge. Arbitrary JavaScript evaluation is not available on user tabs. Every action passes the grant, origin-lock, privacy-lock, and deny-sites checks.",
+      "Run a named, fixed read operation (read_page_summary, read_visible_text, read_safe_elements) or an allowlisted CDP method on a tab the user granted in the opt-in User Session Bridge using its opaque tab_handle (utab_...) from browser_status or approval. Raw numeric tab IDs and arbitrary JavaScript evaluation are refused. Every action passes the caller-ownership, grant, origin-lock, privacy-lock, and deny-sites checks.",
     inputSchema: {
-      tab_id: z.number().int().min(1),
+      tab_handle: z.string().min(1).optional(),
+      tab_id: z.number().int().min(1).optional(),
       operation: z.enum(["read_page_summary", "read_visible_text", "read_safe_elements"]).optional(),
       method: z.string().max(80).optional(),
       params: z.record(z.unknown()).optional(),
     },
-  }, async ({ tab_id, operation, method, params }) =>
-    run(companion, async () => json(await companion.user_browser_tab_action({ tab_id, operation, method, params }))));
+  }, async ({ tab_handle, tab_id, operation, method, params }) =>
+    run(companion, async () => json(await companion.user_browser_tab_action({ tab_handle, tab_id, operation, method, params }))));
 
   server.registerTool("end_user_browser_session", {
     title: "End active user-browser session",
