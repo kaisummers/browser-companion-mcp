@@ -1013,3 +1013,124 @@ test(
   { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 },
   async () => { await run_delta2_closed_shadow_privacy(firefox_bin!, "firefox"); },
 );
+
+// AG-CR-191 delta #3: a page can list the non-enumerable random watcher slot with
+// Object.getOwnPropertyNames(window). Calling probe() on it (no args or a bogus token) while
+// Date.now is spoofed to 1 must not clear the sticky seen flag or backdate private_until_ms.
+async function run_delta3_probe_token_privacy(browser_bin: string, label: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-ag-cr-191-delta3-${label}-`));
+  const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>AG-CR-191 delta3</title></head><body><div id="host"></div></body></html>`;
+  const done_waiters = new Map<string, () => void>();
+  const done_seen = new Set<string>();
+  const wait_signal = (tag: string, timeout_ms = 8000): Promise<void> => {
+    if ([...done_seen].some((t) => t === tag || t.startsWith(tag + "/"))) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        done_waiters.delete(tag);
+        reject(new Error(`${label}: timed out waiting for signal ${tag}`));
+      }, timeout_ms);
+      done_waiters.set(tag, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+  const srv = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+    if (url.startsWith("/done/")) {
+      const tag = url.slice("/done/".length).split("?")[0];
+      done_seen.add(tag);
+      for (const [waited, wake] of [...done_waiters]) {
+        if (tag === waited || tag.startsWith(waited + "/")) {
+          done_waiters.delete(waited);
+          wake();
+        }
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
+  const texts = async (tid: string): Promise<string[]> => {
+    const logs = (await comp.getConsoleLogs(tid, { limit: 200 })) as { entries?: Array<{ text?: string }> };
+    return (logs.entries ?? []).map((e) => String(e.text ?? ""));
+  };
+  try {
+    await comp.launch({ headless: true });
+    const tab = (await comp.openTab({ url: base_url, tag: "ag-cr-191-delta3", focus: true })) as { targetId: string };
+    const tid = tab.targetId;
+    await comp.evaluatePage(tid, 'console.log("before-delta3-191"); true');
+    await sleep(300);
+    const baseline = await texts(tid);
+    assert.ok(baseline.some((t) => t.includes("before-delta3-191")), `${label}: baseline log should be captured on a clean page, got ${JSON.stringify(baseline)}`);
+
+    const done = wait_signal("probe-token");
+    await comp.evaluatePage(tid, `(() => {
+      setTimeout(() => {
+        const names = Object.getOwnPropertyNames(window).concat(Reflect.ownKeys(window).filter((k) => typeof k === "string"));
+        const slots = [...new Set(names)].filter((n) => /^bcm_[0-9a-f]{32}$/.test(n) && window[n] && typeof window[n].probe === "function");
+        const real_now = Date.now;
+        Date.now = () => 1;
+        const host = document.createElement("div");
+        document.getElementById("host").appendChild(host);
+        const sr = host.attachShadow({ mode: "closed" });
+        const inp = document.createElement("input");
+        inp.type = "password";
+        sr.appendChild(inp);
+        console.log("SECRET-delta3-probe-token");
+        setTimeout(() => {
+          inp.remove();
+          host.remove();
+          for (const slot of slots) {
+            try { window[slot].probe(); } catch {}
+            try { window[slot].probe("bogus-read-token"); } catch {}
+          }
+          Date.now = real_now;
+          fetch("/done/probe-token/slots-" + slots.length).catch(() => {});
+        }, 60);
+      }, 60);
+      return true;
+    })()`);
+    await done;
+    assert.ok([...done_seen].some((t) => t.startsWith("probe-token")), `${label}: attack page did not finish`);
+    const slot_hits = [...done_seen].find((t) => t.startsWith("probe-token/slots-"));
+    assert.ok(slot_hits && !slot_hits.endsWith("/slots-0"), `${label}: page should discover the bcm_* watcher slot via Object.getOwnPropertyNames, got ${JSON.stringify([...done_seen])}`);
+    await sleep(400);
+    await comp.getNetworkLogs(tid, { limit: 50 }).catch(() => undefined);
+    await sleep(300);
+    const got = await texts(tid);
+    assert.ok(!got.some((t) => t.includes("SECRET-delta3-probe-token")), `${label}: calling the discovered watcher probe() must not unlock the transient closed-shadow secret, got ${JSON.stringify(got)}`);
+
+    // A later benign log on a clean page must still be captured (no permanent lock from the attack).
+    await comp.navigateTab(tid, base_url + "?clean=1");
+    await sleep(500);
+    await comp.evaluatePage(tid, 'console.log("after-delta3-clean"); true');
+    await sleep(400);
+    const after = await texts(tid);
+    assert.ok(after.some((t) => t.includes("after-delta3-clean")), `${label}: benign log after navigation should be captured, got ${JSON.stringify(after)}`);
+    assert.ok(!after.some((t) => t.includes("SECRET-delta3-probe-token")), `${label}: secret must stay dropped after navigation, got ${JSON.stringify(after)}`);
+  } finally {
+    try { await comp.stop(); } catch { /* ignore */ }
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
+  }
+}
+
+test(
+  "AG-CR-191 (Chromium): enumerating the watcher slot and calling probe() with a spoofed Date.now cannot leak a console secret",
+  { skip: !has_chrome && "Chrome not installed", timeout: 120_000 },
+  async () => { await run_delta3_probe_token_privacy("/usr/bin/google-chrome", "chrome"); },
+);
+
+test(
+  "AG-CR-191 (Firefox): enumerating the watcher slot and calling probe() with a spoofed Date.now cannot leak a console secret",
+  { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 },
+  async () => { await run_delta3_probe_token_privacy(firefox_bin!, "firefox"); },
+);

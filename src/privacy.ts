@@ -144,7 +144,7 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
  * appeared can be discarded even if it is gone again by the time the check runs.
  * SECURITY INVARIANT: returns booleans only; never reads input .value or page text.
  */
-export function privacy_watch_script(state_slot: string, brand: string, expect_installed = false): string {
+export function privacy_watch_script(state_slot: string, brand: string, expect_installed = false, read_token = module_watch_read_token): string {
   return `(() => {
   const w = window;
   // AG-CR-191 delta #2: the watcher state lives in a closure reachable only through a
@@ -155,6 +155,14 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
   const state_slot = ${JSON.stringify(state_slot)};
   const brand = ${JSON.stringify(brand)};
   const expect_installed = ${expect_installed ? "true" : "false"};
+  // AG-CR-191 delta #3: per-session read token, closed over here and never stored on window. The slot
+  // name is discoverable (Object.getOwnPropertyNames lists non-enumerable properties), so probe() only
+  // reads and resets state when the caller presents this token, which only the companion's own
+  // evaluation supplies.
+  const expected_read_token = ${JSON.stringify(read_token)};
+  // Captured when the watcher is installed (document-start preload), so a page that later replaces
+  // Date.now cannot backdate the recorded private-interval end.
+  const native_date_now = Date.now;
   const fail_closed = { reason: 'password-field', crossOriginFrames: [], seen: true, private_until_ms: null };
   let api = null;
   try { api = w[state_slot]; } catch { return fail_closed; }
@@ -207,7 +215,7 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
           st.cleared_at = null;
         } else if (st.had_private && st.cleared_at == null) {
           // Private field is gone: remember when this document last left a private interval.
-          st.cleared_at = Date.now();
+          st.cleared_at = native_date_now();
         }
       } catch { st.seen = true; st.had_private = true; st.cleared_at = null; }
     };
@@ -295,7 +303,9 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
     observe_root(document);
     try { document.addEventListener('focusin', scan, true); } catch {}
     st.scan = scan;
-    const probe = () => {
+    const probe = (read_token) => {
+      // Wrong, missing, or non-string token: reveal nothing and mutate nothing.
+      if (typeof expected_read_token !== 'string' || expected_read_token.length === 0 || read_token !== expected_read_token) return null;
       try { scan(); } catch { st.seen = true; }
       const res = st.check();
       let shadow_now = false;
@@ -306,11 +316,11 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
         st.had_private = true;
         st.cleared_at = null;
       } else if ((seen || st.had_private) && st.cleared_at == null) {
-        st.cleared_at = Date.now();
+        st.cleared_at = native_date_now();
       }
       st.seen = Boolean(now_reason);
       // private_until_ms: epoch ms while a private field is showing, else when the last private interval ended.
-      const private_until_ms = now_reason ? Date.now() : (st.had_private ? st.cleared_at : null);
+      const private_until_ms = now_reason ? native_date_now() : (st.had_private ? st.cleared_at : null);
       return { reason: now_reason, crossOriginFrames: res.crossOriginFrames, seen, private_until_ms };
     };
     api = Object.freeze({ [brand]: true, probe });
@@ -321,12 +331,13 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
     // Legacy mirror for compatibility only; never read back as the source of truth.
     try { if (!w.__bcmPrivWatch) w.__bcmPrivWatch = { seen: false }; } catch {}
   }
-  try { return api.probe(); } catch { return fail_closed; }
+  try { return api.probe(expected_read_token); } catch { return fail_closed; }
 })()`;
 }
 
 const module_watch_slot = "bcm_" + randomBytes(16).toString("hex");
 const module_watch_brand = "bcm_" + randomBytes(16).toString("hex");
+const module_watch_read_token = randomBytes(16).toString("hex");
 export const PRIVACY_WATCH_SCRIPT = privacy_watch_script(module_watch_slot, module_watch_brand);
 
 /**

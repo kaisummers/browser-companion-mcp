@@ -356,6 +356,8 @@ export class Companion {
   /** AG-CR-191 delta #2: per-session random slot/brand for the main-world privacy watcher (never Symbol.for). */
   private readonly privacy_watch_slot = "bcm_" + randomBytes(16).toString("hex");
   private readonly privacy_watch_brand = "bcm_" + randomBytes(16).toString("hex");
+  /** AG-CR-191 delta #3: per-session read token for probe(); closed over by the watcher, never stored on window. */
+  private readonly privacy_watch_read_token = randomBytes(16).toString("hex");
   /** Top-level targets whose current document has already installed the main-world watcher. */
   private privacy_watch_installed = new Set<string>();
   /** Browser handles that already have the document-start privacy watcher preload. */
@@ -3921,7 +3923,7 @@ export class Companion {
   private async eval_privacy_watch_isolated<T>(h: BrowserHandle, sessionId: string): Promise<T> {
     if (this.isBidi(h)) {
       const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
-        "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
+        "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
       return r.result.value as T;
     }
@@ -3929,7 +3931,7 @@ export class Companion {
     const world = await h.client.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: "bcm_priv" }, sessionId);
     const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
-      "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
+      "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
     return r.result.value as T;
   }
@@ -3950,7 +3952,9 @@ export class Companion {
       type watch_result = { reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null };
       await this.ensure_privacy_preload(h, sessionId);
       const expect_installed = this.privacy_watch_installed.has(targetId);
-      const res = await this.evaluate<watch_result>(h, sessionId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, expect_installed));
+      const res = await this.evaluate<watch_result>(h, sessionId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, expect_installed, this.privacy_watch_read_token));
+      // AG-CR-191 delta #3: probe() returns null when the read token does not match; fail closed.
+      if (!res || typeof res !== "object") throw new Error("privacy watch unavailable");
       this.privacy_watch_installed.add(targetId);
       // AG-CR-191: the same watcher also runs in an isolated world (Chromium) / BiDi sandbox (Firefox), whose
       // globals and Date the page cannot reach. It catches light-DOM transients even if the page deletes or
@@ -3968,7 +3972,7 @@ export class Companion {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
           const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
-            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand), 5000).catch(() => null);
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), 5000).catch(() => null);
             if (fr?.reason) now = true;
             if (fr?.reason || fr?.seen) seen = true;
             if (fr) this.record_private_until(targetId, fr, Boolean(fr.reason || fr.seen));
@@ -3978,7 +3982,7 @@ export class Companion {
     } catch {
       return { now, seen, failed: true };
     }
-    const snap = await this.closed_shadow_snapshot_private(h, sessionId).catch(() => false);
+    const snap = await this.closed_shadow_snapshot_private(h, sessionId).catch(() => true);
     if (snap) {
       now = true;
       seen = true;
@@ -3989,16 +3993,17 @@ export class Companion {
 
   /** Install the privacy watcher at document start so attachShadow is hooked before page scripts run. */
   private async ensure_privacy_preload(h: BrowserHandle, sessionId: string): Promise<void> {
-    const source = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand);
+    const source = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token);
+    // AG-CR-191 delta #3: mark registered only after registration succeeds, so a failed registration is retried.
     if (this.isBidi(h)) {
       if (this.privacy_preload_handles.has(h)) return;
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
       this.privacy_preload_handles.add(h);
-      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId).catch(() => undefined);
       return;
     }
     if (this.privacy_preload_sessions.has(sessionId)) return;
+    await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
     this.privacy_preload_sessions.add(sessionId);
-    await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId).catch(() => undefined);
   }
 
   /**
@@ -4011,20 +4016,24 @@ export class Companion {
       const tree = await this.frameTree(h, sessionId).catch(() => []);
       const ids = tree.length ? tree.map((n) => n.frameId) : [sessionId];
       for (const frame_id of ids) {
+        // AG-CR-191 delta #3: a scan error fails closed (private); a successful empty tree stays clean.
         const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, sessionId).catch(() => null);
-        if (snapshot_has_private_field(hit?.tree)) return true;
+        if (!hit || hit.tree === undefined || hit.tree === null) return true;
+        if (snapshot_has_private_field(hit.tree)) return true;
       }
       return false;
     }
     const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
-    if (snapshot_has_private_field(doc?.root)) return true;
+    if (!doc || doc.root === undefined || doc.root === null) return true;
+    if (snapshot_has_private_field(doc.root)) return true;
     const tree = await this.frameTree(h, sessionId).catch(() => []);
     for (const f of tree) {
       if (!f.oopif) continue;
       const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
-      if (!fsid) continue;
+      if (!fsid) return true;
       const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid).catch(() => null);
-      if (snapshot_has_private_field(child?.root)) return true;
+      if (!child || child.root === undefined || child.root === null) return true;
+      if (snapshot_has_private_field(child.root)) return true;
     }
     return false;
   }
