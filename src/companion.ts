@@ -1631,7 +1631,23 @@ export class Companion {
     opts: { forceDomCheck?: boolean; navComplete?: boolean } = {},
   ): Promise<PrivacyState> {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
-    if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
+    if (this.observations.get(targetId)?.dialog) {
+      const dialog_existing = this.privacyLocks.get(targetId);
+      if (dialog_existing?.locked) return dialog_existing;
+      // AG-INC-048: the URL is metadata, so a sensitive URL still locks the tab while a dialog is open.
+      const dialog_url = await this.getTargetUrl(h, targetId);
+      const dialog_url_reason = detectSensitiveUrl(dialog_url);
+      if (dialog_url_reason) {
+        const state: PrivacyState = { locked: true, reason: dialog_url_reason, lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
+        this.privacyLocks.set(targetId, state);
+        const o = this.observations.get(targetId);
+        if (o) { o.pendConsole = []; o.pendNetwork = []; }
+        this.workingTabs.delete(targetId);
+        await this.disable_runtime_console(h, targetId, sessionId);
+        return state;
+      }
+      return dialog_existing ?? { locked: false };
+    }
     const pending_at_start = this.nav_privacy_pending.get(targetId);
     const clear_nav_pending = (force = false) => {
       if (!pending_at_start || this.nav_privacy_pending.get(targetId) !== pending_at_start) return;
@@ -4870,9 +4886,24 @@ export class Companion {
     targetId: string | undefined,
     p: { action?: "accept" | "dismiss"; promptText?: string } = {},
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "handle a dialog in");
+    const { h, targetId: id, sessionId } = p.action
+      ? await this.requireInteractiveOwned(targetId, "handle a dialog in")
+      : await this.requireOwned(targetId, "handle a dialog in");
     const o = this.obs(id);
-    if (!p.action) return { targetId: id, dialogOpen: o.dialog ?? null };
+    if (!p.action) {
+      const dialog = o.dialog ?? null;
+      if (!dialog) return { targetId: id, dialogOpen: null };
+      // AG-INC-048: metadata stays available while locked, but the dialog text never leaves a locked tab.
+      const privacy = await this.reconcilePrivacy(h, id, sessionId);
+      if (privacy.locked) {
+        return {
+          targetId: id,
+          dialogOpen: { type: dialog.type, message: "[hidden while privacy lock is on]", openedAt: dialog.openedAt },
+          privacyLocked: true,
+        };
+      }
+      return { targetId: id, dialogOpen: dialog };
+    }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
     await h.client.send("Page.handleJavaScriptDialog", { accept: p.action === "accept", ...(p.promptText !== undefined ? { promptText: p.promptText } : {}) }, sessionId);
@@ -4958,7 +4989,7 @@ export class Companion {
     targetId: string | undefined,
     p: { preset?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; touch?: boolean; orientation?: "portrait" | "landscape"; reset?: boolean },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "change the viewport of");
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change the viewport of");
     const o = this.obs(id);
     if (p.reset) {
       await h.client.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
