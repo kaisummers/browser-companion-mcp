@@ -107,11 +107,30 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
   const checkDoc = (doc) => {
     const r = checkRoot(doc);
     if (r) return r;
-    for (const f of doc.querySelectorAll('iframe, frame')) {
+    for (const f of doc.querySelectorAll('iframe, frame, object, embed')) {
+      const tag = (f.tagName || '').toLowerCase();
+      const embedded = tag === 'object' || tag === 'embed';
       let cd = null;
-      try { cd = f.contentDocument; } catch { cd = null; }
+      try {
+        cd = f.contentDocument || (embedded && typeof f.getSVGDocument === 'function' ? f.getSVGDocument() : null);
+      } catch { cd = null; }
       if (cd) { const rr = checkDoc(cd); if (rr) return rr; }
-      else { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
+      else if (!embedded) { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
+      else {
+        // <object>/<embed>: only a document load with an unreadable or cross-origin document is
+        // reported (like a cross-origin iframe). Media, images, and empty elements are ignored.
+        let src = '';
+        try { src = String((tag === 'object' ? (f.getAttribute('data') || f.data) : (f.getAttribute('src') || f.src)) || ''); } catch { src = ''; }
+        if (!src) continue;
+        let type = '';
+        try { type = String(f.getAttribute('type') || '').toLowerCase().split(';')[0].trim(); } catch { type = ''; }
+        // Chromium exposes no contentDocument on <embed>, so any unreadable embedded document is
+        // reported and the companion inspects child frames in the frame tree (boolean-only).
+        const nonDocument = type.startsWith('image/') || type.startsWith('audio/') || type.startsWith('video/') || type === 'application/pdf';
+        if (!nonDocument) {
+          try { crossOriginFrames.push(new URL(src, doc.baseURI).href); } catch { crossOriginFrames.push(src); }
+        }
+      }
     }
     return null;
   };

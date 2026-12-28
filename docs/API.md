@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Live MCP Tool Surface (`v0.5.0`, 36 Tools)
+## 2. Live MCP Tool Surface (`v0.5.0`, 39 Tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 

@@ -60,7 +60,7 @@
         (Option B + <code>rippleweave_app_base</code>) for suite integration.
       </p>
       <div class="pill-row">
-        <span class="status-pill status-pill--live">Live Runtime: v0.5.0 &middot; 36 MCP Tools &middot; e2ee_v1</span>
+        <span class="status-pill status-pill--live">Live Runtime: v0.5.0 &middot; 39 MCP Tools &middot; e2ee_v1</span>
         <span class="status-pill status-pill--target">Locked Target Spec: Option B + rippleweave_app_base &middot; Pre-Release Gated</span>
       </div>
       <ul class="toc-list" aria-label="On this page">
@@ -76,7 +76,7 @@
       <h2>1. Live Runtime vs Locked Family Target Specification</h2>
       <div class="callout callout--warn">
         <strong>Pre-release visibility gate &amp; truthfulness notice:</strong>
-        The current <code>browser-companion-mcp</code> <code>v0.5.0</code> binary exposes 36 local MCP tools over
+        The current <code>browser-companion-mcp</code> <code>v0.5.0</code> binary exposes 39 local MCP tools over
         <code>stdio</code>, loopback HTTP/SSE, and outbound <code>wss://</code> relay (<code>e2ee_v1</code>).
         The RippleWeave suite-level module descriptor, per-module DPoP (<code>app_id</code> + audience <code>aud</code>), <code>X-Org-Id</code>
         gateway scoping, and HPKE notify contracts below are the <strong>locked target architecture</strong> for
@@ -121,7 +121,7 @@
     <section id="live-mcp-tools">
       <h2>2. Live MCP Tool Surface (v0.5.0)</h2>
       <p>
-        The live MCP server registers <strong>36 tools</strong> over the Model Context Protocol. All browser control
+        The live MCP server registers <strong>39 tools</strong> over the Model Context Protocol. All browser control
         uses an isolated profile directory and strict tab ownership (the assistant can only read, drive, or close
         tabs it created with <code>open_tab</code>).
       </p>
@@ -130,7 +130,7 @@
           <thead>
             <tr>
               <th>Group</th>
-              <th>Tools (36 total)</th>
+              <th>Tools (39 total)</th>
               <th>Notes</th>
             </tr>
           </thead>
@@ -159,6 +159,11 @@
               <td>Diagnostics &amp; Recording (4)</td>
               <td><code>get_console_logs</code>, <code>get_network_logs</code>, <code>set_viewport</code>, <code>recording</code></td>
               <td>Session diagnostics scoped strictly to owned tabs.</td>
+            </tr>
+            <tr>
+              <td>Network Mocking (3)</td>
+              <td><code>add_network_mock</code>, <code>list_network_mocks</code>, <code>clear_network_mocks</code></td>
+              <td>Per-tab request mocking and blocking; paused while the privacy stand-off applies (<code>AG-CR-116</code>).</td>
             </tr>
           </tbody>
         </table>

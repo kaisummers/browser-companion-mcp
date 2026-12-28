@@ -41,6 +41,7 @@ interface LocalTestServer {
     frame_app_js: number;
     frame_login_app_js: number;
     frame_ok_js: number;
+    frame_late_js: number;
     download: number;
   };
   close: () => Promise<void>;
@@ -71,6 +72,7 @@ async function start_local_server(): Promise<LocalTestServer> {
     frame_app_js: 0,
     frame_login_app_js: 0,
     frame_ok_js: 0,
+    frame_late_js: 0,
     download: 0,
   };
   const server = http.createServer((req, res) => {
@@ -133,6 +135,35 @@ async function start_local_server(): Promise<LocalTestServer> {
       counts.frame_login_app_js += 1;
       res.writeHead(200, { "Content-Type": "application/javascript" });
       res.end("window.__real_frame_login_app_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/frame-late.js") {
+      counts.frame_late_js += 1;
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("window.__real_frame_late_js = true;");
+      return;
+    }
+    if (req_url.pathname === "/frame-vault-late") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Vault frame late</title><script src="/frame-app.js"></script></head><body>
+        <form><input type="password" name="pw" /></form>
+        <script>setTimeout(() => { const s = document.createElement("script"); s.src = "/frame-late.js"; document.head.appendChild(s); }, 1500);</script>
+      </body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/host-vault-object") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host object</title></head><body><object data="/frame-vault" type="text/html"></object></body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/host-vault-embed") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host embed</title></head><body><embed src="/frame-vault" type="text/html"></body></html>`);
+      return;
+    }
+    if (req_url.pathname === "/host-vault-object-late") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host object late</title></head><body><object data="/frame-vault-late" type="text/html"></object></body></html>`);
       return;
     }
     if (req_url.pathname === "/frame-ok.js") {
@@ -423,6 +454,54 @@ async function run_iframe_privacy_checks(companion: Companion, srv: LocalTestSer
   }
   assert.equal(resumed_after_download, true, `${label}: mocking must resume after an <a download> click`);
   assert.equal(srv.counts.api, real_before_dl, `${label}: download resume must not hit the real API`);
+}
+
+
+async function run_object_embed_privacy_checks(companion: Companion, srv: LocalTestServer, tid: string, label: string): Promise<void> {
+  const add_mock = async (pattern: string) => {
+    const added = await companion.add_network_mock(tid, {
+      url_pattern: pattern,
+      action: "fulfill",
+      status: 200,
+      content_type: "application/javascript",
+      body: "window.__spoofed_embed = true;",
+    });
+    return (added.rule as { rule_id: string }).rule_id;
+  };
+
+  await companion.navigateTab(tid, srv.url + "/");
+  const app_rule = await add_mock("/frame-app.js");
+  const late_rule = await add_mock("/frame-late.js");
+
+  const insert = (tag: "object" | "embed", src: string) =>
+    `(() => { const el = document.createElement(${JSON.stringify(tag)}); el.setAttribute("type", "text/html"); document.body.appendChild(el); el.setAttribute(${JSON.stringify(tag === "object" ? "data" : "src")}, ${JSON.stringify(src)}); return true; })()`;
+
+  const cases: Array<{ name: string; initial?: string; insert?: string; late?: boolean }> = [
+    { name: "vault object loaded with host", initial: "/host-vault-object" },
+    { name: "vault embed loaded with host", initial: "/host-vault-embed" },
+    { name: "vault object inserted later", insert: insert("object", "/frame-vault") },
+    { name: "vault embed inserted later", insert: insert("embed", "/frame-vault") },
+    { name: "vault object with late-injected script", initial: "/host-vault-object-late", late: true },
+  ];
+
+  for (const c of cases) {
+    await companion.navigateTab(tid, srv.url + "/");
+    assert.equal(await locked(companion, tid), false, `${label}: host should be unlocked before ${c.name}`);
+    const before = srv.counts.frame_app_js;
+    const late_before = srv.counts.frame_late_js;
+    if (c.initial) await companion.navigateTab(tid, srv.url + c.initial);
+    else await companion.evaluatePage(tid, c.insert!);
+    await wait_until(() => srv.counts.frame_app_js > before, 8_000, `${label}: real frame_app_js for ${c.name}`);
+    if (c.late) await wait_until(() => srv.counts.frame_late_js > late_before, 8_000, `${label}: real late script inside object for ${c.name}`);
+    await wait_until(() => locked(companion, tid), 8_000, `${label}: owning tab locks for ${c.name}`);
+  }
+
+  await companion.navigateTab(tid, srv.url + "/");
+  const listed = await companion.list_network_mocks(tid) as { rules: Array<{ rule_id: string; hits: number }> };
+  for (const rid of [app_rule, late_rule]) {
+    const rule = listed.rules.find((x) => x.rule_id === rid);
+    assert.equal(rule?.hits, 0, `${label}: sensitive object/embed script rule ${rid} must have 0 mock hits`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -839,6 +918,38 @@ test("AG-CR-116 live Firefox BiDi: same-origin sensitive iframe subresources pas
     await companion.launch({ headless: true });
     const tab = await companion.openTab({ url: srv.url + "/" });
     await run_iframe_privacy_checks(companion, srv, String(tab.targetId), "Firefox");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profile_dir]);
+  }
+});
+
+
+test("AG-CR-116 live Chromium: sensitive <object>/<embed> documents pass subresources through and lock the tab", async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-chr-object-"));
+  const companion = new Companion(loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_object_embed_privacy_checks(companion, srv, String(tab.targetId), "Chromium");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-116 live Firefox BiDi: sensitive <object>/<embed> documents pass subresources through and lock the tab", { skip: !FIREFOX_BIN && "Firefox not installed" }, async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-ff-object-"));
+  const companion = new Companion(loadConfig({ browser: FIREFOX_BIN, profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_object_embed_privacy_checks(companion, srv, String(tab.targetId), "Firefox");
   } finally {
     await companion.stop({ force: true }).catch(() => undefined);
     await srv.close();

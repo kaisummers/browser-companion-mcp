@@ -562,8 +562,15 @@ export class BidiProtocolAdapter implements ProtocolClient {
           Boolean(params?.navigation) ||
           destination === "document" ||
           destination === "iframe" ||
+          destination === "object" ||
+          destination === "embed" ||
           sec_fetch_dest === "document" ||
-          sec_fetch_dest === "iframe";
+          sec_fetch_dest === "iframe" ||
+          sec_fetch_dest === "object" ||
+          sec_fetch_dest === "embed";
+        if ((destination === "object" || destination === "embed") && !sec_fetch_dest) {
+          req_headers["sec-fetch-dest"] = destination;
+        }
         this.emit("Fetch.requestPaused", {
           requestId: req_id,
           resourceType: is_doc ? "Document" : undefined,

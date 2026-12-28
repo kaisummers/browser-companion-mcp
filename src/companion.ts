@@ -1470,7 +1470,8 @@ export class Companion {
         if (!domReason && !this.isBidi(h)) {
           try {
             const tree = await this.frameTree(h, sessionId);
-            for (const f of tree.filter((n) => n.oopif)) {
+            // Same-process child frames are included too: Chromium <embed> documents are not readable from the parent.
+            for (const f of tree.filter((n) => n.oopif || n.depth > 0)) {
               const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sessionId, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000).catch(() => null);
               if (fr?.reason) { domReason = fr.reason; break; }
             }
@@ -3557,7 +3558,7 @@ export class Companion {
         for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
-          const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
+          const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
             const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
             if (fr?.reason) now = true;
@@ -4388,9 +4389,14 @@ export class Companion {
       resource_type === "Document" ||
       Boolean(params?.navigation) ||
       sec_fetch_dest === "document" ||
-      sec_fetch_dest === "iframe";
+      sec_fetch_dest === "iframe" ||
+      sec_fetch_dest === "object" ||
+      sec_fetch_dest === "embed";
+    // <object>/<embed> document loads are nested documents, never the top-level navigation.
+    const is_embedded_document = sec_fetch_dest === "object" || sec_fetch_dest === "embed";
     const is_top_level_document =
       is_document &&
+      !is_embedded_document &&
       sec_fetch_dest !== "iframe" &&
       (!params?.frameId || params.frameId === tid);
 
