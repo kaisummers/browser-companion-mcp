@@ -39,8 +39,7 @@ import { validateUrl } from "./urls.js";
 import {
   applyCompanionPrefix,
   formatGroupTitle,
-  privacyPadlockStartScript,
-  privacyPadlockStopScript,
+  privacy_cleanup_script,
   stripCompanionPrefix,
   titlePrefixGuardScript,
   workingIndicatorStartScript,
@@ -48,6 +47,7 @@ import {
 } from "./labels.js";
 import { ensureBotCursorScript } from "./cursor.js";
 import { DEFAULT_AGENT_LABEL, agentCallStore, pickAgentLabel, resolveAgentBrand } from "./agent-brand.js";
+import { agent_icon_script, agent_icon_status, load_agent_icon_override, resolve_agent_icon, type agent_icon_override } from "./agent_icon.js";
 import { ensureActiveBorderScript } from "./border.js";
 import {
   isLinuxWayland,
@@ -69,6 +69,20 @@ import {
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
+import {
+  UserBrowserSessionManager,
+  UserBrowserSessionError,
+  type EndUserBrowserSessionResult,
+  type RequestUserBrowserSessionInput,
+  type RequestUserBrowserSessionResult,
+} from "./user_browser_session.js";
+import {
+  NativeIpcClient,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  write_deny_sites_for_native_host,
+} from "./native_messaging_host.js";
+import { resolve_configured_deny_sites } from "./user_browser_session.js";
 import { jsString, withHelpers } from "./page-helpers.js";
 import {
   consoleArgsText,
@@ -279,6 +293,8 @@ export class Companion {
   readonly companion_id: string;
   readonly ownership: OwnershipStore;
   readonly ownedBrowsers: OwnedBrowserStore;
+  readonly user_browser_session: UserBrowserSessionManager;
+  private readonly user_session_ipc: NativeIpcClient;
   private readonly custom_owned_browsers: boolean;
   private readonly terminateOwnedProcessFn: typeof terminateVerifiedOwnedProcess;
   private readonly detectBrowsersFn: () => InstalledBrowserInfo[];
@@ -306,8 +322,20 @@ export class Companion {
   private tabAgentNames = new Map<string, string>();
   /** Every companion label ever applied to a tab title in this process (so brand changes never stack prefixes). */
   private appliedTitleLabels = new Set<string>();
+  /** AG-INC-046: tabs whose current document carries BCM main-world label/indicator injections. */
+  private main_world_labelled = new Set<string>();
+  /** AG-INC-046: tabs on which CDP Runtime.enable is currently active (console capture is lazy). */
+  private runtime_console_enabled = new Set<string>();
+  /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
+  private console_seen_stamps = new Map<string, Set<string>>();
+  /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
+  private readonly agent_icon_override: agent_icon_override;
 
   constructor(readonly config: CompanionConfig, opts: CompanionOptions = {}) {
+    this.agent_icon_override = load_agent_icon_override(config.agent_icon, config.agent_icon_sha256);
+    if (this.agent_icon_override.state === "rejected") {
+      process.stderr.write("browser-companion-mcp: --agent-icon ignored, using the monogram: " + this.agent_icon_override.reason + "\n");
+    }
     this.browser = opts.primaryManager ?? new BrowserManager(config);
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
@@ -329,6 +357,18 @@ export class Companion {
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
+    // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
+    const deny_sites = resolve_configured_deny_sites(process.argv.slice(2), this.env);
+    this.user_browser_session = new UserBrowserSessionManager({ deny_sites });
+    this.user_session_ipc = new NativeIpcClient({
+      runtime_dir: default_user_session_ipc_dir(this.env),
+      session_id: user_session_ipc_id(this.env),
+    });
+    try {
+      write_deny_sites_for_native_host(default_user_session_ipc_dir(this.env), user_session_ipc_id(this.env), deny_sites);
+    } catch {
+      // Publishing deny-sites is best effort; the native host also reads env/argv.
+    }
   }
 
   private tryPrimaryBrowserKey(): BrowserKey | undefined {
@@ -467,6 +507,7 @@ export class Companion {
   disconnectAll(): void {
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
+    void this.user_browser_session.end_user_browser_session().catch(() => {});
     this.browser.disconnect();
     for (const mgr of this.secondaryManagers.values()) {
       mgr.disconnect();
@@ -497,10 +538,102 @@ export class Companion {
       ownedTabs: owned.filter((t) => live.has(t.targetId)).length,
       staleOwnedTabs: anyRunning ? owned.filter((t) => !live.has(t.targetId)).length : 0,
       privacyLockedTabs: lockedCount,
+      agent_icon: agent_icon_status(this.agent_icon_override),
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
+      user_browser_session: this.user_browser_session.get_status(),
     };
+  }
+
+  /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
+  async request_user_browser_session(
+    input: RequestUserBrowserSessionInput = {},
+  ): Promise<RequestUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
+    if ((input.browser ?? "chromium") === "firefox") {
+      return this.user_browser_session.request_user_browser_session({ ...input, agent_id: active_agent });
+    }
+    // H5: forward to the --native-host process over the authenticated local IPC so the request reaches the extension.
+    try {
+      const reply = await this.user_session_ipc.request({
+        op: "request_user_browser_session",
+        ...input,
+        agent_id: active_agent,
+      });
+      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      throw new Error(String(reply.error ?? "native_host_request_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    // H5: fail closed — without the native host the request can never reach the extension.
+    return {
+      ok: false,
+      supported: true,
+      browser: "chromium",
+      status: "unsupported",
+      message:
+        "User Session Bridge native host is not running. Install it with `browser-companion-mcp install-native-host --extension-id <id>` and enable the User Session Bridge extension.",
+    };
+  }
+
+  /**
+   * AG-CR-131: Run a user-tab action (named read operation or allowlisted CDP method) on a granted tab.
+   * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
+   */
+  async user_browser_tab_action(input: {
+    tab_id: number;
+    operation?: string;
+    method?: string;
+    params?: Record<string, unknown>;
+    extra_args?: Record<string, unknown>;
+  }): Promise<unknown> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      if (reply.ok === true) return reply.result;
+      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    if (input.operation !== undefined) {
+      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+    }
+    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+  }
+
+  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
+      // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
+      return {
+        ok: false,
+        revoked_grant_ids: [],
+        detached_tab_ids: [],
+        cleared_pending_requests: 0,
+      };
+    } catch (err) {
+      // Low: fall back to the local manager only when the native host is actually unavailable.
+      if ((err as Error).message !== "native_host_unavailable") {
+        return {
+          ok: false,
+          revoked_grant_ids: [],
+          detached_tab_ids: [],
+          cleared_pending_requests: 0,
+        };
+      }
+    }
+    return this.user_browser_session.end_user_browser_session(grant_id);
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -1177,8 +1310,14 @@ export class Companion {
     working: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<string | undefined> {
+    // AG-INC-046: never label a privacy-locked / verification page (a late label from an earlier
+    // about:blank or load event must not mutate the locked document).
+    if (ctx?.targetId && (this.is_privacy_sensitive(ctx.targetId) || Boolean(detectSensitiveUrl(await this.getTargetUrl(h, ctx.targetId).catch(() => undefined))))) {
+      return undefined;
+    }
     const titleLabel = this.tabLabel(ctx?.targetId);
     this.appliedTitleLabels.add(titleLabel);
+    if (ctx?.targetId && !this.is_privacy_sensitive(ctx.targetId)) this.main_world_labelled.add(ctx.targetId);
     const guarded = await this.evaluateOverlay<string>(
       h,
       sessionId,
@@ -1201,6 +1340,28 @@ export class Companion {
     try {
       const label = this.tabLabel(targetId);
       this.appliedTitleLabels.add(label);
+      // AG-INC-046: synchronous lock check for both start and stop, so stopping never yields across a navigation.
+      if (targetId && this.is_privacy_sensitive(targetId)) {
+        // A locked tab that was labelled earlier still needs its BCM artefacts removed; a clean locked page stays untouched.
+        if (!active && this.main_world_labelled.delete(targetId)) {
+          const cleanup_label = this.titleLabelFor(targetId);
+          await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+        }
+        return;
+      }
+      // Live URL check on both start and stop. The stored ownership URL can lag a script-driven navigation.
+      if (targetId) {
+        const live_url = await this.getTargetUrl(h, targetId).catch(() => undefined);
+        if (detectSensitiveUrl(live_url)) {
+          if (!active && this.main_world_labelled.delete(targetId)) {
+            const cleanup_label = this.titleLabelFor(targetId);
+            await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+          }
+          return;
+        }
+      }
+      // The start script writes the companion title prefix. The stop script restores it only when this document already has one.
+      if (active && targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
       const prev = this.previousTitleLabels(label);
       const script = active ? workingIndicatorStartScript(label, tag, prev) : workingIndicatorStopScript(label, tag, prev);
       await this.evaluate(h, sessionId, script);
@@ -1255,19 +1416,23 @@ export class Companion {
       if (o) { o.pendConsole = []; o.pendNetwork = []; }
     }
     this.workingTabs.delete(targetId);
-    const tag = this.ownership.get(targetId)?.tag;
-    try {
-      await this.evaluate(h, sessionId, privacyPadlockStartScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
-    } catch { /* page may be mid-navigation */ }
+    // AG-INC-046: Runtime.enable must never be active on a privacy-locked / verification page.
+    await this.disable_runtime_console(h, targetId, sessionId);
+    // AG-INC-046: no padlock badge, title prefix, or observer is injected while locked. If this
+    // document was labelled earlier, remove those BCM artefacts so the page is left as rendered.
+    if (this.main_world_labelled.delete(targetId)) {
+      const label = this.titleLabelFor(targetId);
+      try {
+        await this.evaluate(h, sessionId, privacy_cleanup_script(label, this.previousTitleLabels(label)));
+      } catch { /* page may be mid-navigation */ }
+    }
     return state;
   }
 
   private async releasePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string): Promise<PrivacyState> {
     this.privacyLocks.delete(targetId);
-    const tag = this.ownership.get(targetId)?.tag;
-    try {
-      await this.evaluate(h, sessionId, privacyPadlockStopScript(this.titleLabelFor(targetId), tag, this.previousTitleLabels(this.titleLabelFor(targetId))));
-    } catch { /* ignore */ }
+    // AG-INC-046: the lock no longer injects a padlock, so releasing it does not script the page either.
+    // The normal title label is re-applied by the next navigation/load handler or tool call.
     return { locked: false };
   }
 
@@ -1453,7 +1618,9 @@ export class Companion {
     try {
       return await fn();
     } finally {
-      if (!persistent && !this.privacyLocks.get(targetId)?.locked && !this.dialogBlocking(sessionId, targetId)) {
+      // AG-INC-046: always run the stop path (unless persistent / dialog). setWorkingIndicator checks the
+      // live URL and lock, and the stop script never adds a prefix to a document BCM did not label.
+      if (!persistent && !this.dialogBlocking(sessionId, targetId)) {
         await this.setWorkingIndicator(h, sessionId, tag, false, targetId);
       }
     }
@@ -1487,6 +1654,16 @@ export class Companion {
     return this.cursorLabel(targetId);
   }
 
+  /**
+   * AG-CR-119: icon for a resolved agent label. The custom PNG applies only to the configured --agent-name
+   * brand, or, when no agent name is configured, to the fallback label ("Agent" or a custom --label).
+   */
+  private agent_icon_for(label: string) {
+    const configured = resolveAgentBrand(this.config.agentName);
+    const fallback = this.config.label !== DEFAULT_LABEL ? this.config.label : DEFAULT_AGENT_LABEL;
+    return resolve_agent_icon(label, this.agent_icon_override, configured ?? fallback);
+  }
+
   /** Labels whose leading title prefix must be stripped: the current one, the configured one, and any applied earlier. */
   private stripLabels(current: string): string[] {
     return [...new Set([current, this.config.label, ...this.appliedTitleLabels])];
@@ -1516,7 +1693,8 @@ export class Companion {
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.move(${x}, ${y}, ${autoFade ? "true" : "false"}), true)); })()`;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
 
@@ -1528,7 +1706,8 @@ export class Companion {
     down: boolean,
     ctx?: { browserKey: BrowserKey; targetId: string },
   ): Promise<void> {
-    const script = `(() => { (${ensureBotCursorScript(this.cursorLabel(ctx?.targetId))}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
+    const label = this.cursorLabel(ctx?.targetId);
+    const script = `(() => { (${ensureBotCursorScript(label)}); (${agent_icon_script(this.agent_icon_for(label), "cursor")}); return Boolean(window.__bcmCursor && (window.__bcmCursor.press(${x}, ${y}, ${down ? "true" : "false"}), true)); })()`;
     if (this.dialogBlocking(sessionId, ctx?.targetId)) return;
     await this.evaluateOverlay(h, sessionId, script, ctx);
   }
@@ -2220,6 +2399,8 @@ export class Companion {
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     this.obs(targetId).enabled = false;
+    // A fresh session starts with every CDP domain disabled.
+    this.runtime_console_enabled.delete(targetId);
     await this.enableObservers(h, browserKey, targetId, sessionId).catch(() => undefined);
     return sessionId;
   }
@@ -3304,13 +3485,42 @@ export class Companion {
     return dir;
   }
 
-  /** Enable observers (console, network, dialogs, crashes) on an owned tab session. Idempotent. */
+  /**
+   * AG-INC-046: true when a tab is privacy-locked or sits on a sensitive (sign-in / verification) URL.
+   * Such tabs never get CDP Runtime.enable and never get main-world label injections.
+   */
+  private is_privacy_sensitive(targetId: string): boolean {
+    return Boolean(this.privacyLocks.get(targetId)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(targetId)?.url));
+  }
+
+  /**
+   * AG-INC-046: switch CDP console capture on for one tab, only when console logs are explicitly
+   * requested and the tab is not privacy-locked / on a verification page. Chromium replays console
+   * messages logged before Runtime.enable, so early page-load messages are still captured.
+   */
+  private async enable_runtime_console(h: BrowserHandle, targetId: string, sessionId: string): Promise<void> {
+    if (this.isBidi(h) || this.runtime_console_enabled.has(targetId)) return;
+    if (this.is_privacy_sensitive(targetId)) return;
+    this.runtime_console_enabled.add(targetId);
+    await h.client.send("Runtime.enable", {}, sessionId).catch(() => this.runtime_console_enabled.delete(targetId));
+  }
+
+  /** AG-INC-046: switch CDP Runtime off again (privacy lock engaged, or console read finished). */
+  private async disable_runtime_console(h: BrowserHandle, targetId: string, sessionId: string): Promise<void> {
+    if (this.isBidi(h) || !this.runtime_console_enabled.has(targetId)) return;
+    this.runtime_console_enabled.delete(targetId);
+    await h.client.send("Runtime.disable", {}, sessionId).catch(() => undefined);
+  }
+
+  /** Enable observers (network, dialogs, crashes) on an owned tab session. Idempotent. */
   private async enableObservers(h: BrowserHandle, browserKey: BrowserKey, targetId: string, sessionId: string): Promise<void> {
     const o = this.obs(targetId);
     if (o.enabled) return;
     o.enabled = true;
     if (!this.isBidi(h)) {
-      await h.client.send("Runtime.enable", {}, sessionId).catch(() => undefined);
+      // AG-INC-046: never enable the Runtime domain eagerly. Runtime.enable makes Chromium serialise
+      // console arguments (invoking getters / Error.stack), which human-verification widgets detect.
+      // Console capture is switched on lazily by get_console_logs on non-locked tabs only.
       await h.client.send("Network.enable", {}, sessionId).catch(() => undefined);
       await h.client.send("Inspector.enable", {}, sessionId).catch(() => undefined);
       if (!this.downloadConfigured.has(h.client)) {
@@ -3343,7 +3553,7 @@ export class Companion {
     }
     if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
-    if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; }
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; this.main_world_labelled.delete(tid); }
     // AG-CR-024: nothing is captured while the privacy lock is on.
     if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
@@ -3355,6 +3565,15 @@ export class Companion {
     const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
     if (!isLog) return;
     if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
+    if ((method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") && typeof params?.timestamp === "number") {
+      // AG-INC-046: Runtime.enable replays earlier console messages; skip ones already stored.
+      const stamp = method + ":" + params.timestamp;
+      let seen = this.console_seen_stamps.get(tid);
+      if (!seen) { seen = new Set(); this.console_seen_stamps.set(tid, seen); }
+      if (seen.has(stamp)) return;
+      seen.add(stamp);
+      if (seen.size > 4000) seen.delete(seen.values().next().value as string);
+    }
     if (method === "Runtime.consoleAPICalled") {
       o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
     } else if (method === "Runtime.exceptionThrown") {
@@ -3866,6 +4085,8 @@ export class Companion {
     const message = sanitizeText((p.message ?? (p.state === "working" ? "Please wait" : "Your turn")).trim(), 160);
     const label = this.tabLabel(id);
     await this.evaluate(h, sessionId, handoverShowScript(p.state, message, label));
+    // AG-CR-119: the controlling agent icon beside the banner caption (closed shadow root, canvas only).
+    await this.evaluate(h, sessionId, agent_icon_script(this.agent_icon_for(this.cursorLabel(id)), "handover")).catch(() => undefined);
     this.handoverTabs.add(id);
     this.ensureHandoverHeartbeat();
     return { targetId: id, state: p.state, message, advisoryOnly: true };
@@ -4164,7 +4385,19 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "read console logs of");
     await this.enableObservers(h, browserKey, id, sessionId);
     const privacy = await this.reconcilePrivacy(h, id, sessionId);
-    await this.settleLogs(id);
+    // AG-INC-046: lazy console capture. Enable Runtime only for this explicit read on an unlocked tab,
+    // then disable it again so the domain is not left active (a later read gets the replay).
+    try {
+      if (!privacy.locked) {
+        await this.enable_runtime_console(h, id, sessionId);
+        // Give Chromium's replay of earlier console messages time to arrive before settling.
+        if (!this.isBidi(h)) await sleep(250);
+      }
+      await this.settleLogs(id);
+    } finally {
+      // Always switch Runtime off again, even if settling fails.
+      await this.disable_runtime_console(h, id, sessionId);
+    }
     if (privacy.locked) return { targetId: id, privacyLocked: true, privacyReason: privacy.reason, entries: [], note: "Console logs are not captured or returned while the privacy lock is on." };
     const o = this.obs(id);
     let entries = o.console;

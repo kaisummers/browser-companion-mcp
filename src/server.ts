@@ -6,7 +6,7 @@ import { Companion } from "./companion.js";
 import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.5.0-rc.2";
+export const VERSION = "0.5.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
@@ -33,6 +33,13 @@ const targetId = z.string().min(1).optional().describe("Owned tab targetId from 
 export interface ServerOptions {
   /** Supplies the relay-forwarded X-Agent-Name for the request currently being dispatched (relay mode). */
   getRelayAgentName?: (requestId: string | number | undefined) => string | undefined;
+  /** Optional upper bound on blocking tool waits (e.g. relay mode keeps waits below the 60 s relay timeout). */
+  max_tool_wait_ms?: number;
+}
+
+function effective_wait_ms(requested_ms: number | undefined, default_ms: number, cap_ms: number | undefined): number | undefined {
+  if (cap_ms === undefined) return requested_ms;
+  return Math.min(requested_ms ?? default_ms, cap_ms);
 }
 
 export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
@@ -206,7 +213,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       pollMs: z.number().int().min(100).max(5000).optional().describe("Metadata polling interval in ms (default 500)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, { timeoutMs, pollMs }))));
+  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 240_000, serverOptions.max_tool_wait_ms),
+    pollMs,
+  }))));
 
   // ---------- input ----------
   const point = {
@@ -350,7 +360,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       timeoutMs: z.number().int().min(100).max(120000).optional().describe("Default 15000."),
     },
     annotations: { readOnlyHint: true },
-  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, a))));
+  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, {
+    ...a,
+    timeoutMs: effective_wait_ms(a.timeoutMs, 15_000, serverOptions.max_tool_wait_ms),
+  }))));
 
   server.registerTool("set_handover", {
     title: "Show on-page handover signal",
@@ -363,7 +376,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "After handing over with set_handover, wait until the page URL changes (or contains urlContains), using URL metadata only. Default timeout 60000 ms.",
     inputSchema: { targetId, timeoutMs: z.number().int().min(100).max(120000).optional(), urlContains: z.string().optional() },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, { timeoutMs, urlContains }))));
+  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 60_000, serverOptions.max_tool_wait_ms),
+    urlContains,
+  }))));
 
   server.registerTool("fill_form", {
     title: "Fill form fields without submitting",
@@ -431,6 +447,41 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
     inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
   }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
+
+  server.registerTool("request_user_browser_session", {
+    title: "Request opt-in access to the user's running browser",
+    description:
+      "Ask the user at runtime to grant temporary access to selected tab(s) in their personal Chromium browser via the opt-in User Session Bridge extension (no restart required). Issues a 6-digit visual confirmation code and waits for the user to click 'Accept AI into browser session'. Isolated companion mode remains the default; Firefox returns 'not supported yet'.",
+    inputSchema: {
+      reason: z.string().max(240).optional(),
+      scope: z.enum(["active_tab", "selected_tabs"]).optional(),
+      ttl_seconds: z.number().int().min(60).max(3600).optional(),
+      browser: z.enum(["chromium", "firefox"]).optional(),
+    },
+  }, async ({ reason, scope, ttl_seconds, browser }) =>
+    run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser }))));
+
+  server.registerTool("user_browser_tab_action", {
+    title: "Act on a granted user-browser tab",
+    description:
+      "Run a named, fixed read operation (read_page_summary, read_visible_text, read_safe_elements) or an allowlisted CDP method on a tab the user granted in the opt-in User Session Bridge. Arbitrary JavaScript evaluation is not available on user tabs. Every action passes the grant, origin-lock, privacy-lock, and deny-sites checks.",
+    inputSchema: {
+      tab_id: z.number().int().min(1),
+      operation: z.enum(["read_page_summary", "read_visible_text", "read_safe_elements"]).optional(),
+      method: z.string().max(80).optional(),
+      params: z.record(z.unknown()).optional(),
+    },
+  }, async ({ tab_id, operation, method, params }) =>
+    run(companion, async () => json(await companion.user_browser_tab_action({ tab_id, operation, method, params }))));
+
+  server.registerTool("end_user_browser_session", {
+    title: "End active user-browser session",
+    description: "Immediately revoke an active user-browser session grant (or all grants), detach chrome.debugger from granted tabs, and destroy the session token.",
+    inputSchema: {
+      grant_id: z.string().min(1).optional(),
+    },
+  }, async ({ grant_id }) =>
+    run(companion, async () => json(await companion.end_user_browser_session(grant_id))));
 
   return { server, companion };
 }

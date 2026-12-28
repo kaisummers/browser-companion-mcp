@@ -371,7 +371,7 @@ export async function startHttpServer(
         }
 
         pending_opens += 1;
-        let recovered: SessionEntry;
+        let recovered: SessionEntry | undefined;
         try {
           recovered = await open_session();
           if (method === "POST" && is_initialize_body(parsedBody)) {
@@ -382,7 +382,6 @@ export async function startHttpServer(
             const protocol_version = (Array.isArray(version_header) ? version_header[0] : version_header) || "2025-03-26";
             const primed = await prime_session(recovered.transport, protocol_version);
             if (!primed || !recovered.transport.sessionId) {
-              await recovered.transport.close().catch(() => undefined);
               sendJson(res, 404, {
                 jsonrpc: "2.0",
                 error: { code: -32001, message: "Session not found" },
@@ -399,11 +398,14 @@ export async function startHttpServer(
             if (entry) entry.last_active_at = Date.now();
             recovered_sessions.set(sessionId, new_id);
             log(`Recovered unknown MCP session by opening a new session for the caller (${method}).`);
-          } else {
-            await recovered.server.close().catch(() => undefined);
           }
         } finally {
           pending_opens -= 1;
+          const recovered_id = recovered?.transport.sessionId;
+          if (recovered && (!recovered_id || !sessions.has(recovered_id))) {
+            await recovered.transport.close().catch(() => undefined);
+            await recovered.server.close().catch(() => undefined);
+          }
         }
         return;
       }
@@ -427,15 +429,30 @@ export async function startHttpServer(
       }
 
       const parsedBody = await readJsonBody(req);
+      if (sessions.size + pending_opens >= max_sessions) {
+        sendJson(res, 429, {
+          jsonrpc: "2.0",
+          error: { code: -32000, message: `Too many active MCP sessions (limit ${max_sessions})` },
+          id: null,
+        });
+        return;
+      }
+
       pending_opens += 1;
+      let opened: SessionEntry | undefined;
       try {
-        const opened = await open_session();
+        opened = await open_session();
         await opened.transport.handleRequest(req, res, parsedBody);
         const opened_id = opened.transport.sessionId;
         const entry = opened_id ? sessions.get(opened_id) : undefined;
         if (entry) entry.last_active_at = Date.now();
       } finally {
         pending_opens -= 1;
+        const opened_id = opened?.transport.sessionId;
+        if (opened && (!opened_id || !sessions.has(opened_id))) {
+          await opened.transport.close().catch(() => undefined);
+          await opened.server.close().catch(() => undefined);
+        }
       }
     } catch (err) {
       const e = err as Error & { statusCode?: number };

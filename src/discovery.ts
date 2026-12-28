@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
+import { find_on_path, is_safe_browser_path } from "./platform_parity.js";
 export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
@@ -33,12 +34,16 @@ function macPaths(): string[] {
     "Firefox.app/Contents/MacOS/firefox",
     "Firefox Developer Edition.app/Contents/MacOS/firefox",
     "Firefox Nightly.app/Contents/MacOS/firefox",
+    "Vivaldi.app/Contents/MacOS/Vivaldi",
+    "Opera.app/Contents/MacOS/Opera",
   ];
   return apps.flatMap((a) => rel.map((r) => path.posix.join(a, r)));
 }
 
 function winPaths(env: NodeJS.ProcessEnv): string[] {
-  const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter((x): x is string => !!x);
+  // Only absolute install roots are trusted, so a relative or empty env value cannot point discovery at the cwd.
+  const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA]
+    .filter((x): x is string => !!x && path.win32.isAbsolute(x) && !x.includes(".."));
   const rel = [
     "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
     "Google\\Chrome\\Application\\chrome.exe",
@@ -47,8 +52,12 @@ function winPaths(env: NodeJS.ProcessEnv): string[] {
     "Mozilla Firefox\\firefox.exe",
     "Firefox Developer Edition\\firefox.exe",
     "Firefox Nightly\\firefox.exe",
+    "Vivaldi\\Application\\vivaldi.exe",
   ];
-  return roots.flatMap((r) => rel.map((x) => path.win32.join(r, x)));
+  // Opera installs per user under %LOCALAPPDATA%\\Programs\\Opera.
+  const opera = roots.map((r) => path.win32.join(r, "Opera\\opera.exe"));
+  const local = env.LOCALAPPDATA && roots.includes(env.LOCALAPPDATA) ? [path.win32.join(env.LOCALAPPDATA, "Programs\\Opera\\opera.exe")] : [];
+  return [...roots.flatMap((r) => rel.map((x) => path.win32.join(r, x))), ...opera, ...local];
 }
 
 /** Path rules of the platform being inspected, so simulated Linux/macOS paths stay POSIX on a Windows host. */
@@ -68,7 +77,8 @@ function isExecutable(p: string): boolean {
 }
 
 /** Look up a Linux binary name on PATH. Linux PATH entries are separated by ":" and joined with "/". */
-function which(name: string, env: NodeJS.ProcessEnv): string | undefined {
+function which(name: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "linux") return find_on_path(name, env, platform, isExecutable);
   for (const dir of (env.PATH ?? "").split(":").filter(Boolean)) {
     const p = path.posix.join(dir, name);
     if (isExecutable(p)) return p;
@@ -242,7 +252,8 @@ export interface BrowserBinaryResolved extends BrowserBinary {
 export function systemDefaultChromiumBinary(opts: ResolveOptions = {}): string | undefined {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
-  const exec = opts.isExecutable ?? isExecutable;
+  const raw_exec = opts.isExecutable ?? isExecutable;
+  const exec = (p: string) => (platform === "linux" || is_safe_browser_path(p, platform)) && raw_exec(p);
   let id: string | undefined;
   try { id = (opts.detectDefault ?? (() => detectSystemDefaultBrowserId(env, platform)))(); } catch { id = undefined; }
   if (!id) return undefined;
@@ -285,8 +296,9 @@ export function systemDefaultChromiumBinary(opts: ResolveOptions = {}): string |
 export function resolveBrowserBinary(explicit?: string, opts: ResolveOptions = {}): BrowserBinaryResolved {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
-  const exec = opts.isExecutable ?? isExecutable;
-  const find = (name: string) => which(name, env);
+  const raw_exec = opts.isExecutable ?? isExecutable;
+  const exec = (p: string) => (platform === "linux" || is_safe_browser_path(p, platform)) && raw_exec(p);
+  const find = (name: string) => which(name, env, platform);
   if (explicit) {
     const p = explicit.includes("/") || explicit.includes("\\") ? path_for_platform(platform).resolve(explicit) : find(explicit) ?? explicit;
     if (!exec(p)) throw new Error(`Browser binary not found or not executable: ${explicit}`);
@@ -325,8 +337,9 @@ export interface InstalledBrowserInfo {
 export function detectInstalledBrowsers(explicit?: string, opts: ResolveOptions = {}): InstalledBrowserInfo[] {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
-  const exec = opts.isExecutable ?? isExecutable;
-  const find = (name: string) => which(name, env);
+  const raw_exec = opts.isExecutable ?? isExecutable;
+  const exec = (p: string) => (platform === "linux" || is_safe_browser_path(p, platform)) && raw_exec(p);
+  const find = (name: string) => which(name, env, platform);
 
   let explicitPath: string | undefined;
   let explicitFamily: BrowserFamily | undefined;
