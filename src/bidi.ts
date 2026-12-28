@@ -511,7 +511,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
           targetInfo: { targetId: context, type: "page", url, title: "" },
         });
       }
-      this.emit("Page.frameNavigated", { frame: { id: context, url, ...(parent_id ? { parentId: parent_id } : {}) } }, owner);
+      // AG-CR-191 delta #2: fragmentNavigated stays on the same document and must not clear the private-interval cutoff.
+      const same_document = method === "browsingContext.fragmentNavigated";
+      this.emit("Page.frameNavigated", { frame: { id: context, url, ...(parent_id ? { parentId: parent_id } : {}), ...(same_document ? { sameDocument: true } : {}) }, ...(same_document ? { sameDocument: true } : {}) }, owner);
     } else if (method === "browsingContext.domContentLoaded") {
       this.emit("Page.domContentEventFired", { frameId: context, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
     } else if (method === "browsingContext.load") {
@@ -545,6 +547,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
       this.emit("Network.requestWillBeSent", {
         requestId: req_id,
         type: undefined,
+        timestamp: params?.timestamp,
         request: { url: params?.request?.url, method: params?.request?.method },
       }, owner);
       if (params?.isBlocked) {
@@ -772,7 +775,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
           "script.evaluate",
           {
             expression: String(params.expression ?? ""),
-            // AG-INC-048: an optional sandbox runs the privacy check in a realm the page cannot tamper with.
+            // AG-CR-191 / AG-INC-048: an optional sandbox runs the script in a realm the page cannot tamper with.
             target: typeof params.sandbox === "string" && params.sandbox ? { context, sandbox: params.sandbox } : { context },
             awaitPromise: Boolean(params.awaitPromise),
             resultOwnership: "none",
@@ -1236,6 +1239,25 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Fetch.continueRequest": {
         await this.raw.send("network.continueRequest", { request: String(params.requestId ?? "") }, timeoutMs);
         return {} as T;
+      }
+
+      case "Page.addScriptToEvaluateOnNewDocument": {
+        await this.raw.send("script.addPreloadScript", {
+          functionDeclaration: "() => { " + String(params.source ?? "") + "; }",
+        }, timeoutMs);
+        return {} as T;
+      }
+
+      case "BCM.closedShadowPrivate": {
+        const context = String(params.frameId ?? sessionId ?? "");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression: "document",
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 64, includeShadowTree: "all" },
+        }, timeoutMs);
+        return { tree: res?.result ?? null } as T;
       }
 
       default:

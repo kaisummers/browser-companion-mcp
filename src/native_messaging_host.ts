@@ -220,6 +220,7 @@ function shell_single_quote(value: string): string {
  * Finding 7 (BCM-UBS-3): Verify that (uid, gid) is a private single-user group on POSIX.
  * Fails closed (returns false) if /etc/group or /etc/passwd cannot be read or if any other user
  * belongs to gid (either as primary gid in /etc/passwd or as a member in /etc/group).
+ * Reads only the local /etc/passwd and /etc/group files (not NSS/LDAP/SSSD) and fails closed if they are unavailable.
  */
 export function is_user_private_group(
   uid: number,
