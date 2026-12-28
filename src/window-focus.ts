@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { BrowserKey } from "./config.js";
+import { build_macos_app_focus_command, build_macos_focus_command, is_valid_pid, windows_system_binary } from "./platform_parity.js";
 
 export type ExecFileFn = (
   file: string,
@@ -193,12 +194,10 @@ async function raiseLinuxWayland(opts: OsRaiseOptions, exec: ExecFileFn): Promis
 }
 
 async function raiseMacOs(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
-  if (typeof opts.pid === "number" && opts.pid > 0) {
+  if (is_valid_pid(opts.pid)) {
     try {
-      await exec("osascript", [
-        "-e",
-        `tell application "System Events" to set frontmost of first process whose unix id is ${Math.floor(opts.pid)} to true`,
-      ]);
+      const cmd = build_macos_focus_command(opts.pid);
+      await exec(cmd.file, cmd.args);
       return { attempted: true, raised: true, method: "osascript-pid" };
     } catch {
       // fall back to app name
@@ -207,7 +206,8 @@ async function raiseMacOs(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRai
   const appName = opts.browserKey ? MAC_APP_NAMES[opts.browserKey] : undefined;
   if (appName) {
     try {
-      await exec("osascript", ["-e", `tell application "${appName}" to activate`]);
+      const cmd = build_macos_app_focus_command(appName);
+      await exec(cmd.file, cmd.args);
       return { attempted: true, raised: true, method: "osascript-app" };
     } catch (err) {
       return { attempted: true, raised: false, method: "osascript", detail: (err as Error).message };
@@ -217,7 +217,7 @@ async function raiseMacOs(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRai
 }
 
 async function raiseWindows(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsRaiseResult> {
-  const pid = typeof opts.pid === "number" && opts.pid > 0 ? Math.floor(opts.pid) : 0;
+  const pid = is_valid_pid(opts.pid) ? opts.pid : 0;
   const names = (opts.browserKey ? WIN_PROCESS_NAMES[opts.browserKey] : undefined) ?? [];
   if (!pid && names.length === 0) {
     return { attempted: false, raised: false, method: "protocol" };
@@ -249,7 +249,7 @@ async function raiseWindows(opts: OsRaiseOptions, exec: ExecFileFn): Promise<OsR
   ].filter(Boolean).join(" ");
 
   try {
-    await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], { timeout: 5000 });
+    await exec(windows_system_binary("powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", psScript], { timeout: 5000 });
     return { attempted: true, raised: true, method: "powershell-setforegroundwindow" };
   } catch (err) {
     return { attempted: true, raised: false, method: "powershell-setforegroundwindow", detail: (err as Error).message };
