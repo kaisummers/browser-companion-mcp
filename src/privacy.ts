@@ -128,9 +128,9 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
 export const PRIVACY_WATCH_SCRIPT = `(() => {
   const w = window;
   if (!w.__bcmPrivWatch) {
-    const boolCheck = ${PRIVACY_BOOLEAN_CHECK_SCRIPT};
-    const st = { seen: false };
-    const scan = () => { try { if (!st.seen && boolCheck.reason) st.seen = true; } catch {} };
+    const run_check = () => (${PRIVACY_BOOLEAN_CHECK_SCRIPT});
+    const st = { seen: false, check: run_check, scan: null };
+    const scan = () => { try { if (!st.seen && run_check().reason) st.seen = true; } catch {} };
     try {
       const mo = new MutationObserver(scan);
       mo.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'name', 'id', 'autocomplete', 'disabled', 'class', 'src'] });
@@ -140,8 +140,7 @@ export const PRIVACY_WATCH_SCRIPT = `(() => {
     w.__bcmPrivWatch = st;
   }
   const st = w.__bcmPrivWatch;
-  st.scan();
-  const res = ${PRIVACY_BOOLEAN_CHECK_SCRIPT};
+  const res = st.check();
   const seen = st.seen || Boolean(res.reason);
   st.seen = Boolean(res.reason);
   return { reason: res.reason, crossOriginFrames: res.crossOriginFrames, seen };
