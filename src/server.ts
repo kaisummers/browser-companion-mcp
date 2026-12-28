@@ -6,7 +6,7 @@ import { Companion } from "./companion.js";
 import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.5.0-rc.2";
+export const VERSION = "0.5.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 

@@ -95,9 +95,21 @@ export interface CliOverrides {
   upload_dir?: string;
 }
 
-export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  const xdg = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
-  return path.join(xdg, "browser-companion-mcp", "profile");
+export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const legacy_base = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
+  const legacy = path.join(legacy_base, "browser-companion-mcp", "profile");
+  // AG-CR-109: OS-native data roots on Windows (%LOCALAPPDATA%) and macOS (~/Library/Application Support).
+  // An existing legacy ~/.local/share profile keeps being used so upgrades never orphan a profile.
+  let preferred: string | undefined;
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA && path.win32.isAbsolute(env.LOCALAPPDATA) ? env.LOCALAPPDATA : path.win32.join(os.homedir(), "AppData", "Local");
+    preferred = path.win32.join(local, "browser-companion-mcp", "profile");
+  } else if (platform === "darwin") {
+    preferred = path.posix.join(os.homedir(), "Library", "Application Support", "browser-companion-mcp", "profile");
+  }
+  if (!preferred || preferred === legacy) return legacy;
+  if (platform === process.platform && !fs.existsSync(preferred) && fs.existsSync(legacy)) return legacy;
+  return preferred;
 }
 
 function truthy(v: string | undefined): boolean {
@@ -379,18 +391,22 @@ export function personalProfileRoots(env: NodeJS.ProcessEnv = process.env, platf
   if (platform === "darwin") {
     const base = path.join(home, "Library", "Application Support");
     roots.push(path.join(base, "Google", "Chrome"), path.join(base, "Google", "Chrome Beta"), path.join(base, "Chromium"),
-      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"));
+      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"),
+      path.join(base, "Vivaldi"), path.join(base, "com.operasoftware.Opera"));
   } else if (platform === "win32") {
     const local = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
     const roaming = env.APPDATA ?? path.join(home, "AppData", "Roaming");
     roots.push(path.join(local, "Google", "Chrome", "User Data"), path.join(local, "Chromium", "User Data"),
       path.join(local, "BraveSoftware"), path.join(local, "Microsoft", "Edge", "User Data"),
-      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"));
+      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"),
+      path.join(local, "Vivaldi", "User Data"), path.join(roaming, "Opera Software"));
   } else {
     const cfg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
     roots.push(path.join(cfg, "google-chrome"), path.join(cfg, "google-chrome-beta"), path.join(cfg, "chromium"),
       path.join(cfg, "BraveSoftware"), path.join(cfg, "microsoft-edge"), path.join(home, "snap", "chromium", "common", "chromium"),
-      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"));
+      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"),
+      path.join(cfg, "vivaldi"), path.join(cfg, "opera"), path.join(home, "snap", "vivaldi", "common", "vivaldi"),
+      path.join(home, "snap", "opera", "common", ".config", "opera"));
   }
   return roots;
 }
