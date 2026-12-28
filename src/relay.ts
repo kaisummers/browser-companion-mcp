@@ -9,6 +9,16 @@ import { isLoopbackHost } from "./http.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
+export const RELAY_DISPATCH_TIMEOUT_MS = 60_000;
+export const RELAY_WAIT_HEADROOM_MS = 10_000;
+
+/** Cap long-running tool waits below the relay dispatch timeout so callers get a clean reply instead of an orphaned browser wait. */
+export function relay_tool_wait_cap_ms(dispatch_timeout_ms = RELAY_DISPATCH_TIMEOUT_MS): number {
+  if (dispatch_timeout_ms > RELAY_WAIT_HEADROOM_MS) {
+    return dispatch_timeout_ms - RELAY_WAIT_HEADROOM_MS;
+  }
+  return Math.max(100, Math.floor(dispatch_timeout_ms * 0.6));
+}
 
 export interface RelayClientOptions {
   relayUrl: string;
@@ -157,7 +167,7 @@ class RelayMcpTransport implements Transport {
    */
   dispatch(
     message: JSONRPCMessage,
-    timeoutMs = 60_000,
+    timeoutMs = RELAY_DISPATCH_TIMEOUT_MS,
     on_request_id?: (internal_id: string) => (() => void) | void,
   ): Promise<JSONRPCMessage | null> {
     const is_request = "id" in message && message.id !== undefined && "method" in message;
@@ -175,6 +185,16 @@ class RelayMcpTransport implements Transport {
         if (entry) {
           this.pending_responses.delete(internal_id);
           entry.cleanup?.();
+        }
+        try {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            // AG-CR-190 rewrites the request id before McpServer sees it, so cancel the internal id.
+            params: { requestId: internal_id, reason: "Relay dispatch timeout" },
+          });
+        } catch {
+          // Best-effort cancellation notification; always report the timeout.
         }
         reject(new Error(`Timed out waiting for MCP response to request ${String(original_id)}`));
       }, timeoutMs);
@@ -281,9 +301,10 @@ export async function startRelayClient(
   const relay_agent_names = new Map<string, string | undefined>();
   const { server, companion } = createServer(config, undefined, {
     getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relay_agent_names.get(String(requestId))),
+    max_tool_wait_ms: relay_tool_wait_cap_ms(RELAY_DISPATCH_TIMEOUT_MS),
   });
   const dispatchFrame = async (msg: JSONRPCMessage, name: string | undefined): Promise<JSONRPCMessage | null> => {
-    return await transport.dispatch(msg, 60_000, (internal_id) => {
+    return await transport.dispatch(msg, RELAY_DISPATCH_TIMEOUT_MS, (internal_id) => {
       relay_agent_names.set(internal_id, name);
       return () => { relay_agent_names.delete(internal_id); };
     });
