@@ -161,6 +161,12 @@ async function start_local_server(): Promise<LocalTestServer> {
       res.end(`<!doctype html><html><head><title>Host embed</title></head><body><embed src="/frame-vault" type="text/html"></body></html>`);
       return;
     }
+    if (req_url.pathname === "/host-spoof-embed") {
+      const declared = (req_url.searchParams.get("type") ?? "").replace(/"/g, "");
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<!doctype html><html><head><title>Host spoof embed</title></head><body><embed src="/frame-vault" type="${declared}"></body></html>`);
+      return;
+    }
     if (req_url.pathname === "/host-vault-object-late") {
       res.writeHead(200, { "Content-Type": "text/html" });
       res.end(`<!doctype html><html><head><title>Host object late</title></head><body><object data="/frame-vault-late" type="text/html"></object></body></html>`);
@@ -950,6 +956,154 @@ test("AG-CR-116 live Firefox BiDi: sensitive <object>/<embed> documents pass sub
     await companion.launch({ headless: true });
     const tab = await companion.openTab({ url: srv.url + "/" });
     await run_object_embed_privacy_checks(companion, srv, String(tab.targetId), "Firefox");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profile_dir]);
+  }
+});
+
+
+const SPOOFED_EMBED_TYPES = ["video/mp4", "audio/mpeg", "AUDIO/MPEG", "video/mp4; codecs=avc1", "application/pdf"];
+
+async function run_spoofed_embed_type_checks(companion: Companion, srv: LocalTestServer, tid: string, label: string): Promise<void> {
+  await companion.navigateTab(tid, srv.url + "/");
+  const added = await companion.add_network_mock(tid, {
+    url_pattern: "/frame-app.js",
+    action: "fulfill",
+    status: 200,
+    content_type: "application/javascript",
+    body: "window.__spoofed_embed = true;",
+  });
+  const rule_id = (added.rule as { rule_id: string }).rule_id;
+
+  for (const declared of SPOOFED_EMBED_TYPES) {
+    for (const mode of ["static", "dynamic"] as const) {
+      const name = mode + " embed type=" + declared;
+      await companion.navigateTab(tid, srv.url + "/");
+      assert.equal(await locked(companion, tid), false, label + ": host should be unlocked before " + name);
+      const before = srv.counts.frame_app_js;
+      if (mode === "static") {
+        await companion.navigateTab(tid, srv.url + "/host-spoof-embed?type=" + encodeURIComponent(declared));
+      } else {
+        await companion.evaluatePage(tid, "(() => { const el = document.createElement(\"embed\"); el.setAttribute(\"type\", " + JSON.stringify(declared) + "); document.body.appendChild(el); el.setAttribute(\"src\", \"/frame-vault\"); return true; })()");
+      }
+      await wait_until(() => srv.counts.frame_app_js > before, 8_000, label + ": real frame_app_js for " + name);
+      await wait_until(() => locked(companion, tid), 8_000, label + ": owning tab locks for " + name);
+      await assert.rejects(
+        () => companion.evaluatePage(tid, "1 + 1"),
+        (e: unknown) => e instanceof PrivacyStandOffError,
+        label + ": evaluate_page must be blocked for " + name,
+      );
+    }
+  }
+
+  await companion.navigateTab(tid, srv.url + "/");
+  const listed = await companion.list_network_mocks(tid) as { rules: Array<{ rule_id: string; hits: number }> };
+  const rule = listed.rules.find((x) => x.rule_id === rule_id);
+  assert.equal(rule?.hits, 0, label + ": spoofed embed script rule must have 0 mock hits");
+}
+
+async function run_benign_object_embed_mock_checks(companion: Companion, srv: LocalTestServer, tid: string, label: string): Promise<void> {
+  await companion.navigateTab(tid, srv.url + "/");
+  await companion.add_network_mock(tid, {
+    url_pattern: "/api/items*",
+    action: "fulfill",
+    status: 200,
+    content_type: "application/json",
+    body: JSON.stringify({ source: "mocked" }),
+  });
+
+  const probe_mocked = async (name: string) => {
+    const real_before = srv.counts.api;
+    let mocked = false;
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      const res = await companion.evaluatePage(tid, "(async () => { const r = await fetch(\"/api/items?probe=\" + Date.now()); return (await r.json()).source; })()") as { value: string };
+      if (res.value === "mocked") { mocked = true; break; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(mocked, true, label + ": top-page mocking must not stay paused " + name);
+    assert.equal(srv.counts.api, real_before, label + ": probe must not hit the real API " + name);
+    assert.equal(await locked(companion, tid), false, label + ": benign embedded content must not lock the tab " + name);
+  };
+
+  const cases: Array<{ tag: "object" | "embed"; kind: "image" | "html"; src: string; type: string }> = [
+    { tag: "object", kind: "image", src: "/logo.png", type: "image/png" },
+    { tag: "embed", kind: "image", src: "/logo.png", type: "image/png" },
+    { tag: "object", kind: "html", src: "/frame-ok", type: "text/html" },
+    { tag: "embed", kind: "html", src: "/frame-ok", type: "text/html" },
+  ];
+
+  for (const c of cases) {
+    const name = "benign " + c.tag + " " + c.kind;
+    await companion.navigateTab(tid, srv.url + "/?case=" + encodeURIComponent(name));
+    await probe_mocked("before " + name);
+    const attr = c.tag === "object" ? "data" : "src";
+    await companion.evaluatePage(tid, "(() => { const el = document.createElement(" + JSON.stringify(c.tag) + "); el.id = \"benign\"; el.setAttribute(\"type\", " + JSON.stringify(c.type) + "); document.body.appendChild(el); el.setAttribute(" + JSON.stringify(attr) + ", " + JSON.stringify(c.src) + "); return true; })()");
+    await new Promise((r) => setTimeout(r, 1500));
+    await probe_mocked("after " + name + " loads");
+    await companion.evaluatePage(tid, "(() => { const el = document.getElementById(\"benign\"); if (el) el.remove(); return true; })()");
+    await new Promise((r) => setTimeout(r, 1000));
+    await probe_mocked("after " + name + " is removed");
+  }
+}
+
+test("AG-CR-116 live Chromium: spoofed <embed> type serving a password document locks the tab", async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-chr-spoof-"));
+  const companion = new Companion(loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_spoofed_embed_type_checks(companion, srv, String(tab.targetId), "Chromium");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-116 live Firefox BiDi: spoofed <embed> type serving a password document locks the tab", { skip: !FIREFOX_BIN && "Firefox not installed" }, async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-ff-spoof-"));
+  const companion = new Companion(loadConfig({ browser: FIREFOX_BIN, profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_spoofed_embed_type_checks(companion, srv, String(tab.targetId), "Firefox");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([profile_dir]);
+  }
+});
+
+test("AG-CR-116 live Chromium: benign <object>/<embed> does not wedge top-page mocking", async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-chr-benign-"));
+  const companion = new Companion(loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_benign_object_embed_mock_checks(companion, srv, String(tab.targetId), "Chromium");
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    await srv.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-116 live Firefox BiDi: benign <object>/<embed> does not wedge top-page mocking", { skip: !FIREFOX_BIN && "Firefox not installed" }, async () => {
+  const srv = await start_local_server();
+  const profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mock-ff-benign-"));
+  const companion = new Companion(loadConfig({ browser: FIREFOX_BIN, profileDir: profile_dir, port: 0, headless: true }, {}));
+  try {
+    await companion.launch({ headless: true });
+    const tab = await companion.openTab({ url: srv.url + "/" });
+    await run_benign_object_embed_mock_checks(companion, srv, String(tab.targetId), "Firefox");
   } finally {
     await companion.stop({ force: true }).catch(() => undefined);
     await srv.close();

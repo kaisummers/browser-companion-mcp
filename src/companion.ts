@@ -329,6 +329,8 @@ export class Companion {
   /** Last known child-frame document URLs (URL metadata only). tab -> frame -> url. */
   private child_frame_urls = new Map<string, Map<string, string>>();
   private privacyCheckedUrl = new Map<string, string>();
+  /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
+  private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
   private tabAgentNames = new Map<string, string>();
@@ -1230,10 +1232,13 @@ export class Companion {
           const nav_url = typeof params?.url === "string" && params.url ? params.url : undefined;
           if (is_child && frame_id) {
             this.mark_child_frame_unchecked(tid, frame_id, nav_url);
+          } else if (!is_child && this.is_embedded_top_load(tid, nav_url)) {
+            // Phantom top-context event for an <object>/<embed> load already tracked by its request.
           } else if (!is_child) {
             // A new top-level document drops the previous document's child frames.
             this.unchecked_frames.delete(tid);
             this.child_frame_urls.delete(tid);
+            this.embedded_top_loads.delete(tid);
             this.top_nav_loading.add(tid);
             this.mark_nav_privacy_pending(tid, nav_url);
           }
@@ -1254,14 +1259,15 @@ export class Companion {
           const is_child = Boolean(params?.parentId) || Boolean(params?.frame?.parentId) || Boolean(frame_id && frame_id !== tid);
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
           if (is_child && frame_id && frameUrl) this.remember_child_frame_url(tid, frame_id, frameUrl);
-          if (!is_child && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
+          const phantom_embedded_top = !is_child && this.is_embedded_top_load(tid, frameUrl);
+          if (!is_child && !phantom_embedded_top && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
             this.ownership.update(tid, { url: frameUrl });
           }
           const is_commit = method === "Page.frameNavigated";
           if (is_child && is_commit && frame_id) {
             // Child document committed; keep it unchecked until its load is reconciled.
             this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
-          } else if (!is_child && is_commit) {
+          } else if (!is_child && is_commit && !phantom_embedded_top) {
             this.top_nav_loading.add(tid);
             this.mark_nav_privacy_pending(tid, frameUrl);
           }
@@ -1272,7 +1278,7 @@ export class Companion {
             method === "Page.frameDetached" ||
             method === "Page.navigationFailed"
           );
-          const top_done = !is_child && (
+          const top_done = !is_child && !phantom_embedded_top && (
             method === "Page.domContentEventFired" ||
             method === "Page.loadEventFired" ||
             method === "Page.frameStoppedLoading" ||
@@ -1284,7 +1290,11 @@ export class Companion {
             this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: child_done || top_done })
               .then((privacy) => {
                 if (child_done && frame_id) this.unchecked_frames.get(tid)?.delete(frame_id);
-                if (method === "Page.frameDetached" && frame_id) this.child_frame_urls.get(tid)?.delete(frame_id);
+                if (method === "Page.frameDetached" && frame_id) {
+                  const detached_url = this.child_frame_urls.get(tid)?.get(frame_id);
+                  this.child_frame_urls.get(tid)?.delete(frame_id);
+                  if (detached_url) this.embedded_top_loads.get(tid)?.delete(detached_url);
+                }
                 if (top_done) this.top_nav_loading.delete(tid);
                 if ((child_done || top_done) && !privacy.locked) {
                   const still_unchecked = (this.unchecked_frames.get(tid)?.size ?? 0) > 0;
@@ -1585,6 +1595,31 @@ export class Companion {
     this.top_nav_loading.delete(tid);
     this.unchecked_frames.delete(tid);
     this.child_frame_urls.delete(tid);
+    this.embedded_top_loads.delete(tid);
+  }
+
+  private is_embedded_top_load(tid: string, url: string | undefined): boolean {
+    if (!url) return false;
+    return this.embedded_top_loads.get(tid)?.has(url) ?? false;
+  }
+
+  /**
+   * Firefox BiDi attributes an <object>/<embed> navigation to the top-level context, and the
+   * intercepted request's frameId is that top context too. Undo that phantom top navigation so
+   * the real child context's load/detach can reconcile and release the mock pause.
+   */
+  private note_embedded_load_on_top(tid: string, url: string): void {
+    let urls = this.embedded_top_loads.get(tid);
+    if (!urls) {
+      urls = new Set();
+      this.embedded_top_loads.set(tid, urls);
+    }
+    urls.add(url);
+    const unchecked = this.unchecked_frames.get(tid);
+    if (unchecked && unchecked.get(tid) === url) unchecked.delete(tid);
+    const pending = this.nav_privacy_pending.get(tid);
+    if (this.top_nav_loading.has(tid) && pending?.url === url) this.top_nav_loading.delete(tid);
+    this.mark_nav_privacy_pending(tid, url);
   }
 
   private async reconcilePrivacy(
@@ -4637,8 +4672,12 @@ export class Companion {
     if (is_top_level_document) {
       this.unchecked_frames.delete(tid);
       this.child_frame_urls.delete(tid);
+      this.embedded_top_loads.delete(tid);
       this.top_nav_loading.add(tid);
       this.mark_nav_privacy_pending(tid, req_url);
+    } else if (is_document && is_embedded_document && (!request_frame_id || request_frame_id === tid)) {
+      // Firefox reports the <object>/<embed> request against the top context, not the child context.
+      this.note_embedded_load_on_top(tid, req_url);
     } else if (is_document) {
       // Child-frame document: pause mocking on the owning tab until that frame is reconciled.
       this.mark_child_frame_unchecked(tid, request_frame_id ?? "child-frame", req_url);

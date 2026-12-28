@@ -117,19 +117,17 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
       if (cd) { const rr = checkDoc(cd); if (rr) return rr; }
       else if (!embedded) { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
       else {
-        // <object>/<embed>: only a document load with an unreadable or cross-origin document is
-        // reported (like a cross-origin iframe). Media, images, and empty elements are ignored.
+        // <object>/<embed>: an unreadable or cross-origin document is reported (like a cross-origin iframe).
+        // Empty elements are ignored.
         let src = '';
         try { src = String((tag === 'object' ? (f.getAttribute('data') || f.data) : (f.getAttribute('src') || f.src)) || ''); } catch { src = ''; }
         if (!src) continue;
-        let type = '';
-        try { type = String(f.getAttribute('type') || '').toLowerCase().split(';')[0].trim(); } catch { type = ''; }
-        // Chromium exposes no contentDocument on <embed>, so any unreadable embedded document is
-        // reported and the companion inspects child frames in the frame tree (boolean-only).
-        const nonDocument = type.startsWith('image/') || type.startsWith('audio/') || type.startsWith('video/') || type === 'application/pdf';
-        if (!nonDocument) {
-          try { crossOriginFrames.push(new URL(src, doc.baseURI).href); } catch { crossOriginFrames.push(src); }
-        }
+        // The declared type attribute is attacker-controlled and Chromium may still render HTML
+        // (and run its script) for a spoofed video/*, audio/*, image/*, or application/pdf type.
+        // Any <object>/<embed> with a source whose document is unreadable from JS is reported so
+        // the companion inspects the child frames in the frame tree (boolean-only). A benign
+        // media/image resource creates no sensitive child frame, so the tab stays unlocked.
+        try { crossOriginFrames.push(new URL(src, doc.baseURI).href); } catch { crossOriginFrames.push(src); }
       }
     }
     return null;
