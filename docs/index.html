@@ -674,6 +674,7 @@
           <tr><td><code>--relay-token &lt;tok&gt;</code></td><td><code>BCM_RELAY_TOKEN</code></td><td>none</td></tr>
           <tr><td><code>--e2ee</code></td><td><code>BCM_E2EE=1</code></td><td>off</td></tr>
           <tr><td><code>--e2ee-peer-pubkey &lt;b64url&gt;</code></td><td><code>BCM_E2EE_PEER_PUBKEY</code></td><td>required with <code>--e2ee</code> on <code>--relay</code></td></tr>
+          <tr><td><code>--e2ee-require-v2</code></td><td><code>BCM_E2EE_REQUIRE_V2=1</code></td><td>off (P); requires <code>e2ee_v2</code> on <code>--relay</code> and rejects legacy <code>e2ee_v1</code> from the first frame</td></tr>
           <tr><td><code>--relay-takeover</code></td><td><code>BCM_RELAY_TAKEOVER=1</code></td><td>off</td></tr>
           <tr><td><code>--upload-dir &lt;path&gt;</code></td><td><code>BCM_UPLOAD_DIR</code></td><td>OS default <code>browser-companion-mcp/uploads</code> directory; <code>upload_file</code> reads only from this one directory</td></tr>
           <tr><td>(none)</td><td><code>BROWSER_COMPANION_EXTRA_ARGS</code></td><td>none</td></tr>
@@ -752,7 +753,7 @@
       <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
       <ul>
         <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live v0.5.0 + locked RippleWeave family target)</li>
-        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (36 MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
+        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (39 MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
         <li><a href="./SECURITY.md">docs/SECURITY.md</a> &amp; <a href="./security.html">docs/security.html</a> — Security &amp; Key Exchange (live <code>e2ee_v1</code>, target HPKE Base P-256, <code>wake_id</code>, transparency log, Security Net v1.1)</li>
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>

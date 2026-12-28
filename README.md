@@ -211,6 +211,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
 | `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
+| `--e2ee-require-v2` | `BCM_E2EE_REQUIRE_V2=1` (`true`/`yes`) | off (P): require `e2ee_v2` on `--relay` and reject legacy `e2ee_v1` from the first frame. Even when off, a session that authenticates `e2ee_v2` is pinned to `e2ee_v2` and refuses later `e2ee_v1` frames, including after re-key |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
 | `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |
@@ -278,7 +279,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes 36 MCP tools:
+The server exposes 43 MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -312,6 +313,9 @@ The server exposes 36 MCP tools:
 | `wait_for_user` | Wait until the URL changes (or contains `urlContains`) after handing over |
 | `fill_form` | Fill fields (`selector`/ref or `label`; `value`/`checked`) without submitting; per-field `set` / `rejected` / `not found` with read-back |
 | `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
+| `add_network_mock` | Answer matching `http(s)` requests on an owned tab with local test data (`url_pattern`, `method`, `action` `"fulfill"`/`"block"`, `status`, `headers`, `content_type`, `body`, `body_base64`, `delay_ms`, `error_reason`). Scoped to the owned tab, honours the privacy lock, and clears on tab close |
+| `list_network_mocks` | List active network mock/block rules and hit counts for an owned tab |
+| `clear_network_mocks` | Remove one network mock rule by `rule_id`, or clear all rules for an owned tab and disable interception |
 | `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
 | `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
 | `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
@@ -569,7 +573,7 @@ Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave
 
 - **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
 - **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live `v0.5.0` runtime vs locked Option B + `rippleweave_app_base` target architecture
-- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 36 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 39 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
 - **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
 - **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
 - **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)

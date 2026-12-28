@@ -190,6 +190,7 @@ export interface TransportOverrides {
   relayToken?: string;
   e2ee?: boolean;
   e2eePeerPubKey?: string;
+  e2ee_require_v2?: boolean;
   relayTakeover?: boolean;
   httpMaxSessions?: number;
   httpSessionTtlMs?: number;
@@ -206,6 +207,8 @@ export interface TransportConfig {
   relayToken?: string;
   e2ee: boolean;
   e2eePeerPubKey?: string;
+  /** Require e2ee_v2 on --relay and reject legacy e2ee_v1 from the first frame (--e2ee-require-v2 / BCM_E2EE_REQUIRE_V2). */
+  e2ee_require_v2: boolean;
   /** Explicit, logged takeover of a relay companion slot that another companion holds (AG-CR-057). */
   relayTakeover?: boolean;
   httpMaxSessions: number;
@@ -302,6 +305,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--relay": out.relay = val(); break;
       case "--relay-token": out.relayToken = val(); break;
       case "--e2ee": out.e2ee = true; break;
+      case "--e2ee-require-v2": out.e2ee_require_v2 = true; break;
       case "--relay-takeover": out.relayTakeover = true; break;
       case "--e2ee-peer-pubkey":
         out.e2ee = true;
@@ -531,6 +535,8 @@ export function loadTransportConfig(
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
   const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
   const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
+  const e2ee_require_v2 =
+    overrides.e2ee_require_v2 ?? /^(1|true|yes)$/i.test((env.BCM_E2EE_REQUIRE_V2 ?? "").trim());
   const parsedHttpMaxSessions =
     overrides.httpMaxSessions ??
     (env.BCM_HTTP_MAX_SESSIONS !== undefined && env.BCM_HTTP_MAX_SESSIONS.trim() !== ""
@@ -571,6 +577,7 @@ export function loadTransportConfig(
     relayToken,
     e2ee,
     e2eePeerPubKey,
+    e2ee_require_v2,
     relayTakeover,
     httpMaxSessions,
     httpSessionTtlMs,

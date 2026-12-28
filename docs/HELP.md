@@ -151,6 +151,12 @@ stops at startup. With the client's key pinned, the companion only accepts that 
 ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
 of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
 
+The companion prefers `e2ee_v2` (separate keys per direction and an encrypted agent name). During the transition it
+still accepts legacy `e2ee_v1` until the session has authenticated an `e2ee_v2` message; after that the session is
+pinned to `e2ee_v2` and refuses `e2ee_v1`, including after the key exchange is repeated. Pass `--e2ee-require-v2`
+(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P); the
+`e2ee_v1` fallback sunset is aligned with the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month).
+
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
 These close codes are **permanent**: the companion stops reconnecting, logs `Relay closed permanently`, and exits with code 1.
@@ -292,6 +298,7 @@ The bot cursor badge and the hand-over banner (agent working / your turn) show a
 - `fill_form` fills fields by selector/ref or label and reads back each value. It never submits the form.
 - `click`, `type_text`, `press_key` and `navigate_tab` include `pageStatus`. `navigate_tab` / `close_tab` warn about possible unsaved edits unless `force: true`.
 - `get_console_logs` and `get_network_logs` read logs of owned tabs only; nothing is returned while privacy-locked, and tokens are redacted.
+- `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` let an agent answer matching `http://` / `https://` requests on an owned tab with local test responses (status, headers, body) or block them (for example blocking an image or stubbing an API). Works on Chromium (CDP Fetch) and Firefox (WebDriver BiDi network intercepts). Rules are strictly per-tab, never touch unowned tabs, honour the privacy lock, keep everything local on the machine, and clear automatically when the tab closes.
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts regular files in the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default). Place or copy files there before uploading. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.

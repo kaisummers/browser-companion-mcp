@@ -85,6 +85,9 @@ Transport Modes (default: stdio):
   --relay-token <tok>          Bearer token for --relay auth (env BCM_RELAY_TOKEN; falls back to --token)
   --e2ee                       Enable e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM) on --relay; needs --e2ee-peer-pubkey (env BCM_E2EE=1)
   --e2ee-peer-pubkey <b64url>  Pin client 32-byte X25519 public key, required with --e2ee on --relay (implies --e2ee; env BCM_E2EE_PEER_PUBKEY)
+  --e2ee-require-v2            Require e2ee_v2 on --relay and reject legacy e2ee_v1 from the first frame (env BCM_E2EE_REQUIRE_V2=1)
+                               Default off during the e2ee_v1 transition (P): a session that authenticates e2ee_v2 is
+                               pinned to e2ee_v2 and refuses later e2ee_v1 frames, including after re-key.
   --relay-takeover             Take over the relay companion slot even if another companion is connected
                                (logged; env BCM_RELAY_TAKEOVER=1). Without it, a companion waits while the slot is in use.
 
@@ -220,6 +223,7 @@ try {
       token: transport.relayToken,
       e2ee: transport.e2ee,
       e2eePeerPubKey: transport.e2eePeerPubKey,
+      e2eeRequireV2: transport.e2ee_require_v2,
       takeover: transport.relayTakeover,
       onPermanentClose: () => {
         void handle.close().finally(() => process.exit(1));
