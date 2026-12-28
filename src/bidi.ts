@@ -997,14 +997,91 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return {} as T;
       }
 
+      case "Browser.grantPermissions": {
+        // AG-INC-050: Map CDP Browser.grantPermissions (used by set_emulation geolocation) onto BiDi permissions.setPermission.
+        const origin = typeof params.origin === "string" ? params.origin : "";
+        const perms = Array.isArray(params.permissions) ? params.permissions : [];
+        if (!origin || perms.length === 0) return {} as T;
+        for (const p of perms) {
+          const name = typeof p === "string" ? p : "";
+          if (!name) continue;
+          try {
+            await this.raw.send("permissions.setPermission", {
+              descriptor: { name },
+              state: "granted",
+              origin,
+            }, timeoutMs);
+          } catch (err) {
+            if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+              return { unsupported: true, reason: "Permission overrides are not supported by this Firefox version." } as T;
+            }
+            throw err;
+          }
+        }
+        return {} as T;
+      }
+
+      case "Browser.setPermission": {
+        // AG-INC-050: Map CDP Browser.setPermission (e.g. geolocation) onto WebDriver BiDi permissions.setPermission.
+        const perm_obj = params.permission && typeof params.permission === "object"
+          ? (params.permission as { name?: unknown })
+          : undefined;
+        const name = typeof perm_obj?.name === "string" ? perm_obj.name : "";
+        const origin = typeof params.origin === "string" ? params.origin : "";
+        const raw_setting = typeof params.setting === "string" ? params.setting : "prompt";
+        const state = raw_setting === "granted" ? "granted" : raw_setting === "denied" ? "denied" : "prompt";
+        if (!name || !origin) return {} as T;
+        try {
+          await this.raw.send("permissions.setPermission", {
+            descriptor: { name },
+            state,
+            origin,
+          }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Permission overrides are not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
       case "Emulation.setDeviceMetricsOverride": {
         const context = sessionId ?? "";
-        await this.raw.send("browsingContext.setViewport", {
-          context,
-          viewport: { width: Math.round(Number(params.width)), height: Math.round(Number(params.height)) },
-          devicePixelRatio: typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : null,
-        }, timeoutMs);
-        return {} as T;
+        const width = Math.round(Number(params.width));
+        const height = Math.round(Number(params.height));
+        const dpr = typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : null;
+        // AG-INC-050: On headed Linux/Wayland Firefox, browsingContext.setViewport can stall for 30s when
+        // the window manager refuses to shrink below its minimum toolbar width (e.g. iphone-se 375px + DPR).
+        const primary_timeout = Math.min(timeoutMs, 8_000);
+        try {
+          await this.raw.send("browsingContext.setViewport", {
+            context,
+            viewport: { width, height },
+            devicePixelRatio: dpr,
+          }, primary_timeout);
+          return {} as T;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/timed out/i.test(msg)) throw err;
+          // Fallback: apply devicePixelRatio first, then retry viewport (clamping narrow widths if needed).
+          const fallback_timeout = Math.min(timeoutMs, 5_000);
+          if (dpr !== null) {
+            await this.raw.send("browsingContext.setViewport", { context, devicePixelRatio: dpr }, fallback_timeout).catch(() => undefined);
+          }
+          try {
+            await this.raw.send("browsingContext.setViewport", {
+              context,
+              viewport: { width: Math.max(width, 500), height },
+            }, fallback_timeout);
+          } catch {
+            // Keep DPR/current size rather than failing with a 30s timeout on headed Wayland/GTK.
+          }
+          return {
+            applied_with_fallback: true,
+            note: "Firefox window manager constrained narrow viewport resize; applied best-effort viewport/DPR without stalling.",
+          } as T;
+        }
       }
 
       case "Emulation.clearDeviceMetricsOverride": {

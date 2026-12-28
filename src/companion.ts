@@ -112,7 +112,24 @@ import {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const STARTER_URLS = new Set(["", "about:blank", "about:home", "about:newtab", "chrome://newtab/", "brave://newtab/"]);
+const STARTER_URLS = new Set([
+  "",
+  "about:blank",
+  "about:home",
+  "about:newtab",
+  "about:welcome",
+  "about:firefoxview",
+  "about:sessionrestore",
+  "about:privatebrowsing",
+  "chrome://newtab/",
+  "brave://newtab/",
+]);
+
+function is_starter_url(raw_url: string | undefined): boolean {
+  const u = (raw_url ?? "").trim();
+  if (STARTER_URLS.has(u)) return true;
+  return u.startsWith("about:blank#") || u.startsWith("about:blank?");
+}
 
 export interface CompanionOptions {
   /** Injectable browser detector (tests). */
@@ -3593,7 +3610,11 @@ export class Companion {
    * did not launch (an attached browser, such as the user's own) is never stopped here, and neither is a
    * browser that still holds any other page.
    */
-  private async stopEmptyLaunchedBrowsers(keys: Iterable<BrowserKey>): Promise<Array<Record<string, unknown>>> {
+  private async stopEmptyLaunchedBrowsers(
+    keys: Iterable<BrowserKey>,
+    just_closed_ids: Iterable<string> = [],
+  ): Promise<Array<Record<string, unknown>>> {
+    const just_closed = new Set(just_closed_ids);
     const out: Array<Record<string, unknown>> = [];
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     for (const key of new Set(keys)) {
@@ -3602,18 +3623,45 @@ export class Companion {
       const running = await mgr.findRunning().catch(() => undefined);
       if (!running) continue;
       const verified = this.lookupVerifiedOwnedRecord(key);
-      if (!verified || verified.pid !== running.pid) continue;
-      let h: BrowserHandle;
-      try { h = await mgr.connect(); } catch { continue; }
-      let pages: Array<{ targetId: string; type: string; url: string }>;
-      try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
-      // Give the browser a moment to finish closing targets.
-      if (pages.length > 0) {
-        await sleep(300);
-        try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      const same_companion = Boolean(verified && (
+        verified.pid === running.pid ||
+        (verified.companionId && running.companionId && verified.companionId === running.companionId)
+      ));
+      if (!same_companion) continue;
+      const owned_on_key = this.ownership.list().filter((t) => (t.browser ?? primaryKey) === key);
+      let h: BrowserHandle | undefined;
+      try { h = await mgr.connect(); } catch { h = undefined; }
+      let pages: Array<{ targetId: string; type: string; url: string }> = [];
+      if (h) {
+        try {
+          pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+        } catch {
+          // AG-INC-050: Closing the last Firefox BiDi tab can close the last window so getTree fails while
+          // the BiDi holder/browser process is still alive. If no owned tabs remain on this browser, treat as empty.
+          if (owned_on_key.length > 0) continue;
+          pages = [];
+        }
+        // Give the browser a moment to finish closing targets.
+        if (pages.length > 0) {
+          await sleep(300);
+          try {
+            pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+          } catch {
+            if (owned_on_key.length > 0) continue;
+            pages = [];
+          }
+        }
+      } else if (owned_on_key.length > 0) {
+        continue;
       }
       const starters = new Set(mgr.getStarterTargetIds());
-      const leftoverOnly = pages.every((t) => !this.ownership.isOwned(t.targetId) && (starters.has(t.targetId) || STARTER_URLS.has((t.url ?? "").trim())));
+      // AG-INC-050: Firefox WebDriver BiDi refuses to close the last browsingContext in a browser, leaving
+      // that just-closed owned tab in getTree(). Treat targets we just closed as leftover when 0 owned tabs remain.
+      const leftoverOnly = pages.every(
+        (t) =>
+          !this.ownership.isOwned(t.targetId) &&
+          (just_closed.has(t.targetId) || starters.has(t.targetId) || is_starter_url(t.url)),
+      );
       if (!leftoverOnly) continue;
       const r = await mgr.stop();
       if (r.stopped) {
@@ -3659,7 +3707,7 @@ export class Companion {
     }
     const keys = this.browserKeysOf( [targetId]);
     const closed = await this.closeIds([targetId]);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3667,7 +3715,7 @@ export class Companion {
     const ids = this.ownership.byTag(tag).map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { tag, closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3675,7 +3723,7 @@ export class Companion {
     const ids = this.ownership.list().map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -4205,8 +4253,13 @@ export class Companion {
     if (!isLog) return;
     if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
     if ((method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") && typeof params?.timestamp === "number") {
-      // AG-INC-046: Runtime.enable replays earlier console messages; skip ones already stored.
-      const stamp = method + ":" + params.timestamp;
+      // AG-INC-046 + AG-INC-050: Runtime.enable replays earlier console messages; include level + text so
+      // distinct Firefox BiDi log.entryAdded events emitted in the same millisecond (e.g. console.log + console.warn)
+      // are never dropped as duplicate replays.
+      const detail = method === "Runtime.consoleAPICalled"
+        ? String(params?.type ?? "log") + ":" + consoleArgsText(params?.args)
+        : String(params?.exceptionDetails?.text ?? "");
+      const stamp = method + ":" + params.timestamp + ":" + detail;
       let seen = this.console_seen_stamps.get(tid);
       if (!seen) { seen = new Set(); this.console_seen_stamps.set(tid, seen); }
       if (seen.has(stamp)) return;
@@ -5318,6 +5371,12 @@ export class Companion {
       }
       // Use the stored dialog: a dialog redacted at capture is restored above once freshly verified clean.
       return { targetId: id, dialogOpen: this.redact_dialog_info(o.dialog ?? dialog, false) };
+    }
+    // AG-INC-050: Wait briefly for Page.javascriptDialogOpening if an action arrived right after triggering prompt/alert/confirm.
+    if (!o.dialog) {
+      for (let i = 0; i < 16 && !o.dialog; i++) {
+        await sleep(25);
+      }
     }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
