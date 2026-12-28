@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security &amp; Key Exchange — Browser Companion MCP (by rippleweave.com)</title>
+  <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="index.html" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Browser Companion MCP — Guided Cursor</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+        <span class="badge">v0.5.0</span>
+      </a>
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
+      <nav id="doc-nav" aria-label="Documentation pages">
+        <ul>
+          <li><a href="index.html">Getting Started</a></li>
+          <li><a href="api.html">API Reference</a></li>
+          <li><a href="security.html" aria-current="page">Security</a></li>
+          <li><a href="brand.html">Brand</a></li>
+          <li><a href="SECURITY.md">SECURITY.md</a></li>
+          <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+        </ul>
+      </nav>
+      <div class="controls">
+        <button class="btn" id="text-size-btn" type="button" aria-label="Cycle text size">A+</button>
+        <button class="btn" id="theme-btn" type="button" aria-label="Switch to dark theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <span class="eyebrow">Security Hardening &amp; Key-Exchange Protocol</span>
+      <h1>Browser Companion MCP Security Model</h1>
+      <p>
+        Documents the <strong>live <code>v0.5.0</code> isolation and <code>e2ee_v1</code> relay transport</strong>
+        alongside the <strong>locked RippleWeave family target key-exchange protocol</strong> (RFC 9180 HPKE Base
+        P-256, opaque 128-bit <code>wake_id</code>, hash-chained transparency log) and
+        <strong>Security Net v1.1</strong> pre-review gates.
+      </p>
+      <div class="pill-row">
+        <span class="status-pill status-pill--live">Live Runtime: e2ee_v1 (X25519 + AES-256-GCM)</span>
+        <span class="status-pill status-pill--target">Locked Target: HPKE Base P-256 + wake_id + Transparency Log</span>
+      </div>
+      <ul class="toc-list" aria-label="On this page">
+        <li><a href="#live-e2ee">Live Runtime (e2ee_v1)</a></li>
+        <li><a href="#target-key-exchange">Target Key Exchange (HPKE)</a></li>
+        <li><a href="#wake-transparency">Wake IDs &amp; Transparency Log</a></li>
+        <li><a href="#security-net">Security Net v1.1 Process</a></li>
+        <li><a href="#roadmap-refs">Tracking References</a></li>
+      </ul>
+    </section>
+
+    <section id="live-e2ee">
+      <h2>1. Live Runtime Security &amp; <code>e2ee_v1</code> Relay (v0.5.0)</h2>
+      <p>
+        What the <code>v0.5.0</code> binary enforces today on the local machine and over the outbound relay:
+      </p>
+      <ul>
+        <li><strong>Loopback-only browser control:</strong> Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port <code>--remote-debugging-pipe</code> (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in <code>--cdp-port</code> bind strictly to <code>127.0.0.1</code>.</li>
+        <li><strong>Isolated profile &amp; strict tab ownership:</strong> Launches with a dedicated profile directory (never the user's personal profile). Only tabs opened via <code>open_tab</code> can be read, driven, or closed.</li>
+        <li><strong>Automatic privacy stand-off:</strong> Pauses agent reads, clicks, typing, and screenshots on login, 2FA, passkey, OAuth, and payment surfaces until the user completes the step (hardened following <code>AG-INC-006</code>).</li>
+        <li><strong>Allowlisted upload boundary:</strong> <code>upload_file</code> is restricted to a single configured upload directory and refuses paths resolving to the filesystem root (<code>AG-CR-140</code>).</li>
+        <li><strong>Outbound <code>wss://</code> relay with <code>e2ee_v1</code>:</strong> Cleartext <code>ws://</code> is refused off loopback. The relay token is read from <code>BCM_RELAY_TOKEN</code> (never CLI flags). When <code>--e2ee</code> is enabled, the companion performs X25519 ECDH + HKDF-SHA256 (<code>info = "mcp-relay-e2ee-v1"</code>, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces, tracks seen nonces (<code>MAX_SEEN_NONCES = 10,000</code>), and <strong>requires</strong> a pinned peer public key (<code>--e2ee-peer-pubkey</code>; refused without a pin).</li>
+      </ul>
+    </section>
+
+    <section id="target-key-exchange">
+      <h2>2. Locked Family Target Key-Exchange Protocol (Suite Integration)</h2>
+      <div class="callout callout--warn">
+        <strong>Target architecture status:</strong> The protocol below is the locked RippleWeave /
+        <code>a.genticly.com</code> family specification for suite-level notifications, key distribution, and
+        <code>e2ee_v2</code> hardening (tracked in <code>AG-CR-169</code>). It is pre-release gated for staging
+        integration and is not yet active in the standalone <code>v0.5.0</code> binary.
+      </div>
+      <div class="card-grid">
+        <div class="card">
+          <h3>Per-App and Per-User Notify Keypairs (RFC 9180 HPKE)</h3>
+          <p>
+            Each RippleWeave module maintains dedicated <strong>per-app and per-user</strong> notify keypairs (not per-app only) using
+            <strong>RFC 9180 HPKE Base mode on P-256</strong>
+            (<code>DHKEM(P-256, HKDF-SHA256)</code>, <code>HKDF-SHA256</code>, <code>AES-256-GCM</code>).
+            Keys are scoped to one <code>app_id</code> and one user, and rotated independently without sharing decryption
+            material across modules or users. Emitter authenticity (Rule 15) requires a <strong>sender signature or HPKE Auth</strong>.
+            Each key enforces a <strong><code>2^32</code> cap on random 96-bit GCM nonces</strong> and fails closed, rotating before the count reaches <code>2^32</code>.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Pinned Canonical / Length-Prefixed AAD</h3>
+          <p>
+            Every HPKE seal and AEAD payload binds <strong>pinned canonical / length-prefixed AAD</strong> (Rule 14):
+            explicit uint32 length-prefixed fields in fixed order (<code>purpose</code>, <code>org_id</code>,
+            <code>device_id</code>, <code>version</code>). Delimiter concatenation is not used, so AAD boundaries
+            cannot collide or be forged across tenants or devices.
+          </p>
+        </div>
+      </div>
+
+      <div class="code-wrap">
+        <pre><code>// Locked Target HPKE Base (P-256) Envelope Parameters
+Cipher Suite : DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM (RFC 9180 Base)
+Key Scope    : Per-app and per-user notify keypair (app_id = "browser_companion_mcp")
+Canonical AAD: uint32be(len(purpose)) || purpose || uint32be(len(org_id)) || org_id || uint32be(len(device_id)) || device_id || uint32be(len(version)) || version
+Emitter Auth : Sender signature or HPKE Auth (Rule 15)
+Nonce Cap    : 2^32 random 96-bit GCM nonces per key; fail closed and rotate before 2^32
+Curve Checks : Validate on-curve, non-identity points; exact shared-secret byte encoding
+Auth Binding : Per-module DPoP token (RFC 8693 app_id + audience aud) + mandatory X-Org-Id</code></pre>
+        <button class="btn copy-btn" type="button" aria-label="Copy target HPKE parameters">Copy</button>
+      </div>
+    </section>
+
+    <section id="wake-transparency">
+      <h2>3. Opaque 128-Bit <code>wake_id</code> Push Wakes &amp; Key Transparency Log</h2>
+      <ul>
+        <li><strong>Single-use, zero-plaintext push wakes:</strong> Push notifications carry only an opaque 128-bit random <code>wake_id</code> (base64url/hex). The <code>wake_id</code> is <strong>single-use</strong> and <strong>consumed atomically on resolution</strong> (transactional <code>DELETE ... RETURNING</code>); a second resolution fails closed. Payloads contain zero plaintext content, zero user/org metadata, and zero gated feature identifiers. <code>device_install_id</code> and <code>hosted_app_ids</code> are <strong>separate identifiers</strong> and are never conflated. On receipt, the client fetches the encrypted envelope over an authenticated, DPoP-scoped (<code>app_id</code> + audience <code>aud</code>), <code>X-Org-Id</code>-bound channel with <code>Cache-Control: private, no-store</code> and <code>Vary: X-Org-Id</code>.</li>
+        <li><strong>Hash-chained Key Transparency Log:</strong> Agent and companion public keys are published to a hash-chained transparency log and verified alongside client-side key pinning, proof-of-possession on upload, and authorising-device endorsement signatures — defeating silent server-MITM key swaps during enrolment or rotation.</li>
+        <li><strong>Active revocation on real-time sockets:</strong> Relay/control WebSockets tag connections with verified identity/device/session bindings, enforce strict <code>Origin</code> allowlists (omitted <code>Origin</code> permitted only for native DPoP-issued tickets consumed atomically), enforce max connection TTL (12&ndash;24 h), and actively close sockets with code <code>4001</code> on revocation.</li>
+        <li><strong>Shared host runtime:</strong> Any shared host runtime loads <strong>first-party modules only</strong>. CI enforces a <strong>dependency and import allowlist</strong>. Untrusted parsers run in a <strong>capped isolate or process</strong> with memory, CPU, and time caps.</li>
+        <li><strong>Module icons and hand-off (Rule 21):</strong> Module icons are sanitised <strong>outlined-path SVG</strong>, capped at <strong>32 KB</strong>. Banned: <code>&lt;text&gt;</code>, <code>&lt;script&gt;</code>, <code>&lt;foreignObject&gt;</code>, <code>&lt;image&gt;</code>, external <code>href</code>, <code>@import</code>, and inline <code>on*=</code> event handlers. Descriptors carry an <code>icon_sha256</code> integrity digest. <code>web_fallback</code> full-matches <code>\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z</code> (never a bare <code>$</code>) and rejects bare <code>/</code>, <code>..</code>, <code>//</code>, query strings (<code>?</code>), and fragments (<code>#</code>). Native hand-off uses a client-compiled map — never server-supplied URI schemes or intents.</li>
+      </ul>
+    </section>
+
+    <section id="security-net">
+      <h2>4. Security Net v1.1 &amp; Engineering Process Guardrails</h2>
+      <p>
+        Every change to <code>browser-companion-mcp</code> follows the shared <strong>Security Net v1.1</strong>
+        self-tightening loop before any staging merge:
+      </p>
+      <ol>
+        <li><strong>Mandatory 24-point Pre-Review Self-Check (<code>security-standard</code> Section 9):</strong> The authoring SME verifies auth/DPoP/CSRF, tenant isolation &amp; uniform RFC 9457 errors, WS/SSE/push hygiene, E2EE key authenticity &amp; AAD binding, fail-closed environment/lifecycle gates, strict schemas &amp; path-only redirect regexes, and strict CSP/DOM hygiene before requesting review.</li>
+        <li><strong>Independent Security Review:</strong> Every staging MR is routed to <code>Web Security SME Bot</code> for pre-staging sign-off (<code>PASS</code> or <code>HOLD</code>).</li>
+        <li><strong>Staging-First &amp; Pre-Release Visibility Gates:</strong> All work targets feature branches &rarr; <code>staging</code> only. Merging to <code>main</code>, tagging releases, or running <code>npm publish</code> requires explicit owner approval. Unreleased features remain gated across REST, OpenAPI enums, WS/SSE fan-out, push wakes, and release bundles.</li>
+        <li><strong>Strict CSP &amp; Safe DOM on Served Docs/UI:</strong> New HTML documentation pages enforce <code>style-src 'self'; script-src 'self'</code> via external same-origin <code>docs.css</code> and <code>docs.js</code> — zero inline <code>&lt;style&gt;</code>, <code>style=</code>, <code>&lt;script&gt;</code>, <code>on*=</code> handlers, or dynamic <code>innerHTML</code>.</li>
+      </ol>
+    </section>
+
+    <section id="roadmap-refs">
+      <h2>5. Project Security Tracking References</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Ticket Ref</th>
+              <th>Scope in <code>browser-companion-mcp</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>AG-INC-006</code></td>
+              <td>Privacy lock and browser session isolation hardening heritage.</td>
+            </tr>
+            <tr>
+              <td><code>AG-CR-140</code></td>
+              <td>Single allowlisted upload directory boundary for <code>upload_file</code>.</td>
+            </tr>
+            <tr>
+              <td><code>AG-CR-169</code></td>
+              <td><code>e2ee_v1</code> &rarr; <code>e2ee_v2</code> cryptographic hardening roadmap (salt/AAD/key authenticity).</td>
+            </tr>
+            <tr>
+              <td><code>AG-CR-170</code></td>
+              <td>Strict MCP tool input schemas (reject unknown fields / <code>additionalProperties: false</code>).</td>
+            </tr>
+            <tr>
+              <td><code>AG-CR-171</code></td>
+              <td>Externalise inline CSS/JS in legacy docs pages for strict CSP parity.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <ul class="footer-links">
+      <li><a href="index.html">Getting Started</a></li>
+      <li><a href="api.html">API Reference</a></li>
+      <li><a href="SECURITY.md">SECURITY.md (AI)</a></li>
+      <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+    </ul>
+  </footer>
+
+  <script src="docs.js" defer></script>
+</body>
+</html>

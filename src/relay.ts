@@ -3,18 +3,38 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
 import { createServer, VERSION } from "./server.js";
-import { E2eeEnvelope, E2eeSession, isE2eeEnvelope } from "./e2ee.js";
+import {
+  E2EE_VERSION,
+  E2EE_V2_VERSION,
+  E2eeEnvelope,
+  E2eeSession,
+  E2eeVersion,
+  build_e2ee_v2_aad,
+  isE2eeEnvelope,
+} from "./e2ee.js";
 import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
+export const RELAY_DISPATCH_TIMEOUT_MS = 60_000;
+export const RELAY_WAIT_HEADROOM_MS = 10_000;
+
+/** Cap long-running tool waits below the relay dispatch timeout so callers get a clean reply instead of an orphaned browser wait. */
+export function relay_tool_wait_cap_ms(dispatch_timeout_ms = RELAY_DISPATCH_TIMEOUT_MS): number {
+  if (dispatch_timeout_ms > RELAY_WAIT_HEADROOM_MS) {
+    return dispatch_timeout_ms - RELAY_WAIT_HEADROOM_MS;
+  }
+  return Math.max(100, Math.floor(dispatch_timeout_ms * 0.6));
+}
 
 export interface RelayClientOptions {
   relayUrl: string;
   token?: string;
   e2ee?: boolean;
   e2eePeerPubKey?: string;
+  /** Require e2ee_v2 and reject legacy e2ee_v1 envelopes (default: false for transitional rollout). */
+  e2eeRequireV2?: boolean;
   pingIntervalMs?: number;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
@@ -52,6 +72,8 @@ interface RelayKeyExchangeFrame {
   type: "key_exchange";
   pubKey: string;
   salt?: string;
+  v?: E2eeVersion;
+  supportedVersions?: string[];
 }
 
 interface RelayMcpRequestFrame {
@@ -62,6 +84,63 @@ interface RelayMcpRequestFrame {
   /** Optional relay-forwarded request metadata (e.g. the caller's X-Agent-Name header). */
   agentName?: string;
   headers?: Record<string, unknown>;
+}
+
+/** Wrap a JSON-RPC request with an optional encrypted agent_name for e2ee_v2 transport. */
+export function pack_encrypted_mcp_request(
+  payload: JSONRPCMessage,
+  agent_name?: string,
+): { payload: JSONRPCMessage; agent_name?: string } {
+  const trimmed = agent_name?.trim();
+  return trimmed ? { payload, agent_name: trimmed } : { payload };
+}
+
+/**
+ * Unpack a decrypted E2EE MCP request payload. Accepts either a wrapped
+ * { payload: JSONRPCMessage, agent_name?: string } object or a bare JSON-RPC 2.0 message.
+ */
+export function unpack_encrypted_mcp_request(plaintext: string): {
+  payload: JSONRPCMessage;
+  agent_name?: string;
+} {
+  const parsed = JSON.parse(plaintext) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Invalid decrypted MCP request payload");
+  }
+  if (parsed.payload && typeof parsed.payload === "object") {
+    const inner = parsed.payload as Record<string, unknown>;
+    if (inner.jsonrpc === "2.0") {
+      const raw_name = typeof parsed.agent_name === "string"
+        ? parsed.agent_name
+        : typeof parsed.agentName === "string"
+          ? parsed.agentName
+          : undefined;
+      return {
+        payload: inner as unknown as JSONRPCMessage,
+        agent_name: raw_name?.trim() || undefined,
+      };
+    }
+  }
+  if (parsed.jsonrpc === "2.0") {
+    return { payload: parsed as unknown as JSONRPCMessage };
+  }
+  throw new Error("Invalid decrypted MCP request payload");
+}
+
+/**
+ * Under e2ee_v2, never trust plaintext outer frame.agentName metadata — use only the
+ * authenticated agent_name decrypted from inside the AEAD payload. Under legacy e2ee_v1,
+ * prefer encrypted inner agent_name and fall back to outer frame metadata during rollout.
+ */
+export function resolve_e2ee_request_agent_name(
+  envelope_version: E2eeVersion,
+  encrypted_agent_name: string | undefined,
+  outer_frame_agent_name: string | undefined,
+): string | undefined {
+  if (envelope_version === E2EE_V2_VERSION) {
+    return encrypted_agent_name;
+  }
+  return encrypted_agent_name ?? outer_frame_agent_name;
 }
 
 /** Extract a relay-forwarded X-Agent-Name from an mcp_request frame, if the relay includes one. */
@@ -92,12 +171,23 @@ export function validateRelayUrl(rawUrl: string): URL {
  * In-process MCP Transport bridging the local McpServer to outbound relay frames.
  * Every relayed call passes through the exact same McpServer + Companion + src/privacy.ts stand-off.
  */
+const INTERNAL_REQUEST_ID_PREFIX = "bcm_relay_req_";
+
+interface PendingRelayRequest {
+  original_id: string | number;
+  resolve: (msg: JSONRPCMessage) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+  cleanup?: () => void;
+}
+
 class RelayMcpTransport implements Transport {
   onmessage?: (message: JSONRPCMessage) => void;
   onclose?: () => void;
   onerror?: (error: Error) => void;
 
-  private readonly pendingResponses = new Map<string, (msg: JSONRPCMessage) => void>();
+  private next_internal_id = 0;
+  private readonly pending_responses = new Map<string, PendingRelayRequest>();
   private fallbackSend?: (msg: JSONRPCMessage) => void;
 
   setFallbackSender(fn: (msg: JSONRPCMessage) => void): void {
@@ -111,10 +201,17 @@ class RelayMcpTransport implements Transport {
   async send(message: JSONRPCMessage): Promise<void> {
     const id = "id" in message && message.id !== undefined ? String(message.id) : undefined;
     if (id !== undefined) {
-      const resolver = this.pendingResponses.get(id);
-      if (resolver) {
-        this.pendingResponses.delete(id);
-        resolver(message);
+      const entry = this.pending_responses.get(id);
+      if (entry) {
+        this.pending_responses.delete(id);
+        clearTimeout(entry.timer);
+        entry.cleanup?.();
+        const restored = { ...message, id: entry.original_id } as JSONRPCMessage;
+        entry.resolve(restored);
+        return;
+      }
+      // Never leak a late/orphaned JSON-RPC response (e.g. after timeout) via mcp_notification.
+      if (!("method" in message)) {
         return;
       }
     }
@@ -122,32 +219,62 @@ class RelayMcpTransport implements Transport {
   }
 
   async close(): Promise<void> {
-    this.pendingResponses.clear();
+    for (const entry of this.pending_responses.values()) {
+      clearTimeout(entry.timer);
+      entry.cleanup?.();
+      entry.reject(new Error("Relay transport closed"));
+    }
+    this.pending_responses.clear();
     this.onclose?.();
   }
 
-  /** Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request). */
-  dispatch(message: JSONRPCMessage, timeoutMs = 60_000): Promise<JSONRPCMessage | null> {
-    const isRequest = "id" in message && message.id !== undefined && "method" in message;
-    if (!isRequest) {
+  /**
+   * Dispatch one incoming JSON-RPC message into McpServer and await its matching response (if request).
+   * AG-CR-190: assign a unique internal request id per dispatch so concurrent callers sharing the same
+   * caller JSON-RPC id (e.g. id: 1) never overwrite each other's pending response or receive another
+   * agent's page data, then restore the caller's exact original id on the reply.
+   */
+  dispatch(
+    message: JSONRPCMessage,
+    timeoutMs = RELAY_DISPATCH_TIMEOUT_MS,
+    on_request_id?: (internal_id: string) => (() => void) | void,
+  ): Promise<JSONRPCMessage | null> {
+    const is_request = "id" in message && message.id !== undefined && "method" in message;
+    if (!is_request) {
       this.onmessage?.(message);
       return Promise.resolve(null);
     }
-    const key = String(message.id);
+    const original_id = message.id;
+    const internal_id = `${INTERNAL_REQUEST_ID_PREFIX}${++this.next_internal_id}`;
+    const rewritten_message = { ...message, id: internal_id } as JSONRPCMessage;
     return new Promise<JSONRPCMessage | null>((resolve, reject) => {
+      const cleanup = on_request_id?.(internal_id) ?? undefined;
       const timer = setTimeout(() => {
-        this.pendingResponses.delete(key);
-        reject(new Error(`Timed out waiting for MCP response to request ${key}`));
+        const entry = this.pending_responses.get(internal_id);
+        if (entry) {
+          this.pending_responses.delete(internal_id);
+          entry.cleanup?.();
+        }
+        try {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            // AG-CR-190 rewrites the request id before McpServer sees it, so cancel the internal id.
+            params: { requestId: internal_id, reason: "Relay dispatch timeout" },
+          });
+        } catch {
+          // Best-effort cancellation notification; always report the timeout.
+        }
+        reject(new Error(`Timed out waiting for MCP response to request ${String(original_id)}`));
       }, timeoutMs);
-      this.pendingResponses.set(key, (resp) => {
-        clearTimeout(timer);
-        resolve(resp);
-      });
+      timer.unref?.();
+      this.pending_responses.set(internal_id, { original_id, resolve, reject, timer, cleanup });
       try {
-        this.onmessage?.(message);
+        this.onmessage?.(rewritten_message);
       } catch (err) {
         clearTimeout(timer);
-        this.pendingResponses.delete(key);
+        this.pending_responses.delete(internal_id);
+        cleanup?.();
         reject(err as Error);
       }
     });
@@ -236,22 +363,30 @@ export async function startRelayClient(
     );
   }
 
+  const allow_v1_fallback = !options.e2eeRequireV2;
   const e2ee = e2eeEnabled
-    ? new E2eeSession({ pinnedPeerPubKey: options.e2eePeerPubKey })
+    ? new E2eeSession({
+        pinnedPeerPubKey: options.e2eePeerPubKey,
+        role: "companion",
+        version: E2EE_V2_VERSION,
+        allow_v1_fallback,
+      })
     : undefined;
+  let active_e2ee_version: E2eeVersion = allow_v1_fallback ? E2EE_VERSION : E2EE_V2_VERSION;
+  const supported_e2ee_versions: E2eeVersion[] = allow_v1_fallback
+    ? [E2EE_V2_VERSION, E2EE_VERSION]
+    : [E2EE_V2_VERSION];
 
-  const relayAgentNames = new Map<string, string | undefined>();
+  const relay_agent_names = new Map<string, string | undefined>();
   const { server, companion } = createServer(config, undefined, {
-    getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relayAgentNames.get(String(requestId))),
+    getRelayAgentName: (requestId) => (requestId === undefined ? undefined : relay_agent_names.get(String(requestId))),
+    max_tool_wait_ms: relay_tool_wait_cap_ms(RELAY_DISPATCH_TIMEOUT_MS),
   });
   const dispatchFrame = async (msg: JSONRPCMessage, name: string | undefined): Promise<JSONRPCMessage | null> => {
-    const key = "id" in msg && msg.id !== undefined ? String(msg.id) : undefined;
-    if (key !== undefined) relayAgentNames.set(key, name);
-    try {
-      return await transport.dispatch(msg);
-    } finally {
-      if (key !== undefined) relayAgentNames.delete(key);
-    }
+    return await transport.dispatch(msg, RELAY_DISPATCH_TIMEOUT_MS, (internal_id) => {
+      relay_agent_names.set(internal_id, name);
+      return () => { relay_agent_names.delete(internal_id); };
+    });
   };
   const transport = new RelayMcpTransport();
   await server.connect(transport);
@@ -279,7 +414,10 @@ export async function startRelayClient(
   transport.setFallbackSender((msg) => {
     if (e2ee) {
       if (!e2ee.isReady) return;
-      sendFrame({ type: "mcp_notification", e2ee: e2ee.encrypt(msg) });
+      const env = active_e2ee_version === E2EE_V2_VERSION || e2ee.seen_v2
+        ? e2ee.encrypt(msg, build_e2ee_v2_aad("s2c", "mcp_notification", sessionId ?? "none"), E2EE_V2_VERSION)
+        : e2ee.encrypt(msg, undefined, E2EE_VERSION);
+      sendFrame({ type: "mcp_notification", e2ee: env });
     } else {
       sendFrame({ type: "mcp_notification", payload: msg });
     }
@@ -318,7 +456,12 @@ export async function startRelayClient(
       sessionId = r.sessionId;
       log(`Relay ready (sessionId=${sessionId ?? "none"}, e2ee=${e2ee ? "enabled" : "off"})`);
       if (e2ee) {
-        sendFrame({ type: "key_exchange", pubKey: e2ee.publicKeyBase64Url });
+        sendFrame({
+          type: "key_exchange",
+          pubKey: e2ee.publicKeyBase64Url,
+          v: E2EE_V2_VERSION,
+          supportedVersions: supported_e2ee_versions,
+        });
       }
       return;
     }
@@ -330,8 +473,16 @@ export async function startRelayClient(
       try {
         const wasReady = e2ee.isReady && e2ee.peerPublicKeyBase64Url === kx.pubKey;
         e2ee.setPeerPublicKey(kx.pubKey, kx.salt);
+        if (kx.v === E2EE_V2_VERSION || kx.supportedVersions?.includes(E2EE_V2_VERSION)) {
+          active_e2ee_version = E2EE_V2_VERSION;
+        }
         if (!wasReady) {
-          sendFrame({ type: "key_exchange", pubKey: e2ee.publicKeyBase64Url });
+          sendFrame({
+            type: "key_exchange",
+            pubKey: e2ee.publicKeyBase64Url,
+            v: E2EE_V2_VERSION,
+            supportedVersions: supported_e2ee_versions,
+          });
         }
       } catch (err) {
         sendFrame({ type: "error", code: "E2EE_KEY_EXCHANGE_FAILED", message: (err as Error).message });
@@ -359,11 +510,31 @@ export async function startRelayClient(
           if (!e2ee.isReady && req.e2ee.senderPubKey) {
             e2ee.setPeerPublicKey(req.e2ee.senderPubKey);
           }
-          const plaintext = e2ee.decrypt(req.e2ee, aad);
-          const msg = JSON.parse(plaintext) as JSONRPCMessage;
-          const resp = await dispatchFrame(msg, frameAgentName);
+          const env_version = req.e2ee.v;
+          const req_aad = env_version === E2EE_V2_VERSION
+            ? build_e2ee_v2_aad("c2s", "mcp_request", aad)
+            : aad;
+          const resp_aad = env_version === E2EE_V2_VERSION
+            ? build_e2ee_v2_aad("s2c", "mcp_response", aad)
+            : aad;
+          const plaintext = e2ee.decrypt(req.e2ee, req_aad);
+          // decrypt() ratchets the session to e2ee_v2 once a v2 envelope authenticates (seen_v2).
+          if (e2ee.seen_v2) {
+            active_e2ee_version = E2EE_V2_VERSION;
+          }
+          const unpacked = unpack_encrypted_mcp_request(plaintext);
+          const effective_agent_name = resolve_e2ee_request_agent_name(
+            env_version,
+            unpacked.agent_name,
+            frameAgentName,
+          );
+          const resp = await dispatchFrame(unpacked.payload, effective_agent_name);
           if (resp) {
-            sendFrame({ type: "mcp_response", id: corrId, e2ee: e2ee.encrypt(resp, aad) });
+            sendFrame({
+              type: "mcp_response",
+              id: corrId,
+              e2ee: e2ee.encrypt(resp, resp_aad, env_version),
+            });
           } else {
             sendFrame({ type: "mcp_ack", id: corrId });
           }
@@ -470,7 +641,8 @@ export async function startRelayClient(
       backoffMs = initialBackoffMs;
       log(`browser-companion-mcp ${VERSION} connected to relay ${relayUrl.origin}${relayUrl.pathname}`);
       if (e2ee) {
-        log(`E2EE (e2ee_v1) active — companion X25519 pubkey: ${e2ee.publicKeyBase64Url}`);
+        const mode_label = allow_v1_fallback ? "e2ee_v2 + e2ee_v1 compat" : "e2ee_v2";
+        log(`E2EE (${mode_label}) active — companion X25519 pubkey: ${e2ee.publicKeyBase64Url}`);
       }
       const waiters = openWaiters;
       openWaiters = [];

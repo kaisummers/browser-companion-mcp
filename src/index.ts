@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
@@ -6,11 +8,26 @@ import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
+import { UserBrowserSessionManager, parse_deny_sites_list, resolve_configured_deny_sites } from "./user_browser_session.js";
+import {
+  NativeMessagingHost,
+  NativeIpcServer,
+  default_user_session_ipc_dir,
+  user_session_ipc_id,
+  read_deny_sites_for_native_host,
+  derive_chromium_extension_id_from_key,
+  detect_native_host_launch,
+  install_native_host_manifest,
+  type NativeHostBrowser,
+} from "./native_messaging_host.js";
+import { active_upload_dir_path, validate_upload_dir_config } from "./upload_guard.js";
 
 const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local browsers (Chromium-family via CDP, Firefox via WebDriver BiDi)
 
 Usage: browser-companion-mcp [options]
        browser-companion-mcp install-gnome-helper | uninstall-gnome-helper
+       browser-companion-mcp install-native-host --extension-id <id> [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp --native-host
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
@@ -41,6 +58,9 @@ Browser & CDP Options:
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"
+  --agent-icon <png>           Local PNG icon for the configured agent on the cursor badge and hand-over
+                               banner (env BCM_AGENT_ICON); max 256 KiB, max 512 x 512, else a monogram
+  --agent-icon-sha256 <hex>    Require the --agent-icon file to match this SHA-256 (env BCM_AGENT_ICON_SHA256)
   --group-color <color>        Tab group color: grey,blue,red,yellow,green,pink,purple,cyan,orange (default "blue")
   --no-tab-groups              Disable bundled MV3 Tab Groups helper extension (env BROWSER_COMPANION_TAB_GROUPS=0)
   --tab-groups                 Enable the Tab Groups helper, overriding BROWSER_COMPANION_TAB_GROUPS=0
@@ -65,14 +85,20 @@ Transport Modes (default: stdio):
   --relay-token <tok>          Bearer token for --relay auth (env BCM_RELAY_TOKEN; falls back to --token)
   --e2ee                       Enable e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM) on --relay; needs --e2ee-peer-pubkey (env BCM_E2EE=1)
   --e2ee-peer-pubkey <b64url>  Pin client 32-byte X25519 public key, required with --e2ee on --relay (implies --e2ee; env BCM_E2EE_PEER_PUBKEY)
+  --e2ee-require-v2            Require e2ee_v2 on --relay and reject legacy e2ee_v1 from the first frame (env BCM_E2EE_REQUIRE_V2=1)
+                               Default off during the e2ee_v1 transition (P): a session that authenticates e2ee_v2 is
+                               pinned to e2ee_v2 and refuses later e2ee_v1 frames, including after re-key.
   --relay-takeover             Take over the relay companion slot even if another companion is connected
                                (logged; env BCM_RELAY_TAKEOVER=1). Without it, a companion waits while the slot is in use.
 
 Other environment variables:
   BROWSER_COMPANION_HOST       Must be 127.0.0.1, localhost or ::1; anything else is refused
   BROWSER_COMPANION_EXTRA_ARGS Extra browser flags (cannot override debugging or profile flags)
-  BCM_UPLOAD_DIRS              Extra folders upload_file may read from, separated by the path separator
-                               (default: only <profile>/companion-uploads)
+  --upload-dir <path>          Single directory upload_file may read from (env BCM_UPLOAD_DIR).
+                               Default: OS data directory browser-companion-mcp/uploads, created with mode 0700.
+                               Linux: $XDG_DATA_HOME/browser-companion-mcp/uploads (or ~/.local/share/...).
+                               macOS: ~/Library/Application Support/browser-companion-mcp/uploads.
+                               Windows: %LOCALAPPDATA%\\browser-companion-mcp\\uploads.
   BCM_SCREENSHOT_DIR           Dedicated folder for screenshot_tab savePath
                                (default: <profile>/screenshots; paths outside this folder are refused)
 
@@ -91,12 +117,83 @@ try {
     process.stdout.write(res.message);
     process.exit(0);
   }
+  const native_host_launch = detect_native_host_launch(process.argv.slice(2), read_pinned_user_session_extension_id());
+  if (native_host_launch === "rejected_extension") {
+    process.stderr.write("Refusing native-host launch from a non-pinned extension origin.\n");
+    process.exit(1);
+  }
+  if (native_host_launch === "native_host") {
+    // H5: load configured --deny-sites (argv/env) unioned with the list published by the MCP server.
+    const ipc_runtime_dir = default_user_session_ipc_dir();
+    const ipc_session_id = user_session_ipc_id();
+    // Low: fail closed when the MCP-published deny-sites file is missing/unreadable: leave the extension
+    // unconfigured so it refuses every user-tab command, instead of assuming an empty deny list.
+    const published_deny_sites = read_deny_sites_for_native_host(ipc_runtime_dir, ipc_session_id);
+    const deny_sites_available = published_deny_sites !== null;
+    const deny_sites = parse_deny_sites_list([
+      ...resolve_configured_deny_sites(process.argv.slice(2)),
+      ...(published_deny_sites ?? []),
+    ]);
+    const manager = new UserBrowserSessionManager({ deny_sites });
+    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
+    host.start();
+    host.set_policy_loaded(deny_sites_available);
+    if (deny_sites_available) host.configure_deny_sites(deny_sites);
+    else process.stderr.write("deny_sites_unavailable: published deny-sites file missing or unreadable; user-tab commands stay blocked.\n");
+    const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
+    await ipc_server.start((msg) => host.handle_mcp_ipc_request(msg));
+    const shutdown = () => {
+      void ipc_server.stop().finally(() => host.close().finally(() => process.exit(0)));
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.stdin.resume();
+    // Stay alive while Chromium keeps stdin open.
+    await new Promise(() => {});
+  }
+  if (subcmd === "install-native-host") {
+    const argv_rest = process.argv.slice(3);
+    const extension_ids: string[] = [];
+    let browser_arg = "all";
+    for (let i = 0; i < argv_rest.length; i++) {
+      if (argv_rest[i] === "--extension-id" && argv_rest[i + 1]) {
+        extension_ids.push(argv_rest[++i]);
+      } else if (argv_rest[i] === "--browser" && argv_rest[i + 1]) {
+        browser_arg = argv_rest[++i].toLowerCase();
+      }
+    }
+    const valid_browsers: NativeHostBrowser[] =
+      browser_arg === "all"
+        ? ["chrome", "brave", "edge", "chromium"]
+        : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
+            b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
+          ));
+    const host_path = path.resolve(process.argv[1] || "browser-companion-mcp");
+    const res = install_native_host_manifest({
+      host_path,
+      extension_ids,
+      browsers: valid_browsers.length > 0 ? valid_browsers : ["chrome", "brave", "edge", "chromium"],
+    });
+    process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
+    for (const file_path of res.written) {
+      process.stdout.write(`  - ${file_path}\n`);
+    }
+    for (const hint of res.windows_registry_hints) {
+      process.stdout.write(`  [Windows registry] ${hint}\n`);
+    }
+    process.exit(0);
+  }
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(HELP);
     process.exit(0);
   }
   const config = loadConfig(args);
+  const upload_dir_ready = validate_upload_dir_config(
+    config.upload_dir_is_default ? undefined : config.upload_dir,
+    { create_default: true },
+  );
+  process.stderr.write("browser-companion-mcp: upload_file allowed directory: " + active_upload_dir_path(upload_dir_ready.upload_dir) + "\n");
   const transport = loadTransportConfig(args);
   // BCM-CR-013: when another live companion server holds this profile, lock the next free numbered slot.
   const instance_lock = acquireInstanceLock(config.profileDir, config.instance, { max_profile_slots: config.max_profile_slots });
@@ -126,6 +223,7 @@ try {
       token: transport.relayToken,
       e2ee: transport.e2ee,
       e2eePeerPubKey: transport.e2eePeerPubKey,
+      e2eeRequireV2: transport.e2ee_require_v2,
       takeover: transport.relayTakeover,
       onPermanentClose: () => {
         void handle.close().finally(() => process.exit(1));
@@ -142,4 +240,15 @@ try {
 } catch (e) {
   process.stderr.write(`browser-companion-mcp: ${(e as Error).message}\n`);
   process.exit(1);
+}
+
+/** Pinned extension ID derived from the bundled user-session-bridge manifest "key". */
+function read_pinned_user_session_extension_id(): string | null {
+  try {
+    const manifest_path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "extension", "user-session-bridge", "manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifest_path, "utf8")) as { key?: string };
+    return manifest.key ? derive_chromium_extension_id_from_key(manifest.key) : null;
+  } catch {
+    return null;
+  }
 }
