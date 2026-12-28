@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ProtocolClient } from "./cdp.js";
@@ -120,6 +121,14 @@ export interface ActiveTraceSession {
   network_start_index: number;
   script_identifier?: string;
   privacy_tainted: boolean;
+  /** Frames/targets that belong to the traced tab (main frame id equals the target id). */
+  target_frame_ids: Set<string>;
+  /** Frames/targets known to belong to other tabs in the same browser. */
+  foreign_frame_ids: Set<string>;
+  /** URLs (and distinct origins) of other tabs, used to drop events that mention them. */
+  foreign_url_needles: Set<string>;
+  /** Unique in-page mark used to identify the traced tab's renderer pid. */
+  renderer_marker: string;
   complete_resolve?: () => void;
   unsubscribe: () => void;
 }
@@ -318,7 +327,7 @@ export function assert_chromium_only(is_bidi: boolean, tool_name: string): void 
 
 export function normalize_network_preset(raw: string): NetworkPresetName {
   const key = raw.trim().toLowerCase().replace(/-/g, "_");
-  if (key in NETWORK_THROTTLING_PRESETS) {
+  if (Object.hasOwn(NETWORK_THROTTLING_PRESETS, key)) {
     return key as NetworkPresetName;
   }
   throw new Error(
@@ -373,7 +382,7 @@ export function resolve_throttling_options(opts: {
   let cpu_rate: number | undefined;
   if (opts.cpu !== undefined) {
     const key = opts.cpu.trim().toLowerCase() as CpuPresetName;
-    if (!(key in CPU_THROTTLING_PRESETS)) {
+    if (!Object.hasOwn(CPU_THROTTLING_PRESETS, key)) {
       throw new Error(`Unknown CPU throttling preset "${opts.cpu}". Use one of: ${Object.keys(CPU_THROTTLING_PRESETS).join(", ")}.`);
     }
     cpu_rate = CPU_THROTTLING_PRESETS[key];
@@ -787,6 +796,30 @@ export interface DomAuditSnapshot {
   mixed_content: { count: number; samples: string[] };
 }
 
+const RELATIVE_URL_WITH_SUFFIX = /(^|[\s"'(<=])((?:\.{1,2})?\/[^\s"'<>?#]*|\?[^\s"'<>#]*|#[^\s"'<>]*)([?#][^\s"'<>]*)/g;
+const ELEMENT_ID_IN_SAMPLE = /#([A-Za-z_][\w:.-]*)/g;
+const SENSITIVE_ID_WORD = /(token|secret|passw|pwd|auth|session|api[-_]?key|credential|otp|jwt|bearer)/i;
+
+function looks_like_secret_id(id: string): boolean {
+  if (SENSITIVE_ID_WORD.test(id)) return true;
+  if (id.length >= 16 && /\d/.test(id) && /^[A-Za-z0-9_-]+$/.test(id)) return true;
+  if (/^[a-f0-9]{12,}$/i.test(id)) return true;
+  return false;
+}
+
+/**
+ * Redact audit_page samples: strip query strings / fragments from relative URLs (sanitizeText only
+ * rewrites absolute http(s) URLs) and hide element IDs that look like tokens or secrets.
+ */
+export function redact_audit_sample(sample: string): string {
+  let s = String(sample ?? "");
+  s = s.replace(RELATIVE_URL_WITH_SUFFIX, (_m, pre: string, base: string, suffix: string) =>
+    pre + base + (suffix.startsWith("?") ? "?[redacted]" : "#[redacted]"));
+  s = s.replace(ELEMENT_ID_IN_SAMPLE, (m, id: string) => (looks_like_secret_id(id) ? "#[redacted]" : m));
+  s = s.replace(/\bid=(["'])([^"']*)\1/g, (m, q: string, id: string) => (looks_like_secret_id(id) ? `id=${q}[redacted]${q}` : m));
+  return sanitizeText(s, 160);
+}
+
 export function build_audit_result(params: {
   target_id: string;
   snapshot: DomAuditSnapshot;
@@ -818,7 +851,7 @@ export function build_audit_result(params: {
       severity,
       message,
       count,
-      samples: samples.slice(0, 5).map((s) => sanitizeText(s, 160)),
+      samples: samples.slice(0, 5).map((s) => redact_audit_sample(s)),
     });
   };
 
@@ -966,6 +999,119 @@ export function build_audit_result(params: {
   };
 }
 
+/**
+ * Write a trace file without following symlinks or hard links. The payload goes to a fresh
+ * exclusive 0o600 temp file in the destination directory, which is then renamed over the
+ * destination, so an existing file with loose permissions is replaced rather than reused.
+ */
+export function write_trace_file_secure(dest_path: string, payload: string): void {
+  const refuse = (detail: string): never => {
+    throw new Error(`Refusing to save trace: ${detail}.`);
+  };
+  try {
+    const st = fs.lstatSync(dest_path);
+    if (st.isSymbolicLink()) refuse("destination is a symbolic link");
+    if (!st.isFile()) refuse("destination is not a regular file");
+    if (st.nlink > 1) refuse("destination has more than one hard link");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const dir = path.dirname(dest_path);
+  const tmp_path = path.join(dir, `.bcm-trace-${randomBytes(6).toString("hex")}.tmp`);
+  const nofollow = (fs.constants as Record<string, number>).O_NOFOLLOW ?? 0;
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | nofollow;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp_path, flags, 0o600);
+    fs.writeSync(fd, payload, null, "utf8");
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp_path, dest_path);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    try { fs.unlinkSync(tmp_path); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+export interface TraceScopeFilter {
+  target_frame_ids: ReadonlySet<string>;
+  foreign_frame_ids: ReadonlySet<string>;
+  foreign_url_needles: ReadonlySet<string>;
+  renderer_marker: string;
+}
+
+const FRAME_ID_KEYS = new Set(["frame", "frameid", "frame_id", "id_ref", "page", "targetid", "target_id", "documentid"]);
+
+function collect_frame_refs(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 8 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const v of value) collect_frame_refs(v, out, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" && FRAME_ID_KEYS.has(k.toLowerCase())) out.add(v);
+    else if (typeof v === "object") collect_frame_refs(v, out, depth + 1);
+  }
+}
+
+/**
+ * Keep only trace events that belong to the traced tab. CDP Tracing is browser-wide, so events
+ * from other tabs, the browser process, and the network service are dropped unless they are
+ * attributed to the target tab's frames. Events that reference a foreign frame/target or a
+ * foreign tab URL/origin are always dropped. `identified` is false when the target renderer
+ * could not be determined; callers must then refuse to write the raw trace.
+ */
+export function filter_trace_events_to_target(
+  events: readonly TraceEvent[],
+  scope: TraceScopeFilter,
+): { events: TraceEvent[]; identified: boolean; renderer_pids: number[] } {
+  const target_frames = new Set(scope.target_frame_ids);
+  const foreign_frames = new Set([...scope.foreign_frame_ids].filter((f) => !target_frames.has(f)));
+  const foreign_needles = [...scope.foreign_url_needles].filter((n) => n.length >= 4);
+
+  const renderer_pids = new Set<number>();
+  const refs_by_event: Set<string>[] = [];
+  const text_by_event: string[] = [];
+  for (const ev of events) {
+    const refs = new Set<string>();
+    if (ev && typeof ev === "object") {
+      collect_frame_refs(ev.args, refs);
+      if (typeof ev.frame === "string") refs.add(ev.frame);
+    }
+    refs_by_event.push(refs);
+    const text = ev && typeof ev === "object" ? JSON.stringify(ev) : "";
+    text_by_event.push(text);
+    if (typeof ev?.pid !== "number") continue;
+    const mentions_marker = Boolean(scope.renderer_marker) && text.includes(scope.renderer_marker);
+    const mentions_target = [...refs].some((r) => target_frames.has(r));
+    if (mentions_marker || mentions_target) renderer_pids.add(ev.pid);
+  }
+
+  const identified = renderer_pids.size > 0;
+  const kept: TraceEvent[] = [];
+  if (!identified) return { events: kept, identified, renderer_pids: [] };
+
+  events.forEach((ev, i) => {
+    if (!ev || typeof ev !== "object" || typeof ev.pid !== "number") return;
+    if (!renderer_pids.has(ev.pid)) return;
+    const refs = refs_by_event[i];
+    const text = text_by_event[i];
+    if ([...refs].some((r) => foreign_frames.has(r))) return;
+    if (foreign_needles.some((n) => text.includes(n))) return;
+    // Same-site tabs can share one renderer process: on a shared pid keep only events that are
+    // attributed to a target frame, carry no frame attribution at all and no URL, or are metadata.
+    const attributed_to_target = [...refs].some((r) => target_frames.has(r));
+    if (!attributed_to_target && refs.size > 0) return;
+    kept.push(ev);
+  });
+  return { events: kept, identified, renderer_pids: [...renderer_pids] };
+}
+
 // ---------------------------------------------------------------------------
 // Stateful trace & throttling tracker per Companion instance
 // ---------------------------------------------------------------------------
@@ -973,6 +1119,10 @@ export function build_audit_result(params: {
 export class PerfDebugTracker {
   private readonly active_traces = new Map<string, ActiveTraceSession>();
   private readonly throttling_by_tab = new Map<string, TabThrottlingState>();
+
+  get_renderer_marker(target_id: string): string | undefined {
+    return this.active_traces.get(target_id)?.renderer_marker;
+  }
 
   get_trace_for_tab(target_id: string): ActiveTraceSession | undefined {
     return this.active_traces.get(target_id);
@@ -997,11 +1147,34 @@ export class PerfDebugTracker {
    * Called when a tab enters privacy stand-off: taint and discard any buffered trace events
    * immediately so sensitive pages are never traced or saved.
    */
-  mark_privacy_locked(target_id: string): void {
-    const trace = this.active_traces.get(target_id);
+  mark_privacy_locked(_target_id: string): void {
+    // CDP Tracing records the whole browser, so a privacy lock on ANY tab taints every active
+    // trace (fail closed), not only a trace on the locked tab itself.
+    for (const trace of this.active_traces.values()) {
+      trace.privacy_tainted = true;
+      trace.events.length = 0;
+    }
+  }
+
+  /** Taint the active trace of one browser and drop its buffered events. */
+  taint_browser_trace(browser_key: string): void {
+    const trace = this.get_trace_for_browser(browser_key);
     if (!trace) return;
     trace.privacy_tainted = true;
     trace.events.length = 0;
+  }
+
+  /** Record which frames/URLs belong to the traced tab and which belong to other tabs. */
+  record_trace_scope(target_id: string, scope: {
+    target_frame_ids?: Iterable<string>;
+    foreign_frame_ids?: Iterable<string>;
+    foreign_url_needles?: Iterable<string>;
+  }): void {
+    const trace = this.active_traces.get(target_id);
+    if (!trace) return;
+    for (const f of scope.target_frame_ids ?? []) trace.target_frame_ids.add(f);
+    for (const f of scope.foreign_frame_ids ?? []) trace.foreign_frame_ids.add(f);
+    for (const u of scope.foreign_url_needles ?? []) trace.foreign_url_needles.add(u);
   }
 
   async start_trace(params: {
@@ -1052,6 +1225,10 @@ export class PerfDebugTracker {
       network_start_index: params.network_start_index,
       script_identifier,
       privacy_tainted: false,
+      target_frame_ids: new Set([params.target_id]),
+      foreign_frame_ids: new Set(),
+      foreign_url_needles: new Set(),
+      renderer_marker: `bcm-trace-scope-${randomBytes(8).toString("hex")}`,
       unsubscribe: () => {},
     };
 
@@ -1176,7 +1353,23 @@ export class PerfDebugTracker {
     const duration_ms = Math.max(0, Date.now() - session.started_at);
     const page_snapshot = await params.evaluate_snapshot().catch(() => undefined);
     const trace_network = params.network_entries.slice(session.network_start_index);
-    const sanitized_events = sanitize_trace_events(session.events);
+    const scoped = filter_trace_events_to_target(session.events, {
+      target_frame_ids: session.target_frame_ids,
+      foreign_frame_ids: session.foreign_frame_ids,
+      foreign_url_needles: session.foreign_url_needles,
+      renderer_marker: session.renderer_marker,
+    });
+    if (resolved_save_path && !scoped.identified) {
+      session.events.length = 0;
+      throw new Error(
+        "Refusing to save trace: the traced tab's renderer process could not be identified, so browser-wide trace events cannot be filtered to this tab.",
+      );
+    }
+    const sanitized_events = sanitize_trace_events(scoped.events);
+    // Remove the scope marker events from the exported trace.
+    for (let i = sanitized_events.length - 1; i >= 0; i--) {
+      if (JSON.stringify(sanitized_events[i]).includes(session.renderer_marker)) sanitized_events.splice(i, 1);
+    }
     const summary = build_trace_summary({
       duration_ms,
       page_snapshot,
@@ -1203,7 +1396,7 @@ export class PerfDebugTracker {
         null,
         2,
       );
-      fs.writeFileSync(resolved_save_path, payload, { encoding: "utf8", mode: 0o600 });
+      write_trace_file_secure(resolved_save_path, payload);
       saved_path = resolved_save_path;
       saved_bytes = Buffer.byteLength(payload, "utf8");
     }

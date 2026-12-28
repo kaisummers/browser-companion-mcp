@@ -3701,6 +3701,7 @@ export class Companion {
 
   private observations = new Map<string, TabObservation>();
   private readonly perf_debug = new PerfDebugTracker();
+  private readonly trace_privacy_monitors = new Map<string, NodeJS.Timeout>();
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -5146,6 +5147,164 @@ export class Companion {
     return { frames, shadowHosts };
   }
 
+  /**
+   * AG-CR-113 security: CDP Tracing records every tab in the browser. Before a trace starts and
+   * before it stops/saves, verify EVERY open page tab in that browser (URL check, existing lock,
+   * and boolean DOM/frame check). Any locked tab, or any tab that cannot be verified, refuses the
+   * trace with PrivacyStandOffError (fail closed). Also records frame/URL scope for filtering.
+   */
+  private async check_browser_privacy_for_trace(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    trace_target_id: string,
+    action: string,
+  ): Promise<void> {
+    const refuse = (tab: string, reason: PrivacyReason): never => {
+      this.perf_debug.taint_browser_trace(browserKey);
+      throw new PrivacyStandOffError(tab, reason, action);
+    };
+    let targets: Array<{ targetId: string; type: string; url: string }>;
+    try {
+      targets = await this.liveTargets(h);
+    } catch {
+      refuse(trace_target_id, "auth-url");
+      return;
+    }
+    const pages = targets.filter((t) => t.type === "page" || t.type === "webview");
+    if (!pages.some((t) => t.targetId === trace_target_id)) refuse(trace_target_id, "auth-url");
+
+    const target_frame_ids = new Set<string>([trace_target_id]);
+    const foreign_frame_ids = new Set<string>();
+    const target_origins = new Set<string>();
+    const foreign_urls: string[] = [];
+    const origin_of = (u: string): string | undefined => {
+      try {
+        const parsed = new URL(u);
+        return parsed.origin && parsed.origin !== "null" ? parsed.origin : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    for (const t of pages) {
+      const is_target = t.targetId === trace_target_id;
+      if (this.privacyLocks.get(t.targetId)?.locked) refuse(t.targetId, this.privacyLocks.get(t.targetId)?.reason ?? "auth-url");
+      const url_reason = detectSensitiveUrl(t.url);
+      if (url_reason) refuse(t.targetId, url_reason);
+      if (this.observations.get(t.targetId)?.dialog) refuse(t.targetId, "auth-url");
+
+      let sid: string;
+      try {
+        sid = await this.session(h, browserKey, t.targetId);
+      } catch {
+        refuse(t.targetId, "auth-url");
+        return;
+      }
+
+      let dom_reason: PrivacyReason | null = null;
+      let checked = false;
+      try {
+        const res = await this.evaluate<{ reason?: PrivacyReason | null; crossOriginFrames?: string[] } | undefined>(
+          h, sid, PRIVACY_BOOLEAN_CHECK_SCRIPT,
+        );
+        if (res && typeof res === "object") {
+          checked = true;
+          dom_reason = res.reason ?? null;
+          if (!dom_reason && res.crossOriginFrames?.length) {
+            for (const src of res.crossOriginFrames) {
+              const r = detectSensitiveUrl(src);
+              if (r) { dom_reason = r; break; }
+            }
+          }
+        }
+      } catch {
+        checked = false;
+      }
+
+      let frames: FrameNode[] = [];
+      try {
+        frames = await this.frameTree(h, sid);
+      } catch {
+        frames = [];
+      }
+      if (!frames.length) checked = false;
+      for (const f of frames) {
+        if (f.depth > 0) {
+          const fr = detectSensitiveUrl(f.url);
+          if (fr) dom_reason = dom_reason ?? fr;
+          if (!dom_reason) {
+            try {
+              const sub = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sid, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000);
+              if (!sub || typeof sub !== "object") checked = false;
+              else if (sub.reason) dom_reason = sub.reason;
+            } catch {
+              checked = false;
+            }
+          }
+        }
+        if (is_target) target_frame_ids.add(f.frameId);
+        else foreign_frame_ids.add(f.frameId);
+      }
+      if (is_target) {
+        const o = origin_of(t.url);
+        if (o) target_origins.add(o);
+        for (const f of frames) {
+          const fo = origin_of(f.url);
+          if (fo) target_origins.add(fo);
+        }
+      } else {
+        foreign_frame_ids.add(t.targetId);
+        if (t.url) foreign_urls.push(t.url);
+        for (const f of frames) if (f.url) foreign_urls.push(f.url);
+      }
+
+      if (dom_reason) {
+        if (!this.privacyLocks.get(t.targetId)?.locked) {
+          await this.engagePrivacyLock(h, t.targetId, sid, dom_reason, t.url).catch(() => undefined);
+        }
+        refuse(t.targetId, dom_reason);
+      }
+      if (!checked) refuse(t.targetId, "auth-url");
+      if (this.privacyLocks.get(t.targetId)?.locked) refuse(t.targetId, this.privacyLocks.get(t.targetId)?.reason ?? "auth-url");
+    }
+
+    const foreign_url_needles = new Set<string>();
+    for (const u of foreign_urls) {
+      if (!u || u === "about:blank") continue;
+      foreign_url_needles.add(u);
+      const o = origin_of(u);
+      if (o && !target_origins.has(o)) foreign_url_needles.add(o);
+      try {
+        const parsed = new URL(u);
+        if (parsed.pathname && parsed.pathname !== "/") foreign_url_needles.add(parsed.pathname);
+      } catch { /* ignore */ }
+    }
+    this.perf_debug.record_trace_scope(trace_target_id, { target_frame_ids, foreign_frame_ids, foreign_url_needles });
+  }
+
+  private start_trace_privacy_monitor(h: BrowserHandle, browserKey: BrowserKey, trace_target_id: string): void {
+    this.stop_trace_privacy_monitor(trace_target_id);
+    const timer = setInterval(() => {
+      const active = this.perf_debug.get_trace_for_tab(trace_target_id);
+      if (!active) {
+        this.stop_trace_privacy_monitor(trace_target_id);
+        return;
+      }
+      if (active.privacy_tainted) return;
+      void this.check_browser_privacy_for_trace(h, browserKey, trace_target_id, "continue performance trace on").catch(() => {
+        this.perf_debug.taint_browser_trace(browserKey);
+      });
+    }, 250);
+    timer.unref();
+    this.trace_privacy_monitors.set(trace_target_id, timer);
+  }
+
+  private stop_trace_privacy_monitor(trace_target_id: string): void {
+    const timer = this.trace_privacy_monitors.get(trace_target_id);
+    if (timer) clearInterval(timer);
+    this.trace_privacy_monitors.delete(trace_target_id);
+  }
+
   // ---------- AG-CR-113: performance tracing, page audit & throttling ----------
 
   async performance_trace(
@@ -5161,10 +5320,30 @@ export class Companion {
       const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
       const active = this.perf_debug.get_trace_for_tab(id);
       if (privacy.locked || active?.privacy_tainted) {
+        this.stop_trace_privacy_monitor(id);
         await this.perf_debug.abort_trace(id);
         throw new PrivacyStandOffError(id, privacy.reason ?? "auth-url", "stop performance trace on");
       }
       assert_chromium_only(this.isBidi(h), "performance_trace");
+      if (active) {
+        try {
+          await this.check_browser_privacy_for_trace(h, active.browser_key as BrowserKey, id, "stop performance trace on");
+        } catch (err) {
+          this.stop_trace_privacy_monitor(id);
+          await this.perf_debug.abort_trace(id);
+          throw err;
+        }
+        if (active.privacy_tainted) {
+          this.stop_trace_privacy_monitor(id);
+          await this.perf_debug.abort_trace(id);
+          throw new PrivacyStandOffError(id, "auth-url", "stop performance trace on");
+        }
+        const marker = this.perf_debug.get_renderer_marker(id);
+        if (marker) {
+          await this.evaluate(h, sessionId, `(() => { try { performance.mark(${JSON.stringify(marker)}); } catch {} return true; })()`).catch(() => undefined);
+        }
+      }
+      this.stop_trace_privacy_monitor(id);
       await this.settleLogs(id);
       const o = this.obs(id);
       return await this.perf_debug.stop_trace({
@@ -5193,9 +5372,10 @@ export class Companion {
       };
     }
 
+    await this.check_browser_privacy_for_trace(h, browserKey, id, "start performance trace on");
     await this.enableObservers(h, browserKey, id, sessionId);
     const o = this.obs(id);
-    return await this.perf_debug.start_trace({
+    const started = await this.perf_debug.start_trace({
       target_id: id,
       browser_key: browserKey,
       session_id: sessionId,
@@ -5204,6 +5384,14 @@ export class Companion {
       categories: p.categories,
       reload: p.reload,
     });
+    try {
+      await this.check_browser_privacy_for_trace(h, browserKey, id, "start performance trace on");
+    } catch (err) {
+      await this.perf_debug.abort_trace(id);
+      throw err;
+    }
+    this.start_trace_privacy_monitor(h, browserKey, id);
+    return started;
   }
 
   async audit_page(
@@ -5213,6 +5401,9 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(target_id, "audit");
     assert_chromium_only(this.isBidi(h), "audit_page");
     await this.enableObservers(h, browserKey, id, sessionId);
+    // AG-INC-046 made Runtime console capture lazy (only get_console_logs turns it on), so the
+    // audit's console_errors rule must switch it on explicitly for this non-locked owned tab.
+    await this.enable_runtime_console(h, id, sessionId);
     await this.settleLogs(id);
     const snapshot = await this.evaluate<DomAuditSnapshot>(h, sessionId, PAGE_AUDIT_DOM_SCRIPT);
     const o = this.obs(id);

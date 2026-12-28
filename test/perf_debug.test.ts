@@ -14,8 +14,10 @@ import {
   build_trace_summary,
   default_trace_dir,
   resolve_safe_trace_path,
+  redact_audit_sample,
   resolve_throttling_options,
   sanitize_trace_events,
+  write_trace_file_secure,
   type DomAuditSnapshot,
 } from "../src/perf_debug.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
@@ -179,6 +181,76 @@ test("assert_chromium_only throws plain Firefox unsupported message on BiDi", ()
   assert.throws(() => assert_chromium_only(true, "set_throttling"), /set_throttling is not supported on Firefox yet/i);
 });
 
+
+test("Low #1: audit_page samples redact relative URL query/fragment and sensitive element IDs", () => {
+  assert.equal(redact_audit_sample('<img src="/api/reset?token=secret">'), '<img src="/api/reset?[redacted]">');
+  assert.equal(redact_audit_sample('<a href="/x#access_token=abc">'), '<a href="/x#[redacted]">');
+  assert.equal(redact_audit_sample("#reset-token-abc"), "#[redacted]");
+  assert.equal(redact_audit_sample("#a8f3c9d2e1b04756"), "#[redacted]");
+  assert.equal(redact_audit_sample("#status"), "#status");
+
+  const snap = {
+    url: "https://example.test/", title: "Example page title", html_lang: "en", compat_mode: "CSS1Compat",
+    has_charset: true, has_main: true, has_canonical: true, meta_desc: "d", meta_viewport: "width=device-width", meta_robots: "",
+    h1_count: 1, skipped_headings: [],
+    imgs_missing_alt: { count: 1, samples: ['<img src="/api/reset?token=relsecret123">'] },
+    imgs_unsized: { count: 0, samples: [] },
+    unlabeled_controls: { count: 1, samples: ['<input name="q" id="session_token_9f8e7d6c">'] },
+    unnamed_buttons: { count: 0, samples: [] }, unnamed_links: { count: 0, samples: [] }, generic_links: { count: 0, samples: [] },
+    unsafe_blank_links: { count: 0, samples: [] }, positive_tabindex: { count: 0, samples: [] },
+    duplicate_ids: { count: 1, samples: ["#password-reset-token"] },
+    deprecated_els: { count: 0, samples: [] }, mixed_content: { count: 0, samples: [] },
+  } as unknown as DomAuditSnapshot;
+  const result = build_audit_result({ target_id: "t", snapshot: snap });
+  const text = JSON.stringify(result.findings);
+  assert.ok(!text.includes("relsecret123"), "relative URL query token redacted");
+  assert.ok(!text.includes("session_token_9f8e7d6c"), "sensitive element id redacted");
+  assert.ok(!text.includes("password-reset-token"), "sensitive duplicate id redacted");
+});
+
+test("Low #3: throttling preset lookup rejects prototype keys constructor/__proto__/toString", () => {
+  for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.throws(() => resolve_throttling_options({ network: name }), /Unknown network throttling preset/i, name);
+  }
+  for (const name of ["constructor", "__proto__", "toString"]) {
+    assert.throws(() => resolve_throttling_options({ cpu: name }), /Unknown CPU throttling preset/i, name);
+  }
+  assert.equal(resolve_throttling_options({ network: "4g" }).network?.preset, "4g");
+});
+
+test("Low #2: trace write rejects symlinks and hard links and always writes mode 0600", { skip: process.platform === "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-trace-write-"));
+  try {
+    const fresh = path.join(dir, "fresh.json");
+    write_trace_file_secure(fresh, "{}");
+    assert.equal(fs.statSync(fresh).mode & 0o777, 0o600);
+
+    const loose = path.join(dir, "loose.json");
+    fs.writeFileSync(loose, "old", { mode: 0o644 });
+    fs.chmodSync(loose, 0o644);
+    write_trace_file_secure(loose, "{\"new\":true}");
+    assert.equal(fs.readFileSync(loose, "utf8"), '{"new":true}');
+    assert.equal(fs.statSync(loose).mode & 0o777, 0o600, "overwrite replaces loose permissions with 0600");
+
+    const victim = path.join(dir, "victim.txt");
+    fs.writeFileSync(victim, "victim");
+    const link = path.join(dir, "link.json");
+    fs.symlinkSync(victim, link);
+    assert.throws(() => write_trace_file_secure(link, "{}"), /symbolic link/i);
+    assert.equal(fs.readFileSync(victim, "utf8"), "victim");
+
+    const hard_src = path.join(dir, "hard_src.json");
+    fs.writeFileSync(hard_src, "hard");
+    const hard = path.join(dir, "hard.json");
+    fs.linkSync(hard_src, hard);
+    assert.throws(() => write_trace_file_secure(hard, "{}"), /hard link/i);
+    assert.equal(fs.readFileSync(hard_src, "utf8"), "hard");
+
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), [], "no temp files left behind");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 // ---------------------------------------------------------------------------
 // Live browser integration tests (local HTTP server only, zero external network)
 // ---------------------------------------------------------------------------
@@ -467,6 +539,94 @@ test("AG-CR-113 security: privacy lock blocks all three tools and discards mid-t
   assert.equal(fs.existsSync(path.join(profile_dir, "traces", "should-not-exist.json")), false, "no trace file written on locked tab");
 
   await call_tool("close_tab", { targetId: sid, force: true });
+});
+
+
+test("AG-CR-113 security: trace start refused while another tab is privacy-locked", async () => {
+  const target = await call_tool("open_tab", { url: `${base_url}/safe` });
+  assert.equal(target.is_error, false, target.text);
+  const tid = target.json.targetId as string;
+  const locked = await call_tool("open_tab", { url: `${base_url}/login` });
+  assert.equal(locked.is_error, false, locked.text);
+  const lid = locked.json.targetId as string;
+  try {
+    const started = await call_tool("performance_trace", { targetId: tid, action: "start" });
+    assert.equal(started.is_error, true, "start must be refused while another tab is privacy-locked");
+    assert.match(started.text, /Privacy stand-off active/i);
+    assert.ok(!started.text.includes("topsecretpw"));
+    const status = await call_tool("performance_trace", { targetId: tid, action: "status" });
+    assert.equal(status.json?.active ?? false, false, "no trace left running after refusal");
+  } finally {
+    await call_tool("close_tab", { targetId: lid, force: true });
+    await call_tool("close_tab", { targetId: tid, force: true });
+  }
+});
+
+test("AG-CR-113 security: another tab navigating to a login page mid-trace makes stop fail closed with no file", async () => {
+  const target = await call_tool("open_tab", { url: `${base_url}/safe` });
+  const tid = target.json.targetId as string;
+  const other = await call_tool("open_tab", { url: `${base_url}/safe?other=1` });
+  const oid = other.json.targetId as string;
+  const file_name = "mid-trace-other-tab-locked.json";
+  try {
+    const started = await call_tool("performance_trace", { targetId: tid, action: "start" });
+    assert.equal(started.is_error, false, started.text);
+    const nav = await call_tool("navigate_tab", { targetId: oid, url: `${base_url}/login` });
+    assert.equal(nav.is_error, false, nav.text);
+    await new Promise((r) => setTimeout(r, 800));
+    // Navigate the other tab away again: the trace must stay tainted because it WAS locked during capture.
+    await call_tool("navigate_tab", { targetId: oid, url: `${base_url}/safe?other=2` });
+    await new Promise((r) => setTimeout(r, 500));
+    const stopped = await call_tool("performance_trace", { targetId: tid, action: "stop", save_path: file_name });
+    assert.equal(stopped.is_error, true, "stop must refuse when another tab was privacy-locked during the trace");
+    assert.match(stopped.text, /Privacy stand-off active/i);
+    assert.equal(fs.existsSync(path.join(profile_dir, "traces", file_name)), false, "no trace file written");
+  } finally {
+    await call_tool("performance_trace", { targetId: tid, action: "stop" }).catch(() => undefined);
+    await call_tool("close_tab", { targetId: oid, force: true });
+    await call_tool("close_tab", { targetId: tid, force: true });
+  }
+});
+
+test("AG-CR-113 security: saved trace excludes a concurrent foreign tab's URL and origin", async () => {
+  let foreign_hits = 0;
+  const foreign_server = http.createServer((req, res) => {
+    foreign_hits += 1;
+    res.writeHead(200, { "Content-Type": req.url?.endsWith(".png") ? "image/png" : "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(`<!DOCTYPE html><html lang="en"><head><title>Foreign</title></head><body><h1>FOREIGNMARKERXYZ</h1><img src="/FOREIGNMARKERXYZ.png"><script>fetch("/FOREIGNMARKERXYZ-data.json").catch(() => {});</script></body></html>`);
+  });
+  await new Promise<void>((resolve) => foreign_server.listen(0, "127.0.0.1", () => resolve()));
+  const foreign_port = (foreign_server.address() as { port: number }).port;
+  // "localhost" vs "127.0.0.1" gives the foreign tab a distinct origin.
+  const foreign_origin = `http://localhost:${foreign_port}`;
+  const target = await call_tool("open_tab", { url: `${base_url}/perf` });
+  const tid = target.json.targetId as string;
+  let fid: string | undefined;
+  try {
+    const started = await call_tool("performance_trace", { targetId: tid, action: "start", reload: true });
+    assert.equal(started.is_error, false, started.text);
+    const foreign = await call_tool("open_tab", { url: `${foreign_origin}/FOREIGNMARKERXYZ` });
+    assert.equal(foreign.is_error, false, foreign.text);
+    fid = foreign.json.targetId as string;
+    await call_tool("navigate_tab", { targetId: tid, url: `${base_url}/perf?again=1` });
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.ok(foreign_hits > 0, "foreign tab loaded");
+    const stopped = await call_tool("performance_trace", { targetId: tid, action: "stop", save_path: "foreign-filter.json" });
+    assert.equal(stopped.is_error, false, stopped.text);
+    const saved = stopped.json.saved_path as string;
+    const content = fs.readFileSync(saved, "utf8");
+    const parsed = JSON.parse(content);
+    assert.ok(Array.isArray(parsed.traceEvents) && parsed.traceEvents.length > 0, "saved trace is valid and non-empty");
+    assert.equal(content.split("FOREIGNMARKERXYZ").length - 1, 0, "foreign tab URL marker absent");
+    assert.equal(content.split(foreign_origin).length - 1, 0, "foreign tab origin absent");
+    assert.equal(content.split(`localhost:${foreign_port}`).length - 1, 0, "foreign tab host absent");
+    assert.equal(content.includes("bcm-trace-scope-"), false, "internal scope marker removed");
+    assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+  } finally {
+    if (fid) await call_tool("close_tab", { targetId: fid, force: true });
+    await call_tool("close_tab", { targetId: tid, force: true });
+    foreign_server.close();
+  }
 });
 
 test("AG-CR-113: Firefox returns plain unsupported message for all three tools", { skip: !process.env.BCM_TEST_FIREFOX }, async () => {
