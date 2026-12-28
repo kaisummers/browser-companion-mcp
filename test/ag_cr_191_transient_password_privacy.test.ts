@@ -491,3 +491,162 @@ test(
     await run_nested_transient_password(firefox_bin!, "firefox");
   },
 );
+
+// AG-CR-191 security review follow-up: an untrusted page must not be able to suppress the private-interval
+// cutoff by tampering with page Date.now or the watcher state.
+async function run_tampered_clock_privacy(browser_bin: string, label: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-ag-cr-191-tamper-${label}-`));
+  const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>AG-CR-191 tamper</title>
+    <script>Date.now = () => 0;</script></head><body><div id="host"></div></body></html>`;
+  const done_waiters = new Map<string, () => void>();
+  const done_seen = new Set<string>();
+  const wait_signal = (tag: string, timeout_ms = 5000): Promise<void> => {
+    if (done_seen.has(tag)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        done_waiters.delete(tag);
+        reject(new Error(`${label}: timed out waiting for signal ${tag}`));
+      }, timeout_ms);
+      done_waiters.set(tag, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url?.startsWith("/done/")) {
+      const tag = req.url.slice("/done/".length);
+      done_seen.add(tag);
+      done_waiters.get(tag)?.();
+      done_waiters.delete(tag);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
+  const comp = new Companion(loadConfig({ profileDir: dir, headless: true, browser: browser_bin, port: 0 }, {}));
+  const texts = async (): Promise<string[]> => {
+    const logs = (await comp.getConsoleLogs(tid_ref.value, { limit: 100 })) as { entries?: Array<{ text?: string }> };
+    return (logs.entries ?? []).map((e) => String(e.text ?? ""));
+  };
+  const tid_ref = { value: "" };
+  try {
+    await comp.launch({ headless: true });
+    const tab = (await comp.openTab({ url: base_url, tag: "ag-cr-191-tamper", focus: true })) as { targetId: string };
+    tid_ref.value = tab.targetId;
+    const tid = tab.targetId;
+
+    // Prime the watcher and confirm baseline capture works even with a tampered page clock.
+    await comp.evaluatePage(tid, 'console.log("before-tamper-191"); true');
+    await sleep(300);
+    const baseline = await texts();
+    assert.ok(baseline.some((t) => t.includes("before-tamper-191")), `${label}: baseline log should be captured, got ${JSON.stringify(baseline)}`);
+
+    // Transient password field while the page clock reports 0 and the page tries to reset watcher state.
+    const done = wait_signal("tamper");
+    await comp.evaluatePage(
+      tid,
+      `(() => {
+        setTimeout(() => {
+          try { if (window.__bcmPrivWatch) { window.__bcmPrivWatch.cleared_at = 0; window.__bcmPrivWatch.had_private = false; } } catch {}
+          const inp = document.createElement("input");
+          inp.id = "tamper-pw";
+          inp.type = "password";
+          document.getElementById("host").appendChild(inp);
+          console.log("SECRET-probe-console");
+          setTimeout(() => {
+            inp.remove();
+            try { if (window.__bcmPrivWatch) window.__bcmPrivWatch.cleared_at = 0; } catch {}
+            fetch("/done/tamper").catch(() => {});
+          }, 30);
+        }, 50);
+        return true;
+      })()`,
+    );
+    await done;
+    // Intervening flush consumes the sticky seen flag before the console read (Chromium replay path).
+    await sleep(400);
+    await comp.getNetworkLogs(tid, { limit: 50 });
+    await sleep(200);
+    const after = await texts();
+    assert.ok(
+      !after.some((t) => t.includes("SECRET-probe-console")),
+      `${label}: secret logged during transient password field must stay dropped when the page tampers with Date.now, got ${JSON.stringify(after)}`,
+    );
+
+    // The page deletes the main-world watcher state after a transient light-DOM password field.
+    const wipe_done = wait_signal("wipe");
+    await comp.evaluatePage(
+      tid,
+      `(() => {
+        setTimeout(() => {
+          const inp = document.createElement("input");
+          inp.id = "wipe-pw";
+          inp.type = "password";
+          document.getElementById("host").appendChild(inp);
+          console.log("SECRET-wiped-watch-console");
+          setTimeout(() => {
+            inp.remove();
+            try { delete window.__bcmPrivWatch; } catch {}
+            fetch("/done/wipe").catch(() => {});
+          }, 30);
+        }, 50);
+        return true;
+      })()`,
+    );
+    await wipe_done;
+    await sleep(400);
+    await comp.getNetworkLogs(tid, { limit: 50 });
+    await sleep(200);
+    const wiped = await texts();
+    assert.ok(
+      !wiped.some((t) => t.includes("SECRET-wiped-watch-console")),
+      `${label}: secret logged during transient password field must stay dropped when the page deletes the watcher state, got ${JSON.stringify(wiped)}`,
+    );
+
+    // A benign log after the private interval and a clean probe must still be captured.
+    await sleep(300);
+    await comp.evaluatePage(tid, 'console.log("after-tamper-clean-191"); true');
+    await sleep(300);
+    const clean = await texts();
+    assert.ok(
+      clean.some((t) => t.includes("after-tamper-clean-191")),
+      `${label}: benign log after the clean probe must be captured, got ${JSON.stringify(clean)}`,
+    );
+    assert.ok(!clean.some((t) => t.includes("SECRET-probe-console")), `${label}: secret must stay dropped, got ${JSON.stringify(clean)}`);
+  } finally {
+    try {
+      await comp.stop();
+    } catch {
+      /* ignore */
+    }
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    remove_snap_safe_firefox_profiles([dir]);
+  }
+}
+
+test(
+  "AG-CR-191 (Chromium): page-tampered Date.now / watcher state cannot leak a transient-password console secret",
+  { skip: !has_chrome && "Chrome not installed", timeout: 60_000 },
+  async () => {
+    await run_tampered_clock_privacy("/usr/bin/google-chrome", "chrome");
+  },
+);
+
+test(
+  "AG-CR-191 (Firefox): page-tampered Date.now / watcher state cannot leak a transient-password console secret",
+  { skip: !firefox_bin && "Firefox not installed", timeout: 60_000 },
+  async () => {
+    await run_tampered_clock_privacy(firefox_bin!, "firefox");
+  },
+);

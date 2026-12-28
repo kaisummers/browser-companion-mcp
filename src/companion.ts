@@ -3866,6 +3866,53 @@ export class Companion {
     if (until > prev) this.private_until_ms.set(targetId, until);
   }
 
+  /**
+   * AG-CR-191 review follow-up: the page can tamper with its own Date.now or the watcher state, so the
+   * page-supplied private_until_ms is never trusted to zero, omit, or lower the cutoff.
+   * - When the probe reports a private field now or seen since the last probe, the cutoff is at least the
+   *   companion's own clock: page time can only extend it.
+   * - A supplied value that is not a positive finite number is treated as tampering and fails closed to the
+   *   companion clock, but only while no cutoff is stored yet, so later clean probes cannot keep advancing
+   *   the cutoff and hide benign logs emitted after the private interval.
+   * - A clean probe with a normal historical value only records that value (never the companion clock).
+   */
+  private record_private_until(
+    targetId: string,
+    res: { private_until_ms?: number | null } | null | undefined,
+    seen_or_now: boolean,
+  ): void {
+    const companion_now = Date.now();
+    const page_until = res?.private_until_ms;
+    const supplied = page_until !== null && page_until !== undefined;
+    const positive_finite = typeof page_until === "number" && Number.isFinite(page_until) && page_until > 0;
+    if (seen_or_now) {
+      this.note_private_until(targetId, positive_finite ? Math.max(companion_now, page_until) : companion_now);
+      return;
+    }
+    if (supplied && !positive_finite) {
+      if (!this.private_until_ms.has(targetId)) this.note_private_until(targetId, companion_now);
+      return;
+    }
+    if (positive_finite) this.note_private_until(targetId, page_until);
+  }
+
+  /** Evaluate PRIVACY_WATCH_SCRIPT outside the page's main world. Never enables the CDP Runtime domain. */
+  private async eval_privacy_watch_isolated<T>(h: BrowserHandle, sessionId: string): Promise<T> {
+    if (this.isBidi(h)) {
+      const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+        "Runtime.evaluate", { expression: PRIVACY_WATCH_SCRIPT, sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+      return r.result.value as T;
+    }
+    const tree = await h.client.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
+    const world = await h.client.send<{ executionContextId: number }>(
+      "Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: "bcm_priv" }, sessionId);
+    const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+      "Runtime.evaluate", { expression: PRIVACY_WATCH_SCRIPT, contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result.value as T;
+  }
+
   private async probePrivate(h: BrowserHandle, targetId: string, sessionId: string): Promise<{ now: boolean; seen: boolean; failed: boolean }> {
     if (this.privacyLocks.get(targetId)?.locked) {
       this.note_private_until(targetId, Date.now());
@@ -3879,24 +3926,28 @@ export class Companion {
     }
     let now = false, seen = false;
     try {
-      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
-      now = Boolean(res?.reason);
-      seen = Boolean(res?.seen) || now;
-      this.note_private_until(targetId, res?.private_until_ms);
-      if ((seen || now) && typeof res?.private_until_ms !== "number") this.note_private_until(targetId, Date.now());
-      if (res?.crossOriginFrames?.length) {
-        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; this.note_private_until(targetId, Date.now()); }
+      type watch_result = { reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null };
+      const res = await this.evaluate<watch_result>(h, sessionId, PRIVACY_WATCH_SCRIPT);
+      // AG-CR-191: the same watcher also runs in an isolated world (Chromium) / BiDi sandbox (Firefox), whose
+      // globals and Date the page cannot reach. It catches light-DOM transients even if the page deletes or
+      // rewrites the main-world watcher state. The main-world watcher stays authoritative for late
+      // attachShadow hooks, which an isolated realm cannot intercept.
+      const iso = await this.eval_privacy_watch_isolated<watch_result>(h, sessionId).catch(() => null);
+      now = Boolean(res?.reason) || Boolean(iso?.reason);
+      seen = Boolean(res?.seen) || Boolean(iso?.seen) || now;
+      this.record_private_until(targetId, res, Boolean(res?.reason) || Boolean(res?.seen));
+      if (iso) this.record_private_until(targetId, iso, Boolean(iso.reason) || Boolean(iso.seen));
+      const cross_origin_frames = [...(res?.crossOriginFrames ?? []), ...(iso?.crossOriginFrames ?? [])];
+      if (cross_origin_frames.length) {
+        for (const src of cross_origin_frames) if (detectSensitiveUrl(src)) { now = true; seen = true; this.note_private_until(targetId, Date.now()); }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
           const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
             const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
             if (fr?.reason) now = true;
-            if (fr?.reason || fr?.seen) {
-              seen = true;
-              if (typeof fr?.private_until_ms === "number") this.note_private_until(targetId, fr.private_until_ms);
-              else this.note_private_until(targetId, Date.now());
-            }
+            if (fr?.reason || fr?.seen) seen = true;
+            if (fr) this.record_private_until(targetId, fr, Boolean(fr.reason || fr.seen));
           }
         }
       }

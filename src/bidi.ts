@@ -773,7 +773,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
           "script.evaluate",
           {
             expression: String(params.expression ?? ""),
-            target: { context },
+            // AG-CR-191: an optional sandbox runs the script in a realm the page cannot tamper with.
+            target: typeof params.sandbox === "string" && params.sandbox ? { context, sandbox: params.sandbox } : { context },
             awaitPromise: Boolean(params.awaitPromise),
             resultOwnership: "none",
           },
