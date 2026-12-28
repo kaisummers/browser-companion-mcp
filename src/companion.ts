@@ -96,6 +96,12 @@ import {
   type RecordingState,
   type TabObservation,
 } from "./observe.js";
+import {
+  http_status_phrase,
+  NetworkMockRegistry,
+  summarize_mock_rule,
+  type NetworkMockInput,
+} from "./network_mock.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -316,7 +322,17 @@ export class Companion {
   private extWorkerSessions = new Map<BrowserKey, { targetId: string; sessionId: string }>();
   private workingTabs = new Set<string>();
   private privacyLocks = new Map<string, PrivacyState>();
+  private network_mocks = new NetworkMockRegistry();
+  private nav_privacy_pending = new Map<string, { url?: string; started_at: number }>();
+  /** Top-level navigations in flight, until their load has been reconciled. */
+  private top_nav_loading = new Set<string>();
+  /** Child frames whose document has started but whose load has not yet been reconciled. tab -> frame -> url. */
+  private unchecked_frames = new Map<string, Map<string, string>>();
+  /** Last known child-frame document URLs (URL metadata only). tab -> frame -> url. */
+  private child_frame_urls = new Map<string, Map<string, string>>();
   private privacyCheckedUrl = new Map<string, string>();
+  /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
+  private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
   /** Per-tab cursor label override set via open_tab agentName (raw value). */
   private tabAgentNames = new Map<string, string>();
@@ -928,6 +944,7 @@ export class Companion {
       this.sessions.delete(t.targetId);
       this.privacyLocks.delete(t.targetId);
       this.privacyCheckedUrl.delete(t.targetId);
+      this.clear_nav_privacy_state(t.targetId);
       this.workingTabs.delete(t.targetId);
     }
   }
@@ -1136,6 +1153,11 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
+    this.nav_privacy_pending.clear();
+    this.top_nav_loading.clear();
+    this.unchecked_frames.clear();
+    this.child_frame_urls.clear();
+    this.network_mocks.clear_all();
     this.launchingBrowsers.clear();
 
     const stoppedAny = instances.some((i) => i.stopped);
@@ -1174,6 +1196,10 @@ export class Companion {
     }
     this.extWorkerSessions.delete(browserKey);
     h.client.onEvent((method, params, sessionId) => {
+      if (method === "Fetch.requestPaused") {
+        void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
+        return;
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
@@ -1182,6 +1208,8 @@ export class Companion {
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         this.observations.delete(params.targetId);
         this.handoverTabs.delete(params.targetId);
+        this.network_mocks.clear_tab(params.targetId);
+        this.clear_nav_privacy_state(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -1196,21 +1224,118 @@ export class Companion {
           }
         }
       } else if (
-        (method === "Page.frameNavigated" && !params?.frame?.parentId) ||
+        method === "Page.frameStartedNavigating" ||
+        method === "Page.frameStartedLoading"
+      ) {
+        const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const is_child = Boolean(params?.parentId) || Boolean(frame_id && tid && frame_id !== tid);
+        if (tid && this.ownership.isOwned(tid)) {
+          const nav_url = typeof params?.url === "string" && params.url ? params.url : undefined;
+          if (is_child && frame_id) {
+            this.mark_child_frame_unchecked(tid, frame_id, nav_url);
+          } else if (!is_child && this.is_embedded_top_load(tid, nav_url)) {
+            // Phantom top-context event for an <object>/<embed> load already tracked by its request.
+          } else if (!is_child) {
+            // A new top-level document drops the previous document's child frames.
+            this.unchecked_frames.delete(tid);
+            this.child_frame_urls.delete(tid);
+            this.embedded_top_loads.delete(tid);
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, nav_url);
+          }
+        }
+      } else if (
+        method === "Page.frameNavigated" ||
         method === "Page.domContentEventFired" ||
-        method === "Page.loadEventFired"
+        method === "Page.loadEventFired" ||
+        method === "Page.frameStoppedLoading" ||
+        method === "Page.frameDetached" ||
+        method === "Page.navigationFailed" ||
+        method === "Page.downloadWillBegin"
       ) {
         const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
         if (tid && sessionId && this.ownership.isOwned(tid)) {
+          const frame_id = typeof params?.frameId === "string" ? params.frameId
+            : typeof params?.frame?.id === "string" ? params.frame.id : undefined;
+          const is_child = Boolean(params?.parentId) || Boolean(params?.frame?.parentId) || Boolean(frame_id && frame_id !== tid);
           const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : undefined;
-          if (frameUrl && frameUrl !== "about:blank") {
+          if (is_child && frame_id && frameUrl) this.remember_child_frame_url(tid, frame_id, frameUrl);
+          const phantom_embedded_top = !is_child && this.is_embedded_top_load(tid, frameUrl);
+          if (!is_child && !phantom_embedded_top && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
             this.ownership.update(tid, { url: frameUrl });
           }
-          this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true })
+          const is_commit = method === "Page.frameNavigated";
+          if (is_child && is_commit && frame_id) {
+            // Child document committed; keep it unchecked until its load is reconciled.
+            this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
+          } else if (!is_child && is_commit && !phantom_embedded_top) {
+            this.top_nav_loading.add(tid);
+            this.mark_nav_privacy_pending(tid, frameUrl);
+          }
+          const child_done = is_child && (
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.frameDetached" ||
+            method === "Page.navigationFailed"
+          );
+          const top_done = !is_child && !phantom_embedded_top && (
+            method === "Page.domContentEventFired" ||
+            method === "Page.loadEventFired" ||
+            method === "Page.frameStoppedLoading" ||
+            method === "Page.navigationFailed" ||
+            method === "Page.downloadWillBegin"
+          );
+          if (child_done || top_done || (!is_child && is_commit)) {
+            const pending_before = this.nav_privacy_pending.get(tid);
+            this.reconcilePrivacy(h, tid, sessionId, { forceDomCheck: true, navComplete: child_done || top_done })
+              .then((privacy) => {
+                if (child_done && frame_id) this.unchecked_frames.get(tid)?.delete(frame_id);
+                if (method === "Page.frameDetached" && frame_id) {
+                  const detached_url = this.child_frame_urls.get(tid)?.get(frame_id);
+                  this.child_frame_urls.get(tid)?.delete(frame_id);
+                  if (detached_url) this.embedded_top_loads.get(tid)?.delete(detached_url);
+                }
+                if (top_done) this.top_nav_loading.delete(tid);
+                if ((child_done || top_done) && !privacy.locked) {
+                  const still_unchecked = (this.unchecked_frames.get(tid)?.size ?? 0) > 0;
+                  if (
+                    pending_before &&
+                    this.nav_privacy_pending.get(tid) === pending_before &&
+                    !still_unchecked &&
+                    !this.top_nav_loading.has(tid)
+                  ) {
+                    this.nav_privacy_pending.delete(tid);
+                  }
+                }
+                if (!privacy.locked) {
+                  const owned = this.ownership.get(tid);
+                  return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+                }
+                return undefined;
+              })
+              .catch(() => undefined);
+          }
+        }
+      } else if (method === "Browser.downloadWillBegin") {
+        const frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+        const tid = frame_id && this.ownership.isOwned(frame_id)
+          ? frame_id
+          : (sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined);
+        const sid = tid ? this.sessions.get(tid) : undefined;
+        if (tid && sid && this.ownership.isOwned(tid) && (this.nav_privacy_pending.has(tid) || this.top_nav_loading.has(tid))) {
+          const pending_before = this.nav_privacy_pending.get(tid);
+          this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true, navComplete: true })
             .then((privacy) => {
-              if (!privacy.locked) {
-                const owned = this.ownership.get(tid);
-                return this.setTabTitle(h, sessionId, owned?.tag, this.workingTabs.has(tid), { browserKey, targetId: tid });
+              this.top_nav_loading.delete(tid);
+              if (
+                !privacy.locked &&
+                pending_before &&
+                this.nav_privacy_pending.get(tid) === pending_before &&
+                (this.unchecked_frames.get(tid)?.size ?? 0) === 0
+              ) {
+                this.nav_privacy_pending.delete(tid);
               }
               return undefined;
             })
@@ -1440,19 +1565,87 @@ export class Companion {
    * Check whether an owned tab is on a sensitive screen (URL metadata first, then strictly boolean-only DOM check).
    * When already locked on the same URL, stays locked with ZERO Runtime.evaluate calls on the page.
    */
+  private mark_nav_privacy_pending(tid: string, url?: string): void {
+    const prev = this.nav_privacy_pending.get(tid);
+    this.nav_privacy_pending.set(tid, { url: url || prev?.url, started_at: Date.now() });
+  }
+
+  private remember_child_frame_url(tid: string, frame_id: string, url?: string): void {
+    if (!url) return;
+    let urls = this.child_frame_urls.get(tid);
+    if (!urls) {
+      urls = new Map();
+      this.child_frame_urls.set(tid, urls);
+    }
+    urls.set(frame_id, url);
+  }
+
+  /** A child-frame document navigation started: pause mocking on the owning tab until it is reconciled. */
+  private mark_child_frame_unchecked(tid: string, frame_id: string, url?: string): void {
+    let frames = this.unchecked_frames.get(tid);
+    if (!frames) {
+      frames = new Map();
+      this.unchecked_frames.set(tid, frames);
+    }
+    frames.set(frame_id, url || frames.get(frame_id) || "");
+    this.remember_child_frame_url(tid, frame_id, url);
+    this.mark_nav_privacy_pending(tid, url);
+  }
+
+  private clear_nav_privacy_state(tid: string): void {
+    this.nav_privacy_pending.delete(tid);
+    this.top_nav_loading.delete(tid);
+    this.unchecked_frames.delete(tid);
+    this.child_frame_urls.delete(tid);
+    this.embedded_top_loads.delete(tid);
+  }
+
+  private is_embedded_top_load(tid: string, url: string | undefined): boolean {
+    if (!url) return false;
+    return this.embedded_top_loads.get(tid)?.has(url) ?? false;
+  }
+
+  /**
+   * Firefox BiDi attributes an <object>/<embed> navigation to the top-level context, and the
+   * intercepted request's frameId is that top context too. Undo that phantom top navigation so
+   * the real child context's load/detach can reconcile and release the mock pause.
+   */
+  private note_embedded_load_on_top(tid: string, url: string): void {
+    let urls = this.embedded_top_loads.get(tid);
+    if (!urls) {
+      urls = new Set();
+      this.embedded_top_loads.set(tid, urls);
+    }
+    urls.add(url);
+    const unchecked = this.unchecked_frames.get(tid);
+    if (unchecked && unchecked.get(tid) === url) unchecked.delete(tid);
+    const pending = this.nav_privacy_pending.get(tid);
+    if (this.top_nav_loading.has(tid) && pending?.url === url) this.top_nav_loading.delete(tid);
+    this.mark_nav_privacy_pending(tid, url);
+  }
+
   private async reconcilePrivacy(
     h: BrowserHandle,
     targetId: string,
     sessionId: string,
-    opts: { forceDomCheck?: boolean } = {},
+    opts: { forceDomCheck?: boolean; navComplete?: boolean } = {},
   ): Promise<PrivacyState> {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
     if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
+    const pending_at_start = this.nav_privacy_pending.get(targetId);
+    const clear_nav_pending = (force = false) => {
+      if (!pending_at_start || this.nav_privacy_pending.get(targetId) !== pending_at_start) return;
+      // A newer navigation or an unchecked child frame keeps mocking paused, unless the tab is locked.
+      if (!force && this.top_nav_loading.has(targetId)) return;
+      if (!force && (this.unchecked_frames.get(targetId)?.size ?? 0) > 0) return;
+      this.nav_privacy_pending.delete(targetId);
+    };
     const url = await this.getTargetUrl(h, targetId);
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
     if (urlReason) {
+      clear_nav_pending(true);
       if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
       }
@@ -1479,7 +1672,8 @@ export class Companion {
         if (!domReason && !this.isBidi(h)) {
           try {
             const tree = await this.frameTree(h, sessionId);
-            for (const f of tree.filter((n) => n.oopif)) {
+            // Same-process child frames are included too: Chromium <embed> documents are not readable from the parent.
+            for (const f of tree.filter((n) => n.oopif || n.depth > 0)) {
               const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, sessionId, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, 5000).catch(() => null);
               if (fr?.reason) { domReason = fr.reason; break; }
             }
@@ -1499,7 +1693,20 @@ export class Companion {
       if (existing?.locked) return existing;
     }
 
+    if (!domReason) {
+      try {
+        const tree = await this.frameTree(h, sessionId);
+        for (const f of tree) {
+          if (f.depth > 0 && detectSensitiveUrl(f.url)) {
+            domReason = detectSensitiveUrl(f.url) ?? null;
+            break;
+          }
+        }
+      } catch { /* frame tree unavailable */ }
+    }
+
     if (domReason) {
+      clear_nav_pending(true);
       if (url) this.privacyCheckedUrl.set(targetId, url);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
@@ -1508,6 +1715,7 @@ export class Companion {
     }
 
     if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (opts.navComplete) clear_nav_pending();
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
@@ -2152,7 +2360,7 @@ export class Companion {
 
       // Check privacy stand-off immediately after load before returning.
       didPrivacyAndLabel = true;
-      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+      privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
       if (!privacy.locked) {
         labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
       }
@@ -2170,7 +2378,7 @@ export class Companion {
       }
       if (!didPrivacyAndLabel && sessionId && !h.client.isClosed) {
         try {
-          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true });
+          privacy = await this.reconcilePrivacy(h, targetId, sessionId, { forceDomCheck: true, navComplete: true });
           if (!privacy.locked) {
             labeledTitle = await this.setTabTitle(h, sessionId, opts.tag, false, { browserKey, targetId });
           }
@@ -2712,6 +2920,10 @@ export class Companion {
     const targetIsSensitive = Boolean(detectSensitiveUrl(safe));
     const wasLocked = Boolean(this.privacyLocks.get(id)?.locked);
 
+    this.unchecked_frames.delete(id);
+    this.child_frame_urls.delete(id);
+    this.top_nav_loading.add(id);
+    this.mark_nav_privacy_pending(id, safe);
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
       if (r.errorText) throw new Error("Navigation failed: " + r.errorText);
@@ -2724,7 +2936,8 @@ export class Companion {
       await doNav();
     }
 
-    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true });
+    this.top_nav_loading.delete(id);
+    const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true, navComplete: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;
       await this.setTabTitle(h, sessionId, tag, this.workingTabs.has(id), { browserKey, targetId: id });
@@ -2767,16 +2980,23 @@ export class Companion {
       this.ensureClientEventHooks(h, key);
       for (const id of groupIds) {
         this.ownership.assertOwned(id, "close");
+        const sid = this.sessions.get(id);
+        if (this.network_mocks.has_rules(id) || this.network_mocks.is_enabled(id)) {
+          this.network_mocks.clear_tab(id);
+          if (sid) {
+            try { await h.client.send("Fetch.disable", {}, sid); } catch { /* ignore */ }
+          }
+        }
         try {
           await h.client.send("Target.closeTarget", { targetId: id });
           closed.push(id);
         } catch { /* already gone */ }
-        const sid = this.sessions.get(id);
         if (sid) this.sessionToTarget.delete(key + ":" + sid);
         this.sessions.delete(id);
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
+        this.clear_nav_privacy_state(id);
       }
     }
     this.ownership.remove(ids);
@@ -3632,7 +3852,7 @@ export class Companion {
         for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
-          const kids = this.isBidi(h) ? tree.filter((n) => n.depth > 0) : tree.filter((n) => n.oopif);
+          const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
             const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
             if (fr?.reason) now = true;
@@ -4431,6 +4651,217 @@ export class Companion {
     const total = entries.length;
     if (p.clear) o.network = [];
     return { targetId: id, total, returned: out.length, entries: out, note: "Headers, cookies and bodies are never captured." };
+  }
+
+  // ---------- AG-CR-116: per-tab network request mocking & blocking ----------
+
+  private async handle_fetch_request_paused(
+    h: BrowserHandle,
+    browserKey: BrowserKey,
+    params: any,
+    sessionId?: string,
+  ): Promise<void> {
+    const request_id = typeof params?.requestId === "string" ? params.requestId : "";
+    if (!request_id) return;
+    const tid = sessionId ? this.sessionToTarget.get(browserKey + ":" + sessionId) : undefined;
+    const req_url = typeof params?.request?.url === "string" ? params.request.url : "";
+    const req_method = typeof params?.request?.method === "string" ? params.request.method : undefined;
+
+    const continue_req = async (): Promise<void> => {
+      try {
+        await h.client.send("Fetch.continueRequest", { requestId: request_id }, sessionId);
+      } catch { /* tab navigated or closed */ }
+    };
+
+    // Security: never intercept unowned tabs, document navigations, tabs mid-navigation
+    // awaiting reconcilePrivacy, privacy-locked tabs, or sensitive auth/MFA/captcha URLs.
+    if (!tid || !this.ownership.isOwned(tid)) {
+      await continue_req();
+      return;
+    }
+
+    const req_headers = (params?.request?.headers && typeof params.request.headers === "object")
+      ? (params.request.headers as Record<string, unknown>)
+      : undefined;
+    const header_ci = (name: string): string | undefined => {
+      if (!req_headers) return undefined;
+      for (const [k, v] of Object.entries(req_headers)) {
+        if (k.toLowerCase() === name && typeof v === "string") return v;
+      }
+      return undefined;
+    };
+
+    const resource_type = typeof params?.resourceType === "string" ? params.resourceType : "";
+    const sec_fetch_dest = (header_ci("sec-fetch-dest") ?? "").toLowerCase();
+    const is_document =
+      resource_type === "Document" ||
+      Boolean(params?.navigation) ||
+      sec_fetch_dest === "document" ||
+      sec_fetch_dest === "iframe" ||
+      sec_fetch_dest === "object" ||
+      sec_fetch_dest === "embed";
+    // <object>/<embed> document loads are nested documents, never the top-level navigation.
+    const is_embedded_document = sec_fetch_dest === "object" || sec_fetch_dest === "embed";
+    const is_top_level_document =
+      is_document &&
+      !is_embedded_document &&
+      sec_fetch_dest !== "iframe" &&
+      (!params?.frameId || params.frameId === tid);
+
+    const request_frame_id = typeof params?.frameId === "string" ? params.frameId : undefined;
+    if (is_top_level_document) {
+      this.unchecked_frames.delete(tid);
+      this.child_frame_urls.delete(tid);
+      this.embedded_top_loads.delete(tid);
+      this.top_nav_loading.add(tid);
+      this.mark_nav_privacy_pending(tid, req_url);
+    } else if (is_document && is_embedded_document && (!request_frame_id || request_frame_id === tid)) {
+      // Firefox reports the <object>/<embed> request against the top context, not the child context.
+      this.note_embedded_load_on_top(tid, req_url);
+    } else if (is_document) {
+      // Child-frame document: pause mocking on the owning tab until that frame is reconciled.
+      this.mark_child_frame_unchecked(tid, request_frame_id ?? "child-frame", req_url);
+    }
+    if (is_document) {
+      await continue_req();
+      return;
+    }
+
+    const referer_url = header_ci("referer");
+    const origin_url = header_ci("origin");
+    const document_url = typeof params?.documentURL === "string" ? params.documentURL : undefined;
+
+    const should_pass_through = (): boolean => {
+      if (!this.ownership.isOwned(tid)) return true;
+      if (this.nav_privacy_pending.has(tid)) return true;
+      if (this.top_nav_loading.has(tid)) return true;
+      const unchecked = this.unchecked_frames.get(tid);
+      if (unchecked && unchecked.size > 0) return true;
+      if (request_frame_id && unchecked?.has(request_frame_id)) return true;
+      const known_frames = this.child_frame_urls.get(tid);
+      if (request_frame_id && known_frames?.has(request_frame_id) && detectSensitiveUrl(known_frames.get(request_frame_id))) return true;
+      if (known_frames) {
+        for (const frame_url of known_frames.values()) {
+          if (detectSensitiveUrl(frame_url)) return true;
+        }
+      }
+      if (this.privacyLocks.get(tid)?.locked) return true;
+      if (detectSensitiveUrl(req_url)) return true;
+      const checked_url = this.privacyCheckedUrl.get(tid);
+      if (checked_url && detectSensitiveUrl(checked_url)) return true;
+      const owned_url = this.ownership.get(tid)?.url;
+      if (owned_url && detectSensitiveUrl(owned_url)) return true;
+      if (referer_url && detectSensitiveUrl(referer_url)) return true;
+      if (origin_url && detectSensitiveUrl(origin_url)) return true;
+      if (document_url && detectSensitiveUrl(document_url)) return true;
+      return false;
+    };
+
+    if (should_pass_through()) {
+      await continue_req();
+      return;
+    }
+
+    const rule = this.network_mocks.match_request(tid, req_url, req_method);
+    if (!rule) {
+      await continue_req();
+      return;
+    }
+
+    if (rule.delay_ms > 0) {
+      await sleep(rule.delay_ms);
+      if (should_pass_through()) {
+        await continue_req();
+        return;
+      }
+    }
+
+    try {
+      if (rule.action === "block") {
+        await h.client.send(
+          "Fetch.failRequest",
+          { requestId: request_id, errorReason: rule.error_reason },
+          sessionId,
+        );
+      } else {
+        await h.client.send(
+          "Fetch.fulfillRequest",
+          {
+            requestId: request_id,
+            responseCode: rule.status,
+            responsePhrase: http_status_phrase(rule.status),
+            responseHeaders: rule.response_headers,
+            ...(rule.body_base64 ? { body: rule.body_base64 } : {}),
+          },
+          sessionId,
+        );
+      }
+    } catch { /* tab navigated or closed mid-request */ }
+  }
+
+  async add_network_mock(
+    targetId: string | undefined,
+    input: NetworkMockInput,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "add a network mock rule on");
+    const rule = this.network_mocks.add_rule(id, input);
+    if (!this.network_mocks.is_enabled(id)) {
+      try {
+        await h.client.send(
+          "Fetch.enable",
+          { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+          sessionId,
+        );
+        this.network_mocks.set_enabled(id, true);
+      } catch (err) {
+        this.network_mocks.remove_rule(id, rule.rule_id);
+        throw err;
+      }
+    }
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      added: true,
+      rule: summarize_mock_rule(rule),
+      active_rules: listed.rules.length,
+    };
+  }
+
+  async list_network_mocks(targetId: string | undefined): Promise<Record<string, unknown>> {
+    const { targetId: id } = await this.requireInteractiveOwned(targetId, "list network mock rules on");
+    const listed = this.network_mocks.list_rules(id);
+    return {
+      target_id: id,
+      enabled: listed.enabled,
+      count: listed.rules.length,
+      rules: listed.rules,
+    };
+  }
+
+  async clear_network_mocks(
+    targetId: string | undefined,
+    rule_id?: string,
+  ): Promise<Record<string, unknown>> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "clear network mock rules on");
+    if (rule_id !== undefined) {
+      const res = this.network_mocks.remove_rule(id, rule_id);
+      if (res.remaining === 0) {
+        try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+      }
+      return {
+        target_id: id,
+        rule_id,
+        removed: res.removed,
+        remaining: res.remaining,
+      };
+    }
+    const res = this.network_mocks.clear_tab(id);
+    try { await h.client.send("Fetch.disable", {}, sessionId); } catch { /* ignore */ }
+    return {
+      target_id: id,
+      cleared: res.cleared,
+      remaining: 0,
+    };
   }
 
   // ---------- AG-CR-025: dialogs, uploads, downloads ----------

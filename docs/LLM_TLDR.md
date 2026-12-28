@@ -9,7 +9,7 @@
 ## Live Runtime (`v0.5.0`) vs Locked Family Target
 
 ### Live Today (`v0.5.0`)
-- **36 MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
+- **39 MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
 - **Isolation:** Dedicated profile dir, strict tab ownership (`open_tab` only), tab-scoped virtual input, allowlisted single upload directory (`AG-CR-140`), automatic privacy lock on login/2FA/payment surfaces (`AG-INC-006`).
 - **Relay E2EE (`e2ee_v1`):** `--e2ee --e2ee-peer-pubkey <key>` (refused without pin). X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM (12-byte random nonce, replay window `10,000`).
 

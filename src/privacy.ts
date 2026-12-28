@@ -108,10 +108,27 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
     const r = checkRoot(doc);
     if (r) return r;
     for (const f of doc.querySelectorAll('iframe, frame, object, embed')) {
+      const tag = (f.tagName || '').toLowerCase();
+      const embedded = tag === 'object' || tag === 'embed';
       let cd = null;
-      try { cd = f.contentDocument || (typeof f.getSVGDocument === 'function' ? f.getSVGDocument() : null); } catch { cd = null; }
+      try {
+        cd = f.contentDocument || (typeof f.getSVGDocument === 'function' ? f.getSVGDocument() : null);
+      } catch { cd = null; }
       if (cd) { const rr = checkDoc(cd); if (rr) return rr; }
-      else { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
+      else if (!embedded) { try { crossOriginFrames.push(f.src || ''); } catch { crossOriginFrames.push(''); } }
+      else {
+        // <object>/<embed>: an unreadable or cross-origin document is reported (like a cross-origin iframe).
+        // Empty elements are ignored.
+        let src = '';
+        try { src = String((tag === 'object' ? (f.getAttribute('data') || f.data) : (f.getAttribute('src') || f.src)) || ''); } catch { src = ''; }
+        if (!src) continue;
+        // The declared type attribute is attacker-controlled and Chromium may still render HTML
+        // (and run its script) for a spoofed video/*, audio/*, image/*, or application/pdf type.
+        // Any <object>/<embed> with a source whose document is unreadable from JS is reported so
+        // the companion inspects the child frames in the frame tree (boolean-only). A benign
+        // media/image resource creates no sensitive child frame, so the tab stays unlocked.
+        try { crossOriginFrames.push(new URL(src, doc.baseURI).href); } catch { crossOriginFrames.push(src); }
+      }
     }
     return null;
   };

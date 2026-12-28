@@ -31,6 +31,9 @@ All notable changes to `browser-companion-mcp` are documented here.
 ### Added
 - **AG-CR-131 — Opt-in runtime user-browser session mode:** Keeps isolated companion profiles + owned-tabs-only as the secure default while adding `request_user_browser_session` and `end_user_browser_session` MCP tools, a Chromium Native Messaging host (`--native-host` / `install-native-host`), an opt-in MV3 bridge extension (`extension/user-session-bridge/`), and an optional ultra-strict `127.0.0.1` loopback fallback. Includes static deny-by-default CDP allowlist (H1), origin-locked per-tab grants with auto-revoke on cross-origin/internal-scheme navigation (H2), deterministic manifest key pinning and `0600`/`0700` authenticated local IPC (H3), strict Host/Origin/Sec-Fetch-Site/Bearer loopback checks (H4), full privacy-lock & `--deny-sites` enforcement on granted user tabs (H5), 90s challenge TTL with 3-failure lockout and 600ms consent-button delay (M1), zero popup inheritance with permanent revoke on `tabs.onRemoved`/`tabs.onReplaced`/`debugger.onDetach` (M2), and ephemeral `chrome.storage.session` + `chrome.alarms` fail-closed expiry (M3). Firefox returns a plain `"not supported yet"` response.
 
+### Added
+- **AG-CR-116:** per-tab network request mocking and blocking via `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` (`src/network_mock.ts`). Supports fulfilling matching `http://` / `https://` requests with local status, headers, `content_type`, UTF-8 or base64 body, and optional delay, or blocking requests on both Chromium (CDP `Fetch`) and Firefox (WebDriver BiDi `network.addIntercept` / `network.provideResponse` / `network.failRequest`). Strictly scoped to owned tabs, honours the privacy lock (refusing tool calls and passing requests through untouched on locked/sensitive pages), enforces rule/header/body/scheme validation limits, and clears automatically when the tab closes.
+
 ## [0.5.0-rc.2] - unreleased
 
 ### Added
