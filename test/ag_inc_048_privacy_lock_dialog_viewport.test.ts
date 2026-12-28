@@ -28,6 +28,10 @@ const routes: Record<string, string> = {
   "/login": page(`<h1>Sign in</h1><input type="password" id="pw"><script>setTimeout(() => alert("${DIALOG_MESSAGE_TEXT}"), 600);</script>`),
   "/account": page(`<h1>Account</h1><input type="password" id="pw">`),
   "/account-prompt": page(`<h1>Account</h1><input type="password" id="pw"><script>setTimeout(() => prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}"), 600);</script>`),
+  // Load-time dialogs: the prompt opens while the document is still parsing, before any DOM privacy check.
+  "/acct-sync": page(`<h1>Account sync</h1><input type="password" id="pw"><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
+  "/login-sync": page(`<h1>Login sync</h1><input type="password" id="pw"><script>alert("${DIALOG_MESSAGE_TEXT}");</script>`),
+  "/login-load": page(`<h1>Sign in</h1><script>prompt("${DIALOG_MESSAGE_TEXT}", "${PROMPT_DEFAULT_TEXT}");</script>`),
 };
 
 async function with_timeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -126,6 +130,62 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
     const login_set_err = await error_of(() => with_timeout(comp.setViewport(login_plain, { preset: "iphone-14" }), 10000, "locked login set_viewport"));
     check(login_set_err instanceof PrivacyStandOffError, `set_viewport must refuse a privacy-locked /login tab (dialog open); got ${login_set_err === undefined ? "success" : String(login_set_err)}`);
 
+    // ---- Load-time dialog on a password page whose URL is not an auth path: fail closed ----
+    for (const route of ["/acct-sync", "/login-sync"]) {
+      const tab = await open("/");
+      // A load-time dialog blocks Chromium's load wait, so do not await navigation before probing the dialog.
+      const nav_pending = comp.navigateTab(tab, base_url + route).catch((e) => ({ error: String(e) }));
+      const load_meta = await wait_for_dialog(comp, tab, `${label} ${route}`);
+      const load_json = JSON.stringify(load_meta);
+      check(!load_json.includes(DIALOG_MESSAGE_TEXT) && !load_json.includes(PROMPT_DEFAULT_TEXT), `${route} handle_dialog metadata leaked dialog text: ${load_json}`);
+      check(!("defaultPrompt" in load_meta), `${route} handle_dialog metadata included defaultPrompt while unverified`);
+
+      const waited = await with_timeout(comp.waitFor(tab, { urlContains: route, timeoutMs: 1500 }), 10000, `wait_for ${route}`);
+      const waited_json = JSON.stringify(waited);
+      check(!waited_json.includes(DIALOG_MESSAGE_TEXT) && !waited_json.includes(PROMPT_DEFAULT_TEXT), `${route} wait_for leaked dialog text: ${waited_json}`);
+
+      for (const action of ["dismiss", "accept"] as const) {
+        const err = await error_of(() => with_timeout(comp.handleDialog(tab, { action, promptText: "x" }), 10000, `load ${action}`));
+        check(err instanceof PrivacyStandOffError, `handle_dialog ${action} must refuse a load-time dialog on an unverified password page (${route}); got ${err === undefined ? "success" : String(err)}`);
+      }
+      const vp_err = await error_of(() => with_timeout(comp.setViewport(tab, { width: 390, height: 844 }), 10000, `load set_viewport ${route}`));
+      check(vp_err instanceof PrivacyStandOffError, `set_viewport must refuse a load-time dialog on an unverified password page (${route}); got ${vp_err === undefined ? "success" : String(vp_err)}`);
+      const wb_err = await error_of(() => with_timeout(comp.setWindowBounds(tab, { width: 800, height: 600 }), 10000, `load set_window_bounds ${route}`));
+      check(wb_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a load-time dialog on an unverified password page (${route}); got ${wb_err === undefined ? "success" : String(wb_err)}`);
+      const still = (await with_timeout(comp.handleDialog(tab, {}), 5000, "still open")) as { dialogOpen?: unknown };
+      check(Boolean(still.dialogOpen), `${route} dialog must still be open after refused actions`);
+      check(!JSON.stringify(still).includes(DIALOG_MESSAGE_TEXT), `${route} metadata leaked after refused actions`);
+      const nav = (await with_timeout(nav_pending, 90000, `navigate ${route}`)) as { pageStatus?: unknown };
+      const nav_json = JSON.stringify(nav);
+      check(!nav_json.includes(DIALOG_MESSAGE_TEXT) && !nav_json.includes(PROMPT_DEFAULT_TEXT), `${route} navigate pageStatus leaked dialog text: ${nav_json}`);
+    }
+
+    // ---- Dialog opened before the URL privacy lock engages: stored dialog must not leak via status or wait_for ----
+    {
+      const tab = await open("/");
+      const nav_pending = comp.navigateTab(tab, base_url + "/login-load").catch((e) => ({ error: String(e) }));
+      const meta = await wait_for_dialog(comp, tab, `${label} login-load`);
+      const meta_json = JSON.stringify(meta);
+      check(!meta_json.includes(DIALOG_MESSAGE_TEXT) && !meta_json.includes(PROMPT_DEFAULT_TEXT), `login-load handle_dialog metadata leaked dialog text: ${meta_json}`);
+      check(!("defaultPrompt" in meta), `login-load metadata included defaultPrompt while locked`);
+      const waited = await with_timeout(comp.waitFor(tab, { urlContains: "login-load", timeoutMs: 1500 }), 10000, "wait_for login-load");
+      const waited_json = JSON.stringify(waited);
+      check(!waited_json.includes(DIALOG_MESSAGE_TEXT) && !waited_json.includes(PROMPT_DEFAULT_TEXT), `login-load wait_for leaked dialog text: ${waited_json}`);
+      const nav = await with_timeout(nav_pending, 90000, "navigate login-load");
+      const nav_json = JSON.stringify(nav);
+      check(!nav_json.includes(DIALOG_MESSAGE_TEXT) && !nav_json.includes(PROMPT_DEFAULT_TEXT), `login-load navigate pageStatus leaked dialog text: ${nav_json}`);
+    }
+
+    // ---- set_window_bounds on a locked /login tab is refused; unlocked tab still resizes ----
+    const bounds_ok = (await comp.setWindowBounds(normal, { width: 820, height: 640 })) as { targetId?: string };
+    assert.equal(bounds_ok.targetId, normal, `${label}: set_window_bounds works on an unlocked tab`);
+    const login_bounds = await open("/login");
+    await sleep(1200);
+    const login_bounds_err = await error_of(() => with_timeout(comp.setWindowBounds(login_bounds, { width: 810, height: 620 }), 10000, "locked set_window_bounds"));
+    check(login_bounds_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a privacy-locked /login tab; got ${login_bounds_err === undefined ? "success" : String(login_bounds_err)}`);
+    const acct_bounds_err = await error_of(() => with_timeout(comp.setWindowBounds(acct, { width: 810, height: 620 }), 10000, "locked account set_window_bounds"));
+    check(acct_bounds_err instanceof PrivacyStandOffError, `set_window_bounds must refuse a privacy-locked password tab; got ${acct_bounds_err === undefined ? "success" : String(acct_bounds_err)}`);
+
     assert.deepEqual(failures, [], failures.join("\n"));
   } finally {
     try { await comp.stop(); } catch { /* ignore */ }
@@ -135,10 +195,10 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
   }
 }
 
-test("AG-INC-048 (Chromium): handle_dialog actions and set_viewport refuse a privacy-locked tab", { timeout: 120_000 }, async () => {
+test("AG-INC-048 (Chromium): handle_dialog actions and set_viewport refuse a privacy-locked tab", { timeout: 300_000 }, async () => {
   await run_inc_048("/usr/bin/google-chrome", "chrome");
 });
 
-test("AG-INC-048 (Firefox): handle_dialog actions and set_viewport refuse a privacy-locked tab", { skip: !firefox_bin && "Firefox not installed", timeout: 120_000 }, async () => {
+test("AG-INC-048 (Firefox): handle_dialog actions and set_viewport refuse a privacy-locked tab", { skip: !firefox_bin && "Firefox not installed", timeout: 300_000 }, async () => {
   await run_inc_048(firefox_bin, "firefox");
 });

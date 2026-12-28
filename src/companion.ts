@@ -331,6 +331,9 @@ export class Companion {
   /** Last known child-frame document URLs (URL metadata only). tab -> frame -> url. */
   private child_frame_urls = new Map<string, Map<string, string>>();
   private privacyCheckedUrl = new Map<string, string>();
+  /** AG-INC-048: main-frame navigation generation. A DOM privacy check records the generation it started in. */
+  private privacy_doc_seq = new Map<string, number>();
+  private privacy_checked_seq = new Map<string, number>();
   /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
   private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
@@ -1242,6 +1245,7 @@ export class Companion {
             this.child_frame_urls.delete(tid);
             this.embedded_top_loads.delete(tid);
             this.top_nav_loading.add(tid);
+            this.forget_privacy_dom_check(tid);
             this.mark_nav_privacy_pending(tid, nav_url);
           }
         }
@@ -1271,6 +1275,7 @@ export class Companion {
             this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
           } else if (!is_child && is_commit && !phantom_embedded_top) {
             this.top_nav_loading.add(tid);
+            this.forget_privacy_dom_check(tid);
             this.mark_nav_privacy_pending(tid, frameUrl);
           }
           const child_done = is_child && (
@@ -1540,6 +1545,7 @@ export class Companion {
       const o = this.observations.get(targetId);
       if (o) { o.pendConsole = []; o.pendNetwork = []; }
     }
+    this.redact_stored_dialog(targetId, true);
     this.workingTabs.delete(targetId);
     // AG-INC-046: Runtime.enable must never be active on a privacy-locked / verification page.
     await this.disable_runtime_console(h, targetId, sessionId);
@@ -1592,6 +1598,13 @@ export class Companion {
     this.mark_nav_privacy_pending(tid, url);
   }
 
+  /** AG-INC-048: a new main-frame document has not passed a DOM privacy check yet. */
+  private forget_privacy_dom_check(tid: string): void {
+    this.privacyCheckedUrl.delete(tid);
+    this.privacy_checked_seq.delete(tid);
+    this.privacy_doc_seq.set(tid, (this.privacy_doc_seq.get(tid) ?? 0) + 1);
+  }
+
   private clear_nav_privacy_state(tid: string): void {
     this.nav_privacy_pending.delete(tid);
     this.top_nav_loading.delete(tid);
@@ -1624,6 +1637,43 @@ export class Companion {
     this.mark_nav_privacy_pending(tid, url);
   }
 
+  /** AG-INC-048: true only when a real DOM privacy check finished for this tab's current document and URL. */
+  private privacy_dom_checked(target_id: string, current_url: string | undefined): boolean {
+    const checked_url = this.privacyCheckedUrl.get(target_id);
+    if (!checked_url) return false;
+    if ((this.privacy_checked_seq.get(target_id) ?? 0) !== (this.privacy_doc_seq.get(target_id) ?? 0)) return false;
+    // Capture-time callers may not know the URL yet; a recorded check for this document is enough then.
+    if (!current_url) return true;
+    return checked_url === current_url;
+  }
+
+  private note_privacy_dom_check(target_id: string, url: string, doc_seq_at_start: number): void {
+    // A navigation that started while the check ran means the result belongs to the previous document.
+    if ((this.privacy_doc_seq.get(target_id) ?? 0) !== doc_seq_at_start) return;
+    this.privacyCheckedUrl.set(target_id, url);
+    this.privacy_checked_seq.set(target_id, doc_seq_at_start);
+  }
+
+  /** AG-INC-048: hide dialog text whenever the tab is locked, or a dialog is open on a document with no clean DOM check. */
+  private async dialog_text_hidden(h: BrowserHandle, target_id: string): Promise<boolean> {
+    if (this.privacyLocks.get(target_id)?.locked) return true;
+    const url = await this.getTargetUrl(h, target_id);
+    if (detectSensitiveUrl(url)) return true;
+    if (this.observations.get(target_id)?.dialog && !this.privacy_dom_checked(target_id, url)) return true;
+    return false;
+  }
+
+  private redact_dialog_info(dialog: DialogInfo, hidden: boolean): DialogInfo {
+    if (!hidden) return { ...dialog };
+    return { type: dialog.type, message: "[hidden while privacy lock is on]", openedAt: dialog.openedAt };
+  }
+
+  private redact_stored_dialog(target_id: string, hidden: boolean): void {
+    const o = this.observations.get(target_id);
+    if (!o?.dialog || !hidden) return;
+    o.dialog = this.redact_dialog_info(o.dialog, true);
+  }
+
   private async reconcilePrivacy(
     h: BrowserHandle,
     targetId: string,
@@ -1633,7 +1683,10 @@ export class Companion {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
     if (this.observations.get(targetId)?.dialog) {
       const dialog_existing = this.privacyLocks.get(targetId);
-      if (dialog_existing?.locked) return dialog_existing;
+      if (dialog_existing?.locked) {
+        this.redact_stored_dialog(targetId, true);
+        return dialog_existing;
+      }
       // AG-INC-048: the URL is metadata, so a sensitive URL still locks the tab while a dialog is open.
       const dialog_url = await this.getTargetUrl(h, targetId);
       const dialog_url_reason = detectSensitiveUrl(dialog_url);
@@ -1642,9 +1695,16 @@ export class Companion {
         this.privacyLocks.set(targetId, state);
         const o = this.observations.get(targetId);
         if (o) { o.pendConsole = []; o.pendNetwork = []; }
+        this.redact_stored_dialog(targetId, true);
         this.workingTabs.delete(targetId);
         await this.disable_runtime_console(h, targetId, sessionId);
         return state;
+      }
+      // AG-INC-048: a dialog that opened before this document passed a clean DOM privacy check fails closed.
+      // The stand-off is not stored, so a clean page is usable again once the dialog is gone and the DOM check runs.
+      if (!this.privacy_dom_checked(targetId, dialog_url)) {
+        this.redact_stored_dialog(targetId, true);
+        return { locked: true, reason: "auth-url", lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
       }
       return dialog_existing ?? { locked: false };
     }
@@ -1657,6 +1717,7 @@ export class Companion {
       this.nav_privacy_pending.delete(targetId);
     };
     const url = await this.getTargetUrl(h, targetId);
+    const doc_seq_at_start = this.privacy_doc_seq.get(targetId) ?? 0;
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
@@ -1723,14 +1784,14 @@ export class Companion {
 
     if (domReason) {
       clear_nav_pending(true);
-      if (url) this.privacyCheckedUrl.set(targetId, url);
+      if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
       }
       return existing;
     }
 
-    if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
     if (opts.navComplete) clear_nav_pending();
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
@@ -2939,6 +3000,7 @@ export class Companion {
     this.unchecked_frames.delete(id);
     this.child_frame_urls.delete(id);
     this.top_nav_loading.add(id);
+    this.forget_privacy_dom_check(id);
     this.mark_nav_privacy_pending(id, safe);
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
@@ -3045,7 +3107,7 @@ export class Companion {
     if (sizeGiven && opts.windowState !== undefined && opts.windowState !== "normal") {
       throw new Error("width/height can only be set together with windowState \"normal\" (or no windowState).");
     }
-    const { h, targetId: id } = await this.requireOwned(targetId, "resize the window of");
+    const { h, targetId: id } = await this.requireInteractiveOwned(targetId, "resize the window of");
     const windowId = await this.windowIdOf(h, id);
     if (windowId === undefined) throw new Error("Could not find the window of this tab.");
     for (const t of await this.liveTargets(h)) {
@@ -3779,10 +3841,13 @@ export class Companion {
     const o = this.obs(tid);
     const locked = Boolean(this.privacyLocks.get(tid)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(tid)?.url));
     if (method === "Page.javascriptDialogOpening") {
+      const dialog_url = this.ownership.get(tid)?.url;
+      // AG-INC-048: redact at capture when locked, or when this document has not passed a clean DOM privacy check.
+      const hide_dialog = locked || !this.privacy_dom_checked(tid, dialog_url) || Boolean(detectSensitiveUrl(dialog_url));
       o.dialog = {
         type: String(params?.type ?? "alert"),
-        message: locked ? "[hidden while privacy lock is on]" : sanitizeText(String(params?.message ?? ""), 500),
-        ...(params?.defaultPrompt && !locked ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
+        message: hide_dialog ? "[hidden while privacy lock is on]" : sanitizeText(String(params?.message ?? ""), 500),
+        ...(params?.defaultPrompt && !hide_dialog ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
         openedAt: new Date().toISOString(),
       };
       return;
@@ -4161,7 +4226,10 @@ export class Companion {
     const o = this.obs(targetId);
     if (o.dialog) {
       const inf = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
-      return { url: inf?.url, dialogOpen: o.dialog, privacyLocked: Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
+      const dialog_privacy = await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId).catch(() => ({ locked: true } as PrivacyState));
+      const hidden = Boolean(dialog_privacy.locked) || await this.dialog_text_hidden(h, targetId);
+      this.redact_stored_dialog(targetId, hidden);
+      return { url: inf?.url, dialogOpen: this.redact_dialog_info(o.dialog, hidden), privacyLocked: Boolean(dialog_privacy.locked) || Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
     }
     const privacy = o.crashed ? { locked: false } as PrivacyState : await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId, { forceDomCheck: true }).catch(() => ({ locked: Boolean(this.privacyLocks.get(targetId)?.locked) } as PrivacyState));
     const sid = this.sessions.get(targetId) ?? sessionId;
@@ -4173,7 +4241,11 @@ export class Companion {
       ...(privacy.locked && privacy.reason ? { privacyReason: privacy.reason } : {}),
       crashed: Boolean(after.crashed),
     };
-    if (o.dialog) status.dialogOpen = o.dialog;
+    if (o.dialog) {
+      const hidden = Boolean(privacy.locked) || await this.dialog_text_hidden(h, targetId);
+      this.redact_stored_dialog(targetId, hidden);
+      status.dialogOpen = this.redact_dialog_info(o.dialog, hidden);
+    }
     if (before) status.urlChanged = (before.url ?? "") !== (after.url ?? info?.url ?? "");
     if (privacy.locked) return status; // safe metadata only while locked
     if (after.crashed) return status;
@@ -4262,7 +4334,9 @@ export class Companion {
         // Content conditions are never evaluated while locked; report them as not checked.
         for (const c of ["selector", "text", "settled"]) if (conds.includes(c)) results[c] = false;
       } else if (o.dialog) {
-        return { targetId: id, met: false, dialogOpen: o.dialog, waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
+        const hidden = locked || await this.dialog_text_hidden(h, id);
+        this.redact_stored_dialog(id, hidden);
+        return { targetId: id, met: false, dialogOpen: this.redact_dialog_info(o.dialog, hidden), waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
       } else {
         try {
           if (p.selector) results.selector = await checkSelector();
@@ -4893,16 +4967,18 @@ export class Companion {
     if (!p.action) {
       const dialog = o.dialog ?? null;
       if (!dialog) return { targetId: id, dialogOpen: null };
-      // AG-INC-048: metadata stays available while locked, but the dialog text never leaves a locked tab.
+      // AG-INC-048: metadata stays available while locked, but the dialog text never leaves a locked or unverified tab.
       const privacy = await this.reconcilePrivacy(h, id, sessionId);
-      if (privacy.locked) {
+      const hidden = Boolean(privacy.locked) || await this.dialog_text_hidden(h, id);
+      this.redact_stored_dialog(id, hidden);
+      if (hidden) {
         return {
           targetId: id,
-          dialogOpen: { type: dialog.type, message: "[hidden while privacy lock is on]", openedAt: dialog.openedAt },
+          dialogOpen: this.redact_dialog_info(dialog, true),
           privacyLocked: true,
         };
       }
-      return { targetId: id, dialogOpen: dialog };
+      return { targetId: id, dialogOpen: this.redact_dialog_info(dialog, false) };
     }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
