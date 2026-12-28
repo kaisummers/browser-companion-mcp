@@ -8,6 +8,7 @@ function normalizeUrl(u) {
 
 globalThis.__browserCompanion = {
   marker: 'browser-companion-tab-groups',
+  version: (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest().version : '0.5.0'),
 
   async listGroups() {
     return chrome.tabGroups.query({});

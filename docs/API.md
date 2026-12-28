@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Live MCP Tool Surface (`v0.5.0`, 43 Tools)
+## 2. Live MCP Tool Surface (`v0.5.0`, 44 Tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 
@@ -25,9 +25,9 @@ All tools operate inside an isolated browser profile with strict tab ownership (
 - **Tab & Window Orchestration (9):** `open_tab`, `list_owned_tabs`, `set_window_bounds`, `set_window_stack`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`
 - **Interaction & Extraction (13):** `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `fill_form`, `evaluate_page`, `extract_page`, `screenshot_tab`, `wait_for`, `hide_cursor`, `find_element`
 - **Privacy, Handover & Files (7):** `wait_for_privacy_release`, `set_handover`, `wait_for_user`, `set_tab_working`, `upload_file` (single allowlisted dir, `AG-CR-140`), `get_downloads`, `handle_dialog`
-- **Diagnostics & Recording (4):** `get_console_logs`, `get_network_logs`, `set_viewport`, `recording`
+- **Diagnostics, Emulation & Recording (5):** `get_console_logs`, `get_network_logs`, `set_viewport`, `set_emulation`, `recording`
 - **Network Mocking (3):** `add_network_mock`, `list_network_mocks`, `clear_network_mocks`
-- **User Browser Session (3):** `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session`
+- **User Browser Session (3):** `request_user_browser_session` (supports optional `wait_for_approval` and `wait_timeout_seconds`), `user_browser_tab_action` (requires opaque `tab_handle` `utab_...` from `browser_status` or approval; raw numeric `tab_id` is refused), `end_user_browser_session`
 
 ---
 

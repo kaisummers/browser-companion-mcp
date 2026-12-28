@@ -334,7 +334,6 @@ function browser_sender(transport: EmulationTransport) {
 }
 
 async function restore_geo_prompt(transport: EmulationTransport, origin: string): Promise<void> {
-  if (transport.is_bidi) return;
   await browser_sender(transport)("Browser.setPermission", {
     origin,
     permission: { name: "geolocation" },
@@ -379,7 +378,7 @@ export async function sync_tab_geo_origin(
   url: string | undefined,
 ): Promise<void> {
   const tracker = transport.geo_grants;
-  if (!tracker || transport.is_bidi) return;
+  if (!tracker) return;
   const scope = transport.browser_scope ?? "";
   let origin: string | undefined;
   try {
@@ -400,7 +399,7 @@ async function grant_geo_for_origin(
   state: EmulationState,
   origin: string,
 ): Promise<void> {
-  if (transport.is_bidi || !HTTP_ORIGIN_PATTERN.test(origin)) return;
+  if (!HTTP_ORIGIN_PATTERN.test(origin)) return;
   const tracker = transport.geo_grants;
   const scope = transport.browser_scope ?? "";
   // Only grants made by set_emulation are ever restored to "prompt". If the origin was already
@@ -444,12 +443,10 @@ async function apply_location(
   const check = is_unsupported_response(res);
   if (check.unsupported) return { status: "unsupported", reason: check.reason };
   state.location = value;
-  if (!transport.is_bidi) {
-    // Allow navigator.geolocation on the tab's current http(s) origin without blocking on a browser prompt.
-    const origin = await transport.evaluate_string("location.origin").catch(() => undefined);
-    if (origin && HTTP_ORIGIN_PATTERN.test(origin)) {
-      await grant_geo_for_origin(transport, tab_id_of(transport), state, origin);
-    }
+  // Allow navigator.geolocation on the tab's current http(s) origin without blocking on a browser prompt (CDP & Firefox BiDi).
+  const origin = await transport.evaluate_string("location.origin").catch(() => undefined);
+  if (origin && HTTP_ORIGIN_PATTERN.test(origin)) {
+    await grant_geo_for_origin(transport, tab_id_of(transport), state, origin);
   }
   return { status: "applied", value };
 }

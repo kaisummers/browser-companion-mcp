@@ -18,6 +18,7 @@ import {
   derive_chromium_extension_id_from_key,
   detect_native_host_launch,
   install_native_host_manifest,
+  uninstall_native_host_manifest,
   type NativeHostBrowser,
 } from "./native_messaging_host.js";
 import { active_upload_dir_path, validate_upload_dir_config } from "./upload_guard.js";
@@ -26,7 +27,8 @@ const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local 
 
 Usage: browser-companion-mcp [options]
        browser-companion-mcp install-gnome-helper | uninstall-gnome-helper
-       browser-companion-mcp install-native-host --extension-id <id> [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp install-native-host [--extension-id <id>] [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp uninstall-native-host [--browser chrome|brave|edge|chromium|all]
        browser-companion-mcp --native-host
 
 Browser & CDP Options:
@@ -135,13 +137,13 @@ try {
       ...(published_deny_sites ?? []),
     ]);
     const manager = new UserBrowserSessionManager({ deny_sites });
-    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
+    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager, host_version: VERSION });
     host.start();
     host.set_policy_loaded(deny_sites_available);
     if (deny_sites_available) host.configure_deny_sites(deny_sites);
     else process.stderr.write("deny_sites_unavailable: published deny-sites file missing or unreadable; user-tab commands stay blocked.\n");
     const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
-    await ipc_server.start((msg) => host.handle_mcp_ipc_request(msg));
+    await ipc_server.start((msg, auth_ctx) => host.handle_mcp_ipc_request(msg, auth_ctx));
     const shutdown = () => {
       void ipc_server.stop().finally(() => host.close().finally(() => process.exit(0)));
     };
@@ -162,21 +164,72 @@ try {
         browser_arg = argv_rest[++i].toLowerCase();
       }
     }
+    if (extension_ids.length === 0) {
+      const pinned = read_pinned_user_session_extension_id();
+      if (pinned) extension_ids.push(pinned);
+    }
     const valid_browsers: NativeHostBrowser[] =
       browser_arg === "all"
         ? ["chrome", "brave", "edge", "chromium"]
         : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
             b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
           ));
+    if (valid_browsers.length === 0) {
+      process.stderr.write(`Unsupported --browser value "${browser_arg}". Use chrome, brave, edge, chromium, or all.\n`);
+      process.exit(1);
+    }
     const host_path = path.resolve(process.argv[1] || "browser-companion-mcp");
-    const res = install_native_host_manifest({
-      host_path,
-      extension_ids,
-      browsers: valid_browsers.length > 0 ? valid_browsers : ["chrome", "brave", "edge", "chromium"],
-    });
-    process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
-    for (const file_path of res.written) {
-      process.stdout.write(`  - ${file_path}\n`);
+    try {
+      const res = install_native_host_manifest({
+        host_path,
+        extension_ids,
+        browsers: valid_browsers,
+        write_wrapper: true,
+      });
+      process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
+      if (res.wrapper_path) {
+        process.stdout.write(`  Wrapper (0755): ${res.wrapper_path}\n`);
+      }
+      for (const file_path of res.written) {
+        process.stdout.write(`  - ${file_path}\n`);
+      }
+      for (const hint of res.windows_registry_hints) {
+        process.stdout.write(`  [Windows registry] ${hint}\n`);
+      }
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`Failed to install Native Messaging host: ${(err as Error).message}\n`);
+      process.exit(1);
+    }
+  }
+  if (subcmd === "uninstall-native-host") {
+    const argv_rest = process.argv.slice(3);
+    let browser_arg = "all";
+    for (let i = 0; i < argv_rest.length; i++) {
+      if (argv_rest[i] === "--browser" && argv_rest[i + 1]) {
+        browser_arg = argv_rest[++i].toLowerCase();
+      }
+    }
+    const valid_browsers: NativeHostBrowser[] =
+      browser_arg === "all"
+        ? ["chrome", "brave", "edge", "chromium"]
+        : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
+            b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
+          ));
+    if (valid_browsers.length === 0) {
+      process.stderr.write(`Unsupported --browser value "${browser_arg}". Use chrome, brave, edge, chromium, or all.\n`);
+      process.exit(1);
+    }
+    const res = uninstall_native_host_manifest({ browsers: valid_browsers });
+    process.stdout.write(`Uninstalled Native Messaging host manifests:\n`);
+    for (const file_path of res.removed) {
+      process.stdout.write(`  Removed: ${file_path}\n`);
+    }
+    if (res.wrapper_removed) {
+      process.stdout.write(`  Removed wrapper: ${res.wrapper_removed}\n`);
+    }
+    if (res.removed.length === 0 && !res.wrapper_removed) {
+      process.stdout.write(`  (No manifests found for: ${valid_browsers.join(", ")})\n`);
     }
     for (const hint of res.windows_registry_hints) {
       process.stdout.write(`  [Windows registry] ${hint}\n`);

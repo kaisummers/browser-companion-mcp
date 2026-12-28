@@ -63,6 +63,8 @@ import {
   type OsStackResult,
   type StackDepth,
 } from "./window-focus.js";
+import { get_gnome_helper_version_os } from "./window-focus.js";
+import { check_gnome_helper_status, type GnomeHelperVersionStatus } from "./gnome-helper.js";
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
@@ -76,9 +78,12 @@ import {
 import {
   UserBrowserSessionManager,
   UserBrowserSessionError,
+  is_opaque_tab_handle,
   type EndUserBrowserSessionResult,
   type RequestUserBrowserSessionInput,
   type RequestUserBrowserSessionResult,
+  type UserBrowserSessionStatus,
+  type WaitForApprovalResult,
 } from "./user_browser_session.js";
 import {
   NativeIpcClient,
@@ -109,7 +114,24 @@ import {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const STARTER_URLS = new Set(["", "about:blank", "about:home", "about:newtab", "chrome://newtab/", "brave://newtab/"]);
+const STARTER_URLS = new Set([
+  "",
+  "about:blank",
+  "about:home",
+  "about:newtab",
+  "about:welcome",
+  "about:firefoxview",
+  "about:sessionrestore",
+  "about:privatebrowsing",
+  "chrome://newtab/",
+  "brave://newtab/",
+]);
+
+function is_starter_url(raw_url: string | undefined): boolean {
+  const u = (raw_url ?? "").trim();
+  if (STARTER_URLS.has(u)) return true;
+  return u.startsWith("about:blank#") || u.startsWith("about:blank?");
+}
 
 export interface CompanionOptions {
   /** Injectable browser detector (tests). */
@@ -126,6 +148,7 @@ export interface CompanionOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable OS-level window raise helper (tests). */
   raiseWindowOs?: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  getGnomeHelperVersionOs?: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   /** Injectable owned-browser PID state store (tests). */
   ownedBrowsers?: OwnedBrowserStore;
   /** Injectable companion-owned PID termination helper (tests). */
@@ -312,6 +335,7 @@ export class Companion {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  private readonly get_gnome_helper_version_fn: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   private readonly keep_windows_behind_os_fn: (
     pid: number | undefined,
     ms: number,
@@ -387,6 +411,7 @@ export class Companion {
       validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
     }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
+    this.get_gnome_helper_version_fn = opts.getGnomeHelperVersionOs ?? get_gnome_helper_version_os;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
     // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
@@ -578,6 +603,10 @@ export class Companion {
     const owned = this.ownership.list();
     const lockedCount = [...this.privacyLocks.entries()].filter(([id, st]) => st.locked && live.has(id)).length;
     const anyRunning = Boolean(s.running) || instances.length > 0;
+    const [ubs_status, gnome_helper] = await Promise.all([
+      this.get_user_browser_session_status(),
+      this.get_gnome_helper_status(),
+    ]);
     return {
       ...s,
       primaryBrowser: this.tryPrimaryBrowserKey() ?? null,
@@ -590,8 +619,120 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
-      user_browser_session: this.user_browser_session.get_status(),
+      user_browser_session: ubs_status,
+      gnome_helper,
+      extensions: {
+        user_session_bridge: {
+          connected: Boolean(ubs_status.native_host_connected),
+          host_version: ubs_status.host_version ?? null,
+          extension_version: ubs_status.extension_version ?? null,
+          version_match: ubs_status.version_match ?? null,
+          ...(ubs_status.version_warning ? { warning: ubs_status.version_warning } : {}),
+        },
+        tab_groups: await this.get_tab_groups_extension_status(instances),
+        gnome_focus_helper: gnome_helper,
+      },
     };
+  }
+
+  /** AG-CR-201: Check running GNOME Focus Helper version via Ping() vs bundled metadata.json. */
+  async get_gnome_helper_status(): Promise<GnomeHelperVersionStatus> {
+    return check_gnome_helper_status({
+      platform: this.platform,
+      env: this.env,
+      get_version: this.get_gnome_helper_version_fn,
+    });
+  }
+
+  /** AG-CR-204: Report bundled vs runtime loaded Tab Groups MV3 helper version. */
+  private async get_tab_groups_extension_status(
+    instances: Array<{ browserKey: BrowserKey; handle: BrowserHandle }>,
+  ): Promise<Record<string, unknown>> {
+    let bundled_version = "0.5.0";
+    try {
+      const dir = bundledExtensionDir();
+      if (dir) {
+        const raw = fs.readFileSync(path.join(dir, "manifest.json"), "utf8");
+        const parsed = JSON.parse(raw) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          bundled_version = parsed.version.trim();
+        }
+      }
+    } catch { /* fallback */ }
+
+    let loaded_version: string | null = null;
+    for (const inst of instances) {
+      if (this.isBidi(inst.handle)) continue;
+      try {
+        const sw = await this.extensionWorkerSession(inst.handle, inst.browserKey);
+        if (!sw) continue;
+        const ver = await this.evaluate<string>(inst.handle, sw, "globalThis.__browserCompanion?.version ?? ''");
+        if (typeof ver === "string" && ver.trim()) {
+          loaded_version = ver.trim();
+          break;
+        }
+      } catch { /* best-effort */ }
+    }
+    const version_match = loaded_version === null ? null : loaded_version === bundled_version;
+    return {
+      bundled_version,
+      loaded_version,
+      loaded: loaded_version !== null,
+      version_match,
+      ...(version_match === false
+        ? { warning: `Tab Groups helper v${loaded_version} does not match bundled v${bundled_version}. Restart the companion browser to load the updated extension.` }
+        : {}),
+    };
+  }
+
+  /** BCM-UBS-2 + AG-INC-049: Query live user-browser session status from the native host (scoped to this companion). */
+  async get_user_browser_session_status(): Promise<UserBrowserSessionStatus> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "get_status" }, 2_000);
+      if (reply.ok === true && reply.result && typeof reply.result === "object") {
+        return {
+          ...(reply.result as UserBrowserSessionStatus),
+          native_host_connected: true,
+        };
+      }
+    } catch {
+      // Fall through to local status with native_host_connected: false on IPC errors/unavailability.
+    }
+    return {
+      ...this.user_browser_session.get_status({ companion_id: this.user_session_ipc.companion_id }, { include_raw_tab_ids: false }),
+      native_host_connected: false,
+    };
+  }
+
+  /** BCM-UBS-2: Wait for the user to approve or deny a pending user-browser session request. */
+  async wait_for_user_browser_session(request_id: string, timeout_ms = 90_000): Promise<WaitForApprovalResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
+    const clamped = Math.min(Math.max(Math.floor(timeout_ms), 50), 95_000);
+    try {
+      const reply = await this.user_session_ipc.request(
+        { op: "wait_for_approval", request_id, agent_id: active_agent, timeout_ms: clamped },
+        clamped + 5_000,
+      );
+      if (reply.ok === true && reply.result) return reply.result as WaitForApprovalResult;
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "wait_for_approval_failed"),
+        String(reply.message ?? reply.error ?? "wait_for_approval_failed"),
+      );
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    return this.user_browser_session.wait_for_approval(
+      request_id,
+      { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent },
+      clamped,
+    );
   }
 
   /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
@@ -618,7 +759,34 @@ export class Companion {
         ...input,
         agent_id: active_agent,
       });
-      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      if (reply.ok === true && reply.result) {
+        const req_result = reply.result as RequestUserBrowserSessionResult;
+        if (input.wait_for_approval && req_result.status === "pending_user_approval" && req_result.request_id) {
+          const wait_ms = (input.wait_timeout_seconds ?? 90) * 1000;
+          const waited = await this.wait_for_user_browser_session(req_result.request_id, wait_ms);
+          if (waited.status === "approved") {
+            return {
+              ...req_result,
+              ok: true,
+              status: "approved",
+              grant_id: waited.grant_id,
+              expires_at: waited.expires_at,
+              granted_tab_handles: waited.granted_tab_handles,
+              granted_tabs: waited.granted_tabs,
+              message: "User approved the browser session. Use the returned opaque tab_handle values with user_browser_tab_action.",
+            };
+          }
+          if (waited.status === "denied" || waited.status === "expired") {
+            return {
+              ...req_result,
+              ok: false,
+              status: waited.status,
+              message: waited.status === "denied" ? "User denied the browser session request." : "Browser session approval request expired.",
+            };
+          }
+        }
+        return req_result;
+      }
       throw new Error(String(reply.error ?? "native_host_request_failed"));
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
@@ -639,35 +807,83 @@ export class Companion {
    * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
    */
   async user_browser_tab_action(input: {
-    tab_id: number;
+    tab_handle?: string;
+    tab_id?: number;
     operation?: string;
     method?: string;
     params?: Record<string, unknown>;
     extra_args?: Record<string, unknown>;
+    grant_id?: string;
+    agent_id?: string;
   }): Promise<unknown> {
+    if (!is_opaque_tab_handle(input.tab_handle)) {
+      throw new UserBrowserSessionError(
+        "opaque_tab_handle_required",
+        "Refusing user_browser_tab_action: an opaque tab_handle (utab_...) from browser_status or approval is required; raw numeric tab_id is not accepted.",
+      );
+    }
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
     try {
-      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      const reply = await this.user_session_ipc.request({
+        op: "user_tab_action",
+        tab_handle: input.tab_handle,
+        operation: input.operation,
+        method: input.method,
+        params: input.params,
+        extra_args: input.extra_args,
+        grant_id: input.grant_id,
+        agent_id: active_agent,
+      });
       if (reply.ok === true) return reply.result;
-      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "user_tab_action_failed"),
+        String(reply.message ?? reply.error ?? "user_tab_action_failed"),
+      );
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
     }
+    const caller = { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent, grant_id: input.grant_id };
     if (input.operation !== undefined) {
-      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+      return this.user_browser_session.run_named_read_on_granted_handle(input.tab_handle, input.operation, input.extra_args, caller);
     }
-    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+    return this.user_browser_session.execute_on_granted_handle(
+      input.tab_handle,
+      `mcp:${input.method ?? ""}`,
+      input.method ?? "",
+      input.params,
+      caller,
+    );
   }
 
-  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  /** AG-CR-131 + AG-INC-049: Immediately revoke this companion's active user-browser session grant (or all of its own grants). */
   async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
     try {
-      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id, agent_id: active_agent });
       if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
       // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
       return {
         ok: false,
+        error: typeof reply.error === "string" ? reply.error : "end_user_browser_session_failed",
         revoked_grant_ids: [],
-        detached_tab_ids: [],
+        detached_tab_handles: [],
+        detached_tab_count: 0,
         cleared_pending_requests: 0,
       };
     } catch (err) {
@@ -675,13 +891,18 @@ export class Companion {
       if ((err as Error).message !== "native_host_unavailable") {
         return {
           ok: false,
+          error: (err as Error).message,
           revoked_grant_ids: [],
-          detached_tab_ids: [],
+          detached_tab_handles: [],
+          detached_tab_count: 0,
           cleared_pending_requests: 0,
         };
       }
     }
-    return this.user_browser_session.end_user_browser_session(grant_id);
+    return this.user_browser_session.end_user_browser_session(grant_id, {
+      companion_id: this.user_session_ipc.companion_id,
+      agent_id: active_agent,
+    });
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -2684,6 +2905,13 @@ export class Companion {
     }
     let window_placement: "foreground" | "bottom_of_stack" | "minimized_fallback" | "existing_window";
     let background_fallback = false;
+    const gnome_helper_status = isLinuxWayland(this.platform, this.env)
+      ? await this.get_gnome_helper_status().catch(() => null)
+      : null;
+    const gnome_helper_warning =
+      gnome_helper_status && gnome_helper_status.applicable && !gnome_helper_status.up_to_date && gnome_helper_status.installed_version > 0
+        ? gnome_helper_status.upgrade_warning
+        : undefined;
     let background_fallback_reason: string | undefined;
     if (!opts.newWindow) {
       window_placement = "existing_window";
@@ -2722,6 +2950,7 @@ export class Companion {
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       ...(navWarning ? { warning: navWarning } : {}),
       ...(navTimedOut ? { loadPending: true } : {}),
+      ...(gnome_helper_warning ? { gnome_helper_warning } : {}),
     };
   }
 
@@ -3107,15 +3336,19 @@ export class Companion {
         if (typeof dt === "string" && dt.trim()) infoTitle = dt.trim();
       }
     }
-    const osRaise = await this.raiseWindowOsFn({
-      pid: h.pid,
-      browserKey,
-      title: isLocked ? "" : infoTitle || undefined,
-      privacyLocked: isLocked,
-      skipNotify: extReparented,
-      platform: this.platform,
-      env: this.env,
-    }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    // AG-CR-203: A headless browser has no OS window — never invoke OS window-raise (risk of raising an unrelated window).
+    const is_headless = Boolean(h.headless);
+    const osRaise: OsRaiseResult = is_headless
+      ? { attempted: false, raised: false, method: "protocol" }
+      : await this.raiseWindowOsFn({
+          pid: h.pid,
+          browserKey,
+          title: isLocked ? "" : infoTitle || undefined,
+          privacyLocked: isLocked,
+          skipNotify: extReparented,
+          platform: this.platform,
+          env: this.env,
+        }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
 
     if (extReparented || osRaise.raised) {
       await sleep(50);
@@ -3143,17 +3376,22 @@ export class Companion {
     }
 
     const runningCount = onWayland ? (await this.getRunningInstances().catch(() => [])).length : 1;
-    const raiseMethod = osRaise.raised
-      ? osRaise.method
-      : extReparented
-        ? "extension-reparent"
-        : extFocused
-          ? "extension"
-          : "protocol";
+    const raiseMethod = is_headless
+      ? "headless"
+      : osRaise.raised
+        ? osRaise.method
+        : extReparented
+          ? "extension-reparent"
+          : extFocused
+            ? "extension"
+            : "protocol";
 
     let windowRaised: boolean;
     let caveat: string | undefined;
-    if (osRaise.raised || extReparented) {
+    if (is_headless) {
+      windowRaised = false;
+      caveat = "Browser is running in headless mode; there is no OS window to raise.";
+    } else if (osRaise.raised || extReparented) {
       windowRaised = visibilityState !== "hidden";
     } else if (onWayland && wasMinimized) {
       windowRaised = false;
@@ -3472,7 +3710,11 @@ export class Companion {
    * did not launch (an attached browser, such as the user's own) is never stopped here, and neither is a
    * browser that still holds any other page.
    */
-  private async stopEmptyLaunchedBrowsers(keys: Iterable<BrowserKey>): Promise<Array<Record<string, unknown>>> {
+  private async stopEmptyLaunchedBrowsers(
+    keys: Iterable<BrowserKey>,
+    just_closed_ids: Iterable<string> = [],
+  ): Promise<Array<Record<string, unknown>>> {
+    const just_closed = new Set(just_closed_ids);
     const out: Array<Record<string, unknown>> = [];
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     for (const key of new Set(keys)) {
@@ -3481,19 +3723,46 @@ export class Companion {
       const running = await mgr.findRunning().catch(() => undefined);
       if (!running) continue;
       const verified = this.lookupVerifiedOwnedRecord(key);
-      if (!verified || verified.pid !== running.pid) continue;
-      let h: BrowserHandle;
-      try { h = await mgr.connect(); } catch { continue; }
-      let pages: Array<{ targetId: string; type: string; url: string }>;
-      try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
-      // Give the browser a moment to finish closing targets.
-      if (pages.length > 0) {
-        await sleep(300);
-        try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      const same_companion = Boolean(verified && (
+        verified.pid === running.pid ||
+        (verified.companionId && running.companionId && verified.companionId === running.companionId)
+      ));
+      if (!same_companion) continue;
+      const owned_on_key = this.ownership.list().filter((t) => (t.browser ?? primaryKey) === key);
+      let h: BrowserHandle | undefined;
+      try { h = await mgr.connect(); } catch { h = undefined; }
+      let pages: Array<{ targetId: string; type: string; url: string }> = [];
+      if (h) {
+        try {
+          pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+        } catch {
+          // AG-INC-050: Closing the last Firefox BiDi tab can close the last window so getTree fails while
+          // the BiDi holder/browser process is still alive. If no owned tabs remain on this browser, treat as empty.
+          if (owned_on_key.length > 0) continue;
+          pages = [];
+        }
+        // Give the browser a moment to finish closing targets.
+        if (pages.length > 0) {
+          await sleep(300);
+          try {
+            pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+          } catch {
+            if (owned_on_key.length > 0) continue;
+            pages = [];
+          }
+        }
+      } else if (owned_on_key.length > 0) {
+        continue;
       }
       const starters = new Set(mgr.getStarterTargetIds());
-      const leftoverOnly = pages.every((t) => !this.ownership.isOwned(t.targetId) && (starters.has(t.targetId) || STARTER_URLS.has((t.url ?? "").trim())));
-      if (!leftoverOnly) continue;
+      // AG-INC-050: Firefox WebDriver BiDi refuses to close the last browsingContext in a browser, leaving
+      // that just-closed owned tab in getTree(). Treat targets we just closed as leftover when 0 owned tabs remain.
+      const leftover_only = pages.every(
+        (t) =>
+          !this.ownership.isOwned(t.targetId) &&
+          (just_closed.has(t.targetId) || starters.has(t.targetId) || is_starter_url(t.url)),
+      );
+      if (!leftover_only) continue;
       const r = await mgr.stop();
       if (r.stopped) {
         for (const t of this.ownership.list()) {
@@ -3538,7 +3807,7 @@ export class Companion {
     }
     const keys = this.browserKeysOf( [targetId]);
     const closed = await this.closeIds([targetId]);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3546,7 +3815,7 @@ export class Companion {
     const ids = this.ownership.byTag(tag).map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { tag, closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3554,7 +3823,7 @@ export class Companion {
     const ids = this.ownership.list().map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -4084,8 +4353,13 @@ export class Companion {
     if (!isLog) return;
     if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
     if ((method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") && typeof params?.timestamp === "number") {
-      // AG-INC-046: Runtime.enable replays earlier console messages; skip ones already stored.
-      const stamp = method + ":" + params.timestamp;
+      // AG-INC-046 + AG-INC-050: Runtime.enable replays earlier console messages; include level + text so
+      // distinct Firefox BiDi log.entryAdded events emitted in the same millisecond (e.g. console.log + console.warn)
+      // are never dropped as duplicate replays.
+      const detail = method === "Runtime.consoleAPICalled"
+        ? String(params?.type ?? "log") + ":" + consoleArgsText(params?.args)
+        : String(params?.exceptionDetails?.text ?? "");
+      const stamp = method + ":" + params.timestamp + ":" + detail;
       let seen = this.console_seen_stamps.get(tid);
       if (!seen) { seen = new Set(); this.console_seen_stamps.set(tid, seen); }
       if (seen.has(stamp)) return;
@@ -5197,6 +5471,12 @@ export class Companion {
       }
       // Use the stored dialog: a dialog redacted at capture is restored above once freshly verified clean.
       return { targetId: id, dialogOpen: this.redact_dialog_info(o.dialog ?? dialog, false) };
+    }
+    // AG-INC-050: Wait briefly for Page.javascriptDialogOpening if an action arrived right after triggering prompt/alert/confirm.
+    if (!o.dialog) {
+      for (let i = 0; i < 16 && !o.dialog; i++) {
+        await sleep(25);
+      }
     }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
