@@ -313,19 +313,33 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     annotations: { readOnlyHint: true },
   }, async ({ targetId, maxTextChars, maxElements }) => run(companion, async () => json(await companion.extractPage(targetId, { maxTextChars, maxElements }))));
 
+  // AG-CR-075 (1): find elements by plain description.
+  server.registerTool("find_element", {
+    title: "Find elements by description",
+    description: "Find elements in an owned tab by a plain description (for example 'the Sign up button' or 'search box'). Matches locally against extract_page data (labels, text, placeholders, roles) and returns ranked selectors usable by click, type_text, fill_form and wait_for. Says when nothing matches. Never returns field values. Refused while the privacy lock is on.",
+    inputSchema: {
+      targetId,
+      description: z.string().min(1).max(300).describe("Plain description of the element."),
+      maxResults: z.number().int().min(1).max(20).optional().describe("Maximum matches to return (default 5)."),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, description, maxResults }) => run(companion, async () => json(await companion.findElement(targetId, { description, maxResults }))));
+
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
-    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file.",
+    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file. Optional region (CSS pixels) with scale returns a close-up of that region.",
     inputSchema: {
       targetId,
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
       savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
+      region: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).optional().describe("Optional close-up region in CSS pixels (x, y, width, height)."),
+      scale: z.number().min(0.1).max(4).optional().describe("Zoom factor for region (default 2, up to 4). Needs region."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, format, fullPage, savePath, quality }) => run(companion, async () => {
-    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
+  }, async ({ targetId, format, fullPage, savePath, quality, region, scale }) => run(companion, async () => {
+    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality, region, scale });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
 

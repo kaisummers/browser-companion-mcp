@@ -121,7 +121,7 @@
     <section id="live-mcp-tools">
       <h2>2. Live MCP Tool Surface (v0.5.0)</h2>
       <p>
-        The live MCP server registers <strong>42 tools</strong> over the Model Context Protocol. All browser control
+        The live MCP server registers <strong>43 tools</strong> over the Model Context Protocol. All browser control
         uses an isolated profile directory and strict tab ownership (the assistant can only read, drive, or close
         tabs it created with <code>open_tab</code>).
       </p>
@@ -130,7 +130,7 @@
           <thead>
             <tr>
               <th>Group</th>
-              <th>Tools (42 total)</th>
+              <th>Tools (43 total)</th>
               <th>Notes</th>
             </tr>
           </thead>
@@ -146,8 +146,8 @@
               <td>Supports <code>stack: "background"</code> / <code>"normal"</code> / <code>"priority"</code> and tagged tab groups.</td>
             </tr>
             <tr>
-              <td>Interaction &amp; Extraction (12)</td>
-              <td><code>click</code>, <code>drag</code>, <code>move_mouse</code>, <code>scroll</code>, <code>type_text</code>, <code>press_key</code>, <code>fill_form</code>, <code>evaluate_page</code>, <code>extract_page</code>, <code>screenshot_tab</code>, <code>wait_for</code>, <code>hide_cursor</code></td>
+              <td>Interaction &amp; Extraction (13)</td>
+              <td><code>click</code>, <code>drag</code>, <code>move_mouse</code>, <code>scroll</code>, <code>type_text</code>, <code>press_key</code>, <code>fill_form</code>, <code>evaluate_page</code>, <code>extract_page</code>, <code>screenshot_tab</code>, <code>wait_for</code>, <code>hide_cursor</code>, <code>find_element</code></td>
               <td>Tab-scoped virtual input only; DOM-first extraction with screenshot fallback.</td>
             </tr>
             <tr>

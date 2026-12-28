@@ -17,13 +17,13 @@
 
 ---
 
-## 2. Live MCP Tool Surface (`v0.5.0`, 42 Tools)
+## 2. Live MCP Tool Surface (`v0.5.0`, 43 Tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 
 - **Browser & Lifecycle (4):** `browser_status`, `list_browsers`, `launch_browser`, `stop_browser`
 - **Tab & Window Orchestration (9):** `open_tab`, `list_owned_tabs`, `set_window_bounds`, `set_window_stack`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`
-- **Interaction & Extraction (12):** `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `fill_form`, `evaluate_page`, `extract_page`, `screenshot_tab`, `wait_for`, `hide_cursor`
+- **Interaction & Extraction (13):** `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `fill_form`, `evaluate_page`, `extract_page`, `screenshot_tab`, `wait_for`, `hide_cursor`, `find_element`
 - **Privacy, Handover & Files (7):** `wait_for_privacy_release`, `set_handover`, `wait_for_user`, `set_tab_working`, `upload_file` (single allowlisted dir, `AG-CR-140`), `get_downloads`, `handle_dialog`
 - **Diagnostics & Recording (4):** `get_console_logs`, `get_network_logs`, `set_viewport`, `recording`
 - **Network Mocking (3):** `add_network_mock`, `list_network_mocks`, `clear_network_mocks`
