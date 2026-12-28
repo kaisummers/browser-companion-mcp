@@ -46,6 +46,10 @@ export interface CompanionConfig {
   control_unopened_windows: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
+  /** AG-CR-119: optional local PNG shown as the icon of the configured in-house agent (--agent-icon / env BCM_AGENT_ICON). */
+  agent_icon?: string;
+  /** AG-CR-119: optional expected SHA-256 of the --agent-icon file (env BCM_AGENT_ICON_SHA256); a mismatch falls back to the monogram. */
+  agent_icon_sha256?: string;
   /**
    * Opt-in (AG-REQ-004): allow open_tab to add a tab to a window that is already open (default false).
    * Off by default: every open_tab that does not name an owned window opens a new browser window.
@@ -81,6 +85,8 @@ export interface CliOverrides {
   processRecoveryEnabled?: boolean;
   control_unopened_windows?: boolean;
   agentName?: string;
+  agent_icon?: string;
+  agent_icon_sha256?: string;
   tack?: boolean;
   instance?: string;
   max_profile_slots?: number;
@@ -89,9 +95,21 @@ export interface CliOverrides {
   upload_dir?: string;
 }
 
-export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  const xdg = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
-  return path.join(xdg, "browser-companion-mcp", "profile");
+export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const legacy_base = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
+  const legacy = path.join(legacy_base, "browser-companion-mcp", "profile");
+  // AG-CR-109: OS-native data roots on Windows (%LOCALAPPDATA%) and macOS (~/Library/Application Support).
+  // An existing legacy ~/.local/share profile keeps being used so upgrades never orphan a profile.
+  let preferred: string | undefined;
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA && path.win32.isAbsolute(env.LOCALAPPDATA) ? env.LOCALAPPDATA : path.win32.join(os.homedir(), "AppData", "Local");
+    preferred = path.win32.join(local, "browser-companion-mcp", "profile");
+  } else if (platform === "darwin") {
+    preferred = path.posix.join(os.homedir(), "Library", "Application Support", "browser-companion-mcp", "profile");
+  }
+  if (!preferred || preferred === legacy) return legacy;
+  if (platform === process.platform && !fs.existsSync(preferred) && fs.existsSync(legacy)) return legacy;
+  return preferred;
 }
 
 function truthy(v: string | undefined): boolean {
@@ -241,6 +259,8 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
       case "--label": out.label = validateLabel(val()); break;
       case "--agent-name": out.agentName = val(); break;
+      case "--agent-icon": out.agent_icon = val(); break;
+      case "--agent-icon-sha256": out.agent_icon_sha256 = val(); break;
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
@@ -334,6 +354,8 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
     label,
     labelExplicit: (overrides.label ?? env.BROWSER_COMPANION_LABEL) !== undefined,
     agentName: (overrides.agentName ?? env.BCM_AGENT_NAME)?.trim() || undefined,
+    agent_icon: (overrides.agent_icon ?? env.BCM_AGENT_ICON)?.trim() || undefined,
+    agent_icon_sha256: (overrides.agent_icon_sha256 ?? env.BCM_AGENT_ICON_SHA256)?.trim() || undefined,
     groupColor,
     tabGroups,
     restoreSession,
@@ -369,18 +391,22 @@ export function personalProfileRoots(env: NodeJS.ProcessEnv = process.env, platf
   if (platform === "darwin") {
     const base = path.join(home, "Library", "Application Support");
     roots.push(path.join(base, "Google", "Chrome"), path.join(base, "Google", "Chrome Beta"), path.join(base, "Chromium"),
-      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"));
+      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"),
+      path.join(base, "Vivaldi"), path.join(base, "com.operasoftware.Opera"));
   } else if (platform === "win32") {
     const local = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
     const roaming = env.APPDATA ?? path.join(home, "AppData", "Roaming");
     roots.push(path.join(local, "Google", "Chrome", "User Data"), path.join(local, "Chromium", "User Data"),
       path.join(local, "BraveSoftware"), path.join(local, "Microsoft", "Edge", "User Data"),
-      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"));
+      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"),
+      path.join(local, "Vivaldi", "User Data"), path.join(roaming, "Opera Software"));
   } else {
     const cfg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
     roots.push(path.join(cfg, "google-chrome"), path.join(cfg, "google-chrome-beta"), path.join(cfg, "chromium"),
       path.join(cfg, "BraveSoftware"), path.join(cfg, "microsoft-edge"), path.join(home, "snap", "chromium", "common", "chromium"),
-      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"));
+      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"),
+      path.join(cfg, "vivaldi"), path.join(cfg, "opera"), path.join(home, "snap", "vivaldi", "common", "vivaldi"),
+      path.join(home, "snap", "opera", "common", ".config", "opera"));
   }
   return roots;
 }

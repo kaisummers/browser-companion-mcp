@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Companion — User Session Bridge",
+  "version": "0.1.0",
+  "description": "Opt-in bridge that lets you explicitly accept an AI into selected personal Chromium tabs via Native Messaging, with origin-locking, instant revoke, and privacy lock.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm9nOag3cgL8XbltbHbSTX76+XKDfsCeA8M0xwNkMioaAHqMe6TfXQPhzzn9wlMZLOYnkL7ngeJ6qq9IJNB5FGQKOnFLp+D2w9LqirLTZkErxmKC829kPpnw7whOvozqnT4rQHBMCPLJPfeYWeL0uGwSQbnwfiyUt/pJ7zYV0k59B2oq/zKiQdhl2n+8DuG8CJwm50neo04YbcMhTvkSgz7+ko0UkLUcJdXtHjsaJAqIdQVM6qeccR3T4AbC1iWcqU4pO8/ZM5EmEfOyaFjBJ3HJbJgp43QxQmZju+h9JircVG6FSiyLwsPUGXK97jh3Qm1DE6aq6aGiqCyBtHapSWwIDAQAB",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "activeTab",
+    "nativeMessaging",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Browser Companion User Session"
+  }
+}
