@@ -53,17 +53,33 @@ function role_of(c: FindCandidate): string {
   return c.tag ?? "";
 }
 
+const BUTTON_INPUT_TYPES = new Set(["submit", "button", "reset"]);
+
+/** True for an editable form control, whose text or value can be user-entered content. */
+function is_editable_field(tag: string | undefined, type: string | undefined): boolean {
+  if (tag !== "input" && tag !== "textarea" && tag !== "select") return false;
+  return !(tag === "input" && BUTTON_INPUT_TYPES.has(String(type ?? "").toLowerCase()));
+}
+
 function candidates_from(list: unknown, kind: FindCandidate["kind"], where: string, out: FindCandidate[]): void {
   if (!Array.isArray(list)) return;
   for (const e of list as Array<Record<string, unknown>>) {
     if (!e || typeof e.selector !== "string") continue;
+    const tag = typeof e.tag === "string" ? e.tag : undefined;
+    const type = typeof e.type === "string" ? e.type : undefined;
+    // AG-CR-075 HOLD-2: never take an editable field's interactive text as match text or label.
+    // Older extracts put the filled-in .value (or a textarea's text) there.
+    const drop_text = kind === "interactive" && is_editable_field(tag, type);
+    let label = typeof e.label === "string" ? e.label : undefined;
+    // A submit/button/reset input shows its value as its caption, which is not user-entered content.
+    if (kind === "field" && !label && tag === "input" && BUTTON_INPUT_TYPES.has(String(type ?? "").toLowerCase()) && typeof e.value === "string") label = e.value;
     out.push({
       selector: e.selector, kind, where,
-      tag: typeof e.tag === "string" ? e.tag : undefined,
+      tag,
       role: typeof e.role === "string" ? e.role : undefined,
-      type: typeof e.type === "string" ? e.type : undefined,
-      text: typeof e.text === "string" ? e.text : undefined,
-      label: typeof e.label === "string" ? e.label : undefined,
+      type,
+      text: !drop_text && typeof e.text === "string" ? e.text : undefined,
+      label,
       placeholder: typeof e.placeholder === "string" ? e.placeholder : undefined,
       name: typeof e.name === "string" ? e.name : undefined,
       box: e.box,
@@ -75,8 +91,9 @@ function candidates_from(list: unknown, kind: FindCandidate["kind"], where: stri
 export function collect_candidates(data: Record<string, unknown>): FindCandidate[] {
   const out: FindCandidate[] = [];
   const add = (d: Record<string, unknown>, where: string) => {
-    candidates_from(d.interactive, "interactive", where, out);
+    // Form fields first: one candidate per selector keeps the field's own label, never an interactive entry.
     candidates_from(d.formFields, "field", where, out);
+    candidates_from(d.interactive, "interactive", where, out);
     if (where === "page") candidates_from(d.links, "link", where, out);
   };
   add(data, "page");
@@ -96,7 +113,8 @@ export function rank_candidates(description: string, cands: FindCandidate[], lim
   const scored: FindMatch[] = [];
   for (const c of cands) {
     const label_text = [c.label, c.text, c.placeholder].filter(Boolean).join(" ");
-    const hay = norm([c.label, c.text, c.placeholder, c.name].filter(Boolean).join(" "));
+    // The tag is safe metadata, so "textarea" finds a <textarea> by its tag rather than by a filled-in value.
+    const hay = norm([c.label, c.text, c.placeholder, c.name, c.tag].filter(Boolean).join(" "));
     const hay_words = new Set(hay.split(" ").filter(Boolean));
     const role = role_of(c);
     let score = 0;

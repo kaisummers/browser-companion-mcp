@@ -3252,7 +3252,16 @@ export class Companion {
           }
         }
       } else {
-        ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        try {
+          ({ data } = await h.client.send<{ data: string }>("Page.captureScreenshot", params, sessionId));
+        } catch (err) {
+          // Firefox BiDi clips only inside the viewport unless the origin is the document (fullPage).
+          const message = (err as Error).message ?? "";
+          if (region && !opts.fullPage && this.isBidi(h) && /dimensions of requested screenshot are incorrect|outside the viewport/i.test(message)) {
+            throw new Error("Region is outside the current viewport on Firefox; pass fullPage: true or scroll the region into view.");
+          }
+          throw err;
+        }
       }
       if (bidi_zoom) data = scale_png(Buffer.from(data, "base64"), scale).png.toString("base64");
       let savedTo: string | undefined;
@@ -4489,6 +4498,17 @@ function extractScript(maxText: number, maxEls: number): string {
   };
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
   const label = (el) => (el.getAttribute("aria-label") || (el.innerText || "").trim() || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
+  // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
+  const button_like_input = (el) => el.tagName === "INPUT" && ["submit", "button", "reset"].includes(String(el.type || "").toLowerCase());
+  const interactive_text = (el) => {
+    const tag = el.tagName;
+    const editable_field = (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like_input(el);
+    const editable_host = !!el.isContentEditable;
+    if (!editable_field && !editable_host) return label(el);
+    const associated_label = el.labels && el.labels[0] ? (el.labels[0].innerText || "").trim() : "";
+    return (el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+  };
   const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
     .map((h) => ({ level: Number(h.tagName[1]), text: (h.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 200) }));
   const links = Array.from(document.querySelectorAll("a[href]")).filter(visible).slice(0, MAX_ELS)
@@ -4505,7 +4525,7 @@ function extractScript(maxText: number, maxEls: number): string {
     });
   const interactiveSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [onclick], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
   const interactive = Array.from(document.querySelectorAll(interactiveSel)).filter(visible).slice(0, MAX_ELS)
-    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: label(e),
+    .map((e) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, type: e.getAttribute("type") || undefined, text: interactive_text(e),
       disabled: !!e.disabled, selector: selectorFor(e), box: box(e) }));
   const rawText = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
   return {
@@ -4608,7 +4628,19 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     return o;
   };
   const interSel = "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=option], [role=combobox], [role=checkbox], [tabindex]:not([tabindex='-1']), [contenteditable=true]";
-  const interOf = (e, p, win) => ({ tag: e.tagName.toLowerCase(), role: e.getAttribute("role") || undefined, text: (e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) });
+  const interOf = (e, p, win) => {
+    const tag = e.tagName;
+    const button_like = tag === "INPUT" && ["submit", "button", "reset"].includes(String(e.type || "").toLowerCase());
+    const editable = ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !button_like) || !!e.isContentEditable;
+    let text;
+    if (editable) {
+      const associated_label = e.labels && e.labels[0] ? (e.labels[0].innerText || "").trim() : "";
+      text = e.getAttribute("aria-label") || associated_label || e.getAttribute("placeholder") || e.getAttribute("title") || e.getAttribute("name") || "";
+    } else {
+      text = e.getAttribute("aria-label") || e.innerText || e.getAttribute("title") || (button_like ? e.value : "") || "";
+    }
+    return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: text.toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) };
+  };
   const shadowHosts = [];
   const scanShadow = (root, p) => {
     for (const el of root.querySelectorAll("*")) {

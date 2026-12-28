@@ -46,7 +46,51 @@ test("AG-CR-075 (1) unit: ranking prefers the described element and reports no m
   assert.equal(rank_candidates("help centre link", c)[0]?.selector, "#help");
   assert.deepEqual(rank_candidates("download the invoice pdf", c), []);
   assert.ok(!JSON.stringify(rank_candidates("password field", c)).includes("password set"), "field values are never returned");
-  assert.ok(!JSON.stringify(rank_candidates("email field", c)).includes("someone@example.test"), "field values are never returned");
+  const email = rank_candidates("email field", c);
+  assert.ok(email.length > 0, "email field matches");
+  assert.ok(!JSON.stringify(email).includes("someone@example.test"), "field values are never returned");
+});
+
+const SECRETS = ["CARD-4111-SECRET", "TEXTAREA-SECRET-42", "UNLABELLED-SECRET-99", "UNLABELLED-TA-88"];
+// Shaped like extract_page before the fix: interactive entries come first and carry the filled-in value as text.
+const LEAKY = {
+  interactive: [
+    { tag: "input", type: "text", text: "CARD-4111-SECRET", selector: "#card" },
+    { tag: "textarea", text: "TEXTAREA-SECRET-42", selector: "#notes" },
+    { tag: "input", type: "text", text: "UNLABELLED-SECRET-99", selector: "#u1" },
+    { tag: "textarea", text: "UNLABELLED-TA-88", selector: "#u2" },
+    { tag: "input", type: "submit", text: "Pay now", selector: "#pay" },
+  ],
+  formFields: [
+    { tag: "input", type: "text", label: "Card", selector: "#card", value: "CARD-4111-SECRET" },
+    { tag: "textarea", label: "Notes", selector: "#notes", value: "TEXTAREA-SECRET-42" },
+    { tag: "input", type: "text", label: "", selector: "#u1", value: "UNLABELLED-SECRET-99" },
+    { tag: "textarea", label: "", selector: "#u2", value: "UNLABELLED-TA-88" },
+    { tag: "input", type: "submit", label: "", selector: "#pay", value: "Pay now" },
+  ],
+};
+function assert_no_secret(result: unknown, context: string): void {
+  const text = JSON.stringify(result);
+  for (const secret of SECRETS) assert.ok(!text.includes(secret), `${context}: secret value echoed: ${text}`);
+}
+
+test("AG-CR-075 HOLD-2 unit: find_element never matches or returns filled-in field values", () => {
+  const c = collect_candidates(LEAKY);
+  const card = rank_candidates("card", c);
+  assert.ok(card.length > 0, "labelled card field matches");
+  assert.equal(card[0].selector, "#card");
+  assert.equal(card[0].label, "Card");
+  assert_no_secret(card, "card");
+  const notes = rank_candidates("textarea", c);
+  assert.ok(notes.some((m) => m.selector === "#notes"), "labelled textarea matches: " + JSON.stringify(notes));
+  assert.equal(notes.find((m) => m.selector === "#notes")?.label, "Notes");
+  assert_no_secret(notes, "textarea");
+  for (const secret of SECRETS) {
+    const hit = rank_candidates(secret, c);
+    assert.deepEqual(hit, [], `searching a field value finds nothing: ${secret}`);
+  }
+  const pay = rank_candidates("pay now button", c);
+  assert.equal(pay[0]?.selector, "#pay", "submit input keeps its caption: " + JSON.stringify(pay));
 });
 
 async function call(name: string, args: Record<string, unknown> = {}): Promise<{ isError: boolean; text: string; json: any; image?: { data: string; mimeType: string } }> {
@@ -57,6 +101,43 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<{
   let json: any;
   try { json = JSON.parse(text); } catch { json = undefined; }
   return { isError: !!r.isError, text, json, image };
+}
+
+const FIELDS_PAGE = "<title>Fields</title><form onsubmit='return false'>" +
+  "<label for=card>Card</label><input id=card value='CARD-4111-SECRET'>" +
+  "<label for=notes>Notes</label><textarea id=notes>TEXTAREA-SECRET-42</textarea>" +
+  "<input id=u1 value='UNLABELLED-SECRET-99'>" +
+  "<textarea id=u2>UNLABELLED-TA-88</textarea>" +
+  "<div id=ce contenteditable=true>CONTENTEDITABLE-SECRET-7</div></form>";
+
+async function check_field_values_hidden(tab: string, engine: string): Promise<void> {
+  const card = await call("find_element", { targetId: tab, description: "card" });
+  assert.equal(card.isError, false, card.text);
+  assert.ok(card.json.matches.length > 0, `${engine}: card matches: ${card.text}`);
+  assert.equal(card.json.matches[0].selector, "#card", card.text);
+  assert.equal(card.json.matches[0].label, "Card", `${engine}: real label returned: ${card.text}`);
+  assert_no_secret(card.text, `${engine} card`);
+  const notes = await call("find_element", { targetId: tab, description: "textarea" });
+  assert.equal(notes.isError, false, notes.text);
+  assert.ok(notes.json.matches.length > 0, `${engine}: textarea matches: ${notes.text}`);
+  assert.ok(notes.json.matches.some((m: any) => m.selector === "#notes"), notes.text);
+  assert_no_secret(notes.text, `${engine} textarea`);
+  for (const q of [...SECRETS, "CONTENTEDITABLE-SECRET-7"]) {
+    const hit = await call("find_element", { targetId: tab, description: q });
+    assert.equal(hit.isError, false, hit.text);
+    assert.equal(hit.json.matched, false, `${engine}: searching a value finds nothing (${q}): ${hit.text}`);
+    assert.deepEqual(hit.json.matches, []);
+    assert.ok(!hit.text.includes(q) || hit.json.description === q, `${engine}: value echoed`);
+    for (const secret of [...SECRETS, "CONTENTEDITABLE-SECRET-7"]) if (secret !== q) assert.ok(!hit.text.includes(secret), hit.text);
+  }
+  // extract_page interactive text for editable fields carries label metadata, never the value.
+  const page = await call("extract_page", { targetId: tab });
+  assert.equal(page.isError, false, page.text);
+  for (const e of page.json.interactive ?? []) {
+    if (["#card", "#notes", "#u1", "#u2", "#ce"].includes(e.selector)) {
+      for (const secret of [...SECRETS, "CONTENTEDITABLE-SECRET-7"]) assert.ok(!String(e.text ?? "").includes(secret), `${engine}: interactive ${e.selector} text leaks ${secret}`);
+    }
+  }
 }
 
 async function open(p: string): Promise<string> {
@@ -78,6 +159,8 @@ before(async () => {
     res.writeHead(200, { "content-type": "text/html" });
     if (u.pathname === "/shop") return res.end(PAGE);
     if (u.pathname === "/locked") return res.end("<title>Locked</title><button id=submit>Sign up</button><input type=password>");
+    if (u.pathname === "/fields") return res.end(FIELDS_PAGE);
+    if (u.pathname === "/tall") return res.end("<title>tall</title><body style='margin:0'><div style='height:4000px'></div></body>");
     if (u.pathname === "/zoom") return res.end("<title>zoom</title><body style='margin:0'><div style='position:absolute;left:100px;top:50px;width:80px;height:40px;background:#000'></div></body>");
     res.end("<title>plain</title><h1>plain</h1>");
   });
@@ -118,6 +201,9 @@ test("AG-CR-075 (1): find_element returns ranked selectors, says when nothing ma
   assert.deepEqual(none.json.matches, []);
   const pw = await call("find_element", { targetId: tab, description: "password field" });
   const em = await call("find_element", { targetId: tab, description: "email address field" });
+  assert.equal(em.json.matched, true, em.text);
+  assert.ok(em.json.matches.length > 0, "email address field matches: " + em.text);
+  assert.equal(em.json.matches[0].selector, "#em", em.text);
   assert.ok(!em.text.includes("someone@example.test"), "field value returned: " + em.text);
   await call("close_tab", { targetId: tab });
 
@@ -151,6 +237,13 @@ test("AG-CR-075 (2): screenshot_tab region returns a close-up at the requested s
   assert.equal(s.isError, true, "region screenshot refused while locked: " + s.text);
   assert.equal(s.image, undefined);
   await call("close_tab", { targetId: locked, force: true });
+});
+
+
+test("AG-CR-075 HOLD-2 Chromium: find_element never matches or returns filled-in field values", async () => {
+  const tab = await open("/fields");
+  await check_field_values_hidden(tab, "Chromium");
+  await call("close_tab", { targetId: tab });
 });
 
 // Firefox for the BiDi check: BCM_TEST_FIREFOX if set, else a system firefox or the unpacked copy beside the checkouts.
@@ -198,6 +291,17 @@ test("AG-CR-075 (2) Firefox BiDi: region zoom returns a close-up at the requeste
     assert.equal(btn.isError, false, btn.text);
     assert.equal(btn.json.matches[0]?.selector, "#submit", btn.text);
     await call("close_tab", { targetId: shop });
+    const fields = await open("/fields");
+    await check_field_values_hidden(fields, "Firefox");
+    await call("close_tab", { targetId: fields });
+    // Low nit: a region outside the viewport without fullPage gets a clear, actionable error.
+    const tall = await open("/tall");
+    const outside = await call("screenshot_tab", { targetId: tall, region: { x: 0, y: 3000, width: 100, height: 100 }, scale: 1 });
+    assert.equal(outside.isError, true, outside.text);
+    assert.match(outside.text, /Region is outside the current viewport on Firefox; pass fullPage: true or scroll the region into view\./);
+    const inside_doc = await call("screenshot_tab", { targetId: tall, region: { x: 0, y: 3000, width: 100, height: 100 }, scale: 1, fullPage: true });
+    assert.equal(inside_doc.isError, false, inside_doc.text);
+    await call("close_tab", { targetId: tall });
     await call("close_tab", { targetId: tab });
     const locked = await open("/locked");
     const s = await call("screenshot_tab", { targetId: locked, region: { x: 0, y: 0, width: 50, height: 50 } });
