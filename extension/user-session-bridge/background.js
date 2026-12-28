@@ -21,6 +21,11 @@
  */
 
 const NATIVE_HOST_NAME = "com.kaisummers.browser_companion_mcp";
+const EXTENSION_VERSION =
+  typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
+    ? String(chrome.runtime.getManifest().version || "0.5.0")
+    : "0.5.0";
+let native_host_version = null;
 const EXPIRY_ALARM_PREFIX = "bcm_ubs_expire_";
 const MAX_READ_TEXT_CHARS = 20000;
 
@@ -325,7 +330,7 @@ function connect_native_host() {
     })();
   });
   // Ask the host for the configured --deny-sites list.
-  send_native({ type: "host_hello" });
+  send_native({ type: "host_hello", extension_version: EXTENSION_VERSION });
   return native_port;
 }
 
@@ -616,6 +621,9 @@ async function handle_native_message(msg) {
   }
 
   if (msg.type === "configure") {
+    if (typeof msg.host_version === "string" && msg.host_version.trim()) {
+      native_host_version = msg.host_version.trim();
+    }
     // H5: only an explicit policy_loaded === true marks deny-sites configured. Anything else
     // (missing marker, policy_loaded false) resets to fail-closed so user-tab commands stay blocked.
     if (msg.policy_loaded !== true) {
@@ -824,6 +832,9 @@ chrome.runtime.onMessage.addListener((msg, sender, send_response) => {
       }
       send_response({
         connected: Boolean(native_port),
+        extension_version: EXTENSION_VERSION,
+        host_version: native_host_version,
+        version_mismatch: Boolean(native_host_version && native_host_version !== EXTENSION_VERSION),
         // M1: Never expose the stored confirmation code to the popup; the user must type the code shown by the AI.
         pending_request: pending_request
           ? {

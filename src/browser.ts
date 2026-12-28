@@ -260,6 +260,8 @@ export interface BrowserHandle {
   pid?: number;
   attached: boolean;
   browser: string;
+  /** AG-CR-203: true when the browser was launched in headless mode (no OS window to raise). */
+  headless?: boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -908,6 +910,7 @@ export class BrowserManager {
         pid: m.pid,
         attached: !launchedNow,
         browser: ver?.product || "Chromium",
+        headless: Boolean(m.headless),
       };
       this.verified_connection = { client, marker: m };
       return this.handle;
@@ -972,6 +975,7 @@ export class BrowserManager {
         pid: m.pid,
         attached: !launchedNow,
         browser: adapter.browser,
+        headless: Boolean(m.headless),
       };
       this.verified_connection = { client: adapter, marker: m };
       return this.handle;
@@ -1024,7 +1028,7 @@ export class BrowserManager {
       });
     }
     await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
-    this.handle = { client, protocol: "cdp", transport: "websocket", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser };
+    this.handle = { client, protocol: "cdp", transport: "websocket", port: m.port, pid: m.pid, attached: !launchedNow, browser: v.Browser, headless: Boolean(m.headless) };
     this.verified_connection = { client, marker: m };
     return this.handle;
   }
@@ -1489,6 +1493,7 @@ export class BrowserManager {
             pid: launchedPid,
             attached: false,
             browser: ver?.product || "Chromium",
+            headless: Boolean(headless),
           };
           this.handle = h;
           this.verified_connection = { client: pipe_client, marker };

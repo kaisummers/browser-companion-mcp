@@ -137,7 +137,7 @@ try {
       ...(published_deny_sites ?? []),
     ]);
     const manager = new UserBrowserSessionManager({ deny_sites });
-    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
+    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager, host_version: VERSION });
     host.start();
     host.set_policy_loaded(deny_sites_available);
     if (deny_sites_available) host.configure_deny_sites(deny_sites);

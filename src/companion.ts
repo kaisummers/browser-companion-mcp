@@ -63,6 +63,8 @@ import {
   type OsStackResult,
   type StackDepth,
 } from "./window-focus.js";
+import { get_gnome_helper_version_os } from "./window-focus.js";
+import { check_gnome_helper_status, type GnomeHelperVersionStatus } from "./gnome-helper.js";
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
@@ -146,6 +148,7 @@ export interface CompanionOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable OS-level window raise helper (tests). */
   raiseWindowOs?: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  getGnomeHelperVersionOs?: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   /** Injectable owned-browser PID state store (tests). */
   ownedBrowsers?: OwnedBrowserStore;
   /** Injectable companion-owned PID termination helper (tests). */
@@ -332,6 +335,7 @@ export class Companion {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  private readonly get_gnome_helper_version_fn: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   private readonly keep_windows_behind_os_fn: (
     pid: number | undefined,
     ms: number,
@@ -407,6 +411,7 @@ export class Companion {
       validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
     }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
+    this.get_gnome_helper_version_fn = opts.getGnomeHelperVersionOs ?? get_gnome_helper_version_os;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
     // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
@@ -599,6 +604,10 @@ export class Companion {
     const owned = this.ownership.list();
     const lockedCount = [...this.privacyLocks.entries()].filter(([id, st]) => st.locked && live.has(id)).length;
     const anyRunning = Boolean(s.running) || instances.length > 0;
+    const [ubs_status, gnome_helper] = await Promise.all([
+      this.get_user_browser_session_status(),
+      this.get_gnome_helper_status(),
+    ]);
     return {
       ...s,
       primaryBrowser: this.tryPrimaryBrowserKey() ?? null,
@@ -611,7 +620,69 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
-      user_browser_session: await this.get_user_browser_session_status(),
+      user_browser_session: ubs_status,
+      gnome_helper,
+      extensions: {
+        user_session_bridge: {
+          connected: Boolean(ubs_status.native_host_connected),
+          host_version: ubs_status.host_version ?? null,
+          extension_version: ubs_status.extension_version ?? null,
+          version_match: ubs_status.version_match ?? null,
+          ...(ubs_status.version_warning ? { warning: ubs_status.version_warning } : {}),
+        },
+        tab_groups: await this.get_tab_groups_extension_status(instances),
+        gnome_focus_helper: gnome_helper,
+      },
+    };
+  }
+
+  /** AG-CR-201: Check running GNOME Focus Helper version via Ping() vs bundled metadata.json. */
+  async get_gnome_helper_status(): Promise<GnomeHelperVersionStatus> {
+    return check_gnome_helper_status({
+      platform: this.platform,
+      env: this.env,
+      get_version: this.get_gnome_helper_version_fn,
+    });
+  }
+
+  /** AG-CR-204: Report bundled vs runtime loaded Tab Groups MV3 helper version. */
+  private async get_tab_groups_extension_status(
+    instances: Array<{ browserKey: BrowserKey; handle: BrowserHandle }>,
+  ): Promise<Record<string, unknown>> {
+    let bundled_version = "0.5.0";
+    try {
+      const dir = bundledExtensionDir();
+      if (dir) {
+        const raw = fs.readFileSync(path.join(dir, "manifest.json"), "utf8");
+        const parsed = JSON.parse(raw) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          bundled_version = parsed.version.trim();
+        }
+      }
+    } catch { /* fallback */ }
+
+    let loaded_version: string | null = null;
+    for (const inst of instances) {
+      if (this.isBidi(inst.handle)) continue;
+      try {
+        const sw = await this.extensionWorkerSession(inst.handle, inst.browserKey);
+        if (!sw) continue;
+        const ver = await this.evaluate<string>(inst.handle, sw, "globalThis.__browserCompanion?.version ?? ''");
+        if (typeof ver === "string" && ver.trim()) {
+          loaded_version = ver.trim();
+          break;
+        }
+      } catch { /* best-effort */ }
+    }
+    const version_match = loaded_version === null ? null : loaded_version === bundled_version;
+    return {
+      bundled_version,
+      loaded_version,
+      loaded: loaded_version !== null,
+      version_match,
+      ...(version_match === false
+        ? { warning: `Tab Groups helper v${loaded_version} does not match bundled v${bundled_version}. Restart the companion browser to load the updated extension.` }
+        : {}),
     };
   }
 
@@ -2822,6 +2893,13 @@ export class Companion {
     }
     let window_placement: "foreground" | "bottom_of_stack" | "minimized_fallback" | "existing_window";
     let background_fallback = false;
+    const gnome_helper_status = isLinuxWayland(this.platform, this.env)
+      ? await this.get_gnome_helper_status().catch(() => null)
+      : null;
+    const gnome_helper_warning =
+      gnome_helper_status && gnome_helper_status.applicable && !gnome_helper_status.up_to_date && gnome_helper_status.installed_version > 0
+        ? gnome_helper_status.upgrade_warning
+        : undefined;
     let background_fallback_reason: string | undefined;
     if (!opts.newWindow) {
       window_placement = "existing_window";
@@ -2860,6 +2938,7 @@ export class Companion {
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       ...(navWarning ? { warning: navWarning } : {}),
       ...(navTimedOut ? { loadPending: true } : {}),
+      ...(gnome_helper_warning ? { gnome_helper_warning } : {}),
     };
   }
 
@@ -3245,15 +3324,19 @@ export class Companion {
         if (typeof dt === "string" && dt.trim()) infoTitle = dt.trim();
       }
     }
-    const osRaise = await this.raiseWindowOsFn({
-      pid: h.pid,
-      browserKey,
-      title: isLocked ? "" : infoTitle || undefined,
-      privacyLocked: isLocked,
-      skipNotify: extReparented,
-      platform: this.platform,
-      env: this.env,
-    }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    // AG-CR-203: A headless browser has no OS window — never invoke OS window-raise (risk of raising an unrelated window).
+    const is_headless = Boolean(h.headless);
+    const osRaise: OsRaiseResult = is_headless
+      ? { attempted: false, raised: false, method: "protocol" }
+      : await this.raiseWindowOsFn({
+          pid: h.pid,
+          browserKey,
+          title: isLocked ? "" : infoTitle || undefined,
+          privacyLocked: isLocked,
+          skipNotify: extReparented,
+          platform: this.platform,
+          env: this.env,
+        }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
 
     if (extReparented || osRaise.raised) {
       await sleep(50);
@@ -3281,17 +3364,22 @@ export class Companion {
     }
 
     const runningCount = onWayland ? (await this.getRunningInstances().catch(() => [])).length : 1;
-    const raiseMethod = osRaise.raised
-      ? osRaise.method
-      : extReparented
-        ? "extension-reparent"
-        : extFocused
-          ? "extension"
-          : "protocol";
+    const raiseMethod = is_headless
+      ? "headless"
+      : osRaise.raised
+        ? osRaise.method
+        : extReparented
+          ? "extension-reparent"
+          : extFocused
+            ? "extension"
+            : "protocol";
 
     let windowRaised: boolean;
     let caveat: string | undefined;
-    if (osRaise.raised || extReparented) {
+    if (is_headless) {
+      windowRaised = false;
+      caveat = "Browser is running in headless mode; there is no OS window to raise.";
+    } else if (osRaise.raised || extReparented) {
       windowRaised = visibilityState !== "hidden";
     } else if (onWayland && wasMinimized) {
       windowRaised = false;

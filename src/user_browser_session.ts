@@ -178,6 +178,10 @@ export interface UserBrowserSessionStatus {
   active: boolean;
   default_mode: "isolated_companion";
   native_host_connected?: boolean;
+  host_version?: string;
+  extension_version?: string | null;
+  version_match?: boolean | null;
+  version_warning?: string;
   grant_id: string | null;
   agent_id: string | null;
   scope: UserSessionScope | null;

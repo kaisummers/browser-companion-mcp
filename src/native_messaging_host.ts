@@ -58,6 +58,7 @@ export interface NativeIncomingMessage {
   result?: unknown;
   error?: string;
   url?: string;
+  extension_version?: string;
 }
 
 /**
@@ -618,15 +619,20 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
   private closed = false;
   /** H5: true only after the published deny-sites policy loaded and validated cleanly. */
   private policy_loaded = false;
+  /** AG-CR-204: Track connected extension version vs native host version for mismatch reporting. */
+  private extension_version: string | null = null;
+  private readonly host_version: string;
 
   constructor(options: {
     input: Readable;
     output: Writable;
     manager: UserBrowserSessionManager;
+    host_version?: string;
   }) {
     this.input = options.input;
     this.output = options.output;
     this.manager = options.manager;
+    this.host_version = options.host_version ?? "0.5.0";
   }
 
   start(): void {
@@ -702,13 +708,13 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
    */
   configure_deny_sites(deny_sites: ReadonlyArray<string>): void {
     this.policy_loaded = true;
-    this.send_message({ type: "configure", deny_sites: [...deny_sites], policy_loaded: true });
+    this.send_message({ type: "configure", deny_sites: [...deny_sites], policy_loaded: true, host_version: this.host_version });
   }
 
   /** H5: Tell the extension the policy is unavailable so it resets to fail-closed (unconfigured). */
   notify_policy_unavailable(): void {
     this.policy_loaded = false;
-    this.send_message({ type: "configure", deny_sites: [], policy_loaded: false });
+    this.send_message({ type: "configure", deny_sites: [], policy_loaded: false, host_version: this.host_version });
   }
 
   /**
@@ -752,12 +758,28 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
         return { ok: true, result };
       }
       if (op === "get_status") {
-        // AG-INC-049 + BCM-UBS-2: Scope status strictly to calling companion and omit raw sequential tab IDs.
+        // AG-INC-049 + BCM-UBS-2 + AG-CR-204: Scope status strictly to calling companion, omit raw tab IDs,
+        // and include extension-vs-native-host version match status.
         const status = this.manager.get_status(
           verified_companion_id ? { companion_id: verified_companion_id } : undefined,
           { include_raw_tab_ids: false },
         );
-        return { ok: true, result: status, deny_sites: this.manager.get_deny_sites() };
+        const version_match = this.extension_version === null ? null : this.extension_version === this.host_version;
+        const version_warning =
+          version_match === false
+            ? `User Session Bridge extension v${this.extension_version} does not match native host v${this.host_version}. Reload the updated extension build.`
+            : undefined;
+        return {
+          ok: true,
+          result: {
+            ...status,
+            host_version: this.host_version,
+            extension_version: this.extension_version,
+            version_match,
+            ...(version_warning ? { version_warning } : {}),
+          },
+          deny_sites: this.manager.get_deny_sites(),
+        };
       }
       if (op === "user_tab_action") {
         // AG-INC-049: Require opaque tab_handle (utab_...) and verify owning companion_id + agent_id.
@@ -819,6 +841,9 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
 
     if (msg.type === "host_hello") {
+      if (typeof msg.extension_version === "string" && msg.extension_version.trim()) {
+        this.extension_version = msg.extension_version.trim();
+      }
       // H5: never configure the extension from an unloaded policy; an empty list would fail open.
       if (this.policy_loaded) this.configure_deny_sites(this.manager.get_deny_sites());
       else this.notify_policy_unavailable();
