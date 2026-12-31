@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -643,4 +644,70 @@ export class WindowsPipeBroker {
     } catch { /* ignore */ }
     try { this.proc.kill(); } catch { /* ignore */ }
   }
+}
+
+export const WINDOWS_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
+export const WINDOWS_PIPE_PROBE_TIMEOUT_MS = 1_500;
+
+/** True for a local Windows named-pipe path (\\\\.\\pipe\\...). */
+export function is_windows_named_pipe_path(socket_path: unknown): boolean {
+  return typeof socket_path === "string" && /^\\\\\.\\pipe\\[^\\]+$/i.test(socket_path);
+}
+
+export type pipe_probe_outcome = "connected" | "busy" | "missing" | "error";
+
+export type pipe_connect_fn = (pipe_path: string, timeout_ms: number) => Promise<pipe_probe_outcome>;
+
+/** Connect briefly to a named pipe. A busy pipe (ERROR_PIPE_BUSY / EBUSY) still exists. */
+export const default_pipe_connect: pipe_connect_fn = (pipe_path, timeout_ms) =>
+  new Promise((resolve) => {
+    let done = false;
+    const sock = net.createConnection(pipe_path);
+    const finish = (outcome: pipe_probe_outcome) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => finish("error"), timeout_ms);
+    sock.once("connect", () => finish("connected"));
+    sock.once("error", (err: NodeJS.ErrnoException) => {
+      const code = String(err.code ?? "");
+      if (code === "ENOENT") finish("missing");
+      else if (code === "EBUSY" || /PIPE_BUSY/i.test(String(err.message ?? ""))) finish("busy");
+      else finish("error");
+    });
+  });
+
+export interface holder_endpoint_opts {
+  platform?: NodeJS.Platform;
+  exists?: (p: string) => boolean;
+  list_pipes?: () => string[];
+  connect_pipe?: pipe_connect_fn;
+  timeout_ms?: number;
+}
+
+/**
+ * AG-CR-185: does the holder's client endpoint exist?
+ * POSIX: the Unix socket file exists.
+ * Windows named pipe: fs.existsSync is not reliable for \\\\.\\pipe\\ paths, so list the pipe
+ * namespace first (no connection side effects); if listing is unavailable, connect briefly.
+ * Callers still require the recorded holder PID and start time to be live.
+ */
+export async function holder_endpoint_present(socket_path: string | undefined, opts: holder_endpoint_opts = {}): Promise<boolean> {
+  if (!socket_path) return false;
+  const platform = opts.platform ?? process.platform;
+  const exists = opts.exists ?? ((p: string) => fs.existsSync(p));
+  if (platform !== "win32" || !is_windows_named_pipe_path(socket_path)) return exists(socket_path);
+  const leaf = socket_path.slice(WINDOWS_NAMED_PIPE_PREFIX.length).toLowerCase();
+  const list = opts.list_pipes ?? (() => fs.readdirSync(WINDOWS_NAMED_PIPE_PREFIX));
+  try {
+    const names = list();
+    if (Array.isArray(names)) return names.some((n) => String(n).toLowerCase() === leaf);
+  } catch {
+    // Listing unavailable: fall through to the connect probe.
+  }
+  const outcome = await (opts.connect_pipe ?? default_pipe_connect)(socket_path, opts.timeout_ms ?? WINDOWS_PIPE_PROBE_TIMEOUT_MS);
+  return outcome === "connected" || outcome === "busy";
 }

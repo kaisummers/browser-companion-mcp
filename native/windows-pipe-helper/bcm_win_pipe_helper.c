@@ -305,48 +305,54 @@ static int verify_pipe_dacl_exact(HANDLE h_pipe, PSID user_sid) {
     return (seen_user == 1 && seen_sys == 1 && seen_net == 1 && seen_anon == 1) ? 1 : 0;
 }
 
-static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa) {
-    DWORD attrs;
-    if (!dir_path || !dir_path[0]) return 0;
+/* True when dir_path is ...\browser-companion-mcp or a folder below it (case-insensitive). */
+static int is_managed_holder_dir(const wchar_t *dir_path) {
+    const wchar_t *name = L"browser-companion-mcp";
+    size_t nlen = wcslen(name);
+    size_t len = wcslen(dir_path);
+    for (size_t i = 0; i + nlen <= len; i++) {
+        int at_start = (i == 0) || dir_path[i - 1] == L'\\' || dir_path[i - 1] == L'/';
+        if (!at_start) continue;
+        if (_wcsnicmp(dir_path + i, name, nlen) != 0) continue;
+        wchar_t after = dir_path[i + nlen];
+        if (after == L'\0' || after == L'\\' || after == L'/') return 1;
+    }
+    return 0;
+}
 
-    attrs = GetFileAttributesW(dir_path);
-    if (attrs != INVALID_FILE_ATTRIBUTES) {
-        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
-        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
-    } else {
-        /* Create parent if needed, then this directory with owner-only SA. */
-        size_t len = wcslen(dir_path);
-        wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
-        if (!copy) return 0;
-        wcscpy(copy, dir_path);
-        while (len > 3 && (copy[len - 1] == L'\\' || copy[len - 1] == L'/')) {
-            copy[--len] = L'\0';
-        }
-        wchar_t *slash = wcsrchr(copy, L'\\');
-        if (!slash) slash = wcsrchr(copy, L'/');
-        if (slash && slash > copy + 2) {
-            *slash = L'\0';
-            if (GetFileAttributesW(copy) == INVALID_FILE_ATTRIBUTES) {
-                if (!ensure_dir_recursive_owner_only(copy, sa)) {
-                    free(copy);
-                    return 0;
-                }
-            } else {
-                DWORD pattrs = GetFileAttributesW(copy);
-                if ((pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-                    (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                    free(copy);
-                    return 0;
-                }
-            }
-        }
-        free(copy);
+/* The current user must own the directory before its DACL is rewritten. */
+static int dir_owned_by_current_user(const wchar_t *dir_path, PSID user_sid) {
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    int owned = 0;
+    if (GetNamedSecurityInfoW((LPWSTR)dir_path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS) {
+        return 0;
+    }
+    if (owner && user_sid && EqualSid(owner, user_sid)) owned = 1;
+    if (sd) LocalFree(sd);
+    return owned;
+}
+
+/*
+ * AG-CR-185: create (if missing) and secure one holder directory: not a reparse point, a directory,
+ * owned by the current user, then protected owner-only + SYSTEM DACL (inheritance broken).
+ * An existing wider directory is tightened only when the current user owns it; otherwise fail closed.
+ */
+static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid, int create_if_missing) {
+    DWORD attrs = GetFileAttributesW(dir_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (!create_if_missing) return 0;
         if (!CreateDirectoryW(dir_path, sa)) {
             if (GetLastError() != ERROR_ALREADY_EXISTS) return 0;
         }
+        attrs = GetFileAttributesW(dir_path);
+        if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
     }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
+    if (!dir_owned_by_current_user(dir_path, user_sid)) return 0;
 
-    /* Enforce protected owner-only DACL on the leaf holder directory. */
     PACL dacl = NULL;
     BOOL dacl_present = FALSE;
     BOOL dacl_defaulted = FALSE;
@@ -362,6 +368,46 @@ static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATT
         return 0;
     }
     return 1;
+}
+
+static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid) {
+    if (!dir_path || !dir_path[0]) return 0;
+
+    /* Secure the parent chain first: missing parents are created; existing parents are secured only
+     * when they are the browser-companion-mcp base folder or below it (never %LOCALAPPDATA% itself). */
+    size_t len = wcslen(dir_path);
+    wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (!copy) return 0;
+    wcscpy(copy, dir_path);
+    while (len > 3 && (copy[len - 1] == L'\\' || copy[len - 1] == L'/')) {
+        copy[--len] = L'\0';
+    }
+    wchar_t *slash = wcsrchr(copy, L'\\');
+    if (!slash) slash = wcsrchr(copy, L'/');
+    if (slash && slash > copy + 2) {
+        *slash = L'\0';
+        if (GetFileAttributesW(copy) == INVALID_FILE_ATTRIBUTES) {
+            if (!ensure_dir_recursive_owner_only(copy, sa, user_sid)) {
+                free(copy);
+                return 0;
+            }
+        } else if (is_managed_holder_dir(copy)) {
+            if (!ensure_dir_recursive_owner_only(copy, sa, user_sid)) {
+                free(copy);
+                return 0;
+            }
+        } else {
+            DWORD pattrs = GetFileAttributesW(copy);
+            if ((pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                free(copy);
+                return 0;
+            }
+        }
+    }
+    free(copy);
+
+    return secure_one_holder_dir(dir_path, sa, user_sid, 1);
 }
 
 static int write_token_atomic_owner_only(
@@ -864,7 +910,7 @@ int main(void) {
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
 
-    if (!ensure_dir_recursive_owner_only(spec.holder_dir, &sa)) {
+    if (!ensure_dir_recursive_owner_only(spec.holder_dir, &sa, user_sid)) {
         send_error_msg("Failed to secure Windows holder directory (reparse point or ACL failure)");
         goto cleanup_fail;
     }

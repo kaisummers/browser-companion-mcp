@@ -37,7 +37,7 @@ import {
   terminate_process_for_platform,
   use_windows_ephemeral_port,
 } from "./platform_parity.js";
-import { verify_windows_pipe_helper } from "./windows_pipe_holder.js";
+import { holder_endpoint_present, verify_windows_pipe_helper } from "./windows_pipe_holder.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
 import {
   DEFAULT_MAX_PROFILE_SLOTS,
@@ -255,6 +255,8 @@ export interface BrowserManagerDeps {
   getCmdline?: (pid: number) => string;
   getStartTime?: (pid: number) => Promise<string | null> | string | null;
   getStartEpochMs?: (pid: number) => number | null;
+  /** AG-CR-185 test seam: override the holder endpoint (Unix socket / Windows named pipe) presence probe. */
+  holder_endpoint_present?: (socket_path: string | undefined) => Promise<boolean>;
 }
 
 export interface BrowserHandle {
@@ -594,6 +596,7 @@ export class BrowserManager {
   private readonly get_cmdline_fn: (pid: number) => string;
   private readonly get_start_time_async_fn: (pid: number) => Promise<string | null>;
   private readonly get_start_epoch_ms_fn: (pid: number) => number | null;
+  private readonly holder_endpoint_present_fn: (socket_path: string | undefined) => Promise<boolean>;
 
   constructor(readonly config: CompanionConfig, deps: BrowserManagerDeps = {}) {
     normalizeLoopbackHost(process.env.BROWSER_COMPANION_HOST);
@@ -611,6 +614,7 @@ export class BrowserManager {
       ? (pid: number) => Promise.resolve(deps.getStartTime!(pid))
       : (pid: number) => get_process_start_time_async(pid, this.platform);
     this.get_start_epoch_ms_fn = deps.getStartEpochMs ?? ((pid: number) => get_process_start_epoch_ms(pid, this.platform));
+    this.holder_endpoint_present_fn = deps.holder_endpoint_present ?? ((socket_path) => holder_endpoint_present(socket_path, { platform: this.platform }));
   }
 
   private markerPath(): string {
@@ -674,7 +678,8 @@ export class BrowserManager {
     const protocol: BrowserProtocol = m.protocol ?? (isFirefoxBinary(m.browserBin) ? "bidi" : "cdp");
     const browser_key = browserKeyFromBinary(m.browserBin) ?? (protocol === "bidi" ? "firefox" : "custom");
     if (!is_holder_process_alive(m.holderPid, m.holderStartTime, this.companionId, browser_key)) return false;
-    if (!fs.existsSync(m.socketPath) || !fs.existsSync(m.tokenPath)) return false;
+    // AG-CR-185: Windows named pipes are not reliably reported by fs.existsSync; probe the pipe instead.
+    if (!(await this.holder_endpoint_present_fn(m.socketPath)) || !fs.existsSync(m.tokenPath)) return false;
     const cmd = this.get_cmdline_fn(m.pid);
     if (cmd) {
       if (protocol === "bidi") {
@@ -1053,7 +1058,7 @@ export class BrowserManager {
   profile_slot?: number;
 
   /** Did this companion itself launch the companion browser recorded in this slot's marker? */
-  private slot_has_own_browser(dir: string): boolean {
+  private async slot_has_own_browser(dir: string): Promise<boolean> {
     try {
       const m = JSON.parse(fs.readFileSync(path.join(dir, MARKER_FILE), "utf8")) as InstanceMarker;
       if (typeof m.pid !== "number" || !same_profile_path(m.profileDir, dir)) return false;
@@ -1072,7 +1077,7 @@ export class BrowserManager {
           m.socketPath &&
           m.tokenPath &&
           is_holder_process_alive(m.holderPid, m.holderStartTime, this.companionId, bkey) &&
-          fs.existsSync(m.socketPath) &&
+          (await this.holder_endpoint_present_fn(m.socketPath)) &&
           fs.existsSync(m.tokenPath),
         );
       }
@@ -1740,7 +1745,7 @@ export class BrowserManager {
     if (running.holderPid && running.socketPath && running.tokenPath) {
       // Disconnect our socket so the holder can accept a shutdown control frame if the browser hasn't exited yet.
       this.disconnect();
-      if (fs.existsSync(running.socketPath) && fs.existsSync(running.tokenPath)) {
+      if ((await this.holder_endpoint_present_fn(running.socketPath)) && fs.existsSync(running.tokenPath)) {
         try {
           const token = read_holder_token(running.tokenPath);
           await request_holder_shutdown(running.socketPath, token, 2000);

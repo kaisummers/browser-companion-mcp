@@ -426,6 +426,16 @@ export function cleanup_stale_holder_files(opts: {
   if (opts.holder_pid && is_holder_process_alive(opts.holder_pid, opts.holder_start_time, opts.companion_id, opts.browser_key)) {
     return false;
   }
+  // AG-CR-185: on Windows a live holder PID with no recorded start time cannot be proven stale
+  // (missing start time fails closed), so never delete its token while that PID is alive.
+  if (
+    process.platform === "win32" &&
+    opts.holder_pid && Number.isInteger(opts.holder_pid) && opts.holder_pid > 0 &&
+    (!opts.holder_start_time || !opts.holder_start_time.trim()) &&
+    pid_alive(opts.holder_pid)
+  ) {
+    return false;
+  }
   if (opts.socket_path && !opts.socket_path.startsWith("\\\\.\\pipe\\")) {
     try { fs.rmSync(opts.socket_path, { force: true }); } catch { /* ignore */ }
   }
