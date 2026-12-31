@@ -16,9 +16,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import readline from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import {
   E2eeSession,
-  E2EE_VERSION,
   E2EE_V2_VERSION,
   build_e2ee_v2_aad,
   isE2eeEnvelope,
@@ -26,6 +26,8 @@ import {
   type E2eeVersion,
 } from "./e2ee.js";
 import {
+  E2EE_KX_V2,
+  generate_kx_nonce,
   validate_identity_instance,
   verify_ephemeral_key_exchange,
 } from "./identity_key_store.js";
@@ -46,6 +48,15 @@ import {
 
 /** Maximum accepted stdio JSON-RPC line length (16 MiB). */
 export const MAX_BRIDGE_STDIO_LINE_BYTES = 16 * 1024 * 1024;
+
+/** Strip ASCII/Unicode control characters (including ANSI escapes) and cap length before logging untrusted relay text. */
+function sanitize_relay_log_text(value: unknown, max_len: number, code_only = false): string {
+  const raw = typeof value === "string" ? value : "";
+  const cleaned = code_only
+    ? raw.replace(/[^A-Za-z0-9_.-]/g, "")
+    : raw.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned.slice(0, max_len);
+}
 
 export interface TofuPromptInfo {
   instance: string;
@@ -193,17 +204,17 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
   }
 
   const client_key_pair = options.client_key_pair ?? load_or_create_bridge_client_key(pin_store_opts);
-  const allow_v1_fallback = !options.e2ee_require_v2;
+  // B4: the bridge always requires e2ee_v2 with no downgrade to legacy e2ee_v1.
   const e2ee = new E2eeSession({
     keyPair: client_key_pair,
     role: "client",
     version: E2EE_V2_VERSION,
-    allow_v1_fallback,
+    allow_v1_fallback: false,
   });
-  let active_e2ee_version: E2eeVersion = E2EE_V2_VERSION;
-  const supported_e2ee_versions: E2eeVersion[] = allow_v1_fallback
-    ? [E2EE_V2_VERSION, E2EE_VERSION]
-    : [E2EE_V2_VERSION];
+  const active_e2ee_version: E2eeVersion = E2EE_V2_VERSION;
+  const supported_e2ee_versions: E2eeVersion[] = [E2EE_V2_VERSION];
+  // B1/B2: fresh 32-byte random nonce per bridge connection so restarted bridges derive unique session keys.
+  const client_nonce = generate_kx_nonce();
 
   log(
     `Bridge ready for instance "${instance}". Client X25519 pubkey (pass to companion --e2ee-peer-pubkey): ${e2ee.publicKeyBase64Url}`,
@@ -237,6 +248,9 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
     queued_requests.length = 0;
     if (ping_timer) { clearInterval(ping_timer); ping_timer = undefined; }
     if (handshake_timer) { clearTimeout(handshake_timer); handshake_timer = undefined; }
+    input.off("data", on_stdin_data);
+    input.off("end", on_stdin_end);
+    input.off("end", on_stdin_end);
     log(`FAIL CLOSED: ${err.message}`);
     const waiters = verified_waiters;
     verified_waiters = [];
@@ -275,6 +289,8 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
       pubKey: e2ee.publicKeyBase64Url,
       v: E2EE_V2_VERSION,
       supportedVersions: supported_e2ee_versions,
+      kx_v: E2EE_KX_V2,
+      clientNonce: client_nonce,
     });
   };
 
@@ -282,12 +298,17 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
     if (closed || verifying) return;
     verifying = true;
     try {
-      // Never read companionPubKey from relay status frames; verify only the signed e2ee_kx_v2 handshake.
+      // Never read companionPubKey from relay status frames; verify full B1/B2/B4 signed e2ee_kx_v2 handshake.
       const checked = verify_ephemeral_key_exchange({
         kx_v: frame.kx_v,
+        e2ee_version: frame.v,
         identity_pub_key_b64: frame.identityPubKey,
         identity_sig_b64: frame.identitySig,
         ephemeral_pub_key_b64: frame.pubKey,
+        client_pub_key_b64: e2ee.publicKeyBase64Url,
+        expected_client_nonce_b64: client_nonce,
+        client_nonce_b64: frame.clientNonce,
+        companion_nonce_b64: frame.companionNonce,
       });
 
       // If already verified in this bridge session, refuse any identity change on re-key.
@@ -304,6 +325,8 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
           );
         }
       } else {
+        // B6: pause the connection handshake timeout while waiting for human fingerprint confirmation.
+        if (handshake_timer) { clearTimeout(handshake_timer); handshake_timer = undefined; }
         // Explicit TOFU confirmation required; never trust silently.
         const confirm_fn = options.confirm_tofu ?? ((info: TofuPromptInfo) => default_tty_confirm_tofu(info, log));
         const confirmed = await confirm_fn({
@@ -313,6 +336,8 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
           pub_key_b64: checked.identity_pub_key_b64,
           source: "relay key_exchange (untrusted until matched locally)",
         });
+        // B6: if the bridge closed or failed while waiting for confirmation, never save the pin or flip verified.
+        if (closed || fatal_error) return;
         if (confirmed !== true) {
           throw new Error(
             "Trust on first use was not confirmed. No pin was stored; failing closed.",
@@ -320,19 +345,9 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
         }
       }
 
-      // Derive session keys from the authenticated ephemeral X25519 key.
+      // Derive per-connection session keys from the authenticated ephemeral X25519 key + combined nonces salt.
       const ephemeral_pub = String(frame.pubKey);
-      const salt = typeof frame.salt === "string" ? frame.salt : undefined;
-      e2ee.setPeerPublicKey(ephemeral_pub, salt);
-
-      const supported = Array.isArray(frame.supportedVersions) ? frame.supportedVersions : [];
-      if (frame.v === E2EE_V2_VERSION || supported.includes(E2EE_V2_VERSION)) {
-        active_e2ee_version = E2EE_V2_VERSION;
-      } else if (!allow_v1_fallback) {
-        throw new Error("Companion does not support e2ee_v2 and --e2ee-require-v2 is set.");
-      } else {
-        active_e2ee_version = E2EE_VERSION;
-      }
+      e2ee.setPeerPublicKey(ephemeral_pub, checked.combined_salt);
 
       // Persist pin only after cryptographic signature verification & pin/TOFU confirmation succeed.
       if (should_persist_pin) {
@@ -452,21 +467,16 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
     }
 
     if (type === "error") {
-      const code = typeof frame.code === "string" ? frame.code : "RELAY_ERROR";
-      const message = typeof frame.message === "string" ? frame.message : "Relay error";
+      const code = sanitize_relay_log_text(frame.code, 64, true) || "RELAY_ERROR";
+      const message = sanitize_relay_log_text(frame.message, 200, false) || "Relay error";
       log(`Relay error (${code}): ${message}`);
     }
   };
 
-  // Stdio reader (newline-delimited JSON-RPC 2.0)
+  // Stdio reader (newline-delimited JSON-RPC 2.0) with streaming UTF-8 decoding (B5)
+  const stdin_decoder = new StringDecoder("utf8");
   let stdin_buf = "";
-  const on_stdin_data = (chunk: Buffer | string) => {
-    if (closed) return;
-    stdin_buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    if (Buffer.byteLength(stdin_buf, "utf8") > MAX_BRIDGE_STDIO_LINE_BYTES) {
-      fail_closed(new Error("Stdio JSON-RPC frame exceeded maximum size limit."));
-      return;
-    }
+  const process_stdin_lines = () => {
     let idx: number;
     while ((idx = stdin_buf.indexOf("\n")) !== -1) {
       const line = stdin_buf.slice(0, idx).trim();
@@ -490,7 +500,25 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
       }
     }
   };
+  const on_stdin_data = (chunk: Buffer | string) => {
+    if (closed) return;
+    stdin_buf += typeof chunk === "string" ? chunk : stdin_decoder.write(chunk);
+    if (Buffer.byteLength(stdin_buf, "utf8") > MAX_BRIDGE_STDIO_LINE_BYTES) {
+      fail_closed(new Error("Stdio JSON-RPC frame exceeded maximum size limit."));
+      return;
+    }
+    process_stdin_lines();
+  };
+  const on_stdin_end = () => {
+    if (closed) return;
+    const tail = stdin_decoder.end();
+    if (tail) {
+      stdin_buf += tail;
+      process_stdin_lines();
+    }
+  };
   input.on("data", on_stdin_data);
+  input.on("end", on_stdin_end);
 
   // Open WebSocket connection to relay
   const headers: Record<string, string> = {};
@@ -538,8 +566,16 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
   socket.addEventListener("close", (ev) => {
     connected = false;
     if (ping_timer) { clearInterval(ping_timer); ping_timer = undefined; }
-    if (!closed && !verified) {
-      fail_closed(new Error(`Relay closed before companion identity was verified (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""}).`));
+    if (!closed) {
+      const reason_clean = sanitize_relay_log_text(ev.reason, 120, false);
+      const detail = `code ${ev.code}${reason_clean ? `: ${reason_clean}` : ""}`;
+      fail_closed(
+        new Error(
+          verified
+            ? `Relay connection dropped after verification (${detail}); bridge closed cleanly so the MCP client can restart it.`
+            : `Relay closed before companion identity was verified (${detail}).`,
+        ),
+      );
     }
   });
 

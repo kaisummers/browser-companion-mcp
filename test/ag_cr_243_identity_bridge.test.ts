@@ -23,6 +23,8 @@ import {
 import {
   E2EE_KX_V2,
   IDENTITY_KEY_FILE,
+  derive_kx_v2_salt,
+  generate_kx_nonce,
   load_or_create_identity_key,
   rotate_identity_key,
   sign_ephemeral_key_exchange,
@@ -477,32 +479,85 @@ test("AG-CR-243: rotate-identity requires --confirm and rotates cleanly when con
   }
 });
 
-test("AG-CR-243: e2ee_kx_v2 signing binds ephemeral X25519 key to Ed25519 identity and rejects tampering", async () => {
+test("AG-CR-243: e2ee_kx_v2 signing binds keys, nonces, and version to Ed25519 identity and rejects tampering", async () => {
   const dir = make_temp_dir();
   try {
     const id = await load_or_create_identity_key({ instance: "sig", data_dir: path.join(dir, "sig"), disable_keyring: true });
     const eph = generateKeyPair();
     const other_eph = generateKeyPair();
-    const signed = sign_ephemeral_key_exchange(id, eph.publicKeyBase64Url);
+    const cli_kp = generateKeyPair();
+    const c_nonce = generate_kx_nonce();
+    const s_nonce = generate_kx_nonce();
+    const signed = sign_ephemeral_key_exchange(id, eph.publicKeyBase64Url, {
+      e2ee_version: E2EE_V2_VERSION,
+      client_pub_key_b64: cli_kp.publicKeyBase64Url,
+      client_nonce_b64: c_nonce,
+      companion_nonce_b64: s_nonce,
+    });
 
     const verified = verify_ephemeral_key_exchange({
       kx_v: signed.kx_v,
+      e2ee_version: E2EE_V2_VERSION,
       identity_pub_key_b64: signed.identityPubKey,
       identity_sig_b64: signed.identitySig,
       ephemeral_pub_key_b64: eph.publicKeyBase64Url,
+      client_pub_key_b64: cli_kp.publicKeyBase64Url,
+      expected_client_nonce_b64: c_nonce,
+      client_nonce_b64: signed.clientNonce,
+      companion_nonce_b64: signed.companionNonce,
     });
     assert.equal(verified.fingerprint_hex, id.fingerprint_hex);
+    assert.equal(verified.combined_salt.length, 32);
 
     // Swapping ephemeral key fails signature check
     assert.throws(
       () =>
         verify_ephemeral_key_exchange({
           kx_v: signed.kx_v,
+          e2ee_version: E2EE_V2_VERSION,
           identity_pub_key_b64: signed.identityPubKey,
           identity_sig_b64: signed.identitySig,
           ephemeral_pub_key_b64: other_eph.publicKeyBase64Url,
+          client_pub_key_b64: cli_kp.publicKeyBase64Url,
+          expected_client_nonce_b64: c_nonce,
+          client_nonce_b64: signed.clientNonce,
+          companion_nonce_b64: signed.companionNonce,
         }),
       /signature verification failed/i,
+    );
+
+    // Downgrading e2ee_version to e2ee_v1 fails closed (B4)
+    assert.throws(
+      () =>
+        verify_ephemeral_key_exchange({
+          kx_v: signed.kx_v,
+          e2ee_version: "e2ee_v1",
+          identity_pub_key_b64: signed.identityPubKey,
+          identity_sig_b64: signed.identitySig,
+          ephemeral_pub_key_b64: eph.publicKeyBase64Url,
+          client_pub_key_b64: cli_kp.publicKeyBase64Url,
+          expected_client_nonce_b64: c_nonce,
+          client_nonce_b64: signed.clientNonce,
+          companion_nonce_b64: signed.companionNonce,
+        }),
+      /requires e2ee_v2/i,
+    );
+
+    // Replaying wrong clientNonce fails closed (B1/B2)
+    assert.throws(
+      () =>
+        verify_ephemeral_key_exchange({
+          kx_v: signed.kx_v,
+          e2ee_version: E2EE_V2_VERSION,
+          identity_pub_key_b64: signed.identityPubKey,
+          identity_sig_b64: signed.identitySig,
+          ephemeral_pub_key_b64: eph.publicKeyBase64Url,
+          client_pub_key_b64: cli_kp.publicKeyBase64Url,
+          expected_client_nonce_b64: generate_kx_nonce(),
+          client_nonce_b64: signed.clientNonce,
+          companion_nonce_b64: signed.companionNonce,
+        }),
+      /clientNonce does not match/i,
     );
 
     // Stripping kx_v fails closed
@@ -510,9 +565,14 @@ test("AG-CR-243: e2ee_kx_v2 signing binds ephemeral X25519 key to Ed25519 identi
       () =>
         verify_ephemeral_key_exchange({
           kx_v: undefined,
+          e2ee_version: E2EE_V2_VERSION,
           identity_pub_key_b64: signed.identityPubKey,
           identity_sig_b64: signed.identitySig,
           ephemeral_pub_key_b64: eph.publicKeyBase64Url,
+          client_pub_key_b64: cli_kp.publicKeyBase64Url,
+          expected_client_nonce_b64: c_nonce,
+          client_nonce_b64: signed.clientNonce,
+          companion_nonce_b64: signed.companionNonce,
         }),
       /e2ee_kx_v2/,
     );
@@ -654,6 +714,45 @@ test("AG-CR-243: pinned bridge works end-to-end over local relay + companion, ig
   }
 });
 
+
+async function reply_signed_kx(
+  conn: MockWsConn,
+  identity: Awaited<ReturnType<typeof load_or_create_identity_key>>,
+  ephemeral_pub_b64: string,
+): Promise<{ client_nonce: string; companion_nonce: string; combined_salt: Buffer }> {
+  const deadline = Date.now() + 3000;
+  let client_kx: { pubKey: string; clientNonce: string } | undefined;
+  while (!client_kx && Date.now() < deadline) {
+    for (const raw of conn.received) {
+      const f = JSON.parse(raw) as Record<string, unknown>;
+      if (f.type === "key_exchange" && typeof f.pubKey === "string" && typeof f.clientNonce === "string") {
+        client_kx = { pubKey: f.pubKey, clientNonce: f.clientNonce };
+        break;
+      }
+    }
+    if (!client_kx) await new Promise((r) => setTimeout(r, 15));
+  }
+  if (!client_kx) throw new Error("Bridge did not send clientNonce in key_exchange");
+  const companion_nonce = generate_kx_nonce();
+  const combined_salt = derive_kx_v2_salt(client_kx.clientNonce, companion_nonce);
+  conn.send_text(
+    JSON.stringify({
+      type: "key_exchange",
+      pubKey: ephemeral_pub_b64,
+      v: E2EE_V2_VERSION,
+      supportedVersions: [E2EE_V2_VERSION],
+      reply: true,
+      ...sign_ephemeral_key_exchange(identity, ephemeral_pub_b64, {
+        e2ee_version: E2EE_V2_VERSION,
+        client_pub_key_b64: client_kx.pubKey,
+        client_nonce_b64: client_kx.clientNonce,
+        companion_nonce_b64: companion_nonce,
+      }),
+    }),
+  );
+  return { client_nonce: client_kx.clientNonce, companion_nonce, combined_salt };
+}
+
 // ---------- 3. Pin mismatch fails closed and sends zero MCP requests ----------
 test("AG-CR-243: bridge pin mismatch fails closed and sends zero MCP requests", async () => {
   const dir = make_temp_dir();
@@ -684,15 +783,7 @@ test("AG-CR-243: bridge pin mismatch fails closed and sends zero MCP requests", 
     const conn = await relay.wait_for_conn((c) => c.path.includes("/client"));
     // Relay injects rogue companionPubKey in ready and rogue signed key_exchange
     conn.send_text(JSON.stringify({ type: "ready", sessionId: "s1", companionPubKey: rogue_id.public_key_b64 }));
-    conn.send_text(
-      JSON.stringify({
-        type: "key_exchange",
-        pubKey: rogue_eph.publicKeyBase64Url,
-        v: E2EE_V2_VERSION,
-        supportedVersions: [E2EE_V2_VERSION],
-        ...sign_ephemeral_key_exchange(rogue_id, rogue_eph.publicKeyBase64Url),
-      }),
-    );
+    await reply_signed_kx(conn, rogue_id, rogue_eph.publicKeyBase64Url);
 
     await assert.rejects(bridge.wait_for_verified(), /Companion identity key mismatch/i);
     assert.equal(bridge.verified, false);
@@ -746,15 +837,7 @@ test("AG-CR-243: TOFU without explicit confirm fails closed and stores no pin; c
       log: () => {},
     });
     const conn1 = await relay.wait_for_conn((c) => c.path.includes("/client"));
-    conn1.send_text(
-      JSON.stringify({
-        type: "key_exchange",
-        pubKey: eph.publicKeyBase64Url,
-        v: E2EE_V2_VERSION,
-        supportedVersions: [E2EE_V2_VERSION],
-        ...sign_ephemeral_key_exchange(id, eph.publicKeyBase64Url),
-      }),
-    );
+    await reply_signed_kx(conn1, id, eph.publicKeyBase64Url);
     await assert.rejects(bridge.wait_for_verified(), /not confirmed/i);
     assert.equal(load_saved_pin({ instance: "tofu", data_dir: bridge_dir }), null);
     await bridge.close();
@@ -777,15 +860,7 @@ test("AG-CR-243: TOFU without explicit confirm fails closed and stores no pin; c
       log: () => {},
     });
     const conn2 = await relay.wait_for_conn((c) => c !== conn1 && c.path.includes("/client"));
-    conn2.send_text(
-      JSON.stringify({
-        type: "key_exchange",
-        pubKey: eph.publicKeyBase64Url,
-        v: E2EE_V2_VERSION,
-        supportedVersions: [E2EE_V2_VERSION],
-        ...sign_ephemeral_key_exchange(id, eph.publicKeyBase64Url),
-      }),
-    );
+    await reply_signed_kx(conn2, id, eph.publicKeyBase64Url);
     await bridge.wait_for_verified();
     assert.equal(seen_fp, id.fingerprint_grouped);
     const saved = load_saved_pin({ instance: "tofu", data_dir: bridge_dir });
@@ -833,15 +908,8 @@ test("AG-CR-243: rotation requires --replace-pin, bad pin file perms fail closed
       log: () => {},
     });
     const conn1 = await relay.wait_for_conn((c) => c.path.includes("/client"));
-    conn1.send_text(
-      JSON.stringify({
-        type: "key_exchange",
-        pubKey: comp_session.publicKeyBase64Url,
-        v: E2EE_V2_VERSION,
-        supportedVersions: [E2EE_V2_VERSION],
-        ...sign_ephemeral_key_exchange(id1, comp_session.publicKeyBase64Url),
-      }),
-    );
+    const kx1 = await reply_signed_kx(conn1, id1, comp_session.publicKeyBase64Url);
+    comp_session.setPeerPublicKey(client_kp.publicKeyBase64Url, kx1.combined_salt);
     await bridge.wait_for_verified();
 
     // Send a valid encrypted mcp_response, then replay the exact same envelope -> replay must be rejected!
@@ -897,15 +965,7 @@ test("AG-CR-243: rotation requires --replace-pin, bad pin file perms fail closed
     });
     const conn2 = await relay.wait_for_conn((c) => c !== conn1 && c.path.includes("/client"));
     const eph2 = generateKeyPair();
-    conn2.send_text(
-      JSON.stringify({
-        type: "key_exchange",
-        pubKey: eph2.publicKeyBase64Url,
-        v: E2EE_V2_VERSION,
-        supportedVersions: [E2EE_V2_VERSION],
-        ...sign_ephemeral_key_exchange(id2, eph2.publicKeyBase64Url),
-      }),
-    );
+    await reply_signed_kx(conn2, id2, eph2.publicKeyBase64Url);
     await bridge.wait_for_verified();
     const updated_pin = load_saved_pin({ instance: "rp", data_dir: bridge_dir });
     assert.equal(updated_pin?.fingerprint_hex, id2.fingerprint_hex);
@@ -924,6 +984,41 @@ test("AG-CR-243: rotation requires --replace-pin, bad pin file perms fail closed
     assert.equal(parse_pin_input(id2.public_key_b64).fingerprint_hex, id2.fingerprint_hex);
     assert.equal(parse_pin_input(`sha256:${id2.fingerprint_hex}`).fingerprint_hex, id2.fingerprint_hex);
     assert.throws(() => parse_pin_input("not-a-valid-pin"), /Invalid --pin format/);
+  } finally {
+    await bridge?.close();
+    await relay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-243 B9: untrusted relay error frames strip control/ANSI characters before logging", async () => {
+  const dir = make_temp_dir();
+  const relay = await create_mock_relay();
+  const logs: string[] = [];
+  let bridge: Awaited<ReturnType<typeof start_relay_bridge>> | undefined;
+  try {
+    const id = await load_or_create_identity_key({ instance: "b9", data_dir: path.join(dir, "id"), disable_keyring: true });
+    const eph = generateKeyPair();
+    bridge = await start_relay_bridge({
+      relay_url: relay.client_url,
+      instance: "b9",
+      pin: id.fingerprint_grouped,
+      data_dir: path.join(dir, "br"),
+      client_key_pair: generateKeyPair(),
+      input: new PassThrough(),
+      output: new PassThrough(),
+      ping_interval_ms: 0,
+      log: (m) => logs.push(m),
+    });
+    const conn = await relay.wait_for_conn((c) => c.path.includes("/client"));
+    await reply_signed_kx(conn, id, eph.publicKeyBase64Url);
+    await bridge.wait_for_verified();
+    conn.send_text(JSON.stringify({ type: "error", code: "BAD\x1b[31mCODE", message: "hello\x1b[2J\r\nworld" }));
+    await new Promise((r) => setTimeout(r, 80));
+    const err_log = logs.find((l) => l.includes("Relay error"));
+    assert.ok(err_log);
+    assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(err_log), false);
+    assert.match(err_log, /Relay error \(BAD31mCODE\): hello \[2J world/);
   } finally {
     await bridge?.close();
     await relay.close();

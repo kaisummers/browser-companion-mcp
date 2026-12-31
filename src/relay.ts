@@ -18,6 +18,8 @@ import {
 import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
 import {
+  derive_kx_v2_salt,
+  generate_kx_nonce,
   load_or_create_identity_key,
   sign_ephemeral_key_exchange,
   type Ed25519IdentityKeyPair,
@@ -93,6 +95,7 @@ interface RelayKeyExchangeFrame {
   v?: E2eeVersion;
   supportedVersions?: string[];
   reply?: boolean;
+  clientNonce?: string;
 }
 
 interface RelayMcpRequestFrame {
@@ -528,18 +531,35 @@ export async function startRelayClient(
       const kx = frame as unknown as RelayKeyExchangeFrame;
       if (typeof kx.pubKey !== "string") return;
       try {
-        e2ee.setPeerPublicKey(kx.pubKey, kx.salt);
+        const has_client_nonce = typeof kx.clientNonce === "string" && kx.clientNonce.trim().length > 0;
+        const companion_nonce = has_client_nonce ? generate_kx_nonce() : undefined;
+        const effective_salt = has_client_nonce && companion_nonce
+          ? derive_kx_v2_salt(kx.clientNonce!.trim(), companion_nonce)
+          : kx.salt;
+        e2ee.setPeerPublicKey(kx.pubKey, effective_salt);
         if (kx.v === E2EE_V2_VERSION || kx.supportedVersions?.includes(E2EE_V2_VERSION)) {
           active_e2ee_version = E2EE_V2_VERSION;
         }
         if (!kx.reply) {
+          const reply_version: E2eeVersion = has_client_nonce ? E2EE_V2_VERSION : active_e2ee_version;
           sendFrame({
             type: "key_exchange",
             pubKey: e2ee.publicKeyBase64Url,
-            v: E2EE_V2_VERSION,
-            supportedVersions: supported_e2ee_versions,
+            v: reply_version,
+            supportedVersions: has_client_nonce ? [E2EE_V2_VERSION] : supported_e2ee_versions,
             reply: true,
-            ...sign_ephemeral_key_exchange(identity_key, e2ee.publicKeyBase64Url),
+            ...sign_ephemeral_key_exchange(
+              identity_key,
+              e2ee.publicKeyBase64Url,
+              has_client_nonce && companion_nonce
+                ? {
+                    e2ee_version: reply_version,
+                    client_pub_key_b64: kx.pubKey.trim(),
+                    client_nonce_b64: kx.clientNonce!.trim(),
+                    companion_nonce_b64: companion_nonce,
+                  }
+                : undefined,
+            ),
           });
         }
       } catch (err) {
