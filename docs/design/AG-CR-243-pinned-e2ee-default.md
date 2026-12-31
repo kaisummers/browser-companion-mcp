@@ -111,3 +111,13 @@ In this project's ITSM, AG-INC-006 is the relay key-substitution and replay inci
 Relay callers that previously started `--relay` without a pin must pass `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` with the MCP client's public key. Remove `BCM_E2EE=0` if it is set. `--e2ee` may stay, but it is no longer required.
 
 Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` as the only supported relay client. With both pins verified out of band, MCP payloads are end-to-end encrypted; outer transport metadata (connection timing, frame sizes, correlation IDs) remains visible to the relay.
+
+## 8. Error replies after decryption (C1)
+
+Errors after decrypting a relay request return only the fixed code `invalid_request` or `internal_error`. A request that fails authentication or decryption returns `E2EE_DECRYPT_FAILED`. These error frames never include exception messages or plaintext. When possible, the error frame also carries an encrypted `e2ee` envelope (same AAD as `mcp_response`, containing `{"code": ..., "detail": ...}`). If encryption fails, only the fixed code is sent.
+
+Local stderr records only which processing stage failed. Exception messages are not logged, because a JSON parse error can echo part of the decrypted message.
+
+## 9. End of support for legacy e2ee_v1 (C3)
+
+Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only. This date is a placeholder pending confirmation. It does not allow unencrypted relay traffic: relay encryption remains mandatory.

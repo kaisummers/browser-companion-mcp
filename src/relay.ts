@@ -28,6 +28,8 @@ export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
 export const RELAY_DISPATCH_TIMEOUT_MS = 60_000;
 export const RELAY_WAIT_HEADROOM_MS = 10_000;
+/** (P) Proposed last day of support for legacy e2ee_v1. This release still accepts it. */
+export const LEGACY_E2EE_V1_END_DATE = "2027-03-31";
 
 /** Cap long-running tool waits below the relay dispatch timeout so callers get a clean reply instead of an orphaned browser wait. */
 export function relay_tool_wait_cap_ms(dispatch_timeout_ms = RELAY_DISPATCH_TIMEOUT_MS): number {
@@ -419,6 +421,16 @@ export async function startRelayClient(
     );
   }
   let active_e2ee_version: E2eeVersion = allow_v1_fallback ? E2EE_VERSION : E2EE_V2_VERSION;
+  let legacy_warning_sent = false;
+  const warn_legacy_e2ee = (): void => {
+    if (legacy_warning_sent) return;
+    legacy_warning_sent = true;
+    try {
+      log("browser-companion-mcp: legacy e2ee_v1 is deprecated; support ends on " + LEGACY_E2EE_V1_END_DATE + " (P). Switch the client to e2ee_v2.");
+    } catch {
+      // A local logging failure must not affect the relay request.
+    }
+  };
   const supported_e2ee_versions: E2eeVersion[] = allow_v1_fallback
     ? [E2EE_V2_VERSION, E2EE_VERSION]
     : [E2EE_V2_VERSION];
@@ -464,8 +476,6 @@ export async function startRelayClient(
         ? e2ee.encrypt(msg, build_e2ee_v2_aad("s2c", "mcp_notification", sessionId ?? "none"), E2EE_V2_VERSION)
         : e2ee.encrypt(msg, undefined, E2EE_VERSION);
       sendFrame({ type: "mcp_notification", e2ee: env });
-    } else {
-      sendFrame({ type: "mcp_notification", payload: msg });
     }
   });
 
@@ -554,6 +564,13 @@ export async function startRelayClient(
           });
           return;
         }
+        // AG-CR-243 C1: exception messages can contain decrypted text (for example JSON.parse errors).
+        // Track the stage separately and never forward or log those messages.
+        let decrypted = false;
+        let error_code: "E2EE_DECRYPT_FAILED" | "invalid_request" | "internal_error" = "E2EE_DECRYPT_FAILED";
+        let local_detail = "The encrypted request failed authentication or decryption.";
+        let error_response_aad: string | undefined;
+        let error_response_version: E2eeVersion | undefined;
         try {
           if (!e2ee.isReady && req.e2ee.senderPubKey) {
             e2ee.setPeerPublicKey(req.e2ee.senderPubKey);
@@ -566,17 +583,28 @@ export async function startRelayClient(
             ? build_e2ee_v2_aad("s2c", "mcp_response", aad)
             : aad;
           const plaintext = e2ee.decrypt(req.e2ee, req_aad);
+          decrypted = true;
+          error_response_version = env_version;
+          error_response_aad = resp_aad;
+          error_code = "invalid_request";
+          local_detail = "The decrypted request is not valid JSON or not an accepted MCP request.";
           // decrypt() ratchets the session to e2ee_v2 once a v2 envelope authenticates (seen_v2).
           if (e2ee.seen_v2) {
             active_e2ee_version = E2EE_V2_VERSION;
           }
+          if (env_version === E2EE_VERSION) {
+            warn_legacy_e2ee();
+          }
           const unpacked = unpack_encrypted_mcp_request(plaintext);
+          error_code = "internal_error";
+          local_detail = "Processing the decrypted request failed.";
           const effective_agent_name = resolve_e2ee_request_agent_name(
             env_version,
             unpacked.agent_name,
             frameAgentName,
           );
           const resp = await dispatchFrame(unpacked.payload, effective_agent_name);
+          local_detail = "Encrypting or sending the response to the decrypted request failed.";
           if (resp) {
             sendFrame({
               type: "mcp_response",
@@ -586,13 +614,35 @@ export async function startRelayClient(
           } else {
             sendFrame({ type: "mcp_ack", id: corrId });
           }
-        } catch (err) {
+        } catch {
+          let encrypted_error: E2eeEnvelope | undefined;
+          if (decrypted && error_response_aad !== undefined && error_response_version !== undefined) {
+            try {
+              // If another request ratcheted the session to v2 meanwhile, answer in v2.
+              const use_v2 = error_response_version === E2EE_V2_VERSION || e2ee.seen_v2;
+              const error_aad = use_v2
+                ? build_e2ee_v2_aad("s2c", "mcp_response", aad)
+                : error_response_aad;
+              encrypted_error = e2ee.encrypt(
+                { code: error_code, detail: local_detail },
+                error_aad,
+                use_v2 ? E2EE_V2_VERSION : E2EE_VERSION,
+              );
+            } catch {
+              // Fall back to the fixed code alone. Never send exception text.
+            }
+          }
           sendFrame({
             type: "error",
             id: corrId,
-            code: "E2EE_DECRYPT_FAILED",
-            message: (err as Error).message,
+            code: error_code,
+            ...(encrypted_error ? { e2ee: encrypted_error } : {}),
           });
+          try {
+            log("browser-companion-mcp: relay request " + error_code + ": " + local_detail);
+          } catch {
+            // The relay has already received the fixed error.
+          }
         }
         return;
       }

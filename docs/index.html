@@ -743,7 +743,7 @@
       <h3>Relay mode (<code>--relay</code>)</h3>
       <ul>
         <li>The companion connects outbound over <code>wss://</code>; cleartext <code>ws://</code> is refused off loopback.</li>
-        <li><code>--e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code> encrypts MCP payloads end to end (<code>e2ee_v1</code>), so the relay only forwards ciphertext. The pinned client key stops a relay from answering the key exchange itself, and <code>--e2ee</code> without a pin is refused.</li>
+        <li>Relay mode always encrypts MCP payloads end to end (<code>e2ee_v1</code> / <code>e2ee_v2</code>) and requires <code>--e2ee-peer-pubkey &lt;client-pubkey&gt;</code>. The pinned client key stops a relay from answering the key exchange itself toward the companion. The relay is unable to read the content only if the client also pins the companion's public key out of band, through the pinned client bridge that is coming. Without that client-side pin, a relay could substitute the companion key and read the content.</li>
         <li>The relay token comes from <code>BCM_RELAY_TOKEN</code>, not the command line.</li>
       </ul>
     </section>
