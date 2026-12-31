@@ -16,6 +16,11 @@ All notable changes to `browser-companion-mcp` are documented here.
 ### Deprecated
 - Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only.
 
+## [Unreleased] - AG-CR-033
+
+### Fixed
+- Relay API key store: check Secret Service lock state without unlocking, stop and kill external commands after 4 seconds, and run secret-tool only from `/usr/bin/secret-tool` or `/usr/local/bin/secret-tool`. If the lock state cannot be checked, secure storage is treated as unavailable.
+
 ## [Unreleased] - AG-INC-047
 
 ### Added
