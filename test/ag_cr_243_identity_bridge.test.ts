@@ -287,7 +287,13 @@ async function create_mock_relay(options: {
 
 function make_mock_keyring_runner(store = new Map<string, string>(), locked = false): runner {
   return async (cmd, args, stdin) => {
-    if (cmd !== "secret-tool") return { code: null, stdout: "", stderr: "", missing: true };
+    if (cmd === "/usr/bin/busctl") {
+      if (args.includes("ReadAlias")) return { code: 0, stdout: 'o "/org/freedesktop/secrets/collection/login"\n', stderr: "", missing: false };
+      if (args.includes("Locked")) return { code: 0, stdout: `v b ${locked ? "true" : "false"}\n`, stderr: "", missing: false };
+      if (args.includes("SearchItems")) return { code: 0, stdout: "aoao 0 0\n", stderr: "", missing: false };
+      return { code: 1, stdout: "", stderr: "unexpected busctl call", missing: false };
+    }
+    if (cmd !== "/usr/bin/secret-tool") return { code: null, stdout: "", stderr: "", missing: true };
     if (args[0] === "--version") return { code: 0, stdout: "secret-tool 0.21", stderr: "", missing: false };
     if (locked) return { code: 1, stdout: "", stderr: "Cannot unlock keyring: collection is locked", missing: false };
     const op = args[0];
@@ -365,6 +371,7 @@ test("AG-CR-243: lasting identity key uses OS keyring when available and fails c
       data_dir: path.join(dir, "kr-inst"),
       platform: "linux",
       run,
+      is_executable: (p) => p === "/usr/bin/secret-tool" || p === "/usr/bin/busctl",
     });
     assert.equal(first.storage, "keyring");
     assert.equal(fs.existsSync(path.join(dir, "kr-inst", IDENTITY_KEY_FILE)), false);
@@ -374,6 +381,7 @@ test("AG-CR-243: lasting identity key uses OS keyring when available and fails c
       data_dir: path.join(dir, "kr-inst"),
       platform: "linux",
       run,
+      is_executable: (p) => p === "/usr/bin/secret-tool" || p === "/usr/bin/busctl",
     });
     assert.equal(second.public_key_b64, first.public_key_b64);
 
@@ -385,6 +393,7 @@ test("AG-CR-243: lasting identity key uses OS keyring when available and fails c
         data_dir: path.join(dir, "kr-inst"),
         platform: "linux",
         run: make_mock_keyring_runner(store, true),
+        is_executable: (p) => p === "/usr/bin/secret-tool" || p === "/usr/bin/busctl",
       }),
       /keyring is locked/i,
     );

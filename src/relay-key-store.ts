@@ -237,10 +237,10 @@ function parse_search_output(output: string, busctl: boolean): [string[], string
 }
 
 /** SearchItems separates unlocked and locked matches without unlocking either. */
-async function check_item_lock(opts: key_store_options, instance?: string): Promise<storage_state> {
+async function check_item_lock(opts: key_store_options, instance?: string, attrs?: string[]): Promise<storage_state> {
   const client = resolve_dbus(opts);
   if (!client) return null;
-  const output = await read_only_dbus(client, opts.run ?? run_command, "search", key_attrs(instance));
+  const output = await read_only_dbus(client, opts.run ?? run_command, "search", attrs ?? key_attrs(instance));
   if (output === null) return null;
   const parsed = parse_search_output(output, client.busctl);
   if (!parsed) return null;
@@ -278,12 +278,20 @@ export async function detect_secure_storage(opts: key_store_options = {}): Promi
   return null;
 }
 
-async function prepare_storage(opts: key_store_options, instance: string): Promise<{ state: storage_state; secret_tool: string | null }> {
+/** K1/K2-safe Secret Service check for any attribute set: checks collection + item lock without unlocking, resolves fixed secret-tool path. */
+export async function prepare_storage_for_attrs(
+  opts: key_store_options,
+  attrs: string[],
+): Promise<{ state: storage_state; secret_tool: string | null }> {
   let state = await detect_secure_storage(opts);
-  if (state === "secret-service") state = await check_item_lock(opts, instance);
+  if (state === "secret-service") state = await check_item_lock(opts, opts.instance, attrs);
   const secret_tool = state === "secret-service" ? resolve_command(SECRET_TOOL_PATHS, opts) : null;
   if (state === "secret-service" && !secret_tool) state = null;
   return { state, secret_tool };
+}
+
+async function prepare_storage(opts: key_store_options, instance: string): Promise<{ state: storage_state; secret_tool: string | null }> {
+  return prepare_storage_for_attrs(opts, key_attrs(instance));
 }
 
 function unavailable_message(state: storage_state): string {

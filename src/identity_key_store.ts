@@ -20,7 +20,7 @@ import { e2ee_public_key_fingerprint } from "./e2ee.js";
 import {
   DEFAULT_INSTANCE,
   KEY_SERVICE,
-  detect_secure_storage,
+  prepare_storage_for_attrs,
   run_command,
   type key_store_options,
   type run_result,
@@ -327,8 +327,11 @@ function write_identity_file(file_path: string, record: StoredIdentityRecord): v
   fs.renameSync(tmp, file_path);
 }
 
-async function read_identity_keyring(instance: string, run: runner): Promise<Ed25519IdentityKeyPair | null> {
-  const res = await run("secret-tool", ["lookup", ...identity_key_attrs(instance)]);
+async function read_identity_keyring(secret_tool: string, instance: string, run: runner): Promise<Ed25519IdentityKeyPair | null> {
+  const res = await run(secret_tool, ["lookup", ...identity_key_attrs(instance)]);
+  if (res.timed_out) {
+    throw new Error("Reading the companion identity key from OS keyring timed out.");
+  }
   if (looks_locked(res)) {
     throw new Error("The OS keyring is locked. Unlock it before starting the companion so the existing identity key is not replaced.");
   }
@@ -341,12 +344,15 @@ async function read_identity_keyring(instance: string, run: runner): Promise<Ed2
   return parse_and_validate_record(raw, instance, "keyring", "OS keyring");
 }
 
-async function write_identity_keyring(instance: string, record: StoredIdentityRecord, run: runner): Promise<void> {
+async function write_identity_keyring(secret_tool: string, instance: string, record: StoredIdentityRecord, run: runner): Promise<void> {
   const res = await run(
-    "secret-tool",
+    secret_tool,
     ["store", "--label", `Browser Companion identity key (${instance})`, ...identity_key_attrs(instance)],
     JSON.stringify(record),
   );
+  if (res.timed_out) {
+    throw new Error("Saving the companion identity key to OS keyring timed out.");
+  }
   if (looks_locked(res)) {
     throw new Error("The OS keyring is locked. Unlock it before saving the companion identity key.");
   }
@@ -355,8 +361,8 @@ async function write_identity_keyring(instance: string, record: StoredIdentityRe
   }
 }
 
-async function delete_identity_keyring(instance: string, run: runner): Promise<void> {
-  await run("secret-tool", ["clear", ...identity_key_attrs(instance)]);
+async function delete_identity_keyring(secret_tool: string, instance: string, run: runner): Promise<void> {
+  await run(secret_tool, ["clear", ...identity_key_attrs(instance)]);
 }
 
 /**
@@ -369,18 +375,21 @@ export async function load_or_create_identity_key(opts: IdentityKeyStoreOptions 
   const dir_path = instance_data_dir(instance, opts.env, opts.data_dir);
   const file_path = path.join(dir_path, IDENTITY_KEY_FILE);
 
-  const storage_state = opts.disable_keyring
-    ? null
-    : await detect_secure_storage({ platform: opts.platform, run, instance });
+  const prepared = opts.disable_keyring
+    ? { state: null, secret_tool: null }
+    : await prepare_storage_for_attrs(
+        { platform: opts.platform, run, instance, is_executable: opts.is_executable },
+        identity_key_attrs(instance),
+      );
 
-  if (storage_state === "locked") {
+  if (prepared.state === "locked") {
     throw new Error(
       "The OS keyring is locked. Unlock it before starting the companion so the existing identity key is not replaced.",
     );
   }
 
-  if (storage_state === "secret-service") {
-    const from_keyring = await read_identity_keyring(instance, run);
+  if (prepared.state === "secret-service" && prepared.secret_tool) {
+    const from_keyring = await read_identity_keyring(prepared.secret_tool, instance, run);
     if (from_keyring) return from_keyring;
 
     // Do not silently create a second identity if a file-backed key already exists for this instance.
@@ -388,7 +397,7 @@ export async function load_or_create_identity_key(opts: IdentityKeyStoreOptions 
     if (from_file) return from_file;
 
     const { record, keypair } = generate_ed25519_record(instance);
-    await write_identity_keyring(instance, record, run);
+    await write_identity_keyring(prepared.secret_tool, instance, record, run);
     return { ...keypair, storage: "keyring" };
   }
 
@@ -418,18 +427,21 @@ export async function rotate_identity_key(
   const dir_path = instance_data_dir(instance, opts.env, opts.data_dir);
   const file_path = path.join(dir_path, IDENTITY_KEY_FILE);
 
-  const storage_state = opts.disable_keyring
-    ? null
-    : await detect_secure_storage({ platform: opts.platform, run, instance });
+  const prepared = opts.disable_keyring
+    ? { state: null, secret_tool: null }
+    : await prepare_storage_for_attrs(
+        { platform: opts.platform, run, instance, is_executable: opts.is_executable },
+        identity_key_attrs(instance),
+      );
 
-  if (storage_state === "locked") {
+  if (prepared.state === "locked") {
     throw new Error("The OS keyring is locked. Unlock it before rotating the companion identity key.");
   }
 
   let previous_fingerprint_grouped: string | null = null;
-  if (storage_state === "secret-service") {
+  if (prepared.state === "secret-service" && prepared.secret_tool) {
     try {
-      const existing = await read_identity_keyring(instance, run);
+      const existing = await read_identity_keyring(prepared.secret_tool, instance, run);
       if (existing) previous_fingerprint_grouped = existing.fingerprint_grouped;
     } catch {
       // Explicit --confirm rotation is allowed to replace a corrupt key.
@@ -446,8 +458,8 @@ export async function rotate_identity_key(
 
   const { record, keypair } = generate_ed25519_record(instance);
 
-  if (storage_state === "secret-service") {
-    await write_identity_keyring(instance, record, run);
+  if (prepared.state === "secret-service" && prepared.secret_tool) {
+    await write_identity_keyring(prepared.secret_tool, instance, record, run);
     // Remove any stale file copy so only one active identity key exists.
     try {
       const lst = fs.lstatSync(file_path);
@@ -461,8 +473,8 @@ export async function rotate_identity_key(
   }
 
   write_identity_file(file_path, record);
-  if (!opts.disable_keyring) {
-    try { await delete_identity_keyring(instance, run); } catch { /* ignore */ }
+  if (!opts.disable_keyring && prepared.secret_tool) {
+    try { await delete_identity_keyring(prepared.secret_tool, instance, run); } catch { /* ignore */ }
   }
   return { previous_fingerprint_grouped, identity: { ...keypair, storage: "file" } };
 }
