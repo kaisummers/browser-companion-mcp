@@ -533,7 +533,17 @@ export function loadTransportConfig(
     env.BROWSER_COMPANION_RELAY_TOKEN ??
     undefined;
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
-  const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
+  // AG-CR-243: relay mode always uses E2EE with a pinned client key. Local stdio/http keep the previous flag meaning.
+  if (mode === "relay" && falsy(env.BCM_E2EE)) {
+    throw new Error(
+      "Relay mode always uses end-to-end encryption with a pinned client key, and BCM_E2EE=" +
+        String(env.BCM_E2EE).trim() +
+        " tries to turn it off. Unset BCM_E2EE (or set BCM_E2EE=1) and pass --e2ee-peer-pubkey <base64url> or BCM_E2EE_PEER_PUBKEY with the MCP client's 32-byte X25519 public key, then start again.",
+    );
+  }
+  const e2ee = mode === "relay"
+    ? true
+    : Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
   const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
   const e2ee_require_v2 =
     overrides.e2ee_require_v2 ?? /^(1|true|yes)$/i.test((env.BCM_E2EE_REQUIRE_V2 ?? "").trim());

@@ -182,6 +182,24 @@ function make_frame_waiter(conn: MockWsConn): {
   return { received, wait_for_frame };
 }
 
+
+async function relay_e2ee_handshake(conn: { send_text: (t: string) => void }, agent: E2eeSession, wait_for_frame: (pred: (f: any) => boolean, timeoutMs?: number) => Promise<any>, session_id: string) {
+  conn.send_text(JSON.stringify({ type: "ready", sessionId: session_id, e2eeSupported: true }));
+  const kx = await wait_for_frame((f) => f.type === "key_exchange");
+  agent.setPeerPublicKey(kx.pubKey);
+  conn.send_text(JSON.stringify({ type: "key_exchange", pubKey: agent.publicKeyBase64Url }));
+}
+
+function send_e2ee_request(conn: { send_text: (t: string) => void }, agent: E2eeSession, id: string, payload: unknown, agentName?: string) {
+  const frame: Record<string, unknown> = { type: "mcp_request", id, e2ee: agent.encrypt(payload, id) };
+  if (agentName) frame.agentName = agentName;
+  conn.send_text(JSON.stringify(frame));
+}
+
+function decrypt_response(agent: E2eeSession, frame: any, id: string) {
+  return { ...frame, payload: JSON.parse(agent.decrypt(frame.e2ee, id)) };
+}
+
 let profile_dir = "";
 
 before(() => {
@@ -195,9 +213,11 @@ after(() => {
 test("AG-CR-190: concurrent relay requests sharing JSON-RPC id: 1 receive their own responses without cross-delivery or timeout", async () => {
   const mock_relay = await create_mock_relay();
   const cfg = loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {});
+  const agent_e2ee = new E2eeSession();
   const client = await startRelayClient(cfg, {
     relayUrl: mock_relay.url,
     token: "relay-isolation-test-key",
+    e2eePeerPubKey: agent_e2ee.publicKeyBase64Url,
     pingIntervalMs: 0,
     log: () => {},
   });
@@ -207,19 +227,15 @@ test("AG-CR-190: concurrent relay requests sharing JSON-RPC id: 1 receive their 
     await client.waitForOpen();
     const { received, wait_for_frame } = make_frame_waiter(conn);
 
-    conn.send_text(JSON.stringify({ type: "ready", sessionId: "sess-iso-1", e2eeSupported: false }));
+    await relay_e2ee_handshake(conn, agent_e2ee, wait_for_frame, "sess-iso-1");
 
     // Initialize MCP session
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "corr-init",
-      payload: {
+    send_e2ee_request(conn, agent_e2ee, "corr-init", {
         jsonrpc: "2.0",
         id: 0,
         method: "initialize",
         params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "iso-test", version: "0.0.1" } },
-      },
-    }));
+      });
     await wait_for_frame((f) => f.type === "mcp_response" && f.id === "corr-init");
 
     // Send TWO concurrent requests with identical caller JSON-RPC id: 1 (and numeric vs string "1")
@@ -227,26 +243,14 @@ test("AG-CR-190: concurrent relay requests sharing JSON-RPC id: 1 receive their 
     const p_beta = wait_for_frame((f) => f.type === "mcp_response" && f.id === "corr-beta", 4_000);
     const p_gamma = wait_for_frame((f) => f.type === "mcp_response" && f.id === "corr-gamma", 4_000);
 
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "corr-alpha",
-      agentName: "AgentAlpha",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
-    }));
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "corr-beta",
-      agentName: "AgentBeta",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_status", arguments: {} } },
-    }));
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "corr-gamma",
-      agentName: "AgentGamma",
-      payload: { jsonrpc: "2.0", id: "1", method: "ping", params: {} },
-    }));
+    send_e2ee_request(conn, agent_e2ee, "corr-alpha", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, "AgentAlpha");
+    send_e2ee_request(conn, agent_e2ee, "corr-beta", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_status", arguments: {} } }, "AgentBeta");
+    send_e2ee_request(conn, agent_e2ee, "corr-gamma", { jsonrpc: "2.0", id: "1", method: "ping", params: {} }, "AgentGamma");
 
-    const [resp_alpha, resp_beta, resp_gamma] = await Promise.all([p_alpha, p_beta, p_gamma]);
+    const [raw_alpha, raw_beta, raw_gamma] = await Promise.all([p_alpha, p_beta, p_gamma]);
+    const resp_alpha = decrypt_response(agent_e2ee, raw_alpha, "corr-alpha");
+    const resp_beta = decrypt_response(agent_e2ee, raw_beta, "corr-beta");
+    const resp_gamma = decrypt_response(agent_e2ee, raw_gamma, "corr-gamma");
 
     // Original caller ids (including number vs string type) must be restored
     assert.strictEqual(resp_alpha.payload.id, 1);
@@ -292,9 +296,11 @@ test("AG-CR-190: two concurrent agents fetching distinct pages with JSON-RPC id:
 
   const mock_relay = await create_mock_relay();
   const cfg = loadConfig({ profileDir: profile_dir, port: 0, headless: true }, {});
+  const agent_e2ee = new E2eeSession();
   const client = await startRelayClient(cfg, {
     relayUrl: mock_relay.url,
     token: "relay-page-isolation-key",
+    e2eePeerPubKey: agent_e2ee.publicKeyBase64Url,
     pingIntervalMs: 0,
     log: () => {},
   });
@@ -304,43 +310,25 @@ test("AG-CR-190: two concurrent agents fetching distinct pages with JSON-RPC id:
     await client.waitForOpen();
     const { wait_for_frame } = make_frame_waiter(conn);
 
-    conn.send_text(JSON.stringify({ type: "ready", sessionId: "sess-page-iso", e2eeSupported: false }));
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "init",
-      payload: {
+    await relay_e2ee_handshake(conn, agent_e2ee, wait_for_frame, "sess-page-iso");
+    send_e2ee_request(conn, agent_e2ee, "init", {
         jsonrpc: "2.0",
         id: 0,
         method: "initialize",
         params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "page-iso", version: "0.0.1" } },
-      },
-    }));
+      });
     await wait_for_frame((f) => f.type === "mcp_response" && f.id === "init");
 
     // Launch browser once before the concurrent open_tab + extract_page race
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "launch",
-      payload: { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "launch_browser", arguments: {} } },
-    }));
+    send_e2ee_request(conn, agent_e2ee, "launch", { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "launch_browser", arguments: {} } });
     await wait_for_frame((f) => f.type === "mcp_response" && f.id === "launch", 20_000);
 
     // Open two distinct tabs (one per agent), then concurrently extract both using JSON-RPC id: 1
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "open-a",
-      agentName: "AgentAlpha",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "open_tab", arguments: { url: alpha_url } } },
-    }));
-    const open_a = await wait_for_frame((f) => f.type === "mcp_response" && f.id === "open-a", 15_000);
+    send_e2ee_request(conn, agent_e2ee, "open-a", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "open_tab", arguments: { url: alpha_url } } }, "AgentAlpha");
+    const open_a = decrypt_response(agent_e2ee, await wait_for_frame((f) => f.type === "mcp_response" && f.id === "open-a", 15_000), "open-a");
 
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "open-b",
-      agentName: "AgentBeta",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "open_tab", arguments: { url: beta_url } } },
-    }));
-    const open_b = await wait_for_frame((f) => f.type === "mcp_response" && f.id === "open-b", 15_000);
+    send_e2ee_request(conn, agent_e2ee, "open-b", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "open_tab", arguments: { url: beta_url } } }, "AgentBeta");
+    const open_b = decrypt_response(agent_e2ee, await wait_for_frame((f) => f.type === "mcp_response" && f.id === "open-b", 15_000), "open-b");
     assert.strictEqual(open_a.payload.id, 1);
     assert.strictEqual(open_b.payload.id, 1);
 
@@ -353,20 +341,12 @@ test("AG-CR-190: two concurrent agents fetching distinct pages with JSON-RPC id:
     const ext_a_p = wait_for_frame((f) => f.type === "mcp_response" && f.id === "ext-a", 10_000);
     const ext_b_p = wait_for_frame((f) => f.type === "mcp_response" && f.id === "ext-b", 10_000);
 
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "ext-a",
-      agentName: "AgentAlpha",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "extract_page", arguments: { targetId: tab_a.targetId } } },
-    }));
-    conn.send_text(JSON.stringify({
-      type: "mcp_request",
-      id: "ext-b",
-      agentName: "AgentBeta",
-      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "extract_page", arguments: { targetId: tab_b.targetId } } },
-    }));
+    send_e2ee_request(conn, agent_e2ee, "ext-a", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "extract_page", arguments: { targetId: tab_a.targetId } } }, "AgentAlpha");
+    send_e2ee_request(conn, agent_e2ee, "ext-b", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "extract_page", arguments: { targetId: tab_b.targetId } } }, "AgentBeta");
 
-    const [ext_a, ext_b] = await Promise.all([ext_a_p, ext_b_p]);
+    const [raw_ext_a, raw_ext_b] = await Promise.all([ext_a_p, ext_b_p]);
+    const ext_a = decrypt_response(agent_e2ee, raw_ext_a, "ext-a");
+    const ext_b = decrypt_response(agent_e2ee, raw_ext_b, "ext-b");
     assert.strictEqual(ext_a.payload.id, 1);
     assert.strictEqual(ext_b.payload.id, 1);
 

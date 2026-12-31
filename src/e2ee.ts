@@ -134,6 +134,16 @@ export function generateKeyPair(): E2eeKeyPair {
   };
 }
 
+/** SHA-256 fingerprint of a 32-byte X25519 public key, as grouped hex. For local display only. */
+export function e2ee_public_key_fingerprint(public_key_b64url: string): string {
+  const raw = Buffer.from(public_key_b64url.trim(), "base64url");
+  if (raw.length !== 32) {
+    throw new Error("E2EE public key fingerprint needs a 32-byte X25519 public key");
+  }
+  const hex = crypto.createHash("sha256").update(raw).digest("hex");
+  return (hex.match(/.{4}/g) ?? []).join(" ");
+}
+
 /** Import a 32-byte raw X25519 peer public key from base64url, rejecting all-zero keys. */
 export function importPeerPublicKey(base64url: string): crypto.KeyObject {
   const trimmed = base64url.trim();

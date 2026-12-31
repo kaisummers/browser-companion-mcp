@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer, IDLE_KEEP_ALIVE_MS } from "../src/http.js";
+import { E2eeSession } from "../src/e2ee.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -254,30 +255,38 @@ async function wait_until(fn: () => boolean, ms: number): Promise<boolean> {
 test("relay: after a relay drop and reconnect with a new relay session id, calls continue without a new initialize", { timeout: 60_000 }, async () => {
   const relay = await mock_relay();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-relay-recovery-"));
+  const agent_e2ee = new E2eeSession();
   const client = await startRelayClient(
     loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: dir, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_HEADLESS: "1", BROWSER_COMPANION_BIN: "/usr/bin/google-chrome" }),
-    { relayUrl: relay.url, token: "relay-test-key", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 100, log: () => {} },
+    { relayUrl: relay.url, token: "relay-test-key", e2eePeerPubKey: agent_e2ee.publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 100, log: () => {} },
   );
   try {
     const first = await relay.wait_for(0);
     await client.waitForOpen();
     first.send({ type: "ready", sessionId: "relay-session-1" });
-    first.send({ type: "mcp_request", id: "r-1", payload: init_body(1) });
-    first.send({ type: "mcp_request", id: "r-2", payload: { jsonrpc: "2.0", method: "notifications/initialized" } });
-    first.send({ type: "mcp_request", id: "r-3", payload: tool_body(3, "browser_status") });
+    assert.ok(await wait_until(() => first.frames.some((f: any) => f.type === "key_exchange"), 5000), JSON.stringify(first.frames));
+    agent_e2ee.setPeerPublicKey(first.frames.find((f: any) => f.type === "key_exchange").pubKey);
+    first.send({ type: "key_exchange", pubKey: agent_e2ee.publicKeyBase64Url });
+    first.send({ type: "mcp_request", id: "r-1", e2ee: agent_e2ee.encrypt(init_body(1), "r-1") });
+    first.send({ type: "mcp_request", id: "r-2", e2ee: agent_e2ee.encrypt({ jsonrpc: "2.0", method: "notifications/initialized" }, "r-2") });
+    first.send({ type: "mcp_request", id: "r-3", e2ee: agent_e2ee.encrypt(tool_body(3, "browser_status"), "r-3") });
     assert.ok(await wait_until(() => first.frames.some((f: any) => f.type === "mcp_response" && f.id === "r-3"), 10000), JSON.stringify(first.frames));
 
     first.drop();
     const second = await relay.wait_for(1);
     second.send({ type: "ready", sessionId: "relay-session-2" });
     assert.ok(await wait_until(() => client.sessionId === "relay-session-2", 5000), "companion should record the new relay session id");
+    assert.ok(await wait_until(() => second.frames.some((f: any) => f.type === "key_exchange"), 5000), JSON.stringify(second.frames));
+    agent_e2ee.setPeerPublicKey(second.frames.find((f: any) => f.type === "key_exchange").pubKey);
+    second.send({ type: "key_exchange", pubKey: agent_e2ee.publicKeyBase64Url });
 
     // The caller does not initialize again after the relay reconnect.
-    second.send({ type: "mcp_request", id: "r-4", payload: tool_body(4, "browser_status") });
+    second.send({ type: "mcp_request", id: "r-4", e2ee: agent_e2ee.encrypt(tool_body(4, "browser_status"), "r-4") });
     assert.ok(await wait_until(() => second.frames.some((f: any) => f.type === "mcp_response" && f.id === "r-4"), 10000), JSON.stringify(second.frames));
     const resp = second.frames.find((f: any) => f.type === "mcp_response" && f.id === "r-4");
-    assert.ok(resp.payload?.result && !resp.payload?.error, JSON.stringify(resp));
-    assert.notEqual(resp.payload.result.isError, true, JSON.stringify(resp));
+    const payload = JSON.parse(agent_e2ee.decrypt(resp.e2ee, "r-4"));
+    assert.ok(payload?.result && !payload?.error, JSON.stringify(payload));
+    assert.notEqual(payload.result.isError, true, JSON.stringify(payload));
   } finally {
     await client.close();
     await relay.close();

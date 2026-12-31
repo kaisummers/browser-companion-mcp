@@ -2,6 +2,14 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - AG-CR-243
+
+### Changed
+- **Breaking change in relay mode (AG-CR-243, AG-INC-006):** relay mode always uses end-to-end encryption with a pinned client key. There is no off switch and no sunset. `--relay` without `--e2ee` works when `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` holds the MCP client's public key. A missing pin stops startup. `BCM_E2EE=0`, `false`, `no` or `off` is refused at startup. `--no-e2ee` is not a flag and is rejected as an unknown argument. Local stdio and HTTP are unchanged.
+- Upgrade: pass `--e2ee-peer-pubkey <client-pubkey>` or set `BCM_E2EE_PEER_PUBKEY`. Remove `BCM_E2EE=0` if it is set. `--e2ee` may stay but is no longer required.
+- At relay startup the companion prints its public key and SHA-256 fingerprint on local stderr, for an out-of-band client pin. That line is not sent through the relay as a trust source.
+- The pinned client bridge is proposed, not built. It is the only supported way to use relay mode once it exists. Until then, clients that do not pin the companion key are unsupported and unsafe. Do not use relay status `companionPubKey` as the pin.
+
 ## [Unreleased] - AG-INC-047
 
 ### Added

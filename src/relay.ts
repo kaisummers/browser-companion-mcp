@@ -11,6 +11,7 @@ import {
   E2eeVersion,
   build_e2ee_v2_aad,
   isE2eeEnvelope,
+  e2ee_public_key_fingerprint,
 } from "./e2ee.js";
 import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
@@ -355,11 +356,17 @@ export async function startRelayClient(
   const pingIntervalMs = options.pingIntervalMs ?? 60_000;
   const initialBackoffMs = options.initialBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
-  const e2eeEnabled = Boolean(options.e2ee || options.e2eePeerPubKey);
-  // e2ee_v1 on the relay requires the peer's public key to be pinned (--e2ee-peer-pubkey / BCM_E2EE_PEER_PUBKEY).
-  if (e2eeEnabled && !(options.e2eePeerPubKey && options.e2eePeerPubKey.trim())) {
+  // AG-CR-243: relay mode always uses E2EE. There is no off switch.
+  if (options.e2ee === false) {
     throw new Error(
-      "--e2ee on --relay requires the client's pinned public key. Pass --e2ee-peer-pubkey <base64url> (or set BCM_E2EE_PEER_PUBKEY) with the 32-byte X25519 public key of the MCP client, then start again.",
+      "Relay mode always uses end-to-end encryption with a pinned client key, and this start tried to turn encryption off. Remove that setting and pass --e2ee-peer-pubkey <base64url> (or set BCM_E2EE_PEER_PUBKEY) with the MCP client's 32-byte X25519 public key, then start again.",
+    );
+  }
+  const e2eeEnabled = true;
+  // Relay E2EE requires the peer's public key to be pinned (--e2ee-peer-pubkey / BCM_E2EE_PEER_PUBKEY).
+  if (!(options.e2eePeerPubKey && options.e2eePeerPubKey.trim())) {
+    throw new Error(
+      "--relay requires the client's pinned public key. Pass --e2ee-peer-pubkey <base64url> (or set BCM_E2EE_PEER_PUBKEY) with the 32-byte X25519 public key of the MCP client, then start again. Encryption is always on in relay mode; --e2ee is optional because it is implied.",
     );
   }
 
@@ -372,6 +379,16 @@ export async function startRelayClient(
         allow_v1_fallback,
       })
     : undefined;
+  // Local stderr only. This fingerprint is not a relay frame and must not be taken from the relay.
+  if (e2ee) {
+    log(
+      "browser-companion-mcp: companion E2EE public key " +
+        e2ee.publicKeyBase64Url +
+        " fingerprint sha256 " +
+        e2ee_public_key_fingerprint(e2ee.publicKeyBase64Url) +
+        " (local only; give this to the client out of band; do not trust a fingerprint received through the relay). The companion key is generated for this process.",
+    );
+  }
   let active_e2ee_version: E2eeVersion = allow_v1_fallback ? E2EE_VERSION : E2EE_V2_VERSION;
   const supported_e2ee_versions: E2eeVersion[] = allow_v1_fallback
     ? [E2EE_V2_VERSION, E2EE_VERSION]

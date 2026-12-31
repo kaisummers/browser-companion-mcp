@@ -1,53 +1,42 @@
-# AG-CR-243: pinned relay E2EE as the default
+# AG-CR-243: pinned relay E2EE, always on
 
-Easy mode: relay encryption is off unless `--e2ee` is passed, and the companion's pin is of the **client's** key, not the other way round. A client that does not pin the companion's key can be given a substituted key by the relay. This note records what the code does today and proposes the default and the client-side pin. It does not change runtime behaviour.
+Status: approved by Kai on 31 Dec 2026 at 17:30 (UK time), with one change from the earlier proposal: relay E2EE with a pinned peer key is **always on straight away**. There is no sunset period and no off switch.
 
-Status: proposal. Docs corrections are in the same change. No encryption default is changed here.
+This note records the companion-side behaviour built on `fix/ag-cr-243-relay-e2ee-pin` (MR !37), and proposes a client bridge that is not built yet.
 
-## 1. Current behaviour, checked against the code
+## 1. Decision, 31 Dec 2026
 
-- E2EE is off by default. `src/config.ts` sets `e2ee` only when `--e2ee`, `BCM_E2EE`, or a peer public key is supplied.
-- On `--relay`, `--e2ee` without `--e2ee-peer-pubkey` / `BCM_E2EE_PEER_PUBKEY` stops at startup (`src/relay.ts`).
-- `--e2ee-peer-pubkey` is the **MCP client's** 32-byte X25519 public key. The companion rejects a later peer key that does not match that pin (`src/e2ee.ts`, `setPeerPublicKey`).
-- This repository has no relay client that pins the **companion's** key. Client-role sessions exist only in tests. The family target in `docs/SECURITY.md` describes client-side pinning as a future control.
-- Without E2EE, the relay can read MCP payloads. TLS protects each hop to the relay, not the relay itself.
-- With E2EE and the companion's pin of the client key, the relay cannot impersonate that client to the companion. If the client accepts whatever companion key the relay forwards, the relay can substitute the companion key and read the client's requests.
-- `e2ee_v2` adds directional keys. Once a session authenticates `e2ee_v2`, later `e2ee_v1` frames are refused. `--e2ee-require-v2` is off by default.
+Kai approved AG-CR-243 and replaced the sunset and off-switch proposal with always-on relay encryption:
 
-The public docs page that said "Add `--e2ee` so even the relay cannot read the contents" is `src/pages/docs.ts` line 481 in the a.genticly.com repository, not in this repository. That file was not changed here.
+- In relay mode, E2EE with a pinned peer key is mandatory.
+- There is no off switch. `--no-e2ee` is not a flag, and `BCM_E2EE=0` does not turn encryption off.
+- There is no sunset period.
+- Relay startup fails closed, with a clear error, if the `--e2ee-peer-pubkey` / `BCM_E2EE_PEER_PUBKEY` pin is missing.
+- E2EE is implied by `--relay`. `--relay` without `--e2ee`, but with a pin, works. Without a pin it fails.
+- A value that tries to disable encryption, such as `BCM_E2EE=0`, is refused at startup. It is not ignored.
+- Local stdio and local HTTP stay as they were.
+- AG-INC-006 (relay key substitution and replay) is folded into MR !37.
 
-Proposed replacement for that line:
+## 2. Companion behaviour
 
-> The assistant runs in the cloud (a remote AI agent) and you do not want to run tunnels or open ports: choose Mode 3: `--relay`. Your computer connects outwards to the gateway, and the remote agent sends its requests to the gateway with your API key. Add `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the companion accepts only that client. The relay cannot read the contents only when the client also pins the companion's public key, obtained out of band. Without that client-side pin, a relay could substitute the companion key and read the client's requests.
+- `src/config.ts`: in relay mode `e2ee` is always true. A falsy `BCM_E2EE` (`0`, `false`, `no`, `off`) throws before the relay is used.
+- `src/relay.ts`: `startRelayClient` always creates an E2EE session. It refuses `e2ee: false`, and it refuses a missing or blank `e2eePeerPubKey`.
+- `--e2ee-peer-pubkey` is the **MCP client's** 32-byte X25519 public key. A later peer key that does not match that pin is rejected (`setPeerPublicKey`).
+- `--no-e2ee` remains an unknown argument and stops startup. It has no effect.
+- Local mode: `--e2ee` and `BCM_E2EE` keep their previous meaning. Local stdio and HTTP do not use relay encryption. This change does not add a "not needed in local mode" message.
+- The companion key is generated for each process. At relay startup the companion writes its public key and SHA-256 fingerprint to local stderr. That line is not a relay frame and is not a trust source if copied from the relay.
 
-## 2. Default in relay mode
-
-Locked sunset policy from 28 Dec 2026:
-
-- E2EE is on by default in the next release, with a sunset date for the off switch (two releases or a fixed month).
-- Until the sunset, turning it off is allowed with a prominent warning and an audit log.
-- After the sunset, relay mode is always encrypted.
-- Local mode keeps accepting `--e2ee` as a no-op that prints `"not needed in local mode"` until the same sunset date.
-
-Proposed behaviour:
-
-- Next release: `--relay` enables E2EE unless an explicit off switch is passed. The off switch name is open (P).
-- The companion still requires the client's public key to be pinned whenever relay E2EE is on. If that pin is missing, startup fails. It does not fall back to plaintext.
-- Until the sunset, the off switch prints a prominent warning that the relay can read MCP payloads, and writes an audit log line that records that E2EE was turned off. The log must not include payloads or keys.
-- After the sunset, the off switch is refused in relay mode.
-- Local stdio and local HTTP do not use the relay. Until the sunset, `--e2ee` there prints `not needed in local mode` and does not change behaviour. After the sunset, that flag can be removed (P).
-
-"Pinned" here means both pins: the companion pins the client key, and the client pins the companion key. Turning encryption on without the client-side pin is not enough for relay confidentiality.
+"Pinned" for relay confidentiality means both pins: the companion pins the client key, and the client pins the companion key. Turning encryption on without the client-side pin is not enough.
 
 ## 3. Client-side pin of the companion key
 
-The client is the remote MCP caller. It is not in this repository, so this section is a proposal only.
+The client is the remote MCP caller. The client repository is **pending**. The a.genticly.com side has no client that connects to a Browser Companion through the relay. The relay status field `companionPubKey` must never be used as the pin.
 
 Out-of-band sources, preferred order:
 
 1. A pairing code or fingerprint shown by the companion on the local machine, typed or scanned by the person who controls the client.
 2. A QR code that carries the companion public key and a short fingerprint, shown locally, never fetched from the relay.
-3. Trust on first use only with an explicit confirm of the fingerprint. Silent TOFU is not acceptable, because the first key may already be the relay's.
+3. Trust on first use only with an explicit confirm of the fingerprint. Silent trust on first use is not acceptable, because the first key may already be the relay's.
 
 Mismatch: if the companion key offered by the relay differs from the pinned key, the client fails closed. It does not send the request, does not fall back to plaintext, and does not replace the pin automatically.
 
@@ -55,51 +44,67 @@ Rotation: the companion shows a new fingerprint locally. The client keeps the ol
 
 UX: show the fingerprint in grouped hex, say where it was read from, and require an explicit confirm. A mismatch says that the companion key changed and that the relay may have substituted it. Do not print private keys.
 
-## 4. Wire, compatibility, migration, tests, threat model
+## 4. Proposed client bridge in this repository
 
-Wire: no new frame is required for pinning. The pin is local configuration on each side. `key_exchange` continues to carry the public key through the relay, and each side compares it with its own pin.
+Proposal only. Kai has not approved building this bridge. Do not treat this section as implemented.
 
-Compatibility:
+There is no relay client in this repository today. `E2eeSession` already supports `role: "client"`, including e2ee_v2 directional keys. That client role is used by tests. It can be reused by a bridge; it does not itself pin the companion key or speak MCP over stdio to an AI client.
 
-- `e2ee_v1` remains accepted until the existing v1 fallback sunset, unless `--e2ee-require-v2` is set.
-- `e2ee_v2` directional keys stay as they are.
-- Older companions that do not enable E2EE by default need the off switch only until the sunset, and only if the client is willing to send plaintext. Safe default (P): a client that requires pinned E2EE refuses a plaintext relay session.
+Proposed shape, a stdio MCP bridge that the AI runs locally:
 
-Migration:
+```
+browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey> [--instance <name>]
+```
 
-1. Correct the docs, which this change does.
-2. Ship client-side pin support in the client that calls the relay.
-3. Turn relay E2EE on by default in the next companion release, with the warned off switch.
-4. Remove the off switch at the sunset.
+- The AI talks MCP to the bridge on stdio.
+- The bridge connects outwards to the relay, performs the key exchange, and forwards MCP only inside E2EE envelopes.
+- `--pin` is the companion public key or its SHA-256 fingerprint, taken from the companion's local startup line, a local pairing code, or a locally shown QR code.
+- If `--pin` is omitted, the bridge may offer explicit trust on first use: it prints the fingerprint locally and waits for a confirm. It does not continue on silence.
+- A mismatch fails closed.
+- Rotation requires a fresh out-of-band confirm. The bridge does not accept a new companion key because the relay announced it.
+- The bridge never reads relay status `companionPubKey`, and never treats a key or fingerprint received through the relay as the pin.
 
-Test plan:
+Pin storage (proposed): an owner-only file, mode `0600`, one file per instance, under the companion data directory for that instance. The file stores the pinned companion public key and fingerprint, not a private key from the companion. A world-readable or group-readable file is refused.
 
-- Companion refuses `--e2ee` on `--relay` without the client pin. Already covered by current behaviour; keep the test.
-- Companion rejects a substituted client key.
-- Client rejects a substituted companion key and sends nothing.
-- Relay default enables E2EE; off switch warns and audits until sunset; off switch is refused after sunset.
-- Local `--e2ee` prints `not needed in local mode` and does not enable relay encryption.
-- Docs no longer say the relay cannot read content merely because `--e2ee` is set.
+Threat model for the bridge:
 
-Threat model:
+| Threat | Bridge behaviour |
+|---|---|
+| Relay substitutes the companion key | Compare the key exchange with the local pin; mismatch fails closed |
+| Relay status advertises `companionPubKey` | Ignore it as a trust source |
+| Silent first use pins the relay's key | Require an explicit confirm |
+| Relay announces a rotated key | Keep the old pin until a fresh out-of-band confirm |
+| Pin file readable by other users | Refuse to load it |
+| Plaintext relay session | Refuse; do not fall back |
 
-| Threat | Today | Proposed |
-|---|---|---|
-| Relay reads plaintext because E2EE is off | Default | Default on; off switch warned, then removed |
-| Relay substitutes the client key toward the companion | Blocked when the companion pin is set | Pin required whenever relay E2EE is on |
-| Relay substitutes the companion key toward the client | Possible if the client does not pin | Client pin, mismatch fails closed |
-| Replay of an old encrypted command | Companion keeps used-message state; see AG-INC-006 | Keep that behaviour; add a regression test if not already present |
-| Pin learned from the relay | Unsafe | Out-of-band fingerprint, QR, or pairing code only |
+Tests to add if the bridge is approved:
 
-## 5. AG-INC-006
+- Bridge completes key exchange only when the companion key matches `--pin`.
+- Mismatch fails closed and sends no MCP request.
+- `companionPubKey` in a relay status frame is ignored.
+- Trust on first use without confirm does not store a pin.
+- Rotation without a fresh confirm is refused.
+- Pin file with group or other permissions is refused.
+- Per-instance files do not share pins.
 
-In this project's ITSM, AG-INC-006 is the relay key-substitution and replay incident. `docs/SECURITY.md`, `docs/security.html` and `docs/LLM_TLDR.md` had cited AG-INC-006 for the privacy stand-off. Those citations are corrected in this change. The privacy stand-off remains documented as its own control.
+Open questions:
 
-## 6. Open questions
+- (P) Flag name: `--pin` versus `--e2ee-companion-pubkey`. Safe default: `--pin`, accepting either the public key or the grouped fingerprint.
+- (P) Pin file location. Safe default: owner-only file under the instance data directory.
+- (P) Whether trust on first use is offered at all. Safe default: only with an explicit local confirm.
+- (P) Client repository if the bridge is not shipped here. Safe default: keep the proposal in this repository until Kai decides.
+- (P) Persistent companion identity key, so the fingerprint survives a restart. Safe default: document that the current companion key is per process, and do not add persistence in this change.
 
-- (P) Off-switch name: `--no-e2ee` / `BCM_E2EE=0`. Safe default: explicit off only, never an implicit fallback.
-- (P) Sunset date: two releases after the default-on release, unless Kai sets a fixed month. Safe default: two releases.
-- (P) Whether the next release is 0.6.0. Safe default: the next release after this proposal is accepted.
-- (P) Client location: the relay client is outside this repository. Safe default: do not add a client pin inside the companion.
-- (P) Audit log destination for the off switch. Safe default: stderr, without payloads or keys, until a local audit file is specified.
-- (P) After the sunset, whether local `--e2ee` stays as a no-op or becomes an error. Safe default: keep the no-op message.
+## 5. Replay
+
+Used-message state is kept across a repeated key exchange, for e2ee_v1 and e2ee_v2. Regression tests cover a replayed frame within a session and an earlier encrypted message after the key exchange is repeated. No replay gap was found, so the replay code was not changed.
+
+## 6. AG-INC-006
+
+In this project's ITSM, AG-INC-006 is the relay key-substitution and replay incident. It is folded into MR !37. The privacy stand-off is a separate control.
+
+## 7. Upgrade
+
+Relay callers that previously started `--relay` without a pin must pass `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` with the MCP client's public key. Remove `BCM_E2EE=0` if it is set. `--e2ee` may stay, but it is no longer required.
+
+Until the pinned client bridge exists, a client that does not pin the companion key is unsupported and unsafe for relay confidentiality.

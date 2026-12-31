@@ -16,9 +16,10 @@ What the `v0.5.0` local companion enforces today:
 - **Outbound `wss://` relay + `e2ee_v1`:**
   - Cleartext `ws://` is refused off loopback.
   - Relay auth token is read from `BCM_RELAY_TOKEN` (never CLI arguments).
-  - `--e2ee --e2ee-peer-pubkey <key>` runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces and replay-nonce tracking (`MAX_SEEN_NONCES = 10_000`).
-  - `--e2ee` without a pinned peer public key is refused so a relay cannot MITM the key exchange.
-  - `--e2ee-peer-pubkey` pins the **client's** key on the companion. It does not pin the companion's key on the client. Without a client-side pin of the companion key, a relay could substitute that key and read the client's requests. No client in this repository pins the companion key today.
+  - Relay mode always runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with replay protection. `--e2ee` is optional because `--relay` implies encryption.
+  - `--relay` without `--e2ee-peer-pubkey` / `BCM_E2EE_PEER_PUBKEY` is refused, so a relay cannot MITM the key exchange toward the companion. `BCM_E2EE=0` is refused at startup. There is no off switch.
+  - `--e2ee-peer-pubkey` pins the **client's** key on the companion. It does not pin the companion's key on the client. At relay startup the companion prints its public key and SHA-256 fingerprint on local stderr only.
+  - The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. That bridge is coming and is not built yet. Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and read the client's requests. Never use the relay status field `companionPubKey` as the pin.
 
 ---
 
