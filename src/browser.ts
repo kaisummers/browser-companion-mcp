@@ -929,7 +929,7 @@ export class BrowserManager {
       return this.handle;
     }
     if (protocol === "bidi") {
-      let adapter: BidiProtocolAdapter;
+      let adapter: BidiProtocolAdapter | undefined;
       if (m.holderPid && m.socketPath && m.tokenPath) {
         if (!(await this.verifyPipeHolderOwnershipAsync(m))) {
           throw new BrowserConnectionError({
@@ -964,20 +964,56 @@ export class BrowserManager {
             });
           }
         }
-        try {
-          adapter = await BidiProtocolAdapter.connect(m.port, {
-            sessionId: m.bidiSessionId,
-            timeoutMs: launchedNow ? 30_000 : 10_000,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          throw new BrowserConnectionError({
-            code: "STALE_BIDI_SESSION",
-            message: `Failed to connect to WebDriver BiDi WebSocket on port ${m.port}: ${msg}`,
-            browser: browserKey,
-            port: m.port,
-          });
+        // Reattach to an owned Firefox can race a previous BiDi client that has just disconnected.
+        // Probe readiness, then retry the WebSocket connect with bounded backoff. Fresh launches keep one attempt.
+        const reattach = !launchedNow;
+        const deadline = Date.now() + (reattach ? 10_000 : 0);
+        let attempts = 0;
+        let probe_result = "not-run";
+        let last_msg = "";
+        let connected = false;
+        while (!connected) {
+          attempts += 1;
+          if (this.platform === "win32" && !(await this.verify_listener_owner_fn(m.port, m.pid))) {
+            throw new BrowserConnectionError({
+              code: "STALE_BIDI_SESSION",
+              message: `Refusing Windows BiDi endpoint on port ${m.port}: listener is not owned by the launched browser (PID ${m.pid}); attempts=${attempts} probe=${probe_result}`,
+              browser: browserKey,
+              port: m.port,
+            });
+          }
+          if (reattach) {
+            const probe = await probeBidi(m.port, 1500);
+            probe_result = !probe ? "unreachable" : probe.ready ? "ready" : "not-ready";
+          }
+          try {
+            adapter = await BidiProtocolAdapter.connect(m.port, {
+              sessionId: m.bidiSessionId,
+              timeoutMs: launchedNow ? 30_000 : 4_000,
+            });
+            connected = true;
+          } catch (err) {
+            last_msg = err instanceof Error ? err.message : String(err);
+            if (!reattach || Date.now() >= deadline) {
+              throw new BrowserConnectionError({
+                code: "STALE_BIDI_SESSION",
+                message: `Failed to connect to WebDriver BiDi WebSocket on port ${m.port}: ${last_msg}; attempts=${attempts} probe=${probe_result}`,
+                browser: browserKey,
+                port: m.port,
+              });
+            }
+            const backoff = Math.min(1000, 200 * attempts);
+            await sleep(backoff);
+          }
         }
+      }
+      if (!adapter) {
+        throw new BrowserConnectionError({
+          code: "STALE_BIDI_SESSION",
+          message: "Failed to connect to WebDriver BiDi WebSocket: no connection",
+          browser: browserKey,
+          port: m.port,
+        });
       }
       await adapter.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
       if (adapter.sessionId && adapter.sessionId !== m.bidiSessionId) {
