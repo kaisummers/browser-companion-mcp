@@ -259,7 +259,7 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
-This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the relay only forwards ciphertext.
+This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>`. That pins the client's key on the companion. The relay cannot read the client's requests only if the client also pins the companion's public key, obtained out of band. Without that client-side pin, a relay could substitute the companion key.
 Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash

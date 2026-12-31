@@ -11,13 +11,14 @@ What the `v0.5.0` local companion enforces today:
 
 - **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.
-- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (`AG-INC-006` hardening heritage).
+- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (privacy stand-off; not `AG-INC-006`, which is relay key substitution when the peer key is not pinned).
 - **Single allowlisted upload directory:** `upload_file` accepts files only inside one configured upload directory and rejects filesystem root resolution (`AG-CR-140`).
 - **Outbound `wss://` relay + `e2ee_v1`:**
   - Cleartext `ws://` is refused off loopback.
   - Relay auth token is read from `BCM_RELAY_TOKEN` (never CLI arguments).
   - `--e2ee --e2ee-peer-pubkey <key>` runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces and replay-nonce tracking (`MAX_SEEN_NONCES = 10_000`).
   - `--e2ee` without a pinned peer public key is refused so a relay cannot MITM the key exchange.
+  - `--e2ee-peer-pubkey` pins the **client's** key on the companion. It does not pin the companion's key on the client. Without a client-side pin of the companion key, a relay could substitute that key and read the client's requests. No client in this repository pins the companion key today.
 
 ---
 
@@ -62,7 +63,7 @@ Pre-release / staging-gated target architecture for suite-level notifications, k
 
 ## 4. Project Tracking References
 
-- `AG-INC-006`: Privacy stand-off and browser isolation hardening heritage.
+- `AG-INC-006`: Relay key substitution when the peer key is not pinned, and replay after a repeated key exchange. This id was previously cited here for the privacy stand-off; that citation was wrong.
 - `AG-CR-140`: Single allowlisted upload directory boundary for `upload_file`.
 - `AG-CR-169`: `e2ee_v1` → `e2ee_v2` cryptographic hardening roadmap.
 - `AG-CR-170`: Strict MCP tool input schemas (`additionalProperties: false`).

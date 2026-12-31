@@ -145,8 +145,10 @@ Without `--e2ee`, relay traffic is protected by TLS between the companion and th
 payloads. With `--e2ee`, payloads are encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) and plaintext requests
 are refused. The key exchange itself passes through the relay, so `--e2ee` on `--relay` also requires
 `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) with the MCP client's public key; without it the companion
-stops at startup. With the client's key pinned, the companion only accepts that client, and the relay only forwards
-ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
+stops at startup. With the client's key pinned, the companion only accepts that client. That pin does not make the
+relay unable to read the client's requests: the client must also pin the companion's public key,
+obtained out of band. Without that client-side pin, a relay could substitute the companion key and
+read those requests. Client-side pinning is not implemented in this repository. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
 of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
 
 The companion prefers `e2ee_v2` (separate keys per direction and an encrypted agent name). During the transition it
@@ -260,7 +262,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection). The pinned client public key stops a relay from impersonating that client to the companion. Relay confidentiality also needs the client to pin the companion's public key. Without that pin, a relay could substitute the companion key and read the client's requests. `--e2ee` without the companion's pin of the client key is refused.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 ## Calling-agent brand labels
 
