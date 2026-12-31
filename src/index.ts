@@ -40,6 +40,7 @@ Browser & CDP Options:
   --port <n>                   Loopback debugging port for Firefox BiDi / port mode, 0 = auto
                                (env BROWSER_COMPANION_PORT, default 9222)
   --cdp-port <n>               Opt-in TCP CDP port for Chromium-family browsers, 0 = auto (env BCM_CDP_PORT).
+  --windows-pipe-holder        Opt-in Windows zero-port named-pipe holder for Chromium-family browsers (env BCM_WINDOWS_PIPE_HOLDER=1).
                                WARNING: opens a local control port that other local programs can reach.
                                Default on Linux/macOS: detached browser holder over a private 0700/0600 Unix
                                socket + 32-byte token (Chromium --remote-debugging-pipe with zero TCP ports;

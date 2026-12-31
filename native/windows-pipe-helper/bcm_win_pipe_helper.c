@@ -1,0 +1,1012 @@
+/*
+ * AG-CR-185: Windows zero-port named-pipe helper for Browser Companion MCP.
+ *
+ * Narrow Win32 broker spawned by the detached Node pipe-holder (src/pipe-holder.ts):
+ *   1. Secures the per-instance holder directory and atomically writes cdp.token with an
+ *      owner-only + SYSTEM protected DACL (rejecting reparse points).
+ *   2. Creates the single-instance named pipe with FILE_FLAG_FIRST_PIPE_INSTANCE,
+ *      PIPE_REJECT_REMOTE_CLIENTS, and an explicit protected DACL allowing only the
+ *      current user SID and SYSTEM while denying NETWORK and ANONYMOUS.
+ *   3. Reads back the pipe DACL with GetSecurityInfo and fails closed on any mismatch.
+ *   4. Creates a holder-owned kill-on-close Job Object and launches Chromium with
+ *      --remote-debugging-pipe --remote-debugging-io-pipes=<read>,<write>, restricting
+ *      inherited handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST to those two pipes only.
+ *   5. Forwards raw bytes between the Node holder (over private stdin/stdout anonymous
+ *      pipes) and both Chromium and the single local named-pipe client. Does not parse
+ *      CDP or perform token authentication (auth stays in the Node holder).
+ */
+
+#define _WIN32_WINNT 0x0601
+#define UNICODE
+#define _UNICODE
+
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <fcntl.h>
+#include <io.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Binary frame types between Node pipe-holder and this helper over stdin/stdout. */
+#define FRAME_SPEC_PIPE_NAME   0x01
+#define FRAME_SPEC_HOLDER_DIR  0x02
+#define FRAME_SPEC_TOKEN_PATH  0x03
+#define FRAME_SPEC_TOKEN_DATA  0x04
+#define FRAME_SPEC_BROWSER_BIN 0x05
+#define FRAME_SPEC_BROWSER_ARG 0x06
+#define FRAME_SPEC_GO          0x07
+
+#define FRAME_READY            0x10
+#define FRAME_ERROR            0x11
+#define FRAME_BROWSER_DATA     0x20
+#define FRAME_BROWSER_EXIT     0x21
+#define FRAME_CLIENT_OPEN      0x30
+#define FRAME_CLIENT_DATA      0x31
+#define FRAME_CLIENT_CLOSE     0x32
+#define FRAME_SHUTDOWN         0x40
+
+#define MAX_FRAME_LEN          (4u * 1024u * 1024u)
+#define MAX_SPEC_ARGS          256
+#define IO_CHUNK_BYTES         32768
+
+typedef struct {
+    wchar_t *pipe_name;
+    wchar_t *holder_dir;
+    wchar_t *token_path;
+    uint8_t *token_data;
+    uint32_t token_len;
+    wchar_t *browser_bin;
+    wchar_t *browser_args[MAX_SPEC_ARGS];
+    int browser_arg_count;
+} launch_spec_t;
+
+static CRITICAL_SECTION g_stdout_lock;
+static CRITICAL_SECTION g_client_lock;
+static HANDLE g_shutdown_event = NULL;
+static HANDLE g_pipe = INVALID_HANDLE_VALUE;
+static HANDLE g_browser_write = INVALID_HANDLE_VALUE;
+static HANDLE g_browser_read = INVALID_HANDLE_VALUE;
+static HANDLE g_browser_proc = NULL;
+static HANDLE g_job = NULL;
+static volatile LONG g_client_connected = 0;
+
+static int read_exact(HANDLE h, uint8_t *buf, uint32_t len) {
+    uint32_t got = 0;
+    while (got < len) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf + got, len - got, &n, NULL) || n == 0) {
+            return 0;
+        }
+        got += (uint32_t)n;
+    }
+    return 1;
+}
+
+static int write_exact(HANDLE h, const uint8_t *buf, uint32_t len) {
+    uint32_t sent = 0;
+    while (sent < len) {
+        DWORD n = 0;
+        if (!WriteFile(h, buf + sent, len - sent, &n, NULL) || n == 0) {
+            return 0;
+        }
+        sent += (uint32_t)n;
+    }
+    return 1;
+}
+
+static int send_frame(uint8_t type, const uint8_t *payload, uint32_t len) {
+    uint8_t hdr[5];
+    int ok = 1;
+    hdr[0] = type;
+    hdr[1] = (uint8_t)((len >> 24) & 0xFFu);
+    hdr[2] = (uint8_t)((len >> 16) & 0xFFu);
+    hdr[3] = (uint8_t)((len >> 8) & 0xFFu);
+    hdr[4] = (uint8_t)(len & 0xFFu);
+
+    EnterCriticalSection(&g_stdout_lock);
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!write_exact(h_out, hdr, 5)) {
+        ok = 0;
+    } else if (len > 0 && payload != NULL) {
+        if (!write_exact(h_out, payload, len)) {
+            ok = 0;
+        }
+    }
+    LeaveCriticalSection(&g_stdout_lock);
+    return ok;
+}
+
+static void send_error_msg(const char *msg) {
+    if (!msg) msg = "Windows pipe helper failed";
+    send_frame(FRAME_ERROR, (const uint8_t *)msg, (uint32_t)strlen(msg));
+}
+
+static wchar_t *utf8_to_wide(const uint8_t *src, uint32_t len) {
+    if (len == 0) {
+        wchar_t *empty = (wchar_t *)calloc(1, sizeof(wchar_t));
+        return empty;
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, (int)len, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t *out = (wchar_t *)calloc((size_t)needed + 1, sizeof(wchar_t));
+    if (!out) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, (int)len, out, needed) != needed) {
+        free(out);
+        return NULL;
+    }
+    out[needed] = L'\0';
+    return out;
+}
+
+static int validate_pipe_name(const wchar_t *name) {
+    const wchar_t *prefix = L"\\\\.\\pipe\\bcm-";
+    size_t plen = wcslen(prefix);
+    size_t nlen;
+    if (!name) return 0;
+    nlen = wcslen(name);
+    if (nlen <= plen || nlen > 256) return 0;
+    if (wcsncmp(name, prefix, plen) != 0) return 0;
+    for (size_t i = plen; i < nlen; i++) {
+        wchar_t c = name[i];
+        int ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                 (c >= L'0' && c <= L'9') || c == L'.' || c == L'_' || c == L'-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int get_current_user_sid(PSID *out_sid, wchar_t **out_sid_str) {
+    HANDLE h_tok = NULL;
+    DWORD needed = 0;
+    PTOKEN_USER tu = NULL;
+    DWORD sid_len = 0;
+    PSID sid_copy = NULL;
+    LPWSTR sid_str = NULL;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &h_tok)) return 0;
+    GetTokenInformation(h_tok, TokenUser, NULL, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(h_tok);
+        return 0;
+    }
+    tu = (PTOKEN_USER)malloc(needed);
+    if (!tu || !GetTokenInformation(h_tok, TokenUser, tu, needed, &needed)) {
+        free(tu);
+        CloseHandle(h_tok);
+        return 0;
+    }
+    CloseHandle(h_tok);
+
+    sid_len = GetLengthSid(tu->User.Sid);
+    sid_copy = (PSID)malloc(sid_len);
+    if (!sid_copy || !CopySid(sid_len, sid_copy, tu->User.Sid)) {
+        free(sid_copy);
+        free(tu);
+        return 0;
+    }
+    if (!ConvertSidToStringSidW(sid_copy, &sid_str)) {
+        free(sid_copy);
+        free(tu);
+        return 0;
+    }
+    free(tu);
+    *out_sid = sid_copy;
+    *out_sid_str = sid_str;
+    return 1;
+}
+
+static int build_owner_only_sd(const wchar_t *user_sid_str, PSECURITY_DESCRIPTOR *out_sd) {
+    wchar_t sddl[512];
+    int n = _snwprintf(
+        sddl,
+        sizeof(sddl) / sizeof(sddl[0]),
+        L"D:P(A;;GA;;;%ls)(A;;GA;;;SY)(D;;GA;;;NU)(D;;GA;;;AN)",
+        user_sid_str
+    );
+    if (n <= 0 || n >= (int)(sizeof(sddl) / sizeof(sddl[0]))) return 0;
+    return ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, SDDL_REVISION_1, out_sd, NULL
+    ) ? 1 : 0;
+}
+
+static int create_well_known_sid_buf(WELL_KNOWN_SID_TYPE kind, uint8_t *buf, DWORD *len) {
+    *len = SECURITY_MAX_SID_SIZE;
+    return CreateWellKnownSid(kind, NULL, (PSID)buf, len) ? 1 : 0;
+}
+
+static int is_full_access_mask(ACCESS_MASK m) {
+    return m == GENERIC_ALL || m == FILE_ALL_ACCESS || (m & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
+}
+
+static int verify_pipe_dacl_exact(HANDLE h_pipe, PSID user_sid) {
+    PSECURITY_DESCRIPTOR actual_sd = NULL;
+    PACL actual_dacl = NULL;
+    SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+    DWORD rev = 0;
+    ACL_SIZE_INFORMATION info;
+    uint8_t sys_sid[SECURITY_MAX_SID_SIZE];
+    uint8_t net_sid[SECURITY_MAX_SID_SIZE];
+    uint8_t anon_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sys_len = 0, net_len = 0, anon_len = 0;
+    int seen_user = 0, seen_sys = 0, seen_net = 0, seen_anon = 0;
+
+    if (!create_well_known_sid_buf(WinLocalSystemSid, sys_sid, &sys_len)) return 0;
+    if (!create_well_known_sid_buf(WinNetworkSid, net_sid, &net_len)) return 0;
+    if (!create_well_known_sid_buf(WinAnonymousSid, anon_sid, &anon_len)) return 0;
+
+    if (GetSecurityInfo(
+            h_pipe, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, &actual_dacl, NULL, &actual_sd) != ERROR_SUCCESS) {
+        return 0;
+    }
+    if (!actual_sd || !actual_dacl) {
+        if (actual_sd) LocalFree(actual_sd);
+        return 0;
+    }
+    if (!GetSecurityDescriptorControl(actual_sd, &ctrl, &rev) ||
+        (ctrl & SE_DACL_PROTECTED) == 0) {
+        LocalFree(actual_sd);
+        return 0;
+    }
+    if (!GetAclInformation(actual_dacl, &info, sizeof(info), AclSizeInformation) ||
+        info.AceCount != 4) {
+        LocalFree(actual_sd);
+        return 0;
+    }
+
+    for (DWORD i = 0; i < info.AceCount; i++) {
+        LPVOID ace = NULL;
+        ACE_HEADER *hdr = NULL;
+        if (!GetAce(actual_dacl, i, &ace) || !ace) {
+            LocalFree(actual_sd);
+            return 0;
+        }
+        hdr = (ACE_HEADER *)ace;
+        if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            ACCESS_ALLOWED_ACE *a = (ACCESS_ALLOWED_ACE *)ace;
+            PSID sid = (PSID)&a->SidStart;
+            if (!is_full_access_mask(a->Mask)) {
+                LocalFree(actual_sd);
+                return 0;
+            }
+            if (EqualSid(sid, user_sid)) {
+                seen_user++;
+            } else if (EqualSid(sid, (PSID)sys_sid)) {
+                seen_sys++;
+            } else {
+                LocalFree(actual_sd);
+                return 0;
+            }
+        } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) {
+            ACCESS_DENIED_ACE *d = (ACCESS_DENIED_ACE *)ace;
+            PSID sid = (PSID)&d->SidStart;
+            if (!is_full_access_mask(d->Mask)) {
+                LocalFree(actual_sd);
+                return 0;
+            }
+            if (EqualSid(sid, (PSID)net_sid)) {
+                seen_net++;
+            } else if (EqualSid(sid, (PSID)anon_sid)) {
+                seen_anon++;
+            } else {
+                LocalFree(actual_sd);
+                return 0;
+            }
+        } else {
+            LocalFree(actual_sd);
+            return 0;
+        }
+    }
+
+    LocalFree(actual_sd);
+    return (seen_user == 1 && seen_sys == 1 && seen_net == 1 && seen_anon == 1) ? 1 : 0;
+}
+
+static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa) {
+    DWORD attrs;
+    if (!dir_path || !dir_path[0]) return 0;
+
+    attrs = GetFileAttributesW(dir_path);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
+    } else {
+        /* Create parent if needed, then this directory with owner-only SA. */
+        size_t len = wcslen(dir_path);
+        wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+        if (!copy) return 0;
+        wcscpy(copy, dir_path);
+        while (len > 3 && (copy[len - 1] == L'\\' || copy[len - 1] == L'/')) {
+            copy[--len] = L'\0';
+        }
+        wchar_t *slash = wcsrchr(copy, L'\\');
+        if (!slash) slash = wcsrchr(copy, L'/');
+        if (slash && slash > copy + 2) {
+            *slash = L'\0';
+            if (GetFileAttributesW(copy) == INVALID_FILE_ATTRIBUTES) {
+                if (!ensure_dir_recursive_owner_only(copy, sa)) {
+                    free(copy);
+                    return 0;
+                }
+            } else {
+                DWORD pattrs = GetFileAttributesW(copy);
+                if ((pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                    (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    free(copy);
+                    return 0;
+                }
+            }
+        }
+        free(copy);
+        if (!CreateDirectoryW(dir_path, sa)) {
+            if (GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+        }
+    }
+
+    /* Enforce protected owner-only DACL on the leaf holder directory. */
+    PACL dacl = NULL;
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    if (!GetSecurityDescriptorDacl(sa->lpSecurityDescriptor, &dacl_present, &dacl, &dacl_defaulted) ||
+        !dacl_present || !dacl) {
+        return 0;
+    }
+    if (SetNamedSecurityInfoW(
+            (LPWSTR)dir_path,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            NULL, NULL, dacl, NULL) != ERROR_SUCCESS) {
+        return 0;
+    }
+    return 1;
+}
+
+static int write_token_atomic_owner_only(
+    const wchar_t *token_path,
+    const uint8_t *token_data,
+    uint32_t token_len,
+    SECURITY_ATTRIBUTES *sa
+) {
+    DWORD attrs;
+    wchar_t tmp_path[MAX_PATH + 64];
+    HANDLE hf;
+
+    if (!token_path || !token_data || token_len < 32) return 0;
+    attrs = GetFileAttributesW(token_path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return 0;
+    }
+
+    int n = _snwprintf(
+        tmp_path,
+        sizeof(tmp_path) / sizeof(tmp_path[0]),
+        L"%ls.tmp.%lu",
+        token_path,
+        (unsigned long)GetCurrentProcessId()
+    );
+    if (n <= 0 || n >= (int)(sizeof(tmp_path) / sizeof(tmp_path[0]))) return 0;
+
+    hf = CreateFileW(
+        tmp_path,
+        GENERIC_WRITE,
+        0,
+        sa,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    if (!write_exact(hf, token_data, token_len) || !FlushFileBuffers(hf)) {
+        CloseHandle(hf);
+        DeleteFileW(tmp_path);
+        return 0;
+    }
+    CloseHandle(hf);
+
+    if (!MoveFileExW(tmp_path, token_path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp_path);
+        return 0;
+    }
+    return 1;
+}
+
+/* Windows CommandLineToArgvW-compatible argument quoting. */
+static int append_quoted_arg(wchar_t **buf, size_t *cap, size_t *len, const wchar_t *arg) {
+    int needs_quote = (arg[0] == L'\0');
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L' ' || *p == L'\t' || *p == L'"') {
+            needs_quote = 1;
+            break;
+        }
+    }
+    size_t extra = wcslen(arg) * 2 + 8;
+    if (*len + extra >= *cap) {
+        size_t new_cap = (*cap + extra) * 2;
+        wchar_t *nb = (wchar_t *)realloc(*buf, new_cap * sizeof(wchar_t));
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = new_cap;
+    }
+    if (*len > 0) {
+        (*buf)[(*len)++] = L' ';
+    }
+    if (!needs_quote) {
+        size_t alen = wcslen(arg);
+        memcpy(*buf + *len, arg, alen * sizeof(wchar_t));
+        *len += alen;
+        (*buf)[*len] = L'\0';
+        return 1;
+    }
+    (*buf)[(*len)++] = L'"';
+    size_t bs = 0;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'\\') {
+            bs++;
+        } else if (*p == L'"') {
+            for (size_t i = 0; i < bs * 2 + 1; i++) (*buf)[(*len)++] = L'\\';
+            (*buf)[(*len)++] = L'"';
+            bs = 0;
+        } else {
+            for (size_t i = 0; i < bs; i++) (*buf)[(*len)++] = L'\\';
+            bs = 0;
+            (*buf)[(*len)++] = *p;
+        }
+    }
+    for (size_t i = 0; i < bs * 2; i++) (*buf)[(*len)++] = L'\\';
+    (*buf)[(*len)++] = L'"';
+    (*buf)[*len] = L'\0';
+    return 1;
+}
+
+static int launch_browser_with_pipes(
+    const launch_spec_t *spec,
+    HANDLE *out_holder_write,
+    HANDLE *out_holder_read,
+    HANDLE *out_proc,
+    DWORD *out_pid,
+    uint64_t *out_start_ticks,
+    HANDLE *out_job
+) {
+    SECURITY_ATTRIBUTES pipe_sa;
+    HANDLE h_browser_read = INVALID_HANDLE_VALUE;
+    HANDLE h_holder_write = INVALID_HANDLE_VALUE;
+    HANDLE h_holder_read = INVALID_HANDLE_VALUE;
+    HANDLE h_browser_write = INVALID_HANDLE_VALUE;
+    HANDLE h_job = NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+    SIZE_T attr_size = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    STARTUPINFOEXW si;
+    PROCESS_INFORMATION pi;
+    HANDLE inherit_handles[2];
+    wchar_t io_pipes_arg[128];
+    wchar_t *cmdline = NULL;
+    size_t cmd_cap = 1024, cmd_len = 0;
+
+    /* Refuse any --remote-debugging-port arg: zero-port invariant. */
+    for (int i = 0; i < spec->browser_arg_count; i++) {
+        if (wcsncmp(spec->browser_args[i], L"--remote-debugging-port", 23) == 0) {
+            return 0;
+        }
+    }
+
+    ZeroMemory(&pipe_sa, sizeof(pipe_sa));
+    pipe_sa.nLength = sizeof(pipe_sa);
+    pipe_sa.bInheritHandle = FALSE;
+
+    if (!CreatePipe(&h_browser_read, &h_holder_write, &pipe_sa, 65536)) goto fail;
+    if (!CreatePipe(&h_holder_read, &h_browser_write, &pipe_sa, 65536)) goto fail;
+
+    /* Mark ONLY the two browser pipe ends inheritable. */
+    if (!SetHandleInformation(h_browser_read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) goto fail;
+    if (!SetHandleInformation(h_browser_write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) goto fail;
+    if (!SetHandleInformation(h_holder_write, HANDLE_FLAG_INHERIT, 0)) goto fail;
+    if (!SetHandleInformation(h_holder_read, HANDLE_FLAG_INHERIT, 0)) goto fail;
+
+    h_job = CreateJobObjectW(NULL, NULL);
+    if (!h_job) goto fail;
+    ZeroMemory(&jeli, sizeof(jeli));
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) goto fail;
+
+    _snwprintf(
+        io_pipes_arg,
+        sizeof(io_pipes_arg) / sizeof(io_pipes_arg[0]),
+        L"--remote-debugging-io-pipes=%llu,%llu",
+        (unsigned long long)(uintptr_t)h_browser_read,
+        (unsigned long long)(uintptr_t)h_browser_write
+    );
+
+    cmdline = (wchar_t *)calloc(cmd_cap, sizeof(wchar_t));
+    if (!cmdline) goto fail;
+    if (!append_quoted_arg(&cmdline, &cmd_cap, &cmd_len, spec->browser_bin)) goto fail;
+    for (int i = 0; i < spec->browser_arg_count; i++) {
+        if (wcscmp(spec->browser_args[i], L"--remote-debugging-pipe") == 0) continue;
+        if (!append_quoted_arg(&cmdline, &cmd_cap, &cmd_len, spec->browser_args[i])) goto fail;
+    }
+    if (!append_quoted_arg(&cmdline, &cmd_cap, &cmd_len, L"--remote-debugging-pipe")) goto fail;
+    if (!append_quoted_arg(&cmdline, &cmd_cap, &cmd_len, io_pipes_arg)) goto fail;
+
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    if (!attr_list || !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) goto fail;
+
+    inherit_handles[0] = h_browser_read;
+    inherit_handles[1] = h_browser_write;
+    if (!UpdateProcThreadAttribute(
+            attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit_handles, sizeof(inherit_handles), NULL, NULL)) {
+        DeleteProcThreadAttributeList(attr_list);
+        goto fail;
+    }
+
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = attr_list;
+
+    if (!CreateProcessW(
+            spec->browser_bin,
+            cmdline,
+            NULL,
+            NULL,
+            TRUE,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            NULL,
+            NULL,
+            &si.StartupInfo,
+            &pi)) {
+        DeleteProcThreadAttributeList(attr_list);
+        goto fail;
+    }
+    DeleteProcThreadAttributeList(attr_list);
+    free(attr_list);
+    attr_list = NULL;
+    free(cmdline);
+    cmdline = NULL;
+
+    /* Close browser pipe ends in helper immediately after CreateProcessW. */
+    CloseHandle(h_browser_read);
+    CloseHandle(h_browser_write);
+    h_browser_read = INVALID_HANDLE_VALUE;
+    h_browser_write = INVALID_HANDLE_VALUE;
+
+    if (!AssignProcessToJobObject(h_job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        goto fail;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+    uint64_t ticks = 0;
+    if (GetProcessTimes(pi.hProcess, &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        ticks = ((uint64_t)ft_create.dwHighDateTime << 32) | (uint64_t)ft_create.dwLowDateTime;
+    }
+
+    *out_holder_write = h_holder_write;
+    *out_holder_read = h_holder_read;
+    *out_proc = pi.hProcess;
+    *out_pid = pi.dwProcessId;
+    *out_start_ticks = ticks;
+    *out_job = h_job;
+    return 1;
+
+fail:
+    if (attr_list) free(attr_list);
+    if (cmdline) free(cmdline);
+    if (h_browser_read != INVALID_HANDLE_VALUE) CloseHandle(h_browser_read);
+    if (h_browser_write != INVALID_HANDLE_VALUE) CloseHandle(h_browser_write);
+    if (h_holder_write != INVALID_HANDLE_VALUE) CloseHandle(h_holder_write);
+    if (h_holder_read != INVALID_HANDLE_VALUE) CloseHandle(h_holder_read);
+    if (h_job) CloseHandle(h_job);
+    return 0;
+}
+
+static DWORD WINAPI browser_reader_thread(LPVOID param) {
+    (void)param;
+    uint8_t buf[IO_CHUNK_BYTES];
+    for (;;) {
+        DWORD n = 0;
+        if (!ReadFile(g_browser_read, buf, sizeof(buf), &n, NULL) || n == 0) {
+            break;
+        }
+        if (!send_frame(FRAME_BROWSER_DATA, buf, (uint32_t)n)) {
+            break;
+        }
+    }
+    DWORD exit_code = 0;
+    if (g_browser_proc) {
+        WaitForSingleObject(g_browser_proc, 5000);
+        GetExitCodeProcess(g_browser_proc, &exit_code);
+    }
+    uint8_t code_buf[4];
+    code_buf[0] = (uint8_t)((exit_code >> 24) & 0xFFu);
+    code_buf[1] = (uint8_t)((exit_code >> 16) & 0xFFu);
+    code_buf[2] = (uint8_t)((exit_code >> 8) & 0xFFu);
+    code_buf[3] = (uint8_t)(exit_code & 0xFFu);
+    send_frame(FRAME_BROWSER_EXIT, code_buf, 4);
+    SetEvent(g_shutdown_event);
+    return 0;
+}
+
+static int write_pipe_overlapped(const uint8_t *buf, uint32_t len) {
+    OVERLAPPED ov;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) return 0;
+    uint32_t sent = 0;
+    int ok = 1;
+    while (sent < len) {
+        DWORD n = 0;
+        ZeroMemory(&ov, sizeof(ov));
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        BOOL res = WriteFile(g_pipe, buf + sent, len - sent, &n, &ov);
+        if (!res) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                ok = 0;
+                break;
+            }
+            HANDLE waits[2] = { ev, g_shutdown_event };
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 5000);
+            if (w != WAIT_OBJECT_0 || !GetOverlappedResult(g_pipe, &ov, &n, FALSE)) {
+                CancelIoEx(g_pipe, &ov);
+                ok = 0;
+                break;
+            }
+        }
+        if (n == 0) {
+            ok = 0;
+            break;
+        }
+        sent += (uint32_t)n;
+    }
+    CloseHandle(ev);
+    return ok;
+}
+
+static DWORD WINAPI pipe_server_thread(LPVOID param) {
+    (void)param;
+    HANDLE io_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    uint8_t buf[IO_CHUNK_BYTES];
+    if (!io_ev) return 1;
+
+    while (WaitForSingleObject(g_shutdown_event, 0) != WAIT_OBJECT_0) {
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ov.hEvent = io_ev;
+        ResetEvent(io_ev);
+
+        BOOL connected = ConnectNamedPipe(g_pipe, &ov);
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { io_ev, g_shutdown_event };
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) {
+                    DWORD dummy = 0;
+                    connected = GetOverlappedResult(g_pipe, &ov, &dummy, FALSE);
+                } else {
+                    CancelIoEx(g_pipe, &ov);
+                    break;
+                }
+            }
+        }
+        if (!connected) {
+            DisconnectNamedPipe(g_pipe);
+            continue;
+        }
+
+        InterlockedExchange(&g_client_connected, 1);
+        if (!send_frame(FRAME_CLIENT_OPEN, NULL, 0)) {
+            DisconnectNamedPipe(g_pipe);
+            InterlockedExchange(&g_client_connected, 0);
+            break;
+        }
+
+        while (WaitForSingleObject(g_shutdown_event, 0) != WAIT_OBJECT_0 &&
+               InterlockedCompareExchange(&g_client_connected, 1, 1) == 1) {
+            DWORD n = 0;
+            ZeroMemory(&ov, sizeof(ov));
+            ov.hEvent = io_ev;
+            ResetEvent(io_ev);
+            BOOL r = ReadFile(g_pipe, buf, sizeof(buf), &n, &ov);
+            if (!r) {
+                DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = { io_ev, g_shutdown_event };
+                    DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    if (w != WAIT_OBJECT_0 || !GetOverlappedResult(g_pipe, &ov, &n, FALSE)) {
+                        CancelIoEx(g_pipe, &ov);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (n == 0) break;
+            if (!send_frame(FRAME_CLIENT_DATA, buf, (uint32_t)n)) {
+                break;
+            }
+        }
+
+        EnterCriticalSection(&g_client_lock);
+        InterlockedExchange(&g_client_connected, 0);
+        DisconnectNamedPipe(g_pipe);
+        LeaveCriticalSection(&g_client_lock);
+        send_frame(FRAME_CLIENT_CLOSE, NULL, 0);
+    }
+
+    CloseHandle(io_ev);
+    return 0;
+}
+
+static int read_launch_spec(HANDLE h_in, launch_spec_t *spec) {
+    uint8_t hdr[5];
+    ZeroMemory(spec, sizeof(*spec));
+    for (;;) {
+        if (!read_exact(h_in, hdr, 5)) return 0;
+        uint8_t type = hdr[0];
+        uint32_t len = ((uint32_t)hdr[1] << 24) | ((uint32_t)hdr[2] << 16) |
+                       ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
+        if (len > MAX_FRAME_LEN) return 0;
+
+        uint8_t *payload = NULL;
+        if (len > 0) {
+            payload = (uint8_t *)malloc(len);
+            if (!payload || !read_exact(h_in, payload, len)) {
+                free(payload);
+                return 0;
+            }
+        }
+
+        if (type == FRAME_SPEC_GO) {
+            free(payload);
+            return (spec->pipe_name && spec->holder_dir && spec->token_path &&
+                    spec->token_data && spec->browser_bin) ? 1 : 0;
+        } else if (type == FRAME_SPEC_PIPE_NAME) {
+            free(spec->pipe_name);
+            spec->pipe_name = utf8_to_wide(payload, len);
+        } else if (type == FRAME_SPEC_HOLDER_DIR) {
+            free(spec->holder_dir);
+            spec->holder_dir = utf8_to_wide(payload, len);
+        } else if (type == FRAME_SPEC_TOKEN_PATH) {
+            free(spec->token_path);
+            spec->token_path = utf8_to_wide(payload, len);
+        } else if (type == FRAME_SPEC_TOKEN_DATA) {
+            free(spec->token_data);
+            spec->token_data = payload;
+            spec->token_len = len;
+            payload = NULL;
+        } else if (type == FRAME_SPEC_BROWSER_BIN) {
+            free(spec->browser_bin);
+            spec->browser_bin = utf8_to_wide(payload, len);
+        } else if (type == FRAME_SPEC_BROWSER_ARG) {
+            if (spec->browser_arg_count >= MAX_SPEC_ARGS) {
+                free(payload);
+                return 0;
+            }
+            wchar_t *w = utf8_to_wide(payload, len);
+            if (!w) {
+                free(payload);
+                return 0;
+            }
+            spec->browser_args[spec->browser_arg_count++] = w;
+        } else {
+            free(payload);
+            return 0;
+        }
+        free(payload);
+    }
+}
+
+static void free_launch_spec(launch_spec_t *spec) {
+    free(spec->pipe_name);
+    free(spec->holder_dir);
+    free(spec->token_path);
+    if (spec->token_data) {
+        SecureZeroMemory(spec->token_data, spec->token_len);
+        free(spec->token_data);
+    }
+    free(spec->browser_bin);
+    for (int i = 0; i < spec->browser_arg_count; i++) {
+        free(spec->browser_args[i]);
+    }
+}
+
+int main(void) {
+    HANDLE h_in;
+    launch_spec_t spec;
+    PSID user_sid = NULL;
+    wchar_t *user_sid_str = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    DWORD browser_pid = 0;
+    uint64_t browser_ticks = 0;
+    HANDLE t_browser = NULL;
+    HANDLE t_pipe = NULL;
+
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    InitializeCriticalSection(&g_stdout_lock);
+    InitializeCriticalSection(&g_client_lock);
+    g_shutdown_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_shutdown_event) return 1;
+
+    h_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!read_launch_spec(h_in, &spec)) {
+        send_error_msg("Invalid or incomplete launch spec");
+        return 1;
+    }
+
+    if (!validate_pipe_name(spec.pipe_name)) {
+        send_error_msg("Invalid Windows named pipe name");
+        free_launch_spec(&spec);
+        return 1;
+    }
+
+    if (!get_current_user_sid(&user_sid, &user_sid_str) || !build_owner_only_sd(user_sid_str, &sd)) {
+        send_error_msg("Failed to build owner-only Windows security descriptor");
+        free_launch_spec(&spec);
+        return 1;
+    }
+
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    if (!ensure_dir_recursive_owner_only(spec.holder_dir, &sa)) {
+        send_error_msg("Failed to secure Windows holder directory (reparse point or ACL failure)");
+        goto cleanup_fail;
+    }
+
+    if (!write_token_atomic_owner_only(spec.token_path, spec.token_data, spec.token_len, &sa)) {
+        send_error_msg("Failed to write owner-only cdp.token file");
+        goto cleanup_fail;
+    }
+    SecureZeroMemory(spec.token_data, spec.token_len);
+
+    g_pipe = CreateNamedPipeW(
+        spec.pipe_name,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        65536,
+        65536,
+        0,
+        &sa
+    );
+    if (g_pipe == INVALID_HANDLE_VALUE) {
+        send_error_msg("CreateNamedPipeW failed (name collision or permission error)");
+        goto cleanup_fail;
+    }
+
+    if (!verify_pipe_dacl_exact(g_pipe, user_sid)) {
+        send_error_msg("Named pipe DACL read-back verification failed");
+        goto cleanup_fail;
+    }
+
+    if (!launch_browser_with_pipes(
+            &spec,
+            &g_browser_write,
+            &g_browser_read,
+            &g_browser_proc,
+            &browser_pid,
+            &browser_ticks,
+            &g_job)) {
+        send_error_msg("Failed to launch Chromium with inherited --remote-debugging-io-pipes");
+        goto cleanup_fail;
+    }
+
+    free_launch_spec(&spec);
+    LocalFree(sd);
+    LocalFree(user_sid_str);
+    free(user_sid);
+    sd = NULL;
+    user_sid_str = NULL;
+    user_sid = NULL;
+
+    char ready_json[256];
+    _snprintf(
+        ready_json,
+        sizeof(ready_json),
+        "{\"ok\":true,\"browser_pid\":%lu,\"browser_start_time\":\"%llu\"}",
+        (unsigned long)browser_pid,
+        (unsigned long long)browser_ticks
+    );
+    if (!send_frame(FRAME_READY, (const uint8_t *)ready_json, (uint32_t)strlen(ready_json))) {
+        goto shutdown_now;
+    }
+
+    t_browser = CreateThread(NULL, 0, browser_reader_thread, NULL, 0, NULL);
+    t_pipe = CreateThread(NULL, 0, pipe_server_thread, NULL, 0, NULL);
+
+    /* Main stdin command loop from the Node pipe-holder. */
+    for (;;) {
+        uint8_t hdr[5];
+        if (!read_exact(h_in, hdr, 5)) break;
+        uint8_t type = hdr[0];
+        uint32_t len = ((uint32_t)hdr[1] << 24) | ((uint32_t)hdr[2] << 16) |
+                       ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
+        if (len > MAX_FRAME_LEN) break;
+
+        uint8_t *payload = NULL;
+        if (len > 0) {
+            payload = (uint8_t *)malloc(len);
+            if (!payload || !read_exact(h_in, payload, len)) {
+                free(payload);
+                break;
+            }
+        }
+
+        if (type == FRAME_BROWSER_DATA) {
+            if (len > 0 && g_browser_write != INVALID_HANDLE_VALUE) {
+                write_exact(g_browser_write, payload, len);
+            }
+        } else if (type == FRAME_CLIENT_DATA) {
+            if (len > 0 && InterlockedCompareExchange(&g_client_connected, 1, 1) == 1) {
+                EnterCriticalSection(&g_client_lock);
+                if (InterlockedCompareExchange(&g_client_connected, 1, 1) == 1) {
+                    if (!write_pipe_overlapped(payload, len)) {
+                        InterlockedExchange(&g_client_connected, 0);
+                        CancelIoEx(g_pipe, NULL);
+                        DisconnectNamedPipe(g_pipe);
+                    }
+                }
+                LeaveCriticalSection(&g_client_lock);
+            }
+        } else if (type == FRAME_CLIENT_CLOSE) {
+            EnterCriticalSection(&g_client_lock);
+            InterlockedExchange(&g_client_connected, 0);
+            CancelIoEx(g_pipe, NULL);
+            DisconnectNamedPipe(g_pipe);
+            LeaveCriticalSection(&g_client_lock);
+        } else if (type == FRAME_SHUTDOWN) {
+            free(payload);
+            break;
+        }
+        free(payload);
+    }
+
+shutdown_now:
+    SetEvent(g_shutdown_event);
+    if (g_pipe != INVALID_HANDLE_VALUE) {
+        CancelIoEx(g_pipe, NULL);
+        DisconnectNamedPipe(g_pipe);
+        CloseHandle(g_pipe);
+        g_pipe = INVALID_HANDLE_VALUE;
+    }
+    if (g_browser_write != INVALID_HANDLE_VALUE) CloseHandle(g_browser_write);
+    if (g_browser_read != INVALID_HANDLE_VALUE) CloseHandle(g_browser_read);
+    if (g_job) CloseHandle(g_job);
+    if (t_pipe) {
+        WaitForSingleObject(t_pipe, 2000);
+        CloseHandle(t_pipe);
+    }
+    if (t_browser) {
+        WaitForSingleObject(t_browser, 2000);
+        CloseHandle(t_browser);
+    }
+    if (g_browser_proc) CloseHandle(g_browser_proc);
+    CloseHandle(g_shutdown_event);
+    DeleteCriticalSection(&g_client_lock);
+    DeleteCriticalSection(&g_stdout_lock);
+    return 0;
+
+cleanup_fail:
+    if (g_pipe != INVALID_HANDLE_VALUE) CloseHandle(g_pipe);
+    if (sd) LocalFree(sd);
+    if (user_sid_str) LocalFree(user_sid_str);
+    if (user_sid) free(user_sid);
+    free_launch_spec(&spec);
+    return 1;
+}

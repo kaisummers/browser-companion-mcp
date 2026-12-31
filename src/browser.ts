@@ -37,6 +37,7 @@ import {
   terminate_process_for_platform,
   use_windows_ephemeral_port,
 } from "./platform_parity.js";
+import { verify_windows_pipe_helper } from "./windows_pipe_holder.js";
 import { BrowserConnectionError, defaultReadCgroup, defaultRunSystemctl, parseSnapUserScopeFromCgroup } from "./owned-state.js";
 import {
   DEFAULT_MAX_PROFILE_SLOTS,
@@ -87,9 +88,13 @@ export function resolve_browser_transport(opts: {
   is_firefox: boolean;
   cdp_port?: number;
   platform?: NodeJS.Platform;
+  windows_pipe_holder?: boolean;
 }): { use_pipe: boolean; transport: BrowserTransportKind } {
   const platform = opts.platform ?? process.platform;
-  const use_pipe = !opts.is_firefox && opts.cdp_port === undefined && platform !== "win32";
+  const use_pipe =
+    !opts.is_firefox &&
+    opts.cdp_port === undefined &&
+    (platform !== "win32" || opts.windows_pipe_holder === true);
   return { use_pipe, transport: use_pipe ? "pipe" : "websocket" };
 }
 
@@ -1195,6 +1200,7 @@ export class BrowserManager {
       is_firefox: isFirefox,
       cdp_port: this.config.cdpPort,
       platform: this.platform,
+      windows_pipe_holder: this.config.windows_pipe_holder,
     });
 
     let port = 0;
@@ -1293,7 +1299,18 @@ export class BrowserManager {
     let direct_log_offset = 0;
 
     if (use_holder) {
-      const holder_paths = pipe_holder_paths(this.companionId, browser_key, protocol);
+      let verified_win_helper_path: string | undefined;
+      if (this.platform === "win32" && use_pipe) {
+        // AG-CR-185: verify helper SHA-256 before spawning; fail closed with zero TCP fallback.
+        const check = verify_windows_pipe_helper({ platform: "win32" });
+        if (!check.ok || !check.helper_path) {
+          throw new PipeHolderStartupError(
+            check.reason ?? "Windows pipe helper is missing or failed SHA-256 verification.",
+          );
+        }
+        verified_win_helper_path = check.helper_path;
+      }
+      const holder_paths = pipe_holder_paths(this.companionId, browser_key, protocol, process.env, this.platform);
       // Clean up stale socket/token ONLY after proving any previously recorded holder is gone.
       const prev = this.readMarker();
       if (prev?.socketPath || prev?.holderPid) {
@@ -1310,7 +1327,7 @@ export class BrowserManager {
           throw new Error(`Existing browser holder (PID ${prev.holderPid}) is still alive for ${this.profileDir}.`);
         }
       }
-      if (fs.existsSync(holder_paths.socket_path)) {
+      if (this.platform !== "win32" && fs.existsSync(holder_paths.socket_path)) {
         const active = await new Promise<boolean>((resolve) => {
           const probe = net.createConnection(holder_paths.socket_path);
           probe.once("connect", () => { probe.destroy(); resolve(true); });
@@ -1321,7 +1338,9 @@ export class BrowserManager {
         }
         cleanup_stale_holder_files({ socket_path: holder_paths.socket_path, token_path: holder_paths.token_path });
       }
-      ensure_and_verify_holder_dir(holder_paths.dir);
+      if (this.platform !== "win32") {
+        ensure_and_verify_holder_dir(holder_paths.dir);
+      }
       const log_offset_before = this.getFileSize(logPath);
       let ready: Awaited<ReturnType<typeof spawn_pipe_holder>>;
       try {
@@ -1334,6 +1353,7 @@ export class BrowserManager {
           socket_dir: holder_paths.dir,
           companion_id: this.companionId,
           ...(use_bidi_holder ? { bidi_port: port, env: firefoxIsolatedEnv(this.profileDir) as Record<string, string> } : {}),
+          ...(this.platform === "win32" && use_pipe ? { pipe_name: holder_paths.socket_path, helper_path: verified_win_helper_path } : {}),
         });
       } catch (err) {
         // AG-INC-030: inspect ONLY bytes appended by THIS launch (plus holder's reason & slot lock check).
@@ -1802,6 +1822,7 @@ export class BrowserManager {
         is_firefox: protocol === "bidi",
         cdp_port: this.config.cdpPort,
         platform: this.platform,
+        windows_pipe_holder: this.config.windows_pipe_holder,
       }).transport;
     return {
       running: !!running,

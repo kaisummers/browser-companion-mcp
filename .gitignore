@@ -7,3 +7,5 @@ bcm-ci-screenshots/
 bcm-prerelease-*/
 bcm-prerelease-report.json
 release-extensions/
+# AG-CR-185: cross-compiled Windows pipe helper binary (built in CI)
+native/windows-pipe-helper/bin/
