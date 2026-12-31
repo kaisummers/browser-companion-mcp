@@ -436,6 +436,7 @@ export interface helper_process_handle {
   kill(): boolean;
   on(event: "error", listener: (err: Error) => void): unknown;
   on(event: "exit", listener: (code: number | null) => void): unknown;
+  on(event: "close", listener: (code: number | null) => void): unknown;
 }
 
 export type helper_spawn_fn = (
@@ -573,9 +574,18 @@ export class WindowsPipeBroker {
     this.proc.on("error", (err) => {
       fail_ready(err instanceof Error ? err : new Error(String(err)));
     });
-    this.proc.on("exit", (code) => {
+    let helper_stderr = "";
+    this.proc.stderr?.on("data", (chunk: Buffer | string) => {
+      if (helper_stderr.length >= 2048) return;
+      helper_stderr = (helper_stderr + String(chunk)).slice(0, 2048);
+    });
+
+    const fail_exit = (code: number | null) => {
       this.closed = true;
-      fail_ready(new Error(`Windows pipe helper exited before ready (code ${String(code)}).`));
+      const detail = helper_stderr.trim();
+      fail_ready(new Error(
+        `Windows pipe helper exited before ready (code ${String(code)}).` + (detail ? " " + detail : ""),
+      ));
       if (this.active_client) {
         const c = this.active_client;
         this.active_client = null;
@@ -583,6 +593,13 @@ export class WindowsPipeBroker {
         c.destroy();
       }
       this.from_browser.push(null);
+    };
+    this.proc.on("exit", (code) => {
+      // stderr may arrive just after exit; close waits until stdio is finished.
+      setTimeout(() => fail_exit(code), 30).unref();
+    });
+    this.proc.on("close", (code) => {
+      fail_exit(code);
     });
 
     helper_stdin.write(encode_helper_launch_spec(spec));
@@ -695,6 +712,27 @@ export interface holder_endpoint_opts {
  * namespace first (no connection side effects); if listing is unavailable, connect briefly.
  * Callers still require the recorded holder PID and start time to be live.
  */
+/**
+ * AG-CR-185: decide whether an existing holder folder or cdp.token owner is acceptable.
+ * Accept the current user SID. Also accept the process token's default owner when that
+ * SID is an enabled group of the token (for example BUILTIN Administrators when elevated).
+ * Any other owner is refused.
+ */
+export function accept_windows_holder_owner(opts: {
+  owner_sid: string;
+  user_sid: string;
+  token_owner_sid: string;
+  token_owner_enabled_group: boolean;
+}): "user" | "default_owner" | "refuse" {
+  const owner = opts.owner_sid.trim().toUpperCase();
+  const user = opts.user_sid.trim().toUpperCase();
+  const token_owner = opts.token_owner_sid.trim().toUpperCase();
+  if (!owner || !user) return "refuse";
+  if (owner === user) return "user";
+  if (token_owner && owner === token_owner && opts.token_owner_enabled_group) return "default_owner";
+  return "refuse";
+}
+
 export async function holder_endpoint_present(socket_path: string | undefined, opts: holder_endpoint_opts = {}): Promise<boolean> {
   if (!socket_path) return false;
   const platform = opts.platform ?? process.platform;

@@ -119,9 +119,21 @@ static int send_frame(uint8_t type, const uint8_t *payload, uint32_t len) {
     return ok;
 }
 
+static int g_fail_exit_code = 1;
+
 static void send_error_msg(const char *msg) {
     if (!msg) msg = "Windows pipe helper failed";
     send_frame(FRAME_ERROR, (const uint8_t *)msg, (uint32_t)strlen(msg));
+}
+
+/* One stderr line per failure. No secrets, and no path beyond the holder folder name. */
+static void helper_stderr_fail(const char *stage, const char *reason, DWORD err, int exit_code) {
+    fprintf(stderr, "bcm_win_pipe_helper: %s: %s (win32 error %lu)\n",
+            stage ? stage : "unknown",
+            reason ? reason : "failed",
+            (unsigned long)err);
+    fflush(stderr);
+    g_fail_exit_code = exit_code;
 }
 
 static wchar_t *utf8_to_wide(const uint8_t *src, uint32_t len) {
@@ -203,7 +215,8 @@ static int build_owner_only_sd(const wchar_t *user_sid_str, PSECURITY_DESCRIPTOR
     int n = _snwprintf(
         sddl,
         sizeof(sddl) / sizeof(sddl[0]),
-        L"D:P(A;;GA;;;%ls)(A;;GA;;;SY)(D;;GA;;;NU)(D;;GA;;;AN)",
+        L"O:%lsD:P(A;;GA;;;%ls)(A;;GA;;;SY)(D;;GA;;;NU)(D;;GA;;;AN)",
+        user_sid_str,
         user_sid_str
     );
     if (n <= 0 || n >= (int)(sizeof(sddl) / sizeof(sddl[0]))) return 0;
@@ -320,75 +333,149 @@ static int is_managed_holder_dir(const wchar_t *dir_path) {
     return 0;
 }
 
-/* The current user must own the directory before its DACL is rewritten. */
-static int dir_owned_by_current_user(const wchar_t *dir_path, PSID user_sid) {
-    PSID owner = NULL;
-    PSECURITY_DESCRIPTOR sd = NULL;
-    int owned = 0;
-    if (GetNamedSecurityInfoW((LPWSTR)dir_path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                              &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS) {
+static PSID g_token_owner_sid = NULL;
+static int g_token_owner_enabled_group = 0;
+static DWORD holder_dir_fail_win32 = 0;
+static const char *holder_dir_fail_reason = "reparse point or ACL failure";
+
+static void note_dir_fail(const char *reason, DWORD err) {
+    holder_dir_fail_reason = reason;
+    holder_dir_fail_win32 = err;
+}
+
+/* Load the process token's default owner (TokenOwner) and whether that SID is an enabled group. */
+static int load_token_default_owner(void) {
+    HANDLE h_tok = NULL;
+    DWORD needed = 0;
+    PTOKEN_OWNER to = NULL;
+    DWORD sid_len = 0;
+    BOOL member = FALSE;
+    if (g_token_owner_sid) return 1;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &h_tok)) return 0;
+    GetTokenInformation(h_tok, TokenOwner, NULL, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(h_tok);
         return 0;
     }
-    if (owner && user_sid && EqualSid(owner, user_sid)) owned = 1;
-    if (sd) LocalFree(sd);
-    return owned;
+    to = (PTOKEN_OWNER)malloc(needed);
+    if (!to || !GetTokenInformation(h_tok, TokenOwner, to, needed, &needed)) {
+        free(to);
+        CloseHandle(h_tok);
+        return 0;
+    }
+    CloseHandle(h_tok);
+    sid_len = GetLengthSid(to->Owner);
+    g_token_owner_sid = (PSID)malloc(sid_len);
+    if (!g_token_owner_sid || !CopySid(sid_len, g_token_owner_sid, to->Owner)) {
+        free(g_token_owner_sid);
+        g_token_owner_sid = NULL;
+        free(to);
+        return 0;
+    }
+    free(to);
+    if (CheckTokenMembership(NULL, g_token_owner_sid, &member) && member) {
+        g_token_owner_enabled_group = 1;
+    }
+    return 1;
 }
 
 /*
- * AG-CR-185: create (if missing) and secure one holder directory: not a reparse point, a directory,
- * owned by the current user, then protected owner-only + SYSTEM DACL (inheritance broken).
- * An existing wider directory is tightened only when the current user owns it; otherwise fail closed.
+ * Owner acceptance for an existing holder folder or cdp.token:
+ *   1 = owner is the current user SID
+ *   2 = owner is TokenOwner and that SID is an enabled group of this token
+ *   0 = any other owner
  */
-static const char *holder_dir_fail_reason = "reparse point or ACL failure";
+static int classify_holder_owner(PSID owner, PSID user_sid) {
+    if (!owner || !user_sid) return 0;
+    if (EqualSid(owner, user_sid)) return 1;
+    if (g_token_owner_sid && EqualSid(owner, g_token_owner_sid) && g_token_owner_enabled_group) return 2;
+    return 0;
+}
 
-static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid, int create_if_missing) {
-    DWORD attrs = GetFileAttributesW(dir_path);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (!create_if_missing) {
-            holder_dir_fail_reason = "directory is missing";
-            return 0;
-        }
-        if (!CreateDirectoryW(dir_path, sa)) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                holder_dir_fail_reason = "could not create directory";
-                return 0;
-            }
-        }
-        attrs = GetFileAttributesW(dir_path);
-        if (attrs == INVALID_FILE_ATTRIBUTES) {
-            holder_dir_fail_reason = "directory is missing after create";
-            return 0;
-        }
-    }
-    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        holder_dir_fail_reason = "directory is a reparse point";
+static int read_object_owner(const wchar_t *path, PSID *out_owner, PSECURITY_DESCRIPTOR *out_sd) {
+    *out_owner = NULL;
+    *out_sd = NULL;
+    if (GetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              out_owner, NULL, NULL, NULL, out_sd) != ERROR_SUCCESS) {
         return 0;
     }
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        holder_dir_fail_reason = "path exists but is not a directory";
-        return 0;
-    }
-    if (!dir_owned_by_current_user(dir_path, user_sid)) {
-        holder_dir_fail_reason = "directory is not owned by the current user";
-        return 0;
-    }
+    return 1;
+}
 
+static int apply_user_owner_and_protected_dacl(const wchar_t *path, SECURITY_ATTRIBUTES *sa, PSID user_sid) {
     PACL dacl = NULL;
     BOOL dacl_present = FALSE;
     BOOL dacl_defaulted = FALSE;
     if (!GetSecurityDescriptorDacl(sa->lpSecurityDescriptor, &dacl_present, &dacl, &dacl_defaulted) ||
         !dacl_present || !dacl) {
+        note_dir_fail("failed to read protected owner-only DACL", GetLastError());
         return 0;
     }
     if (SetNamedSecurityInfoW(
-            (LPWSTR)dir_path,
+            (LPWSTR)path,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            NULL, NULL, dacl, NULL) != ERROR_SUCCESS) {
-        holder_dir_fail_reason = "failed to apply protected owner-only DACL";
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            user_sid, NULL, dacl, NULL) != ERROR_SUCCESS) {
+        note_dir_fail("failed to set current-user owner and protected DACL", GetLastError());
         return 0;
     }
     return 1;
+}
+
+/*
+ * AG-CR-185: create (if missing) and secure one holder directory.
+ * New directories are created with the current user as owner and a protected DACL.
+ * An existing directory is accepted when owned by the current user, or when owned by
+ * this token's default owner if that SID is an enabled group; the owner is then reset
+ * to the current user. Any other owner fails closed. Reparse points are refused.
+ */
+static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid, int create_if_missing) {
+    DWORD attrs = GetFileAttributesW(dir_path);
+    int created = 0;
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (!create_if_missing) {
+            note_dir_fail("directory is missing", GetLastError());
+            return 0;
+        }
+        if (!CreateDirectoryW(dir_path, sa)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_ALREADY_EXISTS) {
+                note_dir_fail("could not create directory", err);
+                return 0;
+            }
+        } else {
+            created = 1;
+        }
+        attrs = GetFileAttributesW(dir_path);
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            note_dir_fail("directory is missing after create", GetLastError());
+            return 0;
+        }
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        note_dir_fail("directory is a reparse point", ERROR_CANT_ACCESS_FILE);
+        return 0;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        note_dir_fail("path exists but is not a directory", ERROR_DIRECTORY);
+        return 0;
+    }
+    if (!created) {
+        PSID owner = NULL;
+        PSECURITY_DESCRIPTOR osd = NULL;
+        int kind;
+        if (!read_object_owner(dir_path, &owner, &osd)) {
+            note_dir_fail("could not read directory owner", GetLastError());
+            return 0;
+        }
+        kind = classify_holder_owner(owner, user_sid);
+        if (osd) LocalFree(osd);
+        if (kind == 0) {
+            note_dir_fail("directory owner is neither the current user nor this token's enabled default owner; delete browser-companion-mcp with rmdir /s /q \"%LOCALAPPDATA%\\browser-companion-mcp\" and run again", ERROR_ACCESS_DENIED);
+            return 0;
+        }
+    }
+    return apply_user_owner_and_protected_dacl(dir_path, sa, user_sid);
 }
 
 static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid) {
@@ -416,7 +503,7 @@ static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATT
                 }
             } else {
                 if (!CreateDirectoryW(copy, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
-                    holder_dir_fail_reason = "could not create parent directory";
+                    note_dir_fail("could not create parent directory", GetLastError());
                     free(copy);
                     return 0;
                 }
@@ -424,7 +511,7 @@ static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATT
                 if (pattrs == INVALID_FILE_ATTRIBUTES ||
                     (pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
                     (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                    holder_dir_fail_reason = "parent directory is a reparse point or not a directory";
+                    note_dir_fail("parent directory is a reparse point or not a directory", GetLastError());
                     free(copy);
                     return 0;
                 }
@@ -438,6 +525,7 @@ static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATT
             DWORD pattrs = GetFileAttributesW(copy);
             if ((pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
                 (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                note_dir_fail("parent directory is a reparse point or not a directory", GetLastError());
                 free(copy);
                 return 0;
             }
@@ -461,7 +549,29 @@ static int write_token_atomic_owner_only(
     if (!token_path || !token_data || token_len < 32) return 0;
     attrs = GetFileAttributesW(token_path);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        note_dir_fail("cdp.token is a reparse point", ERROR_CANT_ACCESS_FILE);
         return 0;
+    }
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        PSID owner = NULL;
+        PSECURITY_DESCRIPTOR osd = NULL;
+        PSID user_sid = NULL;
+        BOOL owner_defaulted = FALSE;
+        int kind;
+        if (!GetSecurityDescriptorOwner(sa->lpSecurityDescriptor, &user_sid, &owner_defaulted) || !user_sid) {
+            note_dir_fail("could not read current user SID", GetLastError());
+            return 0;
+        }
+        if (!read_object_owner(token_path, &owner, &osd)) {
+            note_dir_fail("could not read cdp.token owner", GetLastError());
+            return 0;
+        }
+        kind = classify_holder_owner(owner, user_sid);
+        if (osd) LocalFree(osd);
+        if (kind == 0) {
+            note_dir_fail("cdp.token owner is neither the current user nor this token's enabled default owner; delete browser-companion-mcp with rmdir /s /q \"%LOCALAPPDATA%\\browser-companion-mcp\" and run again", ERROR_ACCESS_DENIED);
+            return 0;
+        }
     }
 
     int n = _snwprintf(
@@ -491,8 +601,18 @@ static int write_token_atomic_owner_only(
     CloseHandle(hf);
 
     if (!MoveFileExW(tmp_path, token_path, MOVEFILE_REPLACE_EXISTING)) {
+        note_dir_fail("could not replace cdp.token", GetLastError());
         DeleteFileW(tmp_path);
         return 0;
+    }
+    {
+        PSID user_sid = NULL;
+        BOOL owner_defaulted = FALSE;
+        if (!GetSecurityDescriptorOwner(sa->lpSecurityDescriptor, &user_sid, &owner_defaulted) || !user_sid) {
+            note_dir_fail("could not read current user SID", GetLastError());
+            return 0;
+        }
+        if (!apply_user_owner_and_protected_dacl(token_path, sa, user_sid)) return 0;
     }
     return 1;
 }
@@ -923,24 +1043,30 @@ int main(void) {
     InitializeCriticalSection(&g_stdout_lock);
     InitializeCriticalSection(&g_client_lock);
     g_shutdown_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!g_shutdown_event) return 1;
+    if (!g_shutdown_event) {
+        helper_stderr_fail("init", "could not create shutdown event", GetLastError(), 10);
+        return 10;
+    }
 
     h_in = GetStdHandle(STD_INPUT_HANDLE);
     if (!read_launch_spec(h_in, &spec)) {
         send_error_msg("Invalid or incomplete launch spec");
-        return 1;
+        helper_stderr_fail("launch_spec", "invalid or incomplete launch spec", GetLastError(), 11);
+        return 11;
     }
 
     if (!validate_pipe_name(spec.pipe_name)) {
         send_error_msg("Invalid Windows named pipe name");
+        helper_stderr_fail("pipe_name", "invalid Windows named pipe name", ERROR_INVALID_NAME, 12);
         free_launch_spec(&spec);
-        return 1;
+        return 12;
     }
 
-    if (!get_current_user_sid(&user_sid, &user_sid_str) || !build_owner_only_sd(user_sid_str, &sd)) {
+    if (!get_current_user_sid(&user_sid, &user_sid_str) || !build_owner_only_sd(user_sid_str, &sd) || !load_token_default_owner()) {
         send_error_msg("Failed to build owner-only Windows security descriptor");
+        helper_stderr_fail("security_descriptor", "failed to build owner-only Windows security descriptor", GetLastError(), 13);
         free_launch_spec(&spec);
-        return 1;
+        return 13;
     }
 
     ZeroMemory(&sa, sizeof(sa));
@@ -955,11 +1081,13 @@ int main(void) {
             dir_err[sizeof(dir_err) - 1] = '\0';
             send_error_msg(dir_err);
         }
+        helper_stderr_fail("holder_directory", holder_dir_fail_reason, holder_dir_fail_win32, 14);
         goto cleanup_fail;
     }
 
     if (!write_token_atomic_owner_only(spec.token_path, spec.token_data, spec.token_len, &sa)) {
         send_error_msg("Failed to write owner-only cdp.token file");
+        helper_stderr_fail("cdp_token", holder_dir_fail_reason, holder_dir_fail_win32, 15);
         goto cleanup_fail;
     }
     SecureZeroMemory(spec.token_data, spec.token_len);
@@ -976,11 +1104,13 @@ int main(void) {
     );
     if (g_pipe == INVALID_HANDLE_VALUE) {
         send_error_msg("CreateNamedPipeW failed (name collision or permission error)");
+        helper_stderr_fail("named_pipe", "CreateNamedPipeW failed (name collision or permission error)", GetLastError(), 16);
         goto cleanup_fail;
     }
 
     if (!verify_pipe_dacl_exact(g_pipe, user_sid)) {
         send_error_msg("Named pipe DACL read-back verification failed");
+        helper_stderr_fail("pipe_dacl", "named pipe DACL read-back verification failed", GetLastError(), 17);
         goto cleanup_fail;
     }
 
@@ -993,6 +1123,7 @@ int main(void) {
             &browser_ticks,
             &g_job)) {
         send_error_msg("Failed to launch Chromium with inherited --remote-debugging-io-pipes");
+        helper_stderr_fail("browser_launch", "failed to launch Chromium with inherited --remote-debugging-io-pipes", GetLastError(), 18);
         goto cleanup_fail;
     }
 
@@ -1097,5 +1228,5 @@ cleanup_fail:
     if (user_sid_str) LocalFree(user_sid_str);
     if (user_sid) free(user_sid);
     free_launch_spec(&spec);
-    return 1;
+    return g_fail_exit_code;
 }
