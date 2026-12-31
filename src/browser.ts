@@ -413,6 +413,9 @@ export function writeFirefoxUserPrefs(profileDir: string, restoreSession: boolea
     'user_pref("datareporting.healthreport.uploadEnabled", false);',
     'user_pref("toolkit.telemetry.enabled", false);',
     'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
+    'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
+    'user_pref("browser.aboutwelcome.enabled", false);',
+    'user_pref("remote.active-protocols", 1);',
     'user_pref("browser.newtabpage.enabled", false);',
     `user_pref("browser.sessionstore.resume_from_crash", ${restoreSession ? "true" : "false"});`,
     'user_pref("browser.sessionstore.max_resumed_crashes", 0);',
@@ -579,7 +582,7 @@ export function firefoxIsolatedEnv(profileDir: string, base: NodeJS.ProcessEnv =
 
 /** True when the dedicated Firefox profile shows Firefox actually opened it. */
 export function firefoxProfileWasUsed(profileDir: string): boolean {
-  return ["compatibility.ini", "prefs.js", ".parentlock", "lock"].some((n) => {
+  return ["compatibility.ini", "prefs.js", ".parentlock", "parent.lock", "lock"].some((n) => {
     try { fs.lstatSync(path.join(profileDir, n)); return true; } catch { return false; }
   });
 }
@@ -962,7 +965,10 @@ export class BrowserManager {
           }
         }
         try {
-          adapter = await BidiProtocolAdapter.connect(m.port, { sessionId: m.bidiSessionId, timeoutMs: 5000 });
+          adapter = await BidiProtocolAdapter.connect(m.port, {
+            sessionId: m.bidiSessionId,
+            timeoutMs: launchedNow ? 30_000 : 10_000,
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           throw new BrowserConnectionError({
@@ -1476,8 +1482,10 @@ export class BrowserManager {
       return { ...h, reused: false };
     }
 
-    // AG-INC-043: slow hosted Ubuntu runners can take well over 20s to open the CDP pipe for Edge/Chromium.
-    const endpoint_wait_ms = (process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") ? 45_000 : 20_000;
+    // AG-INC-043 + AG-CR-185: slow CI runners and cold Windows Firefox/Chromium starts can take >20s.
+    const endpoint_wait_ms = (process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true")
+      ? 45_000
+      : (this.platform === "win32" ? 30_000 : 20_000);
     const deadline = Date.now() + endpoint_wait_ms;
     while (Date.now() < deadline) {
       if (!pidAlive(launchedPid) && !groupAlive(launchedPid)) {
@@ -1551,7 +1559,7 @@ export class BrowserManager {
         this.writeMarker(marker);
       }
 
-      const ready = protocol === "bidi" ? Boolean(await probeBidi(port, 1000)) : Boolean(await probeCdp(port, 1000));
+      const ready = protocol === "bidi" ? Boolean((await probeBidi(port, 1500))?.ready) : Boolean(await probeCdp(port, 1000));
       if (ready) {
         if (protocol === "bidi" && !firefoxProfileWasUsed(this.profileDir)) {
           await sleep(500);
@@ -1733,6 +1741,28 @@ export class BrowserManager {
     const running = await this.findRunning();
     if (!running) {
       this.disconnect();
+      const stale = this.readMarker();
+      if (
+        stale &&
+        stale.companionId === this.companionId &&
+        same_profile_path(stale.profileDir, this.profileDir) &&
+        !this.is_alive_fn(stale.pid) &&
+        (!stale.holderPid || !this.is_alive_fn(stale.holderPid))
+      ) {
+        cleanup_stale_holder_files({
+          socket_path: stale.socketPath,
+          token_path: stale.tokenPath,
+          holder_pid: stale.holderPid,
+          holder_start_time: stale.holderStartTime,
+          companion_id: this.companionId,
+        });
+        try { fs.rmSync(this.markerPath(), { force: true }); } catch {}
+        release_profile_slot_claim(this.profileDir);
+        return {
+          stopped: false,
+          message: "Companion browser is not running (cleaned stale state and token files).",
+        };
+      }
       return { stopped: false, message: "Companion browser is not running." };
     }
     let client = this.handle && !this.handle.client.isClosed ? this.handle.client : undefined;
@@ -1773,11 +1803,19 @@ export class BrowserManager {
       };
       let holder_gone = await wait_holder_exit(3000);
       if (!holder_gone && is_holder_process_alive(running.holderPid, running.holderStartTime, this.companionId)) {
-        try { process.kill(running.holderPid, "SIGTERM"); } catch {}
+        if (this.platform === "win32") {
+          await terminate_process_for_platform(running.holderPid, { platform: "win32", force: false });
+        } else {
+          try { process.kill(running.holderPid, "SIGTERM"); } catch {}
+        }
         holder_gone = await wait_holder_exit(3000);
       }
       if (!holder_gone && is_holder_process_alive(running.holderPid, running.holderStartTime, this.companionId)) {
-        try { process.kill(running.holderPid, "SIGKILL"); } catch {}
+        if (this.platform === "win32") {
+          await terminate_process_for_platform(running.holderPid, { platform: "win32", force: true });
+        } else {
+          try { process.kill(running.holderPid, "SIGKILL"); } catch {}
+        }
         await wait_holder_exit(2000);
       }
       cleanup_stale_holder_files({

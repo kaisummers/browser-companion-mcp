@@ -511,6 +511,7 @@ export async function spawn_pipe_holder(
     [entry, "--companion-id", spec.companion_id, "--browser-key", spec.browser_key],
     {
       detached: true,
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     },
@@ -1375,13 +1376,15 @@ async function run_windows_cdp_holder_daemon(
   process.on("SIGTERM", () => { void terminate_and_exit(0); });
   process.on("SIGINT", () => { void terminate_and_exit(0); });
 
+  // AG-CR-185: use get_process_start_time (same PowerShell .NET Ticks source as verification)
+  // rather than the helper's Win32 FILETIME, which has a different epoch (1601 vs 0001).
   const ready: PipeHolderReady = {
     ok: true,
     protocol: "cdp",
     holder_pid: process.pid,
     holder_start_time: get_process_start_time(process.pid) ?? undefined,
     browser_pid: broker_ready.browser_pid,
-    browser_start_time: broker_ready.browser_start_time ?? get_process_start_time(broker_ready.browser_pid) ?? undefined,
+    browser_start_time: get_process_start_time(broker_ready.browser_pid) ?? undefined,
     socket_path: pipe_name,
     token_path,
   };

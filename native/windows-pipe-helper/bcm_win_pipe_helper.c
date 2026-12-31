@@ -402,21 +402,29 @@ static int read_object_owner(const wchar_t *path, PSID *out_owner, PSECURITY_DES
     return 1;
 }
 
-static int apply_user_owner_and_protected_dacl(const wchar_t *path, SECURITY_ATTRIBUTES *sa, PSID user_sid) {
+static int apply_user_owner_and_protected_dacl(const wchar_t *path, SECURITY_ATTRIBUTES *sa, PSID user_sid, int set_owner) {
     PACL dacl = NULL;
     BOOL dacl_present = FALSE;
     BOOL dacl_defaulted = FALSE;
+    SECURITY_INFORMATION sec_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    if (set_owner) sec_info |= OWNER_SECURITY_INFORMATION;
     if (!GetSecurityDescriptorDacl(sa->lpSecurityDescriptor, &dacl_present, &dacl, &dacl_defaulted) ||
         !dacl_present || !dacl) {
         note_dir_fail("failed to read protected owner-only DACL", GetLastError());
         return 0;
     }
-    if (SetNamedSecurityInfoW(
+    DWORD status = SetNamedSecurityInfoW(
             (LPWSTR)path,
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            user_sid, NULL, dacl, NULL) != ERROR_SUCCESS) {
-        note_dir_fail("failed to set current-user owner and protected DACL", GetLastError());
+            sec_info,
+            set_owner ? user_sid : NULL, NULL, dacl, NULL);
+    if (status != ERROR_SUCCESS) {
+        note_dir_fail(
+            set_owner
+                ? "failed to set current-user owner and protected DACL"
+                : "failed to apply protected owner-only DACL",
+            status
+        );
         return 0;
     }
     return 1;
@@ -460,7 +468,8 @@ static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *s
         note_dir_fail("path exists but is not a directory", ERROR_DIRECTORY);
         return 0;
     }
-    if (!created) {
+    int need_set_owner = 0;
+    {
         PSID owner = NULL;
         PSECURITY_DESCRIPTOR osd = NULL;
         int kind;
@@ -470,12 +479,13 @@ static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *s
         }
         kind = classify_holder_owner(owner, user_sid);
         if (osd) LocalFree(osd);
-        if (kind == 0) {
+        if (!created && kind == 0) {
             note_dir_fail("directory owner is neither the current user nor this token's enabled default owner; delete browser-companion-mcp with rmdir /s /q \"%LOCALAPPDATA%\\browser-companion-mcp\" and run again", ERROR_ACCESS_DENIED);
             return 0;
         }
+        if (kind != 1) need_set_owner = 1;
     }
-    return apply_user_owner_and_protected_dacl(dir_path, sa, user_sid);
+    return apply_user_owner_and_protected_dacl(dir_path, sa, user_sid, need_set_owner);
 }
 
 static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid) {
@@ -612,7 +622,14 @@ static int write_token_atomic_owner_only(
             note_dir_fail("could not read current user SID", GetLastError());
             return 0;
         }
-        if (!apply_user_owner_and_protected_dacl(token_path, sa, user_sid)) return 0;
+        int need_set_owner = 0;
+        PSID tok_owner = NULL;
+        PSECURITY_DESCRIPTOR tok_osd = NULL;
+        if (read_object_owner(token_path, &tok_owner, &tok_osd)) {
+            if (!tok_owner || !EqualSid(tok_owner, user_sid)) need_set_owner = 1;
+            if (tok_osd) LocalFree(tok_osd);
+        }
+        if (!apply_user_owner_and_protected_dacl(token_path, sa, user_sid, need_set_owner)) return 0;
     }
     return 1;
 }
@@ -1103,8 +1120,15 @@ int main(void) {
         &sa
     );
     if (g_pipe == INVALID_HANDLE_VALUE) {
-        send_error_msg("CreateNamedPipeW failed (name collision or permission error)");
-        helper_stderr_fail("named_pipe", "CreateNamedPipeW failed (name collision or permission error)", GetLastError(), 16);
+        DWORD pipe_err = GetLastError();
+        if (pipe_err == ERROR_ACCESS_DENIED || pipe_err == ERROR_PIPE_BUSY) {
+            const char *collision_msg = "pipe name already in use by another holder (collision); refusing to start";
+            send_error_msg(collision_msg);
+            helper_stderr_fail("named_pipe", collision_msg, pipe_err, 16);
+        } else {
+            send_error_msg("CreateNamedPipeW failed (name collision or permission error)");
+            helper_stderr_fail("named_pipe", "CreateNamedPipeW failed (name collision or permission error)", pipe_err, 16);
+        }
         goto cleanup_fail;
     }
 
