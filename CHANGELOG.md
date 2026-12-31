@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - AG-CR-033
+
+### Fixed
+- Relay API key store: check Secret Service lock state without unlocking, stop and kill external commands after 4 seconds, and run secret-tool only from `/usr/bin/secret-tool` or `/usr/local/bin/secret-tool`. If the lock state cannot be checked, secure storage is treated as unavailable.
+
 ## [Unreleased] - AG-INC-047
 
 ### Added
