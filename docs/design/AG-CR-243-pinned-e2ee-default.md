@@ -2,7 +2,7 @@
 
 Status: approved by Kai on 31 Dec 2026 at 17:30 (UK time), with one change from the earlier proposal: relay E2EE with a pinned peer key is **always on straight away**. There is no sunset period and no off switch.
 
-This note records the companion-side behaviour built on `fix/ag-cr-243-relay-e2ee-pin` (MR !37), and proposes a client bridge that is not built yet.
+This note records the companion-side behaviour built on `fix/ag-cr-243-relay-e2ee-pin` (MR !37) and the lasting companion identity key + local stdio client bridge approved by Kai on 31 Dec 2026 at 18:07 (UK time) and built on `feat/ag-cr-243-identity-key-bridge`.
 
 ## 1. Decision, 31 Dec 2026
 
@@ -24,7 +24,7 @@ Kai approved AG-CR-243 and replaced the sunset and off-switch proposal with alwa
 - `--e2ee-peer-pubkey` is the **MCP client's** 32-byte X25519 public key. A later peer key that does not match that pin is rejected (`setPeerPublicKey`).
 - `--no-e2ee` remains an unknown argument and stops startup. It has no effect.
 - Local mode: `--e2ee` and `BCM_E2EE` keep their previous meaning. Local stdio and HTTP do not use relay encryption. This change does not add a "not needed in local mode" message.
-- The companion key is generated for each process. At relay startup the companion writes its public key and SHA-256 fingerprint to local stderr. That line is not a relay frame and is not a trust source if copied from the relay.
+- Each companion instance has a lasting Ed25519 identity key (stored in the OS keyring via the AG-CR-033 secret-service backend when available, otherwise an owner-only `0600` file inside a `0700` directory). Per-session ephemeral X25519 keys still perform ECDH key agreement and encryption. In `e2ee_kx_v2` `key_exchange` frames, the companion signs its ephemeral X25519 public key with its lasting Ed25519 identity key (`kx_v`, `identityPubKey`, `identitySig`). At relay startup the companion writes its lasting identity public key and grouped SHA-256 fingerprint to local stderr only. Rotation happens only via `browser-companion-mcp rotate-identity --confirm`.
 
 "Pinned" for relay confidentiality means both pins: the companion pins the client key, and the client pins the companion key. Turning encryption on without the client-side pin is not enough.
 
@@ -44,9 +44,9 @@ Rotation: the companion shows a new fingerprint locally. The client keeps the ol
 
 UX: show the fingerprint in grouped hex, say where it was read from, and require an explicit confirm. A mismatch says that the companion key changed and that the relay may have substituted it. Do not print private keys.
 
-## 4. Proposed client bridge in this repository
+## 4. Client bridge in this repository (approved 31 Dec 18:07, built)
 
-Proposal only. Kai has not approved building this bridge. Do not treat this section as implemented.
+Approved by Kai on 31 Dec 2026 at 18:07 (UK time) alongside the lasting per-instance companion Ed25519 identity key, and implemented in `src/identity_key_store.ts`, `src/pin_store.ts`, `src/bridge.ts`, `src/relay.ts`, and `src/index.ts`.
 
 There is no relay client in this repository today. `E2eeSession` already supports `role: "client"`, including e2ee_v2 directional keys. That client role is used by tests. It can be reused by a bridge; it does not itself pin the companion key or speak MCP over stdio to an AI client.
 
@@ -93,7 +93,10 @@ Open questions:
 - (P) Pin file location. Safe default: owner-only file under the instance data directory.
 - (P) Whether trust on first use is offered at all. Safe default: only with an explicit local confirm.
 - (P) Client repository if the bridge is not shipped here. Safe default: keep the proposal in this repository until Kai decides.
-- (P) Persistent companion identity key, so the fingerprint survives a restart. Safe default: document that the current companion key is per process, and do not add persistence in this change.
+- **Resolved (approved 31 Dec 18:07):** Persistent per-instance Ed25519 identity key stored in OS keyring or `0600`/`0700` file, signing per-session ephemeral X25519 keys (`e2ee_kx_v2`), rotated only via `rotate-identity --confirm`.
+- (P) Bridge client X25519 key persistence: stored per instance in an owner-only `0600` file (`bridge-client-key.json`) and printable via `bridge --print-client-pubkey` so the companion's `--e2ee-peer-pubkey` pin stays valid across bridge restarts.
+- (P) Pairing code prefix `bcm-pin-v1:` accepted by `--pin` alongside raw 43-char base64url Ed25519 pubkey and 64-hex SHA-256 fingerprint (with optional `sha256:` prefix, spaces, or colons).
+- (P) Explicit rotation replace flag on bridge: `--pin <new> --replace-pin` (verifies live `e2ee_kx_v2` handshake against `<new>` before overwriting the saved pin).
 
 ## 5. Replay
 
@@ -107,4 +110,4 @@ In this project's ITSM, AG-INC-006 is the relay key-substitution and replay inci
 
 Relay callers that previously started `--relay` without a pin must pass `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` with the MCP client's public key. Remove `BCM_E2EE=0` if it is set. `--e2ee` may stay, but it is no longer required.
 
-Until the pinned client bridge exists, a client that does not pin the companion key is unsupported and unsafe for relay confidentiality.
+Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` as the only supported relay client. With both pins verified out of band, MCP payloads are end-to-end encrypted; outer transport metadata (connection timing, frame sizes, correlation IDs) remains visible to the relay.

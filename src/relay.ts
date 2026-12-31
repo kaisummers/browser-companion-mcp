@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { CompanionConfig } from "./config.js";
@@ -15,6 +17,12 @@ import {
 } from "./e2ee.js";
 import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
+import {
+  load_or_create_identity_key,
+  sign_ephemeral_key_exchange,
+  type Ed25519IdentityKeyPair,
+  type IdentityKeyStoreOptions,
+} from "./identity_key_store.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
@@ -46,12 +54,19 @@ export interface RelayClientOptions {
    * Every takeover is logged.
    */
   takeover?: boolean;
+  /** Companion instance name used to scope the lasting Ed25519 identity key (default: "default"). */
+  instance?: string;
+  /** Pre-loaded lasting Ed25519 identity key (optional; loaded or created per instance if omitted). */
+  identity_key?: Ed25519IdentityKeyPair;
+  /** Override options for the lasting identity key store (data_dir, disable_keyring, etc.). */
+  identity_key_store_options?: IdentityKeyStoreOptions;
   onPermanentClose?: (code: number, reason: string) => void;
 }
 
 export interface RelayClientHandle {
   companion: Companion;
   e2ee?: E2eeSession;
+  identity_key?: Ed25519IdentityKeyPair;
   readonly connected: boolean;
   readonly sessionId?: string;
   readonly permanentCloseCode?: number;
@@ -75,6 +90,7 @@ interface RelayKeyExchangeFrame {
   salt?: string;
   v?: E2eeVersion;
   supportedVersions?: string[];
+  reply?: boolean;
 }
 
 interface RelayMcpRequestFrame {
@@ -371,6 +387,13 @@ export async function startRelayClient(
   }
 
   const allow_v1_fallback = !options.e2eeRequireV2;
+  const is_temp_profile = path.resolve(config.profileDir).startsWith(path.resolve(os.tmpdir()) + path.sep);
+  const identity_opts: IdentityKeyStoreOptions = options.identity_key_store_options ?? {
+    instance: options.instance ?? config.instance,
+    ...(is_temp_profile ? { data_dir: path.join(config.profileDir, "identity"), disable_keyring: true } : {}),
+  };
+  const identity_key = options.identity_key ?? (await load_or_create_identity_key(identity_opts));
+
   const e2ee = e2eeEnabled
     ? new E2eeSession({
         pinnedPeerPubKey: options.e2eePeerPubKey,
@@ -382,11 +405,17 @@ export async function startRelayClient(
   // Local stderr only. This fingerprint is not a relay frame and must not be taken from the relay.
   if (e2ee) {
     log(
-      "browser-companion-mcp: companion E2EE public key " +
-        e2ee.publicKeyBase64Url +
+      "browser-companion-mcp: companion identity public key " +
+        identity_key.public_key_b64 +
         " fingerprint sha256 " +
+        identity_key.fingerprint_grouped +
+        " (local only; give this to the client bridge via --pin out of band; do not trust a fingerprint received through the relay). " +
+        "Persisted across restarts (" +
+        identity_key.storage +
+        "); rotate only with: browser-companion-mcp rotate-identity --confirm. " +
+        "Session ephemeral X25519 key fingerprint sha256 " +
         e2ee_public_key_fingerprint(e2ee.publicKeyBase64Url) +
-        " (local only; give this to the client out of band; do not trust a fingerprint received through the relay). The companion key is generated for this process.",
+        ".",
     );
   }
   let active_e2ee_version: E2eeVersion = allow_v1_fallback ? E2EE_VERSION : E2EE_V2_VERSION;
@@ -478,6 +507,7 @@ export async function startRelayClient(
           pubKey: e2ee.publicKeyBase64Url,
           v: E2EE_V2_VERSION,
           supportedVersions: supported_e2ee_versions,
+          ...sign_ephemeral_key_exchange(identity_key, e2ee.publicKeyBase64Url),
         });
       }
       return;
@@ -488,17 +518,18 @@ export async function startRelayClient(
       const kx = frame as unknown as RelayKeyExchangeFrame;
       if (typeof kx.pubKey !== "string") return;
       try {
-        const wasReady = e2ee.isReady && e2ee.peerPublicKeyBase64Url === kx.pubKey;
         e2ee.setPeerPublicKey(kx.pubKey, kx.salt);
         if (kx.v === E2EE_V2_VERSION || kx.supportedVersions?.includes(E2EE_V2_VERSION)) {
           active_e2ee_version = E2EE_V2_VERSION;
         }
-        if (!wasReady) {
+        if (!kx.reply) {
           sendFrame({
             type: "key_exchange",
             pubKey: e2ee.publicKeyBase64Url,
             v: E2EE_V2_VERSION,
             supportedVersions: supported_e2ee_versions,
+            reply: true,
+            ...sign_ephemeral_key_exchange(identity_key, e2ee.publicKeyBase64Url),
           });
         }
       } catch (err) {
@@ -772,6 +803,7 @@ export async function startRelayClient(
   return {
     companion,
     e2ee,
+    identity_key,
     get connected() { return connected; },
     get sessionId() { return sessionId; },
     get permanentCloseCode() { return permanentCloseCode; },
