@@ -10,6 +10,12 @@ All notable changes to `browser-companion-mcp` are documented here.
 - At relay startup the companion prints its public key and SHA-256 fingerprint on local stderr, for an out-of-band client pin. That line is not sent through the relay as a trust source.
 - The pinned client bridge is proposed, not built. It is the only supported way to use relay mode once it exists. Until then, clients that do not pin the companion key are unsupported and unsafe. Do not use relay status `companionPubKey` as the pin.
 
+### Security
+- Errors after decrypting a relay request return only the fixed code `invalid_request` or `internal_error`. A request that fails authentication or decryption returns `E2EE_DECRYPT_FAILED`. These error frames never include exception messages or plaintext. When possible, the error frame also carries an encrypted `e2ee` envelope (same AAD as `mcp_response`, containing `{"code": ..., "detail": ...}`). If encryption fails, only the fixed code is sent.
+
+### Deprecated
+- Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only.
+
 ## [Unreleased] - AG-INC-047
 
 ### Added
