@@ -49,6 +49,11 @@ import {
 /** Maximum accepted stdio JSON-RPC line length (16 MiB). */
 export const MAX_BRIDGE_STDIO_LINE_BYTES = 16 * 1024 * 1024;
 
+/** JSON-RPC server error: the relay connection ended before the answer arrived. */
+export const OUTCOME_UNKNOWN_JSONRPC_CODE = -32004;
+export const OUTCOME_UNKNOWN_MESSAGE =
+  "The outcome is unknown: the connection ended before the answer arrived, and the action may have run. Check the page state before retrying.";
+
 /** Strip ASCII/Unicode control characters (including ANSI escapes) and cap length before logging untrusted relay text. */
 function sanitize_relay_log_text(value: unknown, max_len: number, code_only = false): string {
   const raw = typeof value === "string" ? value : "";
@@ -232,11 +237,35 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
   let ping_timer: NodeJS.Timeout | undefined;
   let handshake_timer: NodeJS.Timeout | undefined;
   const queued_requests: QueuedRequest[] = [];
+  /** Requests sent to the companion that have not been answered yet, keyed by correlation id. */
+  const outstanding_requests = new Map<string, string | number>();
   let verified_waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   const send_frame = (obj: unknown): void => {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
+    }
+  };
+
+  const report_unknown_outcomes = (): void => {
+    if (outstanding_requests.size === 0) return;
+    const pending = [...outstanding_requests.values()];
+    outstanding_requests.clear();
+    for (const id of pending) {
+      const reply = {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: OUTCOME_UNKNOWN_JSONRPC_CODE,
+          message: OUTCOME_UNKNOWN_MESSAGE,
+          data: { code: "outcome_unknown" },
+        },
+      };
+      try {
+        output.write(JSON.stringify(reply) + "\n");
+      } catch {
+        // The MCP client may already have closed stdout; the bridge still fails closed.
+      }
     }
   };
 
@@ -246,10 +275,10 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
     verified = false;
     closed = true;
     queued_requests.length = 0;
+    report_unknown_outcomes();
     if (ping_timer) { clearInterval(ping_timer); ping_timer = undefined; }
     if (handshake_timer) { clearTimeout(handshake_timer); handshake_timer = undefined; }
     input.off("data", on_stdin_data);
-    input.off("end", on_stdin_end);
     input.off("end", on_stdin_end);
     log(`FAIL CLOSED: ${err.message}`);
     const waiters = verified_waiters;
@@ -280,6 +309,10 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
       ? pack_encrypted_mcp_request(payload as never)
       : payload;
     const env = e2ee.encrypt(body, aad, active_e2ee_version);
+    const request_id = (payload as { id?: unknown } | null)?.id;
+    if (typeof request_id === "string" || typeof request_id === "number") {
+      outstanding_requests.set(corr_id, request_id);
+    }
     send_frame({ type: "mcp_request", id: corr_id, e2ee: env });
   };
 
@@ -440,6 +473,7 @@ export async function start_relay_bridge(options: BridgeOptions): Promise<Bridge
         : corr_id;
       try {
         const plaintext = e2ee.decrypt(frame.e2ee, resp_aad);
+        outstanding_requests.delete(corr_id);
         output.write(plaintext.trim() + "\n");
       } catch (err) {
         log(`Rejected mcp_response (id=${corr_id}): ${(err as Error).message}`);

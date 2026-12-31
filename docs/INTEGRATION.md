@@ -470,3 +470,5 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 - **Security Net v1.1 Process Gate:** Every staging MR passes the mandatory **24-point Pre-Review Self-Check** (`security-standard` Section 9) followed by `Web Security SME Bot` review before staging merge. Feature branches target `staging` only; `main` merges and releases require explicit owner approval.
 
 See `docs/API.md` (`docs/api.html`), `docs/SECURITY.md` (`docs/security.html`), and `docs/LLM_TLDR.md` for full schemas and protocol details.
+
+If the relay connection drops while the bridge is waiting for an answer, the bridge exits and writes a JSON-RPC error for each request it had already sent and not yet answered: code `-32004`, `data.code` `outcome_unknown`. The message says the outcome is unknown, the action may have run, and the page state should be checked before retrying. No answer does not mean the action did not run.

@@ -121,3 +121,25 @@ Local stderr records only which processing stage failed. Exception messages are 
 ## 9. End of support for legacy e2ee_v1 (C3)
 
 Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only. This date is a placeholder pending confirmation. It does not allow unencrypted relay traffic: relay encryption remains mandatory.
+
+## 10. Recheck of B7, B10, B11 and B12
+
+The companion keeps a session epoch. A greeting that changes the session keys increases it. Each encrypted request remembers the epoch it arrived under. If the epoch has changed by the time the answer, acknowledgement or error would be sent, that reply is dropped. This stops a slow answer for an earlier bridge from being sealed for a later bridge that reused the same request number.
+
+A repeated plain greeting with the same client key and the same salt does not start a new epoch, so a legacy client that repeats its greeting keeps in-flight answers. Every greeting that carries a `clientNonce` starts a new epoch, because the companion then makes a new `companionNonce` and new keys.
+
+Once a client public key has greeted with a `clientNonce`, the companion refuses a later greeting from that key that has none. The relay's `salt` is then not used. This is remembered only while the companion process runs. After a restart the companion ephemeral key is new, so an earlier salt does not restore earlier keys.
+
+When an identity key is found in the OS keyring, the owner-only keyring marker is written if it is missing. Rotation refuses when the marker is present and the keyring cannot be reached.
+
+## 11. Unknown outcome when an answer is dropped
+
+Dropping an answer that crosses a reconnect means the caller may see no result even though the companion already ran the request. For an action that changes a page, no answer does not mean the action did not run.
+
+The bridge tracks each request id it has sent and not yet received an authenticated answer for. If the bridge then fails closed, including when the relay connection drops after verification, it writes one JSON-RPC error per outstanding id to stdout before exit:
+
+```json
+{"jsonrpc":"2.0","id":2,"error":{"code":-32004,"message":"The outcome is unknown: the connection ended before the answer arrived, and the action may have run. Check the page state before retrying.","data":{"code":"outcome_unknown"}}}
+```
+
+The caller should check the page state before retrying. Requests that were only queued before verification were never sent and are not reported this way. An answered request is removed from the outstanding set, so a later drop does not report it again.

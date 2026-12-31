@@ -320,3 +320,5 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 - **LLM TL;DR (Markdown):** `docs/LLM_TLDR.md`
 - **Integration & Recovery Contract:** `docs/INTEGRATION.md`
 - **Locked Brand & Logo Guide (Final v20):** `docs/brand.html` (Human) · `docs/BRAND.md` (AI-optimised)
+
+If the relay connection drops while the bridge is waiting for an answer, the bridge exits and writes a JSON-RPC error for each request it had already sent and not yet answered: code `-32004`, `data.code` `outcome_unknown`. The message says the outcome is unknown, the action may have run, and the page state should be checked before retrying. No answer does not mean the action did not run.

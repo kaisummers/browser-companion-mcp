@@ -449,7 +449,11 @@ export async function load_or_create_identity_key(opts: IdentityKeyStoreOptions 
 
   if (prepared.state === "secret-service" && prepared.secret_tool) {
     const from_keyring = await read_identity_keyring(prepared.secret_tool, instance, run);
-    if (from_keyring) return from_keyring;
+    if (from_keyring) {
+      // Also for a key made before this note existed, so that a missing keyring never leads to a second identity.
+      if (!has_keyring_marker(dir_path)) write_keyring_marker(dir_path, instance, from_keyring.fingerprint_hex);
+      return from_keyring;
+    }
 
     // Do not silently create a second identity if a file-backed key already exists for this instance.
     const from_file = read_identity_file(file_path, instance);
@@ -502,6 +506,12 @@ export async function rotate_identity_key(
 
   if (prepared.state === "locked") {
     throw new Error("The OS keyring is locked. Unlock it before rotating the companion identity key.");
+  }
+  if (prepared.state !== "secret-service" && has_keyring_marker(dir_path)) {
+    // The old key would still be in the keyring, and would come back into use with it.
+    throw new Error(
+      `Companion identity key for instance "${instance}" is stored in the OS keyring, which is currently unavailable. Refusing to rotate, because the old key could come back into use. Make the keyring available and try again.`,
+    );
   }
 
   let previous_fingerprint_grouped: string | null = null;
