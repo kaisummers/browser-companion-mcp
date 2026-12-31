@@ -339,19 +339,39 @@ static int dir_owned_by_current_user(const wchar_t *dir_path, PSID user_sid) {
  * owned by the current user, then protected owner-only + SYSTEM DACL (inheritance broken).
  * An existing wider directory is tightened only when the current user owns it; otherwise fail closed.
  */
+static const char *holder_dir_fail_reason = "reparse point or ACL failure";
+
 static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *sa, PSID user_sid, int create_if_missing) {
     DWORD attrs = GetFileAttributesW(dir_path);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (!create_if_missing) return 0;
+        if (!create_if_missing) {
+            holder_dir_fail_reason = "directory is missing";
+            return 0;
+        }
         if (!CreateDirectoryW(dir_path, sa)) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+            if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                holder_dir_fail_reason = "could not create directory";
+                return 0;
+            }
         }
         attrs = GetFileAttributesW(dir_path);
-        if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            holder_dir_fail_reason = "directory is missing after create";
+            return 0;
+        }
     }
-    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
-    if (!dir_owned_by_current_user(dir_path, user_sid)) return 0;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        holder_dir_fail_reason = "directory is a reparse point";
+        return 0;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        holder_dir_fail_reason = "path exists but is not a directory";
+        return 0;
+    }
+    if (!dir_owned_by_current_user(dir_path, user_sid)) {
+        holder_dir_fail_reason = "directory is not owned by the current user";
+        return 0;
+    }
 
     PACL dacl = NULL;
     BOOL dacl_present = FALSE;
@@ -365,6 +385,7 @@ static int secure_one_holder_dir(const wchar_t *dir_path, SECURITY_ATTRIBUTES *s
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             NULL, NULL, dacl, NULL) != ERROR_SUCCESS) {
+        holder_dir_fail_reason = "failed to apply protected owner-only DACL";
         return 0;
     }
     return 1;
@@ -387,9 +408,26 @@ static int ensure_dir_recursive_owner_only(const wchar_t *dir_path, SECURITY_ATT
     if (slash && slash > copy + 2) {
         *slash = L'\0';
         if (GetFileAttributesW(copy) == INVALID_FILE_ATTRIBUTES) {
-            if (!ensure_dir_recursive_owner_only(copy, sa, user_sid)) {
-                free(copy);
-                return 0;
+            /* Missing ancestors outside browser-companion-mcp are created but not re-ACL'd. */
+            if (is_managed_holder_dir(copy)) {
+                if (!ensure_dir_recursive_owner_only(copy, sa, user_sid)) {
+                    free(copy);
+                    return 0;
+                }
+            } else {
+                if (!CreateDirectoryW(copy, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                    holder_dir_fail_reason = "could not create parent directory";
+                    free(copy);
+                    return 0;
+                }
+                DWORD pattrs = GetFileAttributesW(copy);
+                if (pattrs == INVALID_FILE_ATTRIBUTES ||
+                    (pattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                    (pattrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    holder_dir_fail_reason = "parent directory is a reparse point or not a directory";
+                    free(copy);
+                    return 0;
+                }
             }
         } else if (is_managed_holder_dir(copy)) {
             if (!ensure_dir_recursive_owner_only(copy, sa, user_sid)) {
@@ -911,7 +949,12 @@ int main(void) {
     sa.bInheritHandle = FALSE;
 
     if (!ensure_dir_recursive_owner_only(spec.holder_dir, &sa, user_sid)) {
-        send_error_msg("Failed to secure Windows holder directory (reparse point or ACL failure)");
+        {
+            char dir_err[256];
+            _snprintf(dir_err, sizeof(dir_err), "Failed to secure Windows holder directory: %s", holder_dir_fail_reason);
+            dir_err[sizeof(dir_err) - 1] = '\0';
+            send_error_msg(dir_err);
+        }
         goto cleanup_fail;
     }
 
