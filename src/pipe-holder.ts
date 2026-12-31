@@ -1248,7 +1248,13 @@ async function run_windows_cdp_holder_daemon(
   const relay = new HolderFrameRelay();
 
   const cleanup_token = () => {
-    try { fs.rmSync(token_path, { force: true }); } catch { /* ignore */ }
+    // Q1: delete cdp.token only if this holder wrote it. A colliding holder must not remove the live token.
+    try {
+      if (!fs.existsSync(token_path)) return;
+      const current = fs.readFileSync(token_path, 'utf8').trim();
+      if (current !== token) return;
+      fs.rmSync(token_path, { force: true });
+    } catch { /* ignore */ }
   };
 
   const terminate_and_exit = async (code: number): Promise<void> => {

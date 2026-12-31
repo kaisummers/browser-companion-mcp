@@ -23,6 +23,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdint.h>
@@ -72,6 +73,19 @@ static HANDLE g_browser_read = INVALID_HANDLE_VALUE;
 static HANDLE g_browser_proc = NULL;
 static HANDLE g_job = NULL;
 static volatile LONG g_client_connected = 0;
+static volatile LONG g_client_seq = 0;
+static volatile LONG g_current_client_id = 0;
+
+static void put_u32_be(uint8_t *out, uint32_t v) {
+    out[0] = (uint8_t)((v >> 24) & 0xFFu);
+    out[1] = (uint8_t)((v >> 16) & 0xFFu);
+    out[2] = (uint8_t)((v >> 8) & 0xFFu);
+    out[3] = (uint8_t)(v & 0xFFu);
+}
+
+static uint32_t get_u32_be(const uint8_t *in) {
+    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) | (uint32_t)in[3];
+}
 
 static int read_exact(HANDLE h, uint8_t *buf, uint32_t len) {
     uint32_t got = 0;
@@ -215,7 +229,7 @@ static int build_owner_only_sd(const wchar_t *user_sid_str, PSECURITY_DESCRIPTOR
     int n = _snwprintf(
         sddl,
         sizeof(sddl) / sizeof(sddl[0]),
-        L"O:%lsD:P(A;;GA;;;%ls)(A;;GA;;;SY)(D;;GA;;;NU)(D;;GA;;;AN)",
+        L"O:%lsD:P(D;;GA;;;NU)(D;;GA;;;AN)(A;;GA;;;%ls)(A;;GA;;;SY)",
         user_sid_str,
         user_sid_str
     );
@@ -926,13 +940,20 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
             continue;
         }
 
+        EnterCriticalSection(&g_client_lock);
         InterlockedExchange(&g_client_connected, 1);
-        if (!send_frame(FRAME_CLIENT_OPEN, NULL, 0)) {
-            DisconnectNamedPipe(g_pipe);
-            InterlockedExchange(&g_client_connected, 0);
-            break;
+        {
+            LONG cid = InterlockedIncrement(&g_client_seq);
+            uint8_t idbuf[4];
+            InterlockedExchange(&g_current_client_id, cid);
+            LeaveCriticalSection(&g_client_lock);
+            put_u32_be(idbuf, (uint32_t)cid);
+            if (!send_frame(FRAME_CLIENT_OPEN, idbuf, 4)) {
+                DisconnectNamedPipe(g_pipe);
+                InterlockedExchange(&g_client_connected, 0);
+                break;
+            }
         }
-
         while (WaitForSingleObject(g_shutdown_event, 0) != WAIT_OBJECT_0 &&
                InterlockedCompareExchange(&g_client_connected, 1, 1) == 1) {
             DWORD n = 0;
@@ -963,7 +984,11 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
         InterlockedExchange(&g_client_connected, 0);
         DisconnectNamedPipe(g_pipe);
         LeaveCriticalSection(&g_client_lock);
-        send_frame(FRAME_CLIENT_CLOSE, NULL, 0);
+        {
+            uint8_t idbuf[4];
+            put_u32_be(idbuf, (uint32_t)InterlockedCompareExchange(&g_current_client_id, 0, 0));
+            send_frame(FRAME_CLIENT_CLOSE, idbuf, 4);
+        }
     }
 
     CloseHandle(io_ev);
@@ -1043,7 +1068,93 @@ static void free_launch_spec(launch_spec_t *spec) {
     }
 }
 
+
+static int verify_token_file_acl(const wchar_t *token_path, PSID user_sid) {
+    DWORD attrs = GetFileAttributesW(token_path);
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL dacl = NULL;
+    SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+    DWORD rev = 0;
+    ACL_SIZE_INFORMATION info;
+    uint8_t sys_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sys_len = 0;
+    int seen_user = 0, seen_sys = 0;
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return 0;
+    if (!create_well_known_sid_buf(WinLocalSystemSid, sys_sid, &sys_len)) return 0;
+    if (GetNamedSecurityInfoW((LPWSTR)token_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return 0;
+    }
+    if (!sd || !dacl) {
+        if (sd) LocalFree(sd);
+        return 0;
+    }
+    if (!GetSecurityDescriptorControl(sd, &ctrl, &rev) || (ctrl & SE_DACL_PROTECTED) == 0) {
+        LocalFree(sd);
+        return 0;
+    }
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+        LocalFree(sd);
+        return 0;
+    }
+    for (DWORD i = 0; i < info.AceCount; i++) {
+        LPVOID ace = NULL;
+        ACE_HEADER *hdr = NULL;
+        if (!GetAce(dacl, i, &ace) || !ace) {
+            LocalFree(sd);
+            return 0;
+        }
+        hdr = (ACE_HEADER *)ace;
+        if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            LocalFree(sd);
+            return 0;
+        }
+        {
+            ACCESS_ALLOWED_ACE *a = (ACCESS_ALLOWED_ACE *)ace;
+            PSID sid = (PSID)&a->SidStart;
+            if ((hdr->AceFlags & INHERITED_ACE) != 0) {
+                LocalFree(sd);
+                return 0;
+            }
+            if (EqualSid(sid, user_sid)) seen_user++;
+            else if (EqualSid(sid, (PSID)sys_sid)) seen_sys++;
+            else {
+                LocalFree(sd);
+                return 0;
+            }
+        }
+    }
+    LocalFree(sd);
+    return (seen_user >= 1 && seen_sys >= 1) ? 1 : 0;
+}
+
 int main(void) {
+    {
+        int wargc = 0;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc >= 2 && wcscmp(wargv[1], L"--verify-token") == 0) {
+            PSID user_sid = NULL;
+            wchar_t *user_sid_str = NULL;
+            int ok;
+            if (wargc < 3 || !wargv[2] || !wargv[2][0]) {
+                LocalFree(wargv);
+                return 2;
+            }
+            if (!get_current_user_sid(&user_sid, &user_sid_str)) {
+                LocalFree(wargv);
+                return 2;
+            }
+            ok = verify_token_file_acl(wargv[2], user_sid);
+            LocalFree(wargv);
+            if (user_sid_str) LocalFree(user_sid_str);
+            free(user_sid);
+            return ok ? 0 : 1;
+        }
+        if (wargv) LocalFree(wargv);
+    }
     HANDLE h_in;
     launch_spec_t spec;
     PSID user_sid = NULL;
@@ -1102,13 +1213,7 @@ int main(void) {
         goto cleanup_fail;
     }
 
-    if (!write_token_atomic_owner_only(spec.token_path, spec.token_data, spec.token_len, &sa)) {
-        send_error_msg("Failed to write owner-only cdp.token file");
-        helper_stderr_fail("cdp_token", holder_dir_fail_reason, holder_dir_fail_win32, 15);
-        goto cleanup_fail;
-    }
-    SecureZeroMemory(spec.token_data, spec.token_len);
-
+    /* Q1: claim the pipe name before writing cdp.token, so a colliding holder never replaces the live token. */
     g_pipe = CreateNamedPipeW(
         spec.pipe_name,
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
@@ -1137,6 +1242,13 @@ int main(void) {
         helper_stderr_fail("pipe_dacl", "named pipe DACL read-back verification failed", GetLastError(), 17);
         goto cleanup_fail;
     }
+
+    if (!write_token_atomic_owner_only(spec.token_path, spec.token_data, spec.token_len, &sa)) {
+        send_error_msg("Failed to write owner-only cdp.token file");
+        helper_stderr_fail("cdp_token", holder_dir_fail_reason, holder_dir_fail_win32, 15);
+        goto cleanup_fail;
+    }
+    SecureZeroMemory(spec.token_data, spec.token_len);
 
     if (!launch_browser_with_pipes(
             &spec,
@@ -1209,10 +1321,15 @@ int main(void) {
                 LeaveCriticalSection(&g_client_lock);
             }
         } else if (type == FRAME_CLIENT_CLOSE) {
+            /* Q2: ignore a close aimed at an older client. */
             EnterCriticalSection(&g_client_lock);
-            InterlockedExchange(&g_client_connected, 0);
-            CancelIoEx(g_pipe, NULL);
-            DisconnectNamedPipe(g_pipe);
+            if (len == 4 && payload &&
+                get_u32_be(payload) == (uint32_t)InterlockedCompareExchange(&g_current_client_id, 0, 0) &&
+                InterlockedCompareExchange(&g_client_connected, 1, 1) == 1) {
+                InterlockedExchange(&g_client_connected, 0);
+                CancelIoEx(g_pipe, NULL);
+                DisconnectNamedPipe(g_pipe);
+            }
             LeaveCriticalSection(&g_client_lock);
         } else if (type == FRAME_SHUTDOWN) {
             free(payload);

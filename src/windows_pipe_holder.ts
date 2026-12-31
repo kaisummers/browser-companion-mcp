@@ -309,13 +309,17 @@ export interface verify_windows_token_opts {
 }
 
 function default_windows_acl_check(target: string, env: NodeJS.ProcessEnv): boolean {
+  // Q3: ask the verified helper to compare SIDs. icacls text breaks on spaces and translated names.
   try {
-    const icacls = windows_system_binary("icacls.exe", env);
-    const out = execFileSync(icacls, [target], { encoding: "utf8", timeout: 5000, windowsHide: true });
-    const user = (env.USERNAME ?? "").trim();
-    const domain = (env.USERDOMAIN ?? "").trim();
-    const principals = [user, domain && user ? `${domain}\\${user}` : ""].filter(Boolean);
-    return parse_icacls_owner_only(out, principals);
+    const verified = verify_windows_pipe_helper({ platform: 'win32', env });
+    if (!verified.ok || !verified.helper_path) return false;
+    execFileSync(verified.helper_path, ['--verify-token', target], {
+      timeout: 8000,
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      env,
+    });
+    return true;
   } catch {
     return false;
   }
@@ -460,6 +464,8 @@ export class WindowsPipeBroker {
   private client_handler?: (stream: Duplex) => void;
   private browser_exit_handler?: (code: number) => void;
   private closed = false;
+  private active_client_id = 0;
+  private suppress_close_echo = false;
 
   constructor(
     helper_path: string,
@@ -557,15 +563,20 @@ export class WindowsPipeBroker {
           this.from_browser.push(null);
           this.browser_exit_handler?.(code);
         } else if (frame.type === HELPER_FRAME_CLIENT_OPEN) {
-          this.open_client_stream();
+          const id = frame.payload.length >= 4 ? frame.payload.readUInt32BE(0) : 0;
+          this.open_client_stream(id);
         } else if (frame.type === HELPER_FRAME_CLIENT_DATA) {
           this.active_client?.push(frame.payload);
         } else if (frame.type === HELPER_FRAME_CLIENT_CLOSE) {
-          if (this.active_client) {
+          const id = frame.payload.length >= 4 ? frame.payload.readUInt32BE(0) : this.active_client_id;
+          // Q2: a close from the helper is for one numbered client. Ignore it if a newer client is active.
+          if (this.active_client && id === this.active_client_id) {
             const c = this.active_client;
             this.active_client = null;
+            this.suppress_close_echo = true;
             c.push(null);
             c.destroy();
+            this.suppress_close_echo = false;
           }
         }
       }
@@ -605,18 +616,21 @@ export class WindowsPipeBroker {
     helper_stdin.write(encode_helper_launch_spec(spec));
   }
 
-  private open_client_stream(): void {
+  private open_client_stream(client_id = 0): void {
     if (this.active_client) {
       this.active_client.push(null);
       this.active_client.destroy();
     }
+    this.active_client_id = client_id;
     const helper_stdin = this.proc.stdin;
     let close_sent = false;
     const send_close = () => {
-      if (close_sent || this.closed || !helper_stdin || helper_stdin.destroyed) return;
+      if (close_sent || this.closed || this.suppress_close_echo || !helper_stdin || helper_stdin.destroyed) return;
       close_sent = true;
       try {
-        helper_stdin.write(encode_helper_frame(HELPER_FRAME_CLIENT_CLOSE));
+        const idbuf = Buffer.alloc(4);
+        idbuf.writeUInt32BE(client_id >>> 0, 0);
+        helper_stdin.write(encode_helper_frame(HELPER_FRAME_CLIENT_CLOSE, idbuf));
       } catch { /* ignore */ }
     };
     const stream = new Duplex({
