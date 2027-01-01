@@ -33,6 +33,7 @@ function suite(label: string, browserPath: string, firefox: boolean) {
     let dir = "";
     let comp: Companion;
     const found: string[] = [];
+    const shadow_events: string[] = [];
 
     before(async () => {
       if (skip) return;
@@ -45,6 +46,35 @@ function suite(label: string, browserPath: string, firefox: boolean) {
         }
         if (req.url?.startsWith("/frame-inner")) {
           res.end(`<!doctype html><title>inner</title><input id="frame_pw" type="password"><script>document.getElementById("frame_pw").type = "text";</script>`);
+          return;
+        }
+        if (req.url?.startsWith("/shadow-event")) {
+          shadow_events.push(decodeURIComponent(req.url.split("?")[1] ?? ""));
+          res.end();
+          return;
+        }
+        if (req.url?.startsWith("/shadow")) {
+          res.end(`<!doctype html><title>shadow</title>
+<div id="early"><template shadowrootmode="open"><input id="plain" type="text"></template></div>
+<div id="late"></div>
+<script>
+addEventListener("load", () => setTimeout(() => {
+  const sr = document.getElementById("late").attachShadow({ mode: "open" });
+  const inp = document.createElement("input");
+  inp.id = "late_field";
+  inp.type = "password";
+  sr.appendChild(inp);
+  inp.type = "text";
+  const send = (v) => fetch("/shadow-event?" + encodeURIComponent(v));
+  const report = (name) => (ev) => send(name + ":" + ev.target.id + ":" + ev.target.value);
+  sr.addEventListener("input", report("late"));
+  document.getElementById("early").shadowRoot.addEventListener("input", report("early"));
+  // An unrelated later mutation makes the watcher rescan; the late root's history is still unknown.
+  document.body.appendChild(document.createElement("p"));
+  const globals = Object.getOwnPropertySymbols(window).some((x) => /bcm/.test(String(x)));
+  send("ready:" + globals);
+}, 50));
+<\/script>`);
           return;
         }
         if (req.url?.startsWith("/srcdoc-host")) {
@@ -116,6 +146,42 @@ function suite(label: string, browserPath: string, firefox: boolean) {
       const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
       assert.equal(saved.includes("FrameEverSecret"), false, saved);
       assert.equal(JSON.stringify(fill).includes("FrameEverSecret"), false, JSON.stringify(fill));
+    });
+
+    test("a post-load open shadow root fails closed while a root observed from the start stays fillable", { skip }, async () => {
+      shadow_events.length = 0;
+      const tab = String((await open(base + "/shadow")).targetId);
+      for (let n = 0; n < 50 && !shadow_events.some((e) => e.startsWith("ready:")); n++) await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(shadow_events.filter((e) => e.startsWith("ready:")), ["ready:false"], "no watcher globals are added to the page");
+      await comp.record_script(tab, { action: "start", keep_typed_text: true, name: "shadow-history" });
+      const late = await comp.fillForm(tab, [{ selector: "shadow=#late >> #late_field", value: "LateShadowSecret" }]);
+      const early = await comp.fillForm(tab, [{ selector: "shadow=#early >> #plain", value: "OrdinaryShadowText" }]);
+      const stopped = await comp.record_script(tab, { action: "stop", save_path: "shadow-history.json" });
+      const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+      assert.equal(saved.includes("LateShadowSecret"), false, saved);
+      assert.equal(JSON.stringify(late).includes("LateShadowSecret"), false, JSON.stringify(late));
+      const late_field = (late.fields as Array<Record<string, unknown>>)[0];
+      assert.equal(late_field?.sensitive, true, JSON.stringify(late));
+      assert.equal(saved.includes("OrdinaryShadowText"), true, saved + JSON.stringify(early));
+
+      const replay = (selector: string, value: string) => comp.replay_script(tab, {
+        script: {
+          schema_version: 1,
+          recorded_at: new Date().toISOString(),
+          start_url: base + "/shadow",
+          steps: [{ step: 1, action: "fill_form", fields: [{ selector, value }] }],
+        },
+      });
+      shadow_events.length = 0;
+      const refused = await replay("shadow=#late >> #late_field", "ReplayShadowSecret");
+      assert.equal(refused.status, "paused_for_person", refused.message);
+      assert.match(refused.message, /shadow-history-unknown/);
+      const allowed = await replay("shadow=#early >> #plain", "ReplayOrdinaryText");
+      assert.equal(allowed.status, "completed", allowed.message);
+      for (let n = 0; n < 20 && !shadow_events.some((e) => e.includes("ReplayOrdinaryText")); n++) await new Promise((r) => setTimeout(r, 100));
+      assert.equal(shadow_events.some((e) => e.includes("ReplayShadowSecret")), false, JSON.stringify(shadow_events));
+      assert.ok(shadow_events.some((e) => e.includes("ReplayOrdinaryText")), JSON.stringify(shadow_events));
+      await comp.closeTab(tab);
     });
 
     test("a text box in a srcdoc frame is treated as sensitive when its history is unknown", { skip }, async () => {
