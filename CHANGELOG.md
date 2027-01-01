@@ -105,7 +105,7 @@ On most websites, replay stops at each box and waits for a person to type. Click
 - **Background scrolling:** Scrolling a page that isn't in front can time out. Bring it to the front first (focus_tab), then scroll.
 - **Two companions:** If you run two companions, give both the same never-visit list.
 - **Very large pages:** Very large pages (over about 50,000 nodes) are locked.
-- **Password boxes that disguise themselves.** The companion locks a page when it sees a password box, including when you press "show password". If a page turns its own password box into ordinary text the moment it is made, the companion can miss it. A screenshot, a page script or the page's own console messages could then show what is in it. Reading the page normally still hides it. We are working on this. Until then, don't let an assistant use a page you don't trust with your passwords.
+- **Password boxes that disguise themselves.** The companion locks a page when it sees a password box, including when you press "show password". If a page turns its own password box into ordinary text the moment it is made, the companion can miss it. A screenshot, a script the assistant runs on the page, or the page's own console messages could then show what is in it, to the page and to the assistant. Reading the page normally still hides it. We are working on this. Until then, don't let an assistant use a page you don't trust with your passwords.
   <!-- Space for an additional Firefox sentence, pending confirmation. -->
 - **Snap Firefox:** Not checked in this beta.
 
