@@ -1,7 +1,7 @@
 # Browser Companion MCP — Security & Key-Exchange Specification (AI-Optimised)
 
 > **Human HTML edition:** `docs/security.html`
-> **Truthfulness notice:** Clearly distinguishes the **live runtime (`e2ee_v1`)** from the **locked RippleWeave family target key-exchange & hardening specification** (staging-gated, tracked in `AG-CR-169`).
+> **Truthfulness notice:** Clearly distinguishes the **live runtime (`e2ee_v1`)** from the **locked RippleWeave family target key-exchange & hardening specification** (staging-gated).
 
 ---
 
@@ -11,8 +11,8 @@ What the <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> local
 
 - **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.
-- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (privacy stand-off; not `AG-INC-006`, which is relay key substitution when the peer key is not pinned).
-- **Single allowlisted upload directory:** `upload_file` accepts files only inside one configured upload directory and rejects filesystem root resolution (`AG-CR-140`).
+- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (privacy stand-off; not relay key substitution when the peer key is not pinned).
+- **Single allowlisted upload directory:** `upload_file` accepts files only inside one configured upload directory and rejects filesystem root resolution.
 - **Outbound `wss://` relay + `e2ee_v1`:**
   - Cleartext `ws://` is refused off loopback.
   - Relay auth token is read from `BCM_RELAY_TOKEN` (never CLI arguments).
@@ -27,7 +27,7 @@ What the <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> local
 
 ## 2. Locked RippleWeave Family Target Key-Exchange Protocol (Suite Integration)
 
-Pre-release / staging-gated target architecture for suite-level notifications, key distribution, and `e2ee_v2` hardening (`AG-CR-169`):
+Pre-release / staging-gated target architecture for suite-level notifications, key distribution, and `e2ee_v2` hardening:
 
 1. **Per-App and Per-User Notify Keypairs — RFC 9180 HPKE Base (P-256):**
    - Suite: `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM` (HPKE Base mode).
@@ -64,13 +64,7 @@ Pre-release / staging-gated target architecture for suite-level notifications, k
 
 ---
 
-## 4. Project Tracking References
-
-- `AG-INC-006`: Relay key substitution when the peer key is not pinned, and replay after a repeated key exchange. This id was previously cited here for the privacy stand-off; that citation was wrong.
-- `AG-CR-140`: Single allowlisted upload directory boundary for `upload_file`.
-- `AG-CR-169`: `e2ee_v1` → `e2ee_v2` cryptographic hardening roadmap.
-- `AG-CR-170`: Strict MCP tool input schemas (`additionalProperties: false`).
-- `AG-CR-171`: Externalise inline CSS/JS in legacy docs pages for strict CSP parity.
+## 4. Session security notes
 
 - **Answers stay with the session that asked (B10):** the companion records the greeting under which each encrypted request arrived. If a later greeting changes the session keys before the answer is ready, the answer or error is dropped and noted only in the companion's local log. A restarted bridge can reuse request numbers, so an old answer must not be sealed with the new session's keys.
 - **No return to a greeting without `clientNonce` (B11):** after a client public key has sent a `clientNonce`, a greeting from that key without one is refused, and the relay's own `salt` is not used for it. Both nonces travel in the open, so a dishonest relay could otherwise rebuild an earlier salt.

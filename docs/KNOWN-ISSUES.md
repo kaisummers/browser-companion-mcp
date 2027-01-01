@@ -42,8 +42,10 @@ These test failures are intermittent and have also appeared on staging. They do 
 - **Personal-browser access:** access granted to tabs in your own browser is lost to the companion if it restarts. The grant remains until it expires or you revoke it from the extension popup.
 - **Dependency:** the `zod` advisory GHSA-mrhx-c7xc-m3w5 is pre-existing and its upgrade is tracked separately.
 - **Recording export:** GIF and MP4 export of recordings is deferred to a later release.
-- **Snap Firefox:** This browser may not work until you have started Firefox once yourself in the normal way. Start Snap Firefox normally once before using it with Browser Companion MCP.
-- **Background scrolling:** Scrolling in a window that's in the background can time out. Bring the window to the front and try again.
+- **Snap Firefox:** Not checked in this beta.
+- **Background scrolling:** Scrolling a page that isn't in front can time out. Bring it to the front first (focus_tab), then scroll.
+- **Two companions:** If you run two companions, give both the same never-visit list.
+- **Very large pages:** Very large pages (over about 50,000 nodes) are locked.
 
 ## Writable browsers
 

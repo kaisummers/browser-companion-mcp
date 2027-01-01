@@ -65,7 +65,7 @@ npm run build
 
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in earlier releases). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
-**Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+**Windows and macOS parity.** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
 When the optional Windows named-pipe holder is enabled, cdp.token is stored so only the current user and SYSTEM can read it. Other programs running as the same user can still read that token.
 
 
@@ -379,7 +379,7 @@ Element references: `extract_page` also returns `frames` and `shadowHosts`. Cont
 
 All tab tools accept `targetId`; it may be omitted when exactly one owned tab is open.
 
-### Tool groups: load only the tools you need (AG-CR-111)
+### Tool groups: load only the tools you need
 
 Start the server with `--tools` to load only some tool groups, which leaves more of the AI's context free. The default is `standard`, which loads the standard groups `core`, `forms`, `debug` and `display`. `all` is the old name for `standard` and behaves exactly the same.
 
@@ -482,7 +482,7 @@ On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` secu
      ```bash
      npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
-   - **Foreground opens (AG-INC-047):** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (never a page title), and helper v6 matches that browser by exact WM_CLASS, refusing if matching windows belong to more than one process. A known PID that matches no window is never retried with PID 0. The helper never returns window titles. After installing helper v6, log out and back in so GNOME Shell loads it.
+   - **Foreground opens:** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (never a page title), and helper v6 matches that browser by exact WM_CLASS, refusing if matching windows belong to more than one process. A known PID that matches no window is never retried with PID 0. The helper never returns window titles. After installing helper v6, log out and back in so GNOME Shell loads it.
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
@@ -511,7 +511,7 @@ browser-companion-mcp --max-profile-slots 10
 BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
 ```
 
-## Opt-in user-browser session mode (AG-CR-131)
+## Opt-in user-browser session mode
 
 Isolated companion profiles and owned-tabs-only remain the secure default: at rest, no tab in your personal browser is visible, listed, or controllable.
 
@@ -633,7 +633,7 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
-### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+### Agent icon on the cursor badge and hand-over banner
 
 The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
 

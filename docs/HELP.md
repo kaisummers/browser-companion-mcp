@@ -317,7 +317,7 @@ Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, C
 
 `--tools core,forms` (or `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`) loads only those tool groups. Groups: `core` (<!-- bcm:generated:tool-group-core-count -->22<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-core-tokens -->5131<!-- /bcm:generated --> tokens), `forms` (<!-- bcm:generated:tool-group-forms-count -->4<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-forms-tokens -->801<!-- /bcm:generated --> tokens), `debug` (<!-- bcm:generated:tool-group-debug-count -->5<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-debug-tokens -->1210<!-- /bcm:generated --> tokens), `display` (<!-- bcm:generated:tool-group-display-count -->9<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-display-tokens -->2083<!-- /bcm:generated --> tokens). The default `standard` loads the standard groups plus `end_user_browser_session` (<!-- bcm:generated:tool-group-standard-count -->41<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-standard-tokens -->9335<!-- /bcm:generated --> tokens). `all` is the old name for `standard` and behaves exactly the same. Restricted groups `network_mock` (<!-- bcm:generated:tool-group-network-mock-count -->3<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-network-mock-tokens -->850<!-- /bcm:generated --> tokens) and `user_browser` (<!-- bcm:generated:tool-group-user-browser-count -->3<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-user-browser-tokens -->630<!-- /bcm:generated --> tokens) load only when named. `--tools` saves context; it is not a privacy control, because `core` can still click, type, extract and take screenshots. `--tools` overrides the environment. Unknown or empty group lists stop startup. The choice is fixed at startup; tools outside the loaded groups are hidden from `tools/list` and refused with `tool '<name>' is disabled by --tools configuration`. `browser_status` shows the active groups under `tool_groups`.
 
-### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+### Agent icon on the cursor badge and hand-over banner
 
 The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
 
@@ -359,6 +359,7 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 - **Security & Key Exchange:** `docs/security.html` (Human) · `docs/SECURITY.md` (AI-optimised)
 - **LLM TL;DR (Markdown):** `docs/LLM_TLDR.md`
 - **Integration & Recovery Contract:** `docs/INTEGRATION.md`
+- **Replay Scripts:** `docs/replay-scripts.html` (Human) · `docs/replay-scripts.md` (Markdown)
 - **Locked Brand & Logo Guide (Final v20):** `docs/brand.html` (Human) · `docs/BRAND.md` (AI-optimised)
 
 If the relay connection drops while the bridge is waiting for an answer, the bridge exits and writes a JSON-RPC error for each request it had already sent and not yet answered: code `-32004`, `data.code` `outcome_unknown`. The message says the outcome is unknown, the action may have run, and the page state should be checked before retrying. No answer does not mean the action did not run.

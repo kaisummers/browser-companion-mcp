@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "name": "Fill a local demo search box",
+  "recorded_at": "2027-01-01T00:00:00.000Z",
+  "start_url": "http://127.0.0.1:8765/index.html",
+  "steps": [
+    {
+      "step": 1,
+      "action": "navigate_tab",
+      "url": "http://127.0.0.1:8765/index.html"
+    },
+    {
+      "step": 2,
+      "action": "wait_for",
+      "text": "Demo home page",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 3,
+      "action": "wait_for",
+      "selector": "#search",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 4,
+      "action": "fill_form",
+      "fields": [
+        {
+          "label": "Search demo items",
+          "value": "apple"
+        }
+      ]
+    },
+    {
+      "step": 5,
+      "action": "wait_for",
+      "text": "Showing: apple",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 6,
+      "action": "type_text",
+      "selector": "#search",
+      "text": "banana",
+      "clear": true,
+      "submit": false
+    },
+    {
+      "step": 7,
+      "action": "wait_for",
+      "text": "Showing: banana",
+      "timeout_ms": 10000
+    }
+  ]
+}

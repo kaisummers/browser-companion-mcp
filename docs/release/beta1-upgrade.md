@@ -59,4 +59,7 @@ On most websites, replay stops at each box and waits for a person to type. Click
 
 - **Human checks:** unresolved. This limitation came in with <!-- bcm:generated:human-check-introduced-version -->0.5.0<!-- /bcm:generated -->, when the private control pipe was added. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
 - Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
-- **Background scrolling:** Scrolling in a window that's in the background can time out. Bring the window to the front and try again.
+- **Background scrolling:** Scrolling a page that isn't in front can time out. Bring it to the front first (focus_tab), then scroll.
+- **Two companions:** If you run two companions, give both the same never-visit list.
+- **Very large pages:** Very large pages (over about 50,000 nodes) are locked.
+- **Snap Firefox:** Not checked in this beta.

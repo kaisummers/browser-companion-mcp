@@ -53,7 +53,7 @@ rippleweave.com is the umbrella brand for the AI suite. a.genticly.com is the te
 ## Verbatim mark (standalone, animated)
 
 ```svg
-<!-- Browser Companion MCP — locked logo, Variant 2 · Guided Cursor (AG-CR-151). Pure SVG + CSS, no external URLs. -->
+<!-- Browser Companion MCP — locked logo, Variant 2 · Guided Cursor. Pure SVG + CSS, no external URLs. -->
 <svg xmlns="http://www.w3.org/2000/svg" class="rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
   <style>
     /* Palette: light by default, dark when the viewer prefers a dark colour scheme. */

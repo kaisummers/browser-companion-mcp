@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "Open a public page and wait",
+  "recorded_at": "2027-01-01T00:00:00.000Z",
+  "start_url": "https://example.com/",
+  "steps": [
+    {
+      "step": 1,
+      "action": "navigate_tab",
+      "url": "https://example.com/"
+    },
+    {
+      "step": 2,
+      "action": "wait_for",
+      "selector": "a[href='https://iana.org/help/example-domains']",
+      "timeout_ms": 10000
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "name": "Scroll a demo page up and down",
+  "recorded_at": "2027-01-01T00:00:00.000Z",
+  "start_url": "http://127.0.0.1:8765/read.html",
+  "steps": [
+    {
+      "step": 1,
+      "action": "navigate_tab",
+      "url": "http://127.0.0.1:8765/read.html"
+    },
+    {
+      "step": 2,
+      "action": "wait_for",
+      "text": "Demo reading page",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 3,
+      "action": "scroll",
+      "delta_x": 0,
+      "delta_y": 600
+    },
+    {
+      "step": 4,
+      "action": "wait_for",
+      "selector": "#middle",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 5,
+      "action": "scroll",
+      "delta_x": 0,
+      "delta_y": 600
+    },
+    {
+      "step": 6,
+      "action": "wait_for",
+      "text": "End of the demo page",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 7,
+      "action": "scroll",
+      "delta_x": 0,
+      "delta_y": -1200
+    }
+  ]
+}
