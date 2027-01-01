@@ -200,8 +200,8 @@ test("deny-sites errors name the rejected rule and the reason in both copies", (
     [" BANK.test/login ", "BANK.test/login", "host contains a path"],
     ["bank.test:443", "bank.test:443", "host rules cannot include a port"],
     ["*://bank.test/*", "*://bank.test/*", "unsupported URL scheme"],
-    ["user@bank.test", "***@bank.test", "rules must not contain user information"],
-    ["https://user:secret@bank.test/", "https://***@bank.test/", "URL rules must not contain user information"],
+    ["user@bank.test", "bank.test", "rules must not contain user information"],
+    ["https://user:secret@bank.test/", "bank.test/", "URL rules must not contain user information"],
     ["bank..test", "bank..test", "host contains an empty label"],
     ["https://bank.test:99999/", "https://bank.test:99999/", "invalid port"],
   ];
@@ -225,10 +225,15 @@ test("deny-sites errors name the rejected rule and the reason in both copies", (
 test("deny-sites errors and stderr redact the entire userinfo", async (t) => {
   const ext = load_extension();
   const cases: Array<[string, string, string[]]> = [
-    ["https://ghp_xxxx@bank.com/", "https://***@bank.com/", ["ghp_xxxx"]],
-    ["https://apikey@host.test/", "https://***@host.test/", ["apikey"]],
-    ["https://user%3Apass@host.test/", "https://***@host.test/", ["user%3Apass", "pass"]],
-    ["https://user:pass@host.test/", "https://***@host.test/", ["user:pass", "pass"]],
+    ["https://ghp_xxxx@bank.com/", "bank.com/", ["ghp_xxxx"]],
+    ["https://apikey@host.test/", "host.test/", ["apikey"]],
+    ["https://user%3Apass@host.test/", "host.test/", ["user%3Apass", "pass"]],
+    ["https://user:pass@host.test/", "host.test/", ["user:pass", "pass"]],
+    ["joe%3Asecret@", "", ["joe", "secret"]],
+    ["secret@", "", ["secret"]],
+    ["joe:secret%2540bank.com", "bank.com", ["joe", "secret"]],
+    ["bank.test/login?token=secret", "bank.test/login", ["secret", "token="]],
+    ["joe:secret@bank.test/login?token=secret", "bank.test/login", ["joe", "secret", "token="]],
   ];
   let captured = "";
   t.mock.method(process.stderr, "write", (chunk: any): boolean => { captured += String(chunk); return true; });
@@ -243,13 +248,13 @@ test("deny-sites errors and stderr redact the entire userinfo", async (t) => {
       } catch (error) {
         const message = String((error as Error).message);
         assert.ok(message.startsWith("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": "), message);
-        assert.ok(message.includes("remove the userinfo@ part and keep the host"), message);
+        if (input.includes("@")) assert.ok(message.includes("remove the userinfo@ part and keep the host"), message);
         outputs.push(message);
       }
     }
     await ext.configure([input]);
     const ack = [...ext.sent].reverse().find(msg => msg.type === "configure_ack");
-    assert.ok(String(ack?.error).includes(shown));
+    assert.ok(String(ack?.error).includes("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": "), String(ack?.error));
     outputs.push(JSON.stringify(ack));
 
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-redact-"));
@@ -262,7 +267,7 @@ test("deny-sites errors and stderr redact the entire userinfo", async (t) => {
         timeout: 10000,
       });
       assert.equal(result.status, 1, result.stderr);
-      assert.ok(result.stderr.includes(shown), result.stderr);
+      assert.ok(result.stderr.includes("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": "), result.stderr);
       outputs.push(result.stderr, result.stdout);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });

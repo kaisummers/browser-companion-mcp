@@ -330,11 +330,10 @@ export function extract_allowed_origin(raw_url: string | undefined): { ok: true;
 export function canonical_deny_rule(raw_rule: unknown): string {
   const fail = (reason: string): never => {
     let shown = typeof raw_rule === "string" ? raw_rule.trim() : String(typeof raw_rule);
-    const userinfo_end = [...shown.matchAll(/@|%40/gi)].reduce((end, match) => (match.index ?? 0) + match[0].length, 0);
-    if (userinfo_end > 0) {
-      const scheme = /^[a-z*][a-z0-9+.*-]*:\/\//i.exec(shown)?.[0] ?? "";
-      shown = scheme + "***@" + shown.slice(userinfo_end);
-    }
+    const userinfo_end = [...shown.matchAll(/@|%(?:25)*40|%25/gi)].reduce((end, match) => (match.index ?? 0) + match[0].length, 0);
+    if (userinfo_end > 0) shown = shown.slice(userinfo_end);
+    const query = shown.indexOf("?");
+    if (query >= 0) shown = shown.slice(0, query);
     throw new Error("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": " + reason + ". Use a hostname, *.domain, or an HTTP(S) URL without user information.");
   };
   if (typeof raw_rule !== "string") return fail("expected a string");
