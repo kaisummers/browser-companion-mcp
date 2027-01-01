@@ -133,6 +133,9 @@ export function npm_dist_tag(version, env = process.env, publish_config = pkg.pu
 
 function path_override(name, fallback) {
   const prefix = "--" + name + "=";
+  if (process.env.CI && process.argv.slice(2).some((a) => a === "--" + name || a.startsWith(prefix))) {
+    throw new Error("--" + name + " is not allowed when CI is set");
+  }
   const arg = process.argv.slice(2).find((a) => a.startsWith(prefix));
   if (arg === undefined) return fallback;
   const value = arg.slice(prefix.length);

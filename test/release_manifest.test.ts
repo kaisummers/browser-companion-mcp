@@ -137,7 +137,7 @@ test("manifest build exits non-zero when the server cannot be listed", () => {
       "scripts/build_release_manifest.mjs",
       "--server-entry=" + path.join(dir, "missing.js"),
       "--output=" + output,
-    ], { cwd: root, encoding: "utf8", timeout: 25000 });
+    ], { cwd: root, encoding: "utf8", timeout: 25000, env: local_manifest_env() });
     assert.ok(run.status !== null && run.status !== 0, String(run.error ?? run.stderr));
     assert.match(run.stderr, /exited before tools\/list/);
     assert.equal(fs.existsSync(output), false);
@@ -160,7 +160,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       "scripts/build_release_manifest.mjs",
       "--server-entry=" + stub,
       "--output=" + output,
-    ], { cwd: root, encoding: "utf8", timeout: 25000 });
+    ], { cwd: root, encoding: "utf8", timeout: 25000, env: local_manifest_env() });
     assert.ok(run.status !== null && run.status !== 0, String(run.error ?? run.stderr));
     assert.match(run.stderr, /release manifest failed schema validation/);
     assert.equal(fs.existsSync(output), false);
@@ -183,4 +183,36 @@ test("manifest records generated_at and commit, and support cells carry provenan
   const vivaldi = manifest.support_table.find((r: { browser: string }) => r.browser === "Vivaldi");
   assert.equal(vivaldi.linux.source, "not_tested");
   assert.equal(vivaldi.macos.source, "build");
+});
+
+function local_manifest_env(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.CI;
+  return env;
+}
+
+test("manifest build refuses server-entry and output overrides in CI", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-ci-"));
+  try {
+    const output = path.join(dir, "release-manifest.json");
+    fs.writeFileSync(output, "unchanged");
+    const cases = [
+      ["--server-entry=" + path.join(dir, "missing.js")],
+      ["--output=" + output],
+      ["--server-entry=" + path.join(dir, "missing.js"), "--output=" + output],
+      ["--server-entry", path.join(dir, "missing.js")],
+      ["--output", output],
+    ];
+    for (const args of cases) {
+      const run = spawnSync(process.execPath, ["scripts/build_release_manifest.mjs", ...args], {
+        cwd: root, encoding: "utf8", timeout: 25000, env: { ...process.env, CI: "true" },
+      });
+      assert.equal(run.status, 1, String(run.error ?? run.stderr));
+      assert.match(run.stderr, /--(?:server-entry|output) is not allowed when CI is set/);
+      assert.doesNotMatch(run.stderr, /exited before tools\/list/);
+      assert.equal(fs.readFileSync(output, "utf8"), "unchanged");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
