@@ -2,6 +2,56 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [0.6.0-beta.1] - unreleased
+
+Beta release for npm's `beta` tag. Testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on `0.2.0`. See [known issues](docs/KNOWN-ISSUES.md) before installing, especially on Windows and macOS.
+
+### Included (from staging `c9323950`)
+
+**Relay and encryption**
+- **Breaking change (AG-CR-243, MR !37):** relay mode always uses end-to-end encryption with a pinned client key, with no off switch. Set `--e2ee-peer-pubkey <client-pubkey>` or `BCM_E2EE_PEER_PUBKEY`, and remove `BCM_E2EE=0` if it is set. Local stdio and HTTP are unchanged.
+- **Lasting identity key and pinned bridge (AG-CR-243, MR !40):** each companion keeps an Ed25519 identity key, in the OS keyring when available. `browser-companion-mcp bridge` connects local MCP clients through the relay and checks that key. A mismatch fails closed.
+- **Relay key store (AG-CR-033, MR !35 and !39):** per-instance Linux Secret Service storage, with a lock check that does not prompt, command timeouts and absolute command paths.
+- **E2EE v2 (AG-CR-169, MR !30):** separate keys for each direction and replay protection. Legacy `e2ee_v1` is deprecated; (P) support ends on 31 March 2027.
+- Relay requests from different agents are isolated (AG-CR-190, MR !28). Relay waits are capped and HTTP session cleanup is hardened (AG-CR-192, MR !31).
+
+**Privacy**
+- The privacy lock is enforced for dialogs and viewport changes (AG-INC-048, MR !33), and brief appearances of password fields are detected (AG-CR-191, MR !29 and !32).
+- `upload_file` is confined to one allowed directory (AG-CR-140, MR !25).
+
+**New tools**
+- `find_element` finds elements by description, and `screenshot_tab` can capture a zoomed region (AG-CR-075, MR !19). GIF and MP4 export are deferred.
+- `set_emulation` sets location, time zone, language, colour scheme, reduced motion and offline mode per tab (AG-CR-115, MR !16).
+- `add_network_mock`, `list_network_mocks` and `clear_network_mocks` mock or block requests per tab (AG-CR-116, MR !17).
+- Opt-in access to granted tabs in your own browser with `request_user_browser_session`, `user_browser_tab_action` and `end_user_browser_session` (AG-CR-131, MR !20). Each companion's user-session connection is isolated, and grant status is reported live (AG-INC-049, AG-CR-202, MR !34).
+- The cursor and hand-over banner show the controlling agent's icon (AG-CR-119, MR !18).
+
+**Platforms and fixes**
+- **Windows pipe holder is opt-in (AG-CR-185, MR !38):** `--windows-pipe-holder` or `BCM_WINDOWS_PIPE_HOLDER=1`. Off by default.
+- Windows uses a randomly chosen loopback debugging port by default, and Windows and macOS process and path handling were improved (AG-CR-109, MR !22).
+- Firefox WebDriver BiDi fixes for geolocation, console capture, viewport and empty browsers (AG-INC-050, MR !34).
+- Foreground windows on GNOME Wayland are raised through GNOME Focus Helper v6, and an outdated helper is reported (AG-INC-047, AG-CR-201, MR !24 and !34).
+- Cloudflare human verification no longer fails because of the companion's own automation settings (AG-INC-046, MR !21).
+- The bundled extensions and their version checks are packaged together (AG-CR-204, MR !34). The bundled browser extensions remain at version `0.5.0` (P).
+- Documentation and branding updates (MR !26 and !27).
+
+### Pending, may land before release
+
+These are placeholders. None of them is in this release yet.
+
+<!-- PENDING: !15 replayable scripts -->
+- **PLACEHOLDER MR !15 (AG-CR-112):** replayable scripts with `record_script` and `replay_script`.
+<!-- PENDING: !12 tool groups -->
+- **PLACEHOLDER MR !12 (AG-CR-111):** `--tools` chooses which tool groups load at startup.
+<!-- PENDING: !11 site rules -->
+- **PLACEHOLDER MR !11 (AG-CR-110):** per-site allow and deny lists.
+<!-- PENDING: !10 element refs -->
+- **PLACEHOLDER MR !10 (AG-CR-108):** short element references and page read-outs after actions.
+<!-- PENDING: L2 bug fixes -->
+- **PLACEHOLDER L2 bug fixes:** fixes from the AG-INC-019 to AG-INC-044 triage.
+<!-- PENDING: L3 AG-INC-046 and AG-INC-047 -->
+- **PLACEHOLDER L3 (AG-INC-046, AG-INC-047):** remaining fixes for Cloudflare verification in companion windows and priority windows on GNOME Wayland.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed
