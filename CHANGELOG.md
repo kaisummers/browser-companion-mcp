@@ -8,6 +8,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 - `browser-companion-launch` refuses to reuse a running browser that differs from `--browser`.
 - Privacy checks recognise sensitive hosts with a trailing DNS dot, and the companion and user-session bridge match Google reCAPTCHA hosts exactly or by dot suffix.
 - Both the companion and the user-session bridge extension enforce --deny-sites with or without one trailing DNS dot, for host, wildcard and URL rules.
+- Both deny-sites checks refuse hosts with empty labels, and configuration canonicalises deny rules or rejects invalid ones.
 
 ## [Unreleased] - AG-CR-243
 
