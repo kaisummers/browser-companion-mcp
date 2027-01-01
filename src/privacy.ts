@@ -426,6 +426,122 @@ function snapshot_frame_unchecked(node: any): boolean {
   return true;
 }
 
+export interface SnapshotInspection {
+  status: SnapshotPrivacy;
+  /** Uninlined iframe/frame/object/embed owners that have no contentDocument. */
+  frame_owners: Array<{ frame_id?: string }>;
+  /** True when unverified for a reason other than an uninlined frame owner. */
+  other_unverified: boolean;
+}
+
+/** F1: separate uninlined frame owners from other reasons a snapshot is unverified. */
+
+export interface SnapshotFrameRef {
+  frame_id: string;
+  parent_id?: string;
+  depth: number;
+}
+
+/**
+ * A frame is clean when its snapshot is clean, or when the only unverified reason is
+ * uninlined frame owners and every such owner maps to a direct child frame that is itself clean.
+ * Any other unverified reason stays unverified.
+ */
+export function resolve_frame_snapshots(
+  frames: SnapshotFrameRef[],
+  inspections: Map<string, SnapshotInspection>,
+): SnapshotPrivacy {
+  const resolved = new Map<string, "clean" | "unverified">();
+  const resolve = (frame_id: string, visiting: Set<string>): "clean" | "unverified" => {
+    const cached = resolved.get(frame_id);
+    if (cached) return cached;
+    if (visiting.has(frame_id)) return "unverified";
+    const info = inspections.get(frame_id);
+    if (!info) return "unverified";
+    if (info.status === "sensitive") {
+      resolved.set(frame_id, "unverified");
+      return "unverified";
+    }
+    if (info.status === "clean") {
+      resolved.set(frame_id, "clean");
+      return "clean";
+    }
+    if (info.other_unverified || info.frame_owners.length === 0) {
+      resolved.set(frame_id, "unverified");
+      return "unverified";
+    }
+    visiting.add(frame_id);
+    const direct = frames.filter((f) => f.parent_id === frame_id);
+    const owners = info.frame_owners;
+    const identified = owners.every((o) => typeof o.frame_id === "string" && o.frame_id.length > 0);
+    let ok = false;
+    if (identified) {
+      const child_ids = new Set(direct.map((c) => c.frame_id));
+      ok = owners.length === direct.length && owners.every((o) => o.frame_id !== undefined && child_ids.has(o.frame_id));
+      if (ok) {
+        for (const owner of owners) {
+          if (resolve(owner.frame_id!, visiting) !== "clean") { ok = false; break; }
+        }
+      }
+    } else if (owners.every((o) => !o.frame_id) && direct.length === owners.length) {
+      ok = direct.every((c) => resolve(c.frame_id, visiting) === "clean");
+    }
+    visiting.delete(frame_id);
+    const result = ok ? "clean" : "unverified";
+    resolved.set(frame_id, result);
+    return result;
+  };
+  const top = frames.find((f) => f.depth === 0) ?? frames[0];
+  if (!top) return "unverified";
+  // Sensitive is decided by the caller before resolution. A sensitive child must not become clean.
+  for (const info of inspections.values()) {
+    if (info.status === "sensitive") return "sensitive";
+  }
+  return resolve(top.frame_id, new Set());
+}
+
+
+function snapshot_embedded_non_document(node: any): boolean {
+  const name = String(node?.localName ?? node?.nodeName ?? "").toLowerCase();
+  if (name !== "object" && name !== "embed") return false;
+  const type = (snapshot_attrs(node).type ?? "").toLowerCase();
+  return type.startsWith("image/") || type.startsWith("audio/") || type.startsWith("video/");
+}
+
+export function inspect_privacy_snapshot(root: unknown): SnapshotInspection {
+  const status = scan_privacy_snapshot(root);
+  const start = snapshot_unwrap(root);
+  const frame_owners: Array<{ frame_id?: string }> = [];
+  let other_unverified = false;
+  let ignored_non_document = false;
+  if (!start || typeof start !== "object") {
+    return { status: "unverified", frame_owners, other_unverified: true };
+  }
+  const stack: any[] = [start];
+  let guard = 0;
+  while (stack.length) {
+    if (guard++ >= SNAPSHOT_MAX_NODES) {
+      other_unverified = true;
+      break;
+    }
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (snapshot_frame_unchecked(node) && !snapshot_embedded_non_document(node)) {
+      const frame_id = typeof node.frameId === "string" && node.frameId ? node.frameId : undefined;
+      frame_owners.push(frame_id ? { frame_id } : {});
+    } else if (snapshot_frame_unchecked(node) && snapshot_embedded_non_document(node)) {
+      ignored_non_document = true;
+    }
+    if (typeof node.childNodeCount === "number" && Array.isArray(node.children) && node.children.length < node.childNodeCount) other_unverified = true;
+    if (typeof node.childNodeCount === "number" && node.childNodeCount > 0 && !Array.isArray(node.children) && !node.templateContent) other_unverified = true;
+    for (const c of snapshot_children(node)) stack.push(c);
+  }
+  if (status === "unverified" && frame_owners.length === 0 && !ignored_non_document) other_unverified = true;
+  // An image <object>/<embed> has no child document. If that is the only unverified reason, the frame is clean.
+  const resolved_status = status === "unverified" && ignored_non_document && frame_owners.length === 0 && !other_unverified ? "clean" : status;
+  return { status: resolved_status, frame_owners, other_unverified };
+}
+
 export function scan_privacy_snapshot(root: unknown): SnapshotPrivacy {
   const start = snapshot_unwrap(root);
   if (!start || typeof start !== "object") return "unverified";

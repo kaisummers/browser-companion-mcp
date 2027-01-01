@@ -666,6 +666,8 @@ test("waitForLoad retries past transient navigation errors & placeholder newtab 
       return () => listeners.delete(fn);
     },
     async send(method: string, params: any = {}, sessionId?: string) {
+      if (method === "DOM.getDocument") return { root: { nodeType: 9, localName: "#document", childNodeCount: 0, children: [] } };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "mock-frame", url: "https://example.com/" }, childFrames: [] } };
       if (method === "Target.getTargets") return { targetInfos: targets };
       if (method === "Target.getTargetInfo") {
         const found = targets.find((t) => t.targetId === params.targetId);
@@ -757,6 +759,8 @@ test("CDP background newWindow minimizes via Browser.setWindowBounds, focusTab r
     isClosed: false,
     onEvent: () => () => {},
     async send(method: string, params: any = {}) {
+      if (method === "DOM.getDocument") return { root: { nodeType: 9, localName: "#document", childNodeCount: 0, children: [] } };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "mock-frame", url: "https://example.com/" }, childFrames: [] } };
       if (method === "Target.getTargets") return { targetInfos: targets };
       if (method === "Target.getTargetInfo") return { targetInfo: targets.find((t) => t.targetId === params.targetId) };
       if (method === "Target.createTarget") {

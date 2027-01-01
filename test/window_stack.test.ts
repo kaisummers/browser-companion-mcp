@@ -35,6 +35,8 @@ function build_mock_companion(opts: {
     on() {},
     onEvent() {},
     async send(method: string, params: Record<string, any> = {}) {
+      if (method === "DOM.getDocument") return { root: { nodeType: 9, localName: "#document", childNodeCount: 0, children: [] } };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "mock-frame", url: "https://example.com/" }, childFrames: [] } };
       if (method === "Target.getTargets") return { targetInfos: targets };
       if (method === "Target.createTarget") {
         const id = "OWNED-" + next_seq++;
