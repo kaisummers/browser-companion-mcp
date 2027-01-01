@@ -55,9 +55,15 @@ export function is_sensitive_field_hint(selector?: string, label?: string): bool
  * - contenteditable fields and descendants inside a sensitive contenteditable host
  */
 export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
-  // Do not publish Symbol.for("bcm.ever_password_elements") on the page global.
-  // The sticky mark lives on the element (own property and data attribute) instead.
-  const bcm_ever_password_els = null;
+  const bcm_ever_password_els = (() => {
+    try {
+      const stored = globalThis[Symbol.for("bcm.ever_password_isolated")];
+      if (stored && typeof stored.has === "function") return stored;
+      const created = new WeakSet();
+      Object.defineProperty(globalThis, Symbol.for("bcm.ever_password_isolated"), { value: created, configurable: false, enumerable: false, writable: false });
+      return created;
+    } catch { return null; }
+  })();
   const bcm_split_sensitive_tokens = (raw) =>
     String(raw || "")
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -113,11 +119,7 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     if (!el || el === document.body || el === document.documentElement) return { sensitive: false, reason: null };
     const type = String(el.getAttribute?.("type") || "").toLowerCase();
     if (type === "password") {
-      try {
-        if (el[bcm_ever_password_mark] !== true) {
-          Object.defineProperty(el, bcm_ever_password_mark, { value: true, configurable: false, enumerable: false, writable: false });
-        }
-      } catch {}
+      try { bcm_ever_password_els?.add(el); } catch {}
       return { sensitive: true, reason: "password-field" };
     }
     if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
@@ -170,7 +172,27 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     const v = String(node.getAttribute("contenteditable") || "").toLowerCase();
     return v === "" || v === "true" || v === "plaintext-only";
   };
+  const bcm_frame_history_unknown = () => {
+    let framed = false;
+    try { framed = typeof window !== "undefined" && window.top != null && window !== window.top; } catch { framed = true; }
+    if (!framed) return false;
+    try {
+      const state = globalThis[Symbol.for("bcm.ever_password_isolated_state")];
+      if (!state || state.doc !== document) return true;
+      return state.installed_at_start !== true;
+    } catch { return true; }
+  };
+  const bcm_is_text_box = (el) => {
+    if (!el || !el.tagName) return false;
+    const tag = String(el.tagName).toLowerCase();
+    if (tag === "textarea") return true;
+    if (el.isContentEditable) return true;
+    if (tag !== "input") return false;
+    const type = String(el.getAttribute && el.getAttribute("type") || "text").toLowerCase();
+    return !["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden", "range", "color"].includes(type);
+  };
   const bcm_classify_sensitive_element = (el) => {
+    if (bcm_frame_history_unknown() && bcm_is_text_box(el)) return { sensitive: true, reason: "frame-history-unknown" };
     const direct = bcm_classify_single_element(el);
     if (direct.sensitive) return direct;
     if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
@@ -220,128 +242,81 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
  * (the preload runs in every document). Recording and replay consult the mark.
  * Does not read input values.
  */
+export const EVER_PASSWORD_WORLD = "bcm";
+
+/**
+ * Always-on isolated-world watcher. Remembers elements that are or were type=password
+ * in a WeakSet on the isolated global. It patches nothing, adds no page globals and
+ * sets no DOM attributes. Human-verification pages are left untouched.
+ */
 export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
 (() => {
-  const mark = Symbol.for("bcm.ever_password");
-  const installed = Symbol.for("bcm.ever_password_watch");
-  if (globalThis[installed]) return;
+  const host = String(location.hostname || "").toLowerCase();
+  const where = String(location.pathname || "").toLowerCase();
+  if (host === "challenges.cloudflare.com" || host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || where.includes("/cdn-cgi/")
+    || host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") || host === "recaptcha.net" || host.endsWith(".recaptcha.net") || (/(^|\\.)google\\.com$/.test(host) && where.startsWith("/recaptcha"))) return;
+  const key = Symbol.for("bcm.ever_password_isolated");
+  const state_key = Symbol.for("bcm.ever_password_isolated_state");
+  let state = globalThis[state_key];
+  if (!state || typeof state !== "object") {
+    state = { doc: null, installed_at_start: false };
+    try { Object.defineProperty(globalThis, state_key, { value: state, configurable: false, enumerable: false, writable: false }); } catch { globalThis[state_key] = state; }
+  }
+  // Isolated-world globals can survive a frame navigation (about:blank first, then the real document).
+  // Rebind the observer when the document object changes. Only a binding made while the document is still loading counts as document start.
+  if (state.doc === document) return;
+  const at_start = document.readyState === "loading";
+  state.doc = document;
+  state.installed_at_start = at_start;
+  let remembered;
   try {
-    Object.defineProperty(globalThis, installed, { value: true, configurable: false, enumerable: false, writable: false });
-  } catch {}
-  const native_get_attribute = Element.prototype.getAttribute;
-  const native_attach_shadow = Element.prototype.attachShadow;
-  const NativeMO = window.MutationObserver;
-  const observed = new WeakSet();
-  const mark_if_password = (el) => {
+    remembered = globalThis[key];
+    if (!remembered || typeof remembered.add !== "function") {
+      remembered = new WeakSet();
+      Object.defineProperty(globalThis, key, { value: remembered, configurable: false, enumerable: false, writable: false });
+    }
+  } catch { remembered = new WeakSet(); }
+  const remember = (el) => {
     if (!el || el.nodeType !== 1) return;
-    let type = "";
-    try { type = String(native_get_attribute.call(el, "type") || "").toLowerCase(); } catch { return; }
-    if (type !== "password") return;
-    try {
-      if (el[mark] !== true) {
-        Object.defineProperty(el, mark, { value: true, configurable: false, enumerable: false, writable: false });
-      }
-    } catch {}
-    try {
-      if (native_get_attribute.call(el, "data-bcm-ever-password") !== "1") {
-        Element.prototype.setAttribute.call(el, "data-bcm-ever-password", "1");
-      }
-    } catch {}
-  };
-  const mark_if_currently_password = (el) => {
-    try { mark_if_password(el); } catch {}
+    try { remembered.add(el); } catch {}
   };
   const scan = (root) => {
     if (!root) return;
-    try { if (root.nodeType === 1) mark_if_password(root); } catch {}
+    try {
+      if (root.nodeType === 1 && String(root.getAttribute && root.getAttribute("type") || "").toLowerCase() === "password") remember(root);
+    } catch {}
     let nodes = [];
     try { nodes = root.querySelectorAll ? root.querySelectorAll("*") : []; } catch { nodes = []; }
     for (const node of nodes) {
-      mark_if_password(node);
+      try {
+        if (String(node.getAttribute && node.getAttribute("type") || "").toLowerCase() === "password") remember(node);
+      } catch {}
       try { if (node.shadowRoot) observe(node.shadowRoot); } catch {}
     }
   };
+  const observed = new WeakSet();
   const observe = (root) => {
     if (!root || observed.has(root)) { scan(root); return; }
     observed.add(root);
     try {
-      const mo = new NativeMO(() => scan(root));
-      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["type"] });
+      const mo = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.type === "attributes" && rec.attributeName === "type") {
+            const old = String(rec.oldValue || "").toLowerCase();
+            const now = String(rec.target && rec.target.getAttribute && rec.target.getAttribute("type") || "").toLowerCase();
+            if (old === "password" || now === "password") remember(rec.target);
+          }
+          if (rec.addedNodes) {
+            for (const node of rec.addedNodes) scan(node);
+          }
+        }
+        scan(root);
+      });
+      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
     } catch {}
     scan(root);
   };
-  try {
-    Element.prototype.attachShadow = function(init) {
-      const sr = native_attach_shadow.call(this, init);
-      try { observe(sr); } catch {}
-      return sr;
-    };
-  } catch {}
-
-  const hook_type_changes = (win) => {
-    try {
-      const input_proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
-      const type_hooked = Symbol.for("bcm.ever_password_type_hook");
-      if (input_proto && !Object.prototype.hasOwnProperty.call(input_proto, type_hooked)) {
-        const desc = Object.getOwnPropertyDescriptor(input_proto, "type");
-        if (desc && desc.set && desc.get) {
-          Object.defineProperty(input_proto, "type", {
-            configurable: true,
-            enumerable: desc.enumerable,
-            get() { return desc.get.call(this); },
-            set(v) {
-              mark_if_currently_password(this);
-              return desc.set.call(this, v);
-            },
-          });
-        }
-        try { Object.defineProperty(input_proto, type_hooked, { value: true, configurable: false }); } catch {}
-      }
-      const el_proto = win.Element && win.Element.prototype;
-      if (el_proto && !el_proto[Symbol.for("bcm.ever_password_attr_hook")]) {
-        const native_set = el_proto.setAttribute;
-        const native_remove = el_proto.removeAttribute;
-        el_proto.setAttribute = function(name, value) {
-          if (String(name).toLowerCase() === "type") mark_if_currently_password(this);
-          return native_set.call(this, name, value);
-        };
-        el_proto.removeAttribute = function(name) {
-          if (String(name).toLowerCase() === "type") mark_if_currently_password(this);
-          if (String(name).toLowerCase() === "data-bcm-ever-password") {
-            try { if (this[mark] === true) return; } catch {}
-          }
-          return native_remove.call(this, name);
-        };
-        try { Object.defineProperty(el_proto, Symbol.for("bcm.ever_password_attr_hook"), { value: true, configurable: false }); } catch {}
-      }
-    } catch {}
-  };
-  const install_frame = (win) => {
-    if (!win) return;
-    try {
-      const doc = win.document;
-      if (!doc) return;
-      const proto = win.Element && win.Element.prototype;
-      if (proto && !proto[installed]) {
-        try { Object.defineProperty(proto, installed, { value: true, configurable: false }); } catch {}
-        const attach = proto.attachShadow;
-        if (typeof attach === "function") {
-          proto.attachShadow = function(init) {
-            const sr = attach.call(this, init);
-            try { observe(sr); } catch {}
-            return sr;
-          };
-        }
-      }
-      hook_type_changes(win);
-      observe(doc);
-      const frames = doc.querySelectorAll ? doc.querySelectorAll("iframe, frame") : [];
-      for (const fr of frames) {
-        try { install_frame(fr.contentWindow); } catch {}
-      }
-    } catch {}
-  };
-  const start = () => { try { install_frame(window); } catch {} };
+  const start = () => { try { if (state.doc === document) observe(document); } catch {} };
   start();
   try { document.addEventListener("DOMContentLoaded", start, true); } catch {}
 })();

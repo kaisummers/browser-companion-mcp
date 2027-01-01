@@ -4,6 +4,7 @@ import path from "node:path";
 import { sanitizeUrl } from "./observe.js";
 import {
   EVER_PASSWORD_WATCH_SCRIPT,
+  EVER_PASSWORD_WORLD,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   is_sensitive_field_hint,
@@ -11,6 +12,7 @@ import {
 } from "./sensitivity.js";
 export {
   EVER_PASSWORD_WATCH_SCRIPT,
+  EVER_PASSWORD_WORLD,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   is_sensitive_field_hint,

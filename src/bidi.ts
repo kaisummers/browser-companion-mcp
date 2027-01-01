@@ -1266,6 +1266,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Page.addScriptToEvaluateOnNewDocument": {
         await this.raw.send("script.addPreloadScript", {
           functionDeclaration: "() => { " + String(params.source ?? "") + "; }",
+          ...(typeof params.worldName === "string" && params.worldName ? { sandbox: params.worldName } : {}),
         }, timeoutMs);
         return {} as T;
       }

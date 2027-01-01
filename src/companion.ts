@@ -42,6 +42,7 @@ import {
   PERSON_ENTERS_NOTE,
   RUN_SCRIPT_SCHEMA_VERSION,
   EVER_PASSWORD_WATCH_SCRIPT,
+  EVER_PASSWORD_WORLD,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   build_sensitive_target_check_script,
@@ -3909,6 +3910,38 @@ export class Companion {
 
   // ---------- tab-scoped virtual input ----------
 
+
+  /** Evaluate in the companion isolated world that holds the ever-password WeakSet. */
+  private async evaluate_in_ever_password_world<T>(h: BrowserHandle, sessionId: string, expression: string): Promise<T> {
+    if (this.isBidi(h)) {
+      return this.evaluate_with_sandbox<T>(h, sessionId, expression, EVER_PASSWORD_WORLD);
+    }
+    const tree = await h.client.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
+    const frame_id = tree.frameTree.frame.id;
+    const world = await h.client.send<{ executionContextId: number }>(
+      "Page.createIsolatedWorld",
+      { frameId: frame_id, worldName: EVER_PASSWORD_WORLD, grantUniveralAccess: false },
+      sessionId,
+    );
+    const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: true, contextId: world.executionContextId },
+      sessionId,
+    );
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result.value as T;
+  }
+
+  private async evaluate_with_sandbox<T>(h: BrowserHandle, sessionId: string, expression: string, sandbox: string): Promise<T> {
+    const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: true, sandbox },
+      sessionId,
+    );
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result.value as T;
+  }
+
   private async evaluate<T>(h: BrowserHandle, sessionId: string, expression: string): Promise<T> {
     const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
       "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
@@ -4747,15 +4780,15 @@ export class Companion {
     const source = EVER_PASSWORD_WATCH_SCRIPT;
     if (this.isBidi(h)) {
       if (!this.ever_password_preload_handles.has(h)) {
-        await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+        await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source, worldName: EVER_PASSWORD_WORLD, runImmediately: true }, sessionId);
         this.ever_password_preload_handles.add(h);
       }
     } else if (!this.ever_password_preload_sessions.has(sessionId)) {
-      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source, worldName: EVER_PASSWORD_WORLD, runImmediately: true }, sessionId);
       this.ever_password_preload_sessions.add(sessionId);
     }
     // Also mark the current document and reachable child frames, for tabs attached after load.
-    await this.evaluate(h, sessionId, source).catch(() => undefined);
+    await this.evaluate_in_ever_password_world(h, sessionId, source).catch(() => undefined);
     const tree = await this.frameTree(h, sessionId).catch(() => []);
     for (const f of tree) {
       if (!f.oopif && f.depth === 0) continue;
@@ -4763,12 +4796,12 @@ export class Companion {
         const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
         if (!fsid) continue;
         if (!this.isBidi(h) && !this.ever_password_preload_sessions.has(fsid)) {
-          await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, fsid).catch(() => undefined);
+          await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source, worldName: EVER_PASSWORD_WORLD, runImmediately: true }, fsid).catch(() => undefined);
           this.ever_password_preload_sessions.add(fsid);
         }
-        await h.client.send("Runtime.evaluate", { expression: source, returnByValue: true }, fsid).catch(() => undefined);
+        await this.evaluate_in_ever_password_world(h, fsid, source).catch(() => undefined);
       } else {
-        await this.evalInFrame(h, sessionId, f.frameId, source).catch(() => undefined);
+        await this.evalInFrame(h, sessionId, f.frameId, source, 15_000, EVER_PASSWORD_WORLD).catch(() => undefined);
       }
     }
   }
@@ -4956,9 +4989,9 @@ export class Companion {
     this.oopifSessions.set(frameId, sessionId);
     if (!this.isBidi(h) && !this.ever_password_preload_sessions.has(sessionId)) {
       await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
-      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: EVER_PASSWORD_WATCH_SCRIPT }, sessionId).catch(() => undefined);
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: EVER_PASSWORD_WATCH_SCRIPT, worldName: EVER_PASSWORD_WORLD, runImmediately: true }, sessionId).catch(() => undefined);
       this.ever_password_preload_sessions.add(sessionId);
-      await h.client.send("Runtime.evaluate", { expression: EVER_PASSWORD_WATCH_SCRIPT, returnByValue: true }, sessionId).catch(() => undefined);
+      await this.evaluate_in_ever_password_world(h, sessionId, EVER_PASSWORD_WATCH_SCRIPT).catch(() => undefined);
     }
     return sessionId;
   }
@@ -4969,6 +5002,45 @@ export class Companion {
     return (await this.frameTree(h, sessionId)).some((f) => f.frameId === frameId && f.oopif);
   }
 
+
+  /** Map a same-origin frame= ref to the child frame that owns the element, so classification reads that frame's isolated WeakSet. */
+  private async same_origin_frame_target(
+    h: BrowserHandle,
+    sessionId: string,
+    ref: string | undefined,
+  ): Promise<{ frameId: string; inner: string } | null> {
+    if (!ref || !/(?:^| >> )frame=/.test(ref)) return null;
+    const parts = ref.split(" >> ");
+    let current_frame: string | undefined;
+    let current_session = sessionId;
+    let i = 0;
+    while (i < parts.length) {
+      const part = parts[i];
+      if (!part.startsWith("frame=")) break;
+      const frame_sel = part.slice("frame=".length);
+      const index = await this.evalInFrame<number>(h, current_session, current_frame, withHelpers(`
+        const frames = Array.from(document.querySelectorAll("iframe, frame"));
+        let found = null;
+        try { found = bcmFind(${jsString(frame_sel)}); } catch { found = null; }
+        const el = found && found.el ? found.el : null;
+        return el ? frames.indexOf(el) : -1;
+      `), 15_000, EVER_PASSWORD_WORLD).catch(() => -1);
+      if (typeof index !== "number" || index < 0) return null;
+      const tree = await this.frameTree(h, sessionId);
+      const parent_id = current_frame ?? tree.find((f) => f.depth === 0)?.frameId;
+      const children = tree.filter((f) => f.parentId === parent_id);
+      const child = children[index];
+      if (!child) return null;
+      current_frame = child.frameId;
+      if (child.oopif) current_session = await this.oopifSession(h, child.frameId).catch(() => current_session);
+      i++;
+      while (i < parts.length && parts[i].startsWith("shadow=")) i++;
+    }
+    if (!current_frame) return null;
+    const inner = parts.slice(i).join(" >> ") || "*";
+    return { frameId: current_frame, inner };
+  }
+
   /** Evaluate in a frame. Top frame uses the tab session; child frames use isolated worlds (CDP) or the child context (BiDi). */
   private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000, sandbox?: string): Promise<T> {
     let contextId: number | string | undefined;
@@ -4977,16 +5049,23 @@ export class Companion {
       useBidiFrame = frameId !== sessionId;
     } else if (frameId && await this.isOopif(h, sessionId, frameId)) {
       const fsid = await this.oopifSession(h, frameId);
+      if (sandbox) {
+        return this.evaluate_in_ever_password_world<T>(h, fsid, expression);
+      }
       const rr = await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, fsid, timeoutMs);
       if (rr.exceptionDetails) throw new Error(rr.exceptionDetails.exception?.description ?? rr.exceptionDetails.text ?? "Page script error");
       return rr.result?.value as T;
     } else if (frameId) {
-      const w = await h.client.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId, worldName: "bcm", grantUniveralAccess: false }, sessionId);
+      const w = await h.client.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId, worldName: sandbox || "bcm", grantUniveralAccess: false }, sessionId);
+      contextId = w.executionContextId;
+    } else if (sandbox && !this.isBidi(h)) {
+      const tree = await h.client.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
+      const w = await h.client.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: sandbox, grantUniveralAccess: false }, sessionId);
       contextId = w.executionContextId;
     }
     const r = useBidiFrame
       ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression, ...(sandbox ? { sandbox } : {}) }, undefined, timeoutMs)
-      : await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}) }, sessionId, timeoutMs);
+      : await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}), ...(sandbox && this.isBidi(h) ? { sandbox } : {}) }, sessionId, timeoutMs);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
     return r.result?.value as T;
   }
@@ -5561,10 +5640,28 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       if (xm) {
         // Cross-site frame: run the same inspection inside that frame, and keep the xframe ref for read-back.
         const localExpr = inspectExpr.replace("const wantSel = " + jsString(f.selector ?? ""), "const wantSel = " + jsString(xm[2] ?? ""));
-        info = await this.evalInFrame<any>(h, sid(), xm[1], localExpr);
+        info = await this.evalInFrame<any>(h, sid(), xm[1], localExpr, 15_000, EVER_PASSWORD_WORLD);
         if (info && typeof info === "object") info.ref = f.selector;
       } else {
-        info = await this.evaluate<any>(h, sid(), inspectExpr);
+        info = await this.evaluate_in_ever_password_world<any>(h, sid(), inspectExpr);
+      }
+      const frame_ref = typeof info?.ref === "string" ? info.ref : (f.selector ?? "");
+      const same_frame = await this.same_origin_frame_target(h, sid(), frame_ref);
+      if (same_frame && info && info.el !== null) {
+        const inner_verdict = await this.evalInFrame<{ sensitive?: boolean; reason?: string | null }>(h, sid(), same_frame.frameId, withHelpers(`
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
+  let f; try { f = bcmFind(${jsString(same_frame.inner)}); } catch { f = null; }
+  if (!f || !f.el) return { sensitive: true, reason: "target-not-found" };
+  return bcm_classify_sensitive_element(f.el);
+`), 15_000, EVER_PASSWORD_WORLD).catch(() => ({ sensitive: true, reason: "sensitivity-check-failed" }));
+        if (inner_verdict?.sensitive) {
+          info.sensitive = true;
+          info.sensitive_reason = inner_verdict.reason || "password-field";
+          if (abort_if_sensitive) info.status = "paused_for_person";
+        }
+      } else if (/(?:^| >> )frame=/.test(frame_ref) && info) {
+        info.sensitive = true;
+        info.sensitive_reason = "sensitivity-check-failed";
       }
     } catch (e) {
       return { ...who, status: "rejected", sensitive: true, reason: (e as Error).message.slice(0, 200) };
@@ -5589,8 +5686,9 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     const same_site_direct = typeof info.ref === "string" && this.isBidi(h) && /^frame=/.test(info.ref);
     if (xfill || same_site_direct) {
       // Firefox in-frame fill: focus, classify, and write in one synchronous page turn.
-      const frame_id = xfill ? xfill[1] : undefined;
-      const local_ref = xfill ? String(info.ref).replace(/^xframe=[^\s]+ >> /, "") : String(info.ref ?? f.selector ?? "");
+      const same_frame_write = same_site_direct ? await this.same_origin_frame_target(h, sid(), String(info.ref)) : null;
+      const frame_id = xfill ? xfill[1] : same_frame_write?.frameId;
+      const local_ref = xfill ? String(info.ref).replace(/^xframe=[^\s]+ >> /, "") : (same_frame_write?.inner ?? String(info.ref ?? f.selector ?? ""));
       if (await this.has_closed_shadow_root(h, sid(), f.selector ?? String(info.ref ?? ""), f.label)) {
         if (abort_if_sensitive) throw new SensitiveTargetError("closed-shadow-root");
         base.sensitive = true;
@@ -5601,10 +5699,9 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   if (!f || !f.el) return { paused: true, reason: "target-not-found" };
   const el = f.el;
   try { el.focus(); } catch {}
+  try { el.dispatchEvent(new FocusEvent("focus", { bubbles: false })); } catch {}
   const verdict = bcm_classify_sensitive_element(el);
-  let marked = false;
-  try { marked = el[Symbol.for("bcm.ever_password")] === true || el.getAttribute("data-bcm-ever-password") === "1"; } catch {}
-  if (verdict.sensitive || marked) return { paused: true, reason: verdict.reason || "password-field" };
+  if (verdict.sensitive) return { paused: true, reason: verdict.reason || "password-field" };
   const v = ${jsString(text)};
   if (el.isContentEditable) { el.textContent = v; }
   else {
@@ -5614,7 +5711,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   }
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-  return { written: true };`));
+  return { written: true };`), 15_000, EVER_PASSWORD_WORLD);
       if (!wrote || wrote.paused) {
         if (abort_if_sensitive) throw new SensitiveTargetError(wrote?.reason || "sensitive-field");
         return { ...base, sensitive: true, status: "paused_for_person", reason: wrote?.reason || "sensitive-field" };
@@ -5686,6 +5783,10 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     let local = ref;
     const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(ref);
     if (m) { frameId = m[1]; local = m[2]; }
+    else {
+      const same = await this.same_origin_frame_target(h, this.sessions.get(id) ?? "", ref);
+      if (same) { frameId = same.frameId; local = same.inner; }
+    }
     const expr = withHelpers(`
 ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   let f; try { f = bcmFind(${jsString(local)}); } catch { f = null; }
@@ -5694,7 +5795,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const sensitive = bcm_classify_sensitive_element(el).sensitive;
   if (el.isContentEditable) return { found: true, value: el.innerText.replace(/\\n$/, ""), sensitive };
   return { found: true, value: String(el.value ?? ""), sensitive };`);
-    const rb = await this.evalInFrame<{ found: boolean; value?: string; sensitive?: boolean; text?: string }>(h, this.sessions.get(id) ?? "", frameId, expr);
+    const rb = await this.evalInFrame<{ found: boolean; value?: string; sensitive?: boolean; text?: string }>(h, this.sessions.get(id) ?? "", frameId, expr, 15_000, EVER_PASSWORD_WORLD);
     if (rb?.found && rb.sensitive !== true) {
       const closed = await this.has_closed_shadow_root(h, this.sessions.get(id) ?? "", ref);
       if (closed) rb.sensitive = true;
@@ -5733,7 +5834,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const sensitive = bcm_classify_sensitive_element(el).sensitive;
   const hidden = el.querySelector && el.querySelector("input[type=hidden]");
   const shown = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") || String(el.value ?? "") || (hidden ? hidden.value : "");
-  return { found: true, sensitive, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`)).catch(() => undefined);
+  return { found: true, sensitive, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`), 15_000, EVER_PASSWORD_WORLD).catch(() => undefined);
     const shown = String(rb?.shown ?? "");
     let is_sens = base.sensitive === true || rb?.sensitive === true;
     if (!is_sens) {
@@ -6601,6 +6702,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         session_id,
         frame_id,
         expression,
+        15_000,
+        EVER_PASSWORD_WORLD,
       );
       if (!probe || typeof probe.sensitive !== "boolean") return { sensitive: true, reason: "sensitivity-check-failed" };
       if (probe.sensitive) return { sensitive: true, reason: probe.reason ?? "sensitive-field" };
@@ -6627,10 +6730,13 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     if (is_sensitive_field_hint(selector, label)) return { sensitive: true, reason: "sensitive-field" };
     try {
       const frame_match = selector ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(selector) : null;
-      const expression = withHelpers(`return ${build_sensitive_target_check_script(frame_match ? frame_match[2] : selector, selector ? undefined : label)};`);
+      const same_frame = frame_match ? null : await this.same_origin_frame_target(h, session_id, selector);
+      const expression = withHelpers(`return ${build_sensitive_target_check_script(frame_match ? frame_match[2] : (same_frame ? same_frame.inner : selector), selector ? undefined : label)};`);
       const probe = frame_match
-        ? await this.evalInFrame<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, frame_match[1], expression)
-        : await this.evaluate<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, expression);
+        ? await this.evalInFrame<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, frame_match[1], expression, 15_000, EVER_PASSWORD_WORLD)
+        : same_frame
+          ? await this.evalInFrame<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, same_frame.frameId, expression, 15_000, EVER_PASSWORD_WORLD)
+          : await this.evaluate_in_ever_password_world<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, expression);
       if (!probe || typeof probe.sensitive !== "boolean") return { sensitive: true, reason: "sensitivity-check-failed" };
       if (probe.sensitive) return { sensitive: true, reason: probe.reason ?? "sensitive-field" };
       if (probe.may_have_closed_shadow) {
