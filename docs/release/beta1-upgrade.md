@@ -51,9 +51,11 @@ Invalid `--deny-sites` rules stop the companion at startup with exit status 1, a
 
 A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with `record_script` and set `keep_typed_text: true`. Before sharing a recording that keeps typed text, check what it contains.
 
-Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when `keep_typed_text: true` is set.
+Boxes we recognise as private, and boxes we can't be sure about, are left out. No check is perfect, so read a recording before you share it.
+
+On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves.
 
 ## Known limitations
 
-- **Human checks (BCM-INC-036):** unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
+- **Human checks:** unresolved. This limitation came in with <!-- bcm:generated:human-check-introduced-version -->0.5.0<!-- /bcm:generated -->, when the private control pipe was added. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
 - Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.

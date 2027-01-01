@@ -53,54 +53,54 @@ The choice is fixed when the companion starts. Restart it to change the groups, 
 
 A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with `record_script` and set `keep_typed_text: true`. Before sharing a recording that keeps typed text, check what it contains.
 
-Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when `keep_typed_text: true` is set.
+Boxes we recognise as private, and boxes we can't be sure about, are left out. No check is perfect, so read a recording before you share it.
+
+On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves.
 
 ### Included (from staging `c9323950`)
 
 **Relay and encryption**
-- **Breaking change (AG-CR-243, MR !37):** relay mode always uses end-to-end encryption with a pinned client key, with no off switch. Set `--e2ee-peer-pubkey <client-pubkey>` or `BCM_E2EE_PEER_PUBKEY`, and remove `BCM_E2EE=0` if it is set. Local stdio and HTTP are unchanged.
-- **Lasting identity key and pinned bridge (AG-CR-243, MR !40):** each companion keeps an Ed25519 identity key, in the OS keyring when available. `browser-companion-mcp bridge` connects local MCP clients through the relay and checks that key. A mismatch fails closed.
-- **Relay key store (AG-CR-033, MR !35 and !39):** per-instance Linux Secret Service storage, with a lock check that does not prompt, command timeouts and absolute command paths.
-- **E2EE v2 (AG-CR-169, MR !30):** separate keys for each direction and replay protection. Legacy `e2ee_v1` is deprecated; (P) support ends on 31 March 2027.
-- Relay requests from different agents are isolated (AG-CR-190, MR !28). Relay waits are capped and HTTP session cleanup is hardened (AG-CR-192, MR !31).
+- **Breaking change:** relay mode always uses end-to-end encryption with a pinned client key, with no off switch. Set `--e2ee-peer-pubkey <client-pubkey>` or `BCM_E2EE_PEER_PUBKEY`, and remove `BCM_E2EE=0` if it is set. Local stdio and HTTP are unchanged.
+- **Lasting identity key and pinned bridge:** each companion keeps an Ed25519 identity key, in the OS keyring when available. `browser-companion-mcp bridge` connects local MCP clients through the relay and checks that key. A mismatch fails closed.
+- **Relay key store:** per-instance Linux Secret Service storage, with a lock check that does not prompt, command timeouts and absolute command paths.
+- **E2EE v2:** separate keys for each direction and replay protection. Legacy `e2ee_v1` is deprecated; (P) support ends on 31 March 2027.
+- Relay requests from different agents are isolated. Relay waits are capped and HTTP session cleanup is hardened.
 
 **Privacy**
-- The privacy lock is enforced for dialogs and viewport changes (AG-INC-048, MR !33), and brief appearances of password fields are detected (AG-CR-191, MR !29 and !32).
-- `upload_file` is confined to one allowed directory (AG-CR-140, MR !25).
+- The privacy lock is enforced for dialogs and viewport changes, and brief appearances of password fields are detected.
+- `upload_file` is confined to one allowed directory.
 
 **New tools**
-- `find_element` finds elements by description, and `screenshot_tab` can capture a zoomed region (AG-CR-075, MR !19). GIF and MP4 export are deferred.
-- `set_emulation` sets location, time zone, language, colour scheme, reduced motion and offline mode per tab (AG-CR-115, MR !16).
-- `add_network_mock`, `list_network_mocks` and `clear_network_mocks` mock or block requests per tab (AG-CR-116, MR !17).
-- Opt-in access to granted tabs in your own browser with `request_user_browser_session`, `user_browser_tab_action` and `end_user_browser_session` (AG-CR-131, MR !20). Each companion's user-session connection is isolated, and grant status is reported live (AG-INC-049, AG-CR-202, MR !34).
-- The cursor and hand-over banner show the controlling agent's icon (AG-CR-119, MR !18).
+- `find_element` finds elements by description, and `screenshot_tab` can capture a zoomed region. GIF and MP4 export are deferred.
+- `set_emulation` sets location, time zone, language, colour scheme, reduced motion and offline mode per tab.
+- `add_network_mock`, `list_network_mocks` and `clear_network_mocks` mock or block requests per tab.
+- Opt-in access to granted tabs in your own browser with `request_user_browser_session`, `user_browser_tab_action` and `end_user_browser_session`. Each companion's user-session connection is isolated, and grant status is reported live.
+- The cursor and hand-over banner show the controlling agent's icon.
 
 **Platforms and fixes**
-- **Windows pipe holder is opt-in (AG-CR-185, MR !38):** `--windows-pipe-holder` or `BCM_WINDOWS_PIPE_HOLDER=1`. Off by default.
-- Windows uses a randomly chosen loopback debugging port by default, and Windows and macOS process and path handling were improved (AG-CR-109, MR !22).
-- Firefox WebDriver BiDi fixes for geolocation, console capture, viewport and empty browsers (AG-INC-050, MR !34).
-- Foreground windows on GNOME Wayland are raised through GNOME Focus Helper v6, and an outdated helper is reported (AG-INC-047, AG-CR-201, MR !24 and !34).
-- Console capture in companion-launched windows is lazy: it turns on only when console logs are requested on an unlocked tab (AG-INC-046, MR !21).
-- The bundled extensions and their version checks are packaged together (AG-CR-204, MR !34). The bundled browser extensions remain at version `0.5.0` (P).
-- Documentation and branding updates (MR !26 and !27).
+- **Windows pipe holder is opt-in:** `--windows-pipe-holder` or `BCM_WINDOWS_PIPE_HOLDER=1`. Off by default.
+- Windows uses a randomly chosen loopback debugging port by default, and Windows and macOS process and path handling were improved.
+- Firefox WebDriver BiDi fixes for geolocation, console capture, viewport and empty browsers.
+- Foreground windows on GNOME Wayland are raised through GNOME Focus Helper v6, and an outdated helper is reported.
+- Console capture in companion-launched windows is lazy: it turns on only when console logs are requested on an unlocked tab.
+- The bundled extensions and their version checks are packaged together. The bundled browser extensions remain at version `0.5.0` (P).
+- Documentation and branding updates.
 
-### Planned release changes
+### Additional changes in this release
 
-These changes are planned for this beta and require approval before merging.
-
-- **Browser reuse (AG-INC-053, MR !47):** `launch_browser` reuses a running browser only when it matches the requested browser, and rejects unsupported browsers such as Safari.
-- **Tool groups (AG-CR-111, MR !12 and !46):** `--tools` chooses which tool groups load at startup. The default group is `standard`. Restricted `network_mock` and `user_browser` groups load only when named. Legacy tool registration is disallowed.
-- **Firefox tests (AG-CR-115, AG-INC-048, MR !44):** fixes Firefox geolocation revocation and the dialog privacy test.
-- **Generated documentation (AG-CR-259, MR !48):** a release manifest built from the server supplies versions, tool counts and installation details in the documentation and registry metadata.
-- **Verification pages and GNOME focus (AG-INC-046, AG-INC-047, MR !45):** verification pages get no labels, and GNOME Focus Helper improves priority windows on GNOME Wayland.
-- **Browser and host checks (BCM-CR-043, MR !50):** the launcher refuses to reuse a different browser, privacy checks handle trailing DNS dots, and invalid `--deny-sites` rules stop startup with an error naming the rule.
-- **Closed shadow roots (BCM-CR-042, MR !51, second release review):** the privacy lock reads a browser-side snapshot, including closed shadow roots, before content tools run.
-- **Launch path allowlist (BCM-CR-041, MR !49, second release review):** `launch_browser` accepts only allowed installed browsers or the binary configured by the operator. Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
-- **Replayable scripts (AG-CR-112, MR !15, second release review):** `record_script` and `replay_script` save and repeat browser actions as JSON scripts. Sensitive input is not saved, and replay pauses or stops where the person must act.
+- **Browser reuse:** `launch_browser` reuses a running browser only when it matches the requested browser, and rejects unsupported browsers such as Safari.
+- **Tool groups:** `--tools` chooses which tool groups load at startup. The default group is `standard`. Restricted `network_mock` and `user_browser` groups load only when named. Legacy tool registration is disallowed.
+- **Firefox tests:** fixes Firefox geolocation revocation and the dialog privacy test.
+- **Generated documentation:** a release manifest built from the server supplies versions, tool counts and installation details in the documentation and registry metadata.
+- **Verification pages and GNOME focus:** verification pages get no labels, and GNOME Focus Helper improves priority windows on GNOME Wayland.
+- **Browser and host checks:** the launcher refuses to reuse a different browser, privacy checks handle trailing DNS dots, and invalid `--deny-sites` rules stop startup with an error naming the rule.
+- **Closed shadow roots:** the privacy lock reads a browser-side snapshot, including closed shadow roots, before content tools run.
+- **Launch path allowlist:** `launch_browser` accepts only allowed installed browsers or the binary configured by the operator. Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
+- **Replayable scripts:** `record_script` and `replay_script` save and repeat browser actions as JSON scripts.
 
 ### Known limitations
 
-- **Human checks (BCM-INC-036):** unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
+- **Human checks:** unresolved. This limitation came in with 0.5.0, when the private control pipe was added. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
 - Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
 
 ## [Unreleased] - AG-CR-243
