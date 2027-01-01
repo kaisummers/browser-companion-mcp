@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-import { loadConfig, parseArgs } from "./config.js";
+import fs from "node:fs";
+import path from "node:path";
+import { loadConfig, parseArgs, BROWSER_KEYS, type BrowserKey } from "./config.js";
 import { BrowserManager } from "./browser.js";
+import { browserKeyFromBinary, familyOfBinary, findBrowserBinary } from "./discovery.js";
 import { OwnershipStore } from "./ownership.js";
 import { VERSION } from "./server.js";
 
@@ -29,6 +32,43 @@ Options:
 Prints the CDP endpoint (always on 127.0.0.1) and exits 0 on success. The browser keeps running detached.
 `;
 
+/** Match launch_browser: an explicit browser must agree with the browser already running. */
+function check_requested_browser(requested: string, running?: Awaited<ReturnType<BrowserManager["findRunning"]>>): void {
+  const parts = requested.toLowerCase().split(/[\\/]/);
+  const base = parts[parts.length - 1];
+  const is_safari = base === "safari" || base === "safari.exe" || parts.includes("safari.app");
+  let requested_key: BrowserKey | undefined;
+  if (requested.trim() && !is_safari && !requested.includes("\0")) {
+    requested_key = familyOfBinary(requested);
+    if (!requested_key) {
+      try { requested_key = browserKeyFromBinary(findBrowserBinary(requested).path); } catch { /* rejected below */ }
+    }
+  }
+  if (!requested_key) {
+    throw new Error(
+      "Unsupported browser " + JSON.stringify(requested.slice(0, 200)) + ". Supported browsers: " +
+      BROWSER_KEYS.join(", ") + ". A path to an existing custom Chromium-family browser is also accepted.",
+    );
+  }
+  if (!running) return;
+  const current = running.browserBin
+    ? browserKeyFromBinary(running.browserBin)
+    : running.protocol === "bidi" ? "firefox" : undefined;
+  let matches = current === requested_key;
+  if (matches && requested_key === "custom") {
+    const canonical = (p: string): string => {
+      try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+    };
+    matches = canonical(findBrowserBinary(requested).path) === canonical(running.browserBin);
+  }
+  if (!matches) {
+    throw new Error(
+      'Cannot reuse the running browser "' + (current ?? "unknown") + '" because "' + requested_key +
+      '" was requested. Stop the running browser with browser-companion-launch --stop first, or omit --browser to reuse it.',
+    );
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { process.stdout.write(HELP); return 0; }
@@ -49,7 +89,20 @@ async function main() {
     emit({ ...s, ownedTabsRecorded: owned }, `${s.running ? "running" : "not running"} on 127.0.0.1:${s.port} (profile ${s.profileDir})`);
     return 0;
   }
+  if (args.browser !== undefined) {
+    check_requested_browser(args.browser, await mgr.findRunning());
+  }
   const h = await mgr.launch();
+  if (args.browser !== undefined && h.reused) {
+    try {
+      const marker = mgr.readMarker();
+      if (!marker) throw new Error("Cannot verify the reused browser because its browser record is missing.");
+      check_requested_browser(args.browser, marker);
+    } catch (err) {
+      mgr.disconnect();
+      throw err;
+    }
+  }
   emit(
     { reused: h.reused, port: h.port, pid: h.pid, browser: h.browser, cdpUrl: `http://127.0.0.1:${h.port}`, profileDir: mgr.profileDir },
     `${h.reused ? "Reusing" : "Started"} companion browser (${h.browser}) - CDP http://127.0.0.1:${h.port} pid ${h.pid}`,

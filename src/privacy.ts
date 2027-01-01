@@ -48,7 +48,8 @@ export function detectSensitiveUrl(rawUrl: string | undefined): PrivacyReason | 
   } catch {
     return undefined;
   }
-  const host = u.hostname.toLowerCase();
+  const parsed_host = u.hostname.toLowerCase();
+  const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
   const pathname = u.pathname.toLowerCase();
 
   if (host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || pathname.includes("/cdn-cgi/access")) {
@@ -60,7 +61,7 @@ export function detectSensitiveUrl(rawUrl: string | undefined): PrivacyReason | 
   if (
     host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") ||
     host === "recaptcha.net" || host.endsWith(".recaptcha.net") ||
-    (host.endsWith("google.com") && pathname.startsWith("/recaptcha"))
+    ((host === "google.com" || host.endsWith(".google.com")) && pathname.startsWith("/recaptcha"))
   ) {
     return "captcha";
   }

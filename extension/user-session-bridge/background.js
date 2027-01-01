@@ -169,14 +169,15 @@ function detect_sensitive_url(raw_url) {
   } catch {
     return null;
   }
-  const host = u.hostname.toLowerCase();
+  const parsed_host = u.hostname.toLowerCase();
+  const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
   const pathname = u.pathname.toLowerCase();
   if (host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || pathname.includes("/cdn-cgi/access")) return "cloudflare-access";
   if (host === "challenges.cloudflare.com" || pathname.includes("/cdn-cgi/challenge-platform")) return "turnstile";
   if (
     host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") ||
     host === "recaptcha.net" || host.endsWith(".recaptcha.net") ||
-    (host.endsWith("google.com") && pathname.startsWith("/recaptcha"))
+    ((host === "google.com" || host.endsWith(".google.com")) && pathname.startsWith("/recaptcha"))
   ) return "captcha";
   if (
     KNOWN_IDP_HOSTS.has(host) ||

@@ -2,6 +2,12 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - BCM-CR-043
+
+### Security
+- `browser-companion-launch` refuses to reuse a running browser that differs from `--browser`.
+- Privacy checks recognise sensitive hosts with a trailing DNS dot, and the companion and user-session bridge match Google reCAPTCHA hosts exactly or by dot suffix.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed
