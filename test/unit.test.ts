@@ -267,6 +267,7 @@ import { borderAccentForGroupColor, ensureActiveBorderScript } from "../src/bord
 import { detectSensitiveUrl, PRIVACY_BOOLEAN_CHECK_SCRIPT } from "../src/privacy.js";
 import { PADLOCK_FAVICON_URI, privacyPadlockStartScript, privacyPadlockStopScript } from "../src/labels.js";
 import { clearStaleSessionState } from "../src/browser.js";
+import { windows_system_binary } from "../src/platform_parity.js";
 
 test("active viewport border script uses non-blocking fixed overlay and theme accent", () => {
   const pink = borderAccentForGroupColor("pink");
@@ -1017,7 +1018,7 @@ test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS
   });
   assert.equal(rMac.raised, true);
   assert.equal(rMac.method, "osascript-pid");
-  assert.equal(macCalls[0].file, "osascript");
+  assert.equal(macCalls[0].file, "/usr/bin/osascript");
 
   // Windows PowerShell activation
   const winCalls: string[] = [];
@@ -1029,7 +1030,7 @@ test("window-focus helpers: isLinuxWayland and raiseBrowserWindowOs across macOS
   });
   assert.equal(rWin.raised, true);
   assert.equal(rWin.method, "powershell-setforegroundwindow");
-  assert.equal(winCalls[0], "powershell.exe");
+  assert.equal(winCalls[0], windows_system_binary("powershell.exe"));
 
   // Linux X11 wmctrl activation
   const xCalls: Array<{ file: string; args: string[] }> = [];
@@ -1529,7 +1530,7 @@ test("Wayland raiseBrowserWindowOs Option A: GNOME Shell D-Bus helper raises Fir
     assert.equal(res.raised, true);
     assert.equal(res.method, "gnome-shell-dbus");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].file, "gdbus");
+    assert.equal(calls[0].file, "/usr/bin/gdbus");
     assert.ok(calls[0].args.includes("org.gnome.Shell.Extensions.BrowserCompanionFocus.ActivateWindow"));
     assert.ok(calls[0].args.includes("7777"));
   }

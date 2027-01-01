@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Browser Companion MCP favicon — locked logo, Variant 2 · Guided Cursor, resting pose (AG-CR-151). -->
+<svg xmlns="http://www.w3.org/2000/svg" class="rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+  <style>
+    svg { --svg-surf: #f8fafc; --svg-c1: #0284c7; --svg-c2: #4f46e5; }
+    @media (prefers-color-scheme: dark) {
+      svg { --svg-surf: #0f172a; --svg-c1: #38bdf8; --svg-c2: #a5b4fc; }
+    }
+    .rw-c1-stroke { stroke: var(--svg-c1); }
+    .rw-surf-stroke { stroke: var(--svg-surf); }
+    .rw-c1-fill { fill: var(--svg-c1); }
+    .rw-c2-fill { fill: var(--svg-c2); }
+  </style>
+  <title>Browser Companion MCP — Guided Cursor</title>
+  <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+  <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+  <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+  <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+  <g>
+    <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+</svg>

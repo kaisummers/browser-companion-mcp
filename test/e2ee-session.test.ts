@@ -180,7 +180,7 @@ test("relay e2ee_v1: an earlier encrypted request is still refused after the key
     const again = await waitFor(conn, (f) => (f.type === "error" || f.type === "mcp_response") && f.id === "r-1" && f !== conn.frames.find((g) => g.type === "mcp_response" && g.id === "r-1"));
     assert.equal(again.type, "error");
     assert.equal(again.code, "E2EE_DECRYPT_FAILED");
-    assert.match(again.message, /Replayed e2ee_v1 nonce/);
+    assert.deepEqual(again, { type: "error", id: "r-1", code: "E2EE_DECRYPT_FAILED" });
     assert.equal(conn.frames.filter((f) => f.type === "mcp_response" && f.id === "r-1").length, 1, "the earlier request must not run twice");
   } finally {
     await companion.close();

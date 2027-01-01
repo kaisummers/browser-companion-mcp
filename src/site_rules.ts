@@ -1,11 +1,18 @@
 /**
  * AG-CR-110: Per-site allow and deny lists (startup-fixed, immutable).
  *
- * Rules are parsed and deeply frozen at companion startup. No MCP tool may add,
- * edit, or clear them. Deny always takes precedence over allow. When rules are
- * active, malformed URLs and non-http(s) schemes (other than about:blank) fail
- * closed.
+ * One shared parser and matcher used across companion browsers (Chromium CDP,
+ * Firefox WebDriver BiDi) and opt-in user-browser sessions.
+ *
+ * Rules are parsed and deeply frozen at startup. No MCP tool may add, edit, or
+ * clear them. Deny always takes precedence over allow and covers subdomains.
+ * Allow rules scope document navigations (top-level and subframe documents).
+ * Origin rules (http://host[:port], https://host[:port]) are supported in both
+ * allow and deny lists. When rules are active, malformed URLs and non-http(s)
+ * schemes (other than about:blank) fail closed for navigations.
  */
+
+import psl from "psl";
 
 export interface SiteRules {
   readonly allow: readonly string[];
@@ -30,6 +37,7 @@ export interface SubframeRuleReport {
 }
 
 const ALLOWED_RULE_SCHEMES = new Set(["http:", "https:"]);
+const SUBRESOURCE_NETWORK_SCHEMES = new Set(["http:", "https:", "ws:", "wss:"]);
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 export const EMPTY_SITE_RULES: SiteRules = Object.freeze({
@@ -50,6 +58,10 @@ function is_ipv6_literal(value: string): boolean {
   return value.includes(":") && (/^[0-9a-f:]+$/i.test(value) || /^[0-9a-f:]*:[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/i.test(value));
 }
 
+function is_ip_host(normalized_host: string): boolean {
+  return IPV4_RE.test(normalized_host) || (normalized_host.startsWith("[") && normalized_host.endsWith("]"));
+}
+
 /**
  * Canonicalize an IPv4-mapped IPv6 literal ("[::ffff:7f00:1]" or "[::ffff:127.0.0.1]") to dotted-quad
  * IPv4 so a deny rule for "127.0.0.1" cannot be bypassed through the mapped form. Other hosts pass through.
@@ -62,18 +74,18 @@ function canonicalize_mapped_ipv4(host: string): string {
   return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
 }
 
-// Multi-label public suffixes that act as a bare TLD for wildcard purposes.
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "net.uk",
-  "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "co.in", "co.za", "com.cn",
-]);
-
+/**
+ * Reject wildcards over any bare TLD or Public Suffix List entry (e.g. *.com, *.co.uk, *.github.io).
+ */
 function is_bare_tld_wildcard_suffix(normalized_suffix: string): boolean {
-  return !normalized_suffix.includes(".") || MULTI_LABEL_PUBLIC_SUFFIXES.has(normalized_suffix);
+  if (!normalized_suffix.includes(".")) return true;
+  const parsed = psl.parse(normalized_suffix);
+  if ("error" in parsed) return true;
+  return !parsed.domain;
 }
 
 /**
- * Normalize a hostname (lowercase, punycode/IDN via URL, no trailing dot).
+ * Normalize a hostname (lowercase, punycode/IDN via URL, no trailing dot, IPv4-mapped IPv6 canonicalized).
  * Returns undefined if the hostname is empty or invalid.
  */
 export function normalize_hostname(raw_host: string): string | undefined {
@@ -90,9 +102,54 @@ export function normalize_hostname(raw_host: string): string | undefined {
 }
 
 /**
- * Validate and normalize a single site rule pattern such as "example.com",
- * "*.example.com", "localhost", "127.0.0.1", or "[::1]".
- * Fails closed at startup on schemes, paths, ports, bare wildcards, or invalid hosts.
+ * Compute canonical http(s) origin for a parsed URL, mapping ws: -> http: and wss: -> https:
+ * and canonicalizing IPv4-mapped IPv6 hosts.
+ */
+function canonical_origin_from_url(parsed: URL): string | undefined {
+  const proto =
+    parsed.protocol === "ws:" ? "http:" :
+    parsed.protocol === "wss:" ? "https:" :
+    parsed.protocol;
+  if (!ALLOWED_RULE_SCHEMES.has(proto)) return undefined;
+  const host = normalize_hostname(parsed.hostname);
+  if (!host) return undefined;
+  const default_port = proto === "http:" ? "80" : "443";
+  const port = parsed.port && parsed.port !== default_port ? `:${parsed.port}` : "";
+  return `${proto}//${host}${port}`;
+}
+
+/**
+ * Redact a URL before returning it in blocked responses or logs so query parameters,
+ * fragments, and embedded credentials are never leaked.
+ */
+export function redact_site_url(raw_url: string): string {
+  const trimmed = typeof raw_url === "string" ? raw_url.trim() : "";
+  if (!trimmed) return "";
+  if (trimmed === "about:blank") return "about:blank";
+  try {
+    const parsed = new URL(trimmed);
+    if (SUBRESOURCE_NETWORK_SCHEMES.has(parsed.protocol)) {
+      const host = normalize_hostname(parsed.hostname) ?? parsed.hostname.toLowerCase();
+      const port = parsed.port ? `:${parsed.port}` : "";
+      const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/";
+      return `${parsed.protocol}//${host}${port}${path}`;
+    }
+    return `${parsed.protocol}[redacted]`;
+  } catch {
+    return "[invalid-url]";
+  }
+}
+
+function is_origin_pattern(pattern: string): boolean {
+  return pattern.startsWith("http://") || pattern.startsWith("https://");
+}
+
+/**
+ * Validate and normalize a single site rule pattern:
+ * - domain or IP: "example.com", "localhost", "127.0.0.1", "[::1]"
+ * - subdomain wildcard: "*.example.com" (rejects public suffixes like *.com, *.co.uk, *.github.io)
+ * - exact origin: "https://example.com", "http://localhost:8080"
+ * Fails closed at startup on paths, queries, fragments, credentials, non-http(s) schemes, or invalid hosts.
  */
 export function normalize_site_pattern(raw: string, source_name = "site rule"): string {
   const trimmed = raw.trim().toLowerCase();
@@ -100,10 +157,38 @@ export function normalize_site_pattern(raw: string, source_name = "site rule"): 
     throw new Error(`Invalid ${source_name}: empty site pattern`);
   }
   if (/\s/.test(trimmed)) {
-    throw new Error(`Invalid ${source_name} "${raw}": whitespace is not allowed in a domain pattern`);
+    throw new Error(`Invalid ${source_name} "${raw}": whitespace is not allowed in a site pattern`);
   }
-  if (trimmed.includes("://") || /[/?#@]/.test(trimmed)) {
-    throw new Error(`Invalid ${source_name} "${raw}": specify a domain or IP without scheme, path, query, or credentials`);
+
+  // Exact origin rule: http://host[:port] or https://host[:port] (optional trailing slash only).
+  if (trimmed.includes("://")) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid ${source_name} "${raw}": malformed origin`);
+    }
+    if (!ALLOWED_RULE_SCHEMES.has(parsed.protocol)) {
+      throw new Error(`Invalid ${source_name} "${raw}": origin rules must use http:// or https://`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(`Invalid ${source_name} "${raw}": credentials are not allowed in origin rules`);
+    }
+    if (parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== "/")) {
+      throw new Error(`Invalid ${source_name} "${raw}": paths, queries, and fragments are not allowed in origin rules`);
+    }
+    if (parsed.hostname.includes("*")) {
+      throw new Error(`Invalid ${source_name} "${raw}": wildcards cannot be combined with origin rules`);
+    }
+    const origin = canonical_origin_from_url(parsed);
+    if (!origin) {
+      throw new Error(`Invalid ${source_name} "${raw}": invalid origin host`);
+    }
+    return origin;
+  }
+
+  if (/[/?#@]/.test(trimmed)) {
+    throw new Error(`Invalid ${source_name} "${raw}": specify a domain, IP, or http(s):// origin without path, query, or credentials`);
   }
 
   let wildcard = false;
@@ -121,7 +206,7 @@ export function normalize_site_pattern(raw: string, source_name = "site rule"): 
     throw new Error(`Invalid ${source_name} "${raw}": wildcards cannot be used with IP addresses`);
   }
   if (!ipv6 && host_part.includes(":")) {
-    throw new Error(`Invalid ${source_name} "${raw}": ports are not allowed in site rules`);
+    throw new Error(`Invalid ${source_name} "${raw}": ports are only allowed in http(s):// origin rules`);
   }
 
   const cleaned_part = ipv6 ? host_part : strip_trailing_dots(host_part);
@@ -133,7 +218,7 @@ export function normalize_site_pattern(raw: string, source_name = "site rule"): 
     throw new Error(`Invalid ${source_name} "${raw}": invalid domain or IP address`);
   }
   if (wildcard && is_bare_tld_wildcard_suffix(normalized)) {
-    throw new Error(`Invalid ${source_name} "${raw}": wildcards over a bare top-level domain are too broad (e.g. *.com, *.co.uk)`);
+    throw new Error(`Invalid ${source_name} "${raw}": wildcards over a public suffix are too broad (e.g. *.com, *.co.uk, *.github.io)`);
   }
   return wildcard ? `*.${normalized}` : normalized;
 }
@@ -151,14 +236,19 @@ export function parse_site_rule_list(
   const chunks = typeof raw === "string" ? [raw] : [...raw];
   const tokens: string[] = [];
   for (const chunk of chunks) {
-    for (const part of chunk.split(",")) {
+    const parts = chunk.split(",");
+    for (const part of parts) {
       const t = part.trim();
-      if (t) tokens.push(t);
+      if (t) {
+        tokens.push(t);
+      } else if (!opts.allow_empty && chunk.trim() === "") {
+        throw new Error(`Invalid ${source_name}: empty value is not allowed`);
+      }
     }
   }
   if (tokens.length === 0) {
     if (opts.allow_empty) return Object.freeze([]);
-    throw new Error(`Invalid ${source_name}: specify one or more comma-separated domains (e.g. example.com,*.example.org)`);
+    throw new Error(`Invalid ${source_name}: specify one or more comma-separated domains or origins (e.g. example.com,*.example.org)`);
   }
   const seen = new Set<string>();
   const out: string[] = [];
@@ -174,14 +264,17 @@ export function parse_site_rule_list(
 
 /**
  * Build an immutable, deeply frozen SiteRules object from raw allow/deny inputs.
+ * Empty string or comma-only inputs fail closed instead of silently disabling rules.
  */
 export function create_site_rules(input?: {
   allow?: string | readonly string[];
   deny?: string | readonly string[];
 }): SiteRules {
   if (!input) return EMPTY_SITE_RULES;
-  const allow = parse_site_rule_list(input.allow, "allow site rule", { allow_empty: true });
-  const deny = parse_site_rule_list(input.deny, "deny site rule", { allow_empty: true });
+  const allow_empty_ok = Array.isArray(input.allow) && input.allow.length === 0;
+  const deny_empty_ok = Array.isArray(input.deny) && input.deny.length === 0;
+  const allow = parse_site_rule_list(input.allow, "allow site rule", { allow_empty: allow_empty_ok });
+  const deny = parse_site_rule_list(input.deny, "deny site rule", { allow_empty: deny_empty_ok });
   if (allow.length === 0 && deny.length === 0) return EMPTY_SITE_RULES;
   return Object.freeze({
     allow,
@@ -207,59 +300,85 @@ export function format_site_rules_status(rules: SiteRules | undefined): {
 }
 
 /**
- * Match a normalized hostname against a normalized pattern.
- * - "example.com" matches only "example.com" (not subdomains).
- * - "*.example.com" matches subdomains ("a.example.com", "a.b.example.com"), not the apex "example.com".
+ * Match a normalized hostname against a normalized host or wildcard pattern.
+ * - With include_subdomains = false (allow rules): "example.com" matches only "example.com";
+ *   "*.example.com" matches subdomains ("a.example.com"), not the apex.
+ * - With include_subdomains = true (deny rules): "example.com" matches "example.com" AND its
+ *   subdomains ("a.example.com") for non-IP hostnames; "*.example.com" matches subdomains.
  */
-export function match_site_pattern(host: string, pattern: string): boolean {
+export function match_site_pattern(
+  host: string,
+  pattern: string,
+  opts: { include_subdomains?: boolean } = {},
+): boolean {
+  if (is_origin_pattern(pattern)) return false;
   const norm_host = normalize_hostname(host);
   if (!norm_host) return false;
   if (pattern.startsWith("*.")) {
     const suffix = pattern.slice(2);
     return norm_host.endsWith(`.${suffix}`);
   }
-  return norm_host === pattern;
+  if (norm_host === pattern) return true;
+  if (opts.include_subdomains && !is_ip_host(pattern)) {
+    return norm_host.endsWith(`.${pattern}`);
+  }
+  return false;
+}
+
+function match_rule_against_url(
+  host: string,
+  origin: string | undefined,
+  pattern: string,
+  opts: { include_subdomains?: boolean } = {},
+): boolean {
+  if (is_origin_pattern(pattern)) {
+    return Boolean(origin && origin === pattern);
+  }
+  return match_site_pattern(host, pattern, opts);
 }
 
 /**
- * Evaluate a URL against active site rules.
- * - Deny always takes precedence over allow.
+ * Evaluate a navigation URL against active site rules.
+ * - Deny always takes precedence over allow and covers subdomains.
  * - Fails closed on malformed URLs and non-http(s) schemes (except about:blank) when rules are active.
+ * - Returned decision.url is redacted (credentials, query, and fragment stripped).
  */
 export function evaluate_site_url(raw_url: string, rules: SiteRules | undefined): SiteRuleDecision {
   const effective = rules ?? EMPTY_SITE_RULES;
   if (!effective.active) {
-    return { allowed: true, url: raw_url, reason: "No site rules active." };
+    return { allowed: true, url: redact_site_url(raw_url), reason: "No site rules active." };
   }
   const trimmed = typeof raw_url === "string" ? raw_url.trim() : "";
   if (!trimmed) {
-    return { allowed: false, url: raw_url, reason: "Blocked by site rules: URL is empty or malformed." };
+    return { allowed: false, url: "", reason: "Blocked by site rules: URL is empty or malformed." };
   }
   if (trimmed === "about:blank") {
-    return { allowed: true, url: trimmed, reason: "Internal blank page." };
+    return { allowed: true, url: "about:blank", reason: "Internal blank page." };
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { allowed: false, url: trimmed, reason: "Blocked by site rules: malformed URL." };
+    return { allowed: false, url: "[invalid-url]", reason: "Blocked by site rules: malformed URL." };
   }
+  const safe_url = redact_site_url(parsed.href);
   if (!ALLOWED_RULE_SCHEMES.has(parsed.protocol)) {
     return {
       allowed: false,
-      url: parsed.href,
+      url: safe_url,
       reason: `Blocked by site rules: scheme "${parsed.protocol}" is not allowed while site rules are active.`,
     };
   }
   const host = normalize_hostname(parsed.hostname);
   if (!host) {
-    return { allowed: false, url: parsed.href, reason: "Blocked by site rules: URL has no valid host." };
+    return { allowed: false, url: safe_url, reason: "Blocked by site rules: URL has no valid host." };
   }
+  const origin = canonical_origin_from_url(parsed);
   for (const pattern of effective.deny) {
-    if (match_site_pattern(host, pattern)) {
+    if (match_rule_against_url(host, origin, pattern, { include_subdomains: true })) {
       return {
         allowed: false,
-        url: parsed.href,
+        url: safe_url,
         host,
         matched_rule: pattern,
         reason: `Blocked by site deny rule "${pattern}" for host "${host}".`,
@@ -268,10 +387,10 @@ export function evaluate_site_url(raw_url: string, rules: SiteRules | undefined)
   }
   if (effective.allow.length > 0) {
     for (const pattern of effective.allow) {
-      if (match_site_pattern(host, pattern)) {
+      if (match_rule_against_url(host, origin, pattern, { include_subdomains: false })) {
         return {
           allowed: true,
-          url: parsed.href,
+          url: safe_url,
           host,
           matched_rule: pattern,
           reason: `Allowed by site allow rule "${pattern}".`,
@@ -280,24 +399,56 @@ export function evaluate_site_url(raw_url: string, rules: SiteRules | undefined)
     }
     return {
       allowed: false,
-      url: parsed.href,
+      url: safe_url,
       host,
       reason: `Blocked by site allow list: host "${host}" is not in allowed sites (${effective.allow.join(", ")}).`,
     };
   }
   return {
     allowed: true,
-    url: parsed.href,
+    url: safe_url,
     host,
     reason: "Allowed (not matched by site deny rules).",
   };
 }
 
 /**
- * Decide whether a non-Document request (fetch, XHR, image, script, stylesheet, beacon, ...) must be blocked.
- * Deny rules apply to every resource type. Allow rules scope navigations (top-level and subframe documents)
- * only, so an allowed page can still load its own CDN assets unless a deny rule names that host.
- * Non-http(s) subresources (data:, blob:) are not network hosts and are left alone.
+ * Shared deny-only check used by user-browser sessions and extension policy helpers.
+ * Malformed URLs fail closed (denied) when deny rules are non-empty.
+ */
+export function is_url_denied_by_rules(raw_url: string, deny_rules: readonly string[]): boolean {
+  if (!deny_rules || deny_rules.length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw_url);
+  } catch {
+    return true;
+  }
+  if (!SUBRESOURCE_NETWORK_SCHEMES.has(parsed.protocol)) return false;
+  const host = normalize_hostname(parsed.hostname);
+  if (!host) return true;
+  const origin = canonical_origin_from_url(parsed);
+  for (const raw_rule of deny_rules) {
+    let pattern: string;
+    try {
+      pattern = normalize_site_pattern(raw_rule, "deny site rule");
+    } catch {
+      continue;
+    }
+    if (match_rule_against_url(host, origin, pattern, { include_subdomains: true })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Decide whether a non-Document request (fetch, XHR, WebSocket ws:/wss:, image, script,
+ * stylesheet, beacon, worker import, ...) must be blocked.
+ * Deny rules apply to every network resource type including ws:/wss: and workers.
+ * Allow rules scope document navigations (top-level and subframe documents) only, so an allowed
+ * page can still load its own CDN assets unless a deny rule names that host.
+ * Non-network subresources (data:, blob:) are left alone.
  */
 export function is_denied_subresource(raw_url: string, rules: SiteRules | undefined): boolean {
   const effective = rules ?? EMPTY_SITE_RULES;
@@ -306,12 +457,15 @@ export function is_denied_subresource(raw_url: string, rules: SiteRules | undefi
   try {
     parsed = new URL(raw_url);
   } catch {
-    return false;
+    return true;
   }
-  if (!ALLOWED_RULE_SCHEMES.has(parsed.protocol)) return false;
+  if (!SUBRESOURCE_NETWORK_SCHEMES.has(parsed.protocol)) return false;
   const host = normalize_hostname(parsed.hostname);
-  if (!host) return false;
-  return effective.deny.some((pattern) => match_site_pattern(host, pattern));
+  if (!host) return true;
+  const origin = canonical_origin_from_url(parsed);
+  return effective.deny.some((pattern) =>
+    match_rule_against_url(host, origin, pattern, { include_subdomains: true }),
+  );
 }
 
 /**
@@ -390,4 +544,145 @@ export function build_blocked_page_html(decision: SiteRuleDecision): string {
 
 export function build_blocked_page_data_url(decision: SiteRuleDecision): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(build_blocked_page_html(decision))}`;
+}
+
+function ipv4_to_mapped_ipv6_hex(ipv4: string): string | undefined {
+  const parts = ipv4.split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
+  const hi = ((parts[0] << 8) | parts[1]).toString(16);
+  const lo = ((parts[2] << 8) | parts[3]).toString(16);
+  return `[::ffff:${hi}:${lo}]`;
+}
+
+/**
+ * Build CDP Network.setBlockedURLs patterns for deny rules so protocols that CDP Fetch.enable
+ * does not intercept (such as ws:/wss: WebSocket upgrades) are still blocked at the browser layer.
+ */
+export function build_cdp_blocked_url_patterns(rules: SiteRules | undefined): string[] {
+  const effective = rules ?? EMPTY_SITE_RULES;
+  if (!effective.active || effective.deny.length === 0) return [];
+  const patterns = new Set<string>();
+  for (const rule of effective.deny) {
+    if (is_origin_pattern(rule)) {
+      const ws_origin = rule.startsWith("https://")
+        ? "wss://" + rule.slice("https://".length)
+        : "ws://" + rule.slice("http://".length);
+      patterns.add(`${rule}/*`);
+      patterns.add(`${ws_origin}/*`);
+      continue;
+    }
+    if (rule.startsWith("*.")) {
+      const suffix = rule.slice(2);
+      for (const scheme of ["http", "https", "ws", "wss"]) {
+        patterns.add(`${scheme}://*.${suffix}/*`);
+        patterns.add(`${scheme}://*.${suffix}:*/*`);
+      }
+      continue;
+    }
+    const hosts = [rule];
+    if (IPV4_RE.test(rule)) {
+      const mapped = ipv4_to_mapped_ipv6_hex(rule);
+      if (mapped) hosts.push(mapped);
+      hosts.push(`[::ffff:${rule}]`);
+    }
+    for (const h of hosts) {
+      for (const scheme of ["http", "https", "ws", "wss"]) {
+        patterns.add(`${scheme}://${h}/*`);
+        patterns.add(`${scheme}://${h}:*/*`);
+      }
+    }
+    if (!is_ip_host(rule)) {
+      for (const scheme of ["http", "https", "ws", "wss"]) {
+        patterns.add(`${scheme}://*.${rule}/*`);
+        patterns.add(`${scheme}://*.${rule}:*/*`);
+      }
+    }
+  }
+  return [...patterns];
+}
+
+/**
+ * Build a minimal document/worker-start preload script that blocks WebSocket (and WebSocketStream)
+ * connections to denied hosts/origins in Chromium, where CDP Fetch.enable and Network.setBlockedURLs
+ * do not intercept WebSocket upgrades.
+ */
+export function build_websocket_deny_preload_script(rules: SiteRules | undefined): string | undefined {
+  const effective = rules ?? EMPTY_SITE_RULES;
+  if (!effective.active || effective.deny.length === 0) return undefined;
+  const serialized = JSON.stringify([...effective.deny]);
+  return `(() => {
+    const RULES = ${serialized};
+    if (!RULES.length) return;
+    const IPV4_RE = /^\\d{1,3}(?:\\.\\d{1,3}){3}$/;
+    const canon_host = (raw) => {
+      const h = String(raw || "").trim().toLowerCase().replace(/\\.+$/, "");
+      const m = /^\\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\\]$/.exec(h);
+      if (!m) return h;
+      const hi = parseInt(m[1], 16);
+      const lo = parseInt(m[2], 16);
+      return (hi >> 8) + "." + (hi & 255) + "." + (lo >> 8) + "." + (lo & 255);
+    };
+    const is_denied = (raw_url) => {
+      let parsed;
+      try {
+        const base = typeof location !== "undefined" && location && location.href ? location.href : undefined;
+        parsed = base ? new URL(String(raw_url), base) : new URL(String(raw_url));
+      } catch {
+        return true;
+      }
+      const p = parsed.protocol;
+      const proto = p === "ws:" ? "http:" : p === "wss:" ? "https:" : p;
+      if (proto !== "http:" && proto !== "https:") return false;
+      const host = canon_host(parsed.hostname);
+      const def_port = proto === "http:" ? "80" : "443";
+      const port = parsed.port && parsed.port !== def_port ? ":" + parsed.port : "";
+      const origin = proto + "//" + host + port;
+      for (let i = 0; i < RULES.length; i++) {
+        const rule = RULES[i];
+        if (rule.startsWith("http://") || rule.startsWith("https://")) {
+          if (origin === rule) return true;
+        } else if (rule.startsWith("*.")) {
+          if (host.endsWith("." + rule.slice(2))) return true;
+        } else {
+          const is_ip = IPV4_RE.test(rule) || (rule.startsWith("[") && rule.endsWith("]"));
+          if (host === rule || (!is_ip && host.endsWith("." + rule))) return true;
+        }
+      }
+      return false;
+    };
+    const NativeWS = globalThis.WebSocket;
+    if (typeof NativeWS === "function") {
+      const GuardedWebSocket = function WebSocket(url, protocols) {
+        if (is_denied(url)) {
+          throw new DOMException("WebSocket connection blocked by site rules.", "SecurityError");
+        }
+        return arguments.length > 1 ? new NativeWS(url, protocols) : new NativeWS(url);
+      };
+      GuardedWebSocket.prototype = NativeWS.prototype;
+      GuardedWebSocket.CONNECTING = NativeWS.CONNECTING;
+      GuardedWebSocket.OPEN = NativeWS.OPEN;
+      GuardedWebSocket.CLOSING = NativeWS.CLOSING;
+      GuardedWebSocket.CLOSED = NativeWS.CLOSED;
+      try {
+        Object.defineProperty(globalThis, "WebSocket", { value: GuardedWebSocket, configurable: false, writable: false });
+      } catch {
+        globalThis.WebSocket = GuardedWebSocket;
+      }
+    }
+    const NativeWSS = globalThis.WebSocketStream;
+    if (typeof NativeWSS === "function") {
+      const GuardedWSS = function WebSocketStream(url, opts) {
+        if (is_denied(url)) {
+          throw new DOMException("WebSocketStream connection blocked by site rules.", "SecurityError");
+        }
+        return arguments.length > 1 ? new NativeWSS(url, opts) : new NativeWSS(url);
+      };
+      GuardedWSS.prototype = NativeWSS.prototype;
+      try {
+        Object.defineProperty(globalThis, "WebSocketStream", { value: GuardedWSS, configurable: false, writable: false });
+      } catch {
+        globalThis.WebSocketStream = GuardedWSS;
+      }
+    }
+  })();`;
 }

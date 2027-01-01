@@ -394,14 +394,16 @@ test("--http transport: healthz, bearer auth, Origin CSRF guard, MCP round-trip,
 });
 
 // ---------- Integration tests for --relay WebSocket transport ----------
-test("--relay transport (plaintext-over-TLS mode): auth headers, MCP round-trip, and 4001 permanent close stops reconnect", async () => {
+test("--relay transport (pinned E2EE): auth headers, MCP round-trip, and 4001 permanent close stops reconnect", async () => {
   const mockRelay = await createMockRelayServer();
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
   let permanentClose: { code: number; reason: string } | undefined;
+  const agentE2ee = new E2eeSession();
 
   const client = await startRelayClient(cfg, {
     relayUrl: mockRelay.url,
     token: "relay-test-key",
+    e2eePeerPubKey: agentE2ee.publicKeyBase64Url,
     pingIntervalMs: 0,
     initialBackoffMs: 50,
     maxBackoffMs: 100,
@@ -429,28 +431,28 @@ test("--relay transport (plaintext-over-TLS mode): auth headers, MCP round-trip,
     conn.onText((t) => received.push(JSON.parse(t)));
 
     conn.sendText(JSON.stringify({ type: "ready", sessionId: "sess-plain-1", e2eeSupported: true }));
+    const compKx = await waitForFrame((f) => f.type === "key_exchange");
+    agentE2ee.setPeerPublicKey(compKx.pubKey);
+    conn.sendText(JSON.stringify({ type: "key_exchange", pubKey: agentE2ee.publicKeyBase64Url }));
 
-    // Send initialize + tools/list
-    conn.sendText(JSON.stringify({
-      type: "mcp_request",
-      id: "c-1",
-      payload: {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "relay-test", version: "0.0.1" } },
-      },
-    }));
-    const initResp = await waitForFrame((f) => f.type === "mcp_response" && f.id === "c-1");
-    assert.equal(initResp.payload.result.serverInfo.name, "browser-companion-mcp");
+    const sendEncrypted = async (corrId: string, msg: unknown): Promise<any> => {
+      conn.sendText(JSON.stringify({ type: "mcp_request", id: corrId, e2ee: agentE2ee.encrypt(msg, corrId) }));
+      const respFrame = await waitForFrame((f) => f.type === "mcp_response" && f.id === corrId);
+      assert.ok(isE2eeEnvelope(respFrame.e2ee));
+      assert.equal(respFrame.payload, undefined);
+      return JSON.parse(agentE2ee.decrypt(respFrame.e2ee, corrId));
+    };
 
-    conn.sendText(JSON.stringify({
-      type: "mcp_request",
-      id: "c-2",
-      payload: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_status", arguments: {} } },
-    }));
-    const statusResp = await waitForFrame((f) => f.type === "mcp_response" && f.id === "c-2");
-    assert.ok(statusResp.payload.result.content[0].text.includes("running"));
+    const initResp = await sendEncrypted("c-1", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "relay-test", version: "0.0.1" } },
+    });
+    assert.equal(initResp.result.serverInfo.name, "browser-companion-mcp");
+
+    const statusResp = await sendEncrypted("c-2", { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_status", arguments: {} } });
+    assert.ok(statusResp.result.content[0].text.includes("running"));
 
     // Simulate 4001 Key Revoked from relay -> must NOT reconnect
     conn.close(4001, "Key Revoked");

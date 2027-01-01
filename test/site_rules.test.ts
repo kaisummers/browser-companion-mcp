@@ -21,7 +21,9 @@ import {
   match_site_pattern,
   normalize_site_pattern,
   parse_site_rule_list,
+  redact_site_url,
 } from "../src/site_rules.js";
+import { UserBrowserSessionManager, is_site_denied } from "../src/user_browser_session.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function make_temp_profile(prefix: string): string {
@@ -107,11 +109,50 @@ async function start_test_site_server(): Promise<TestSiteServer> {
       </body></html>`);
       return;
     }
+    if (pathname === "/worker-page") {
+      const denied = `http://127.0.0.1:${server_port}`;
+      const denied_ws = `ws://127.0.0.1:${server_port}`;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Worker &amp; WS</title></head><body>
+        <h1>Worker &amp; WS</h1>
+        <script>
+          try {
+            const ws = new WebSocket("${denied_ws}/ws-denied");
+            ws.onerror = () => {};
+          } catch {}
+          const w = new Worker("/worker.js");
+          w.onerror = () => {};
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (pathname === "/worker.js") {
+      const denied = `http://127.0.0.1:${server_port}`;
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(`fetch("${denied}/worker-fetch").catch(() => {});`);
+      return;
+    }
+    if (pathname === "/mock-page") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Mock Page</title></head><body>
+        <div id="out">pending</div>
+        <script>
+          fetch("/api/data").then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; }).catch(() => {});
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (pathname === "/api/data") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("live-api");
+      return;
+    }
     if (pathname === "/popup") {
       const denied = `http://127.0.0.1:${server_port}`;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><head><title>Popup</title></head><body>
         <button id="pop-denied" onclick="window.open('${denied}/popup-denied')">denied</button>
+        <button id="pop-noopener" onclick="window.open('${denied}/popup-noopener', '_blank', 'noopener')">noopener</button>
         <button id="pop-js" onclick="window.open('javascript:document.title=1')">js</button>
         <button id="pop-blob" onclick="window.open(URL.createObjectURL(new Blob(['<p>blob</p>'], { type: 'text/html' })))">blob</button>
       </body></html>`);
@@ -126,6 +167,11 @@ async function start_test_site_server(): Promise<TestSiteServer> {
     res.end(`<!doctype html><html><head><title>Secret ${pathname}</title></head><body>Reached ${pathname}</body></html>`);
   });
 
+  server.on("upgrade", (req, socket) => {
+    const pathname = (req.url ?? "/").split("?")[0];
+    hits.set(pathname, (hits.get(pathname) ?? 0) + 1);
+    socket.destroy();
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const addr = server.address();
   assert(addr && typeof addr === "object");
@@ -239,7 +285,10 @@ test("AG-CR-110 unit: startup pattern validation rejects malformed rules", () =>
     "*.",
     "*.*.example.com",
     "foo*.example.com",
-    "https://example.com",
+    "ftp://example.com",
+    "https://example.com/path",
+    "https://user:pass@example.com",
+    "https://*.example.com",
     "example.com/path",
     "example.com:8080",
     "*.127.0.0.1",
@@ -379,6 +428,168 @@ test("AG-CR-110 security L1: deny CLI flags union with env deny lists and bare-T
   }
   assert.equal(normalize_site_pattern("*.example.com"), "*.example.com");
   assert.equal(normalize_site_pattern("*.example.co.uk"), "*.example.co.uk");
+});
+
+
+test("AG-CR-110 HOLD-1: shared parser covers deny subdomains, origin rules, and user-browser sessions", async () => {
+  // Deny covers subdomains; allow stays exact-host unless wildcarded.
+  const rules = create_site_rules({
+    allow: ["example.com", "https://portal.example:8443"],
+    deny: ["bank.example", "http://127.0.0.1:9000"],
+  });
+  assert.equal(evaluate_site_url("https://bank.example/login", rules).allowed, false);
+  assert.equal(evaluate_site_url("https://my.bank.example/transfer", rules).allowed, false);
+  assert.equal(is_site_denied("https://my.bank.example/transfer", ["bank.example"]), true);
+  assert.equal(is_site_denied("http://127.0.0.1:9000/secret", ["http://127.0.0.1:9000"]), true);
+  assert.equal(is_site_denied("http://127.0.0.1:9001/ok", ["http://127.0.0.1:9000"]), false);
+  assert.equal(evaluate_site_url("https://portal.example:8443/app", rules).allowed, true);
+  assert.equal(evaluate_site_url("https://portal.example:9443/app", rules).allowed, false);
+  assert.equal(evaluate_site_url("http://portal.example:8443/app", rules).allowed, false);
+
+  // UserBrowserSessionManager enforces both allow and deny from the shared SiteRules.
+  const mgr = new UserBrowserSessionManager({ site_rules: rules });
+  assert.deepEqual(mgr.get_deny_sites(), ["bank.example", "http://127.0.0.1:9000"]);
+  assert.deepEqual(mgr.get_allow_sites(), ["example.com", "https://portal.example:8443"]);
+  const req = await mgr.request_user_browser_session({ scope: "active_tab" });
+  const denied_res = await mgr.approve_challenge_from_extension({
+    request_id: req.request_id!,
+    confirmation_code: req.confirmation_code!,
+    user_clicked_accept: true,
+    tabs: [{ tab_id: 1, url: "https://other.example/page" }],
+  });
+  assert.equal(denied_res.ok, false);
+  assert.equal(denied_res.error, "site_denied_by_policy");
+});
+
+test("AG-CR-110 HOLD-3: ws:/wss: subresources and origin rules are checked by is_denied_subresource", () => {
+  const host_rules = create_site_rules({ deny: ["127.0.0.1", "bank.example"] });
+  assert.equal(is_denied_subresource("ws://127.0.0.1:8080/sock", host_rules), true);
+  assert.equal(is_denied_subresource("wss://api.bank.example/live", host_rules), true);
+  assert.equal(is_denied_subresource("wss://allowed.example/live", host_rules), false);
+
+  const origin_rules = create_site_rules({ deny: ["http://127.0.0.1:8080", "https://socket.example:8443"] });
+  assert.equal(is_denied_subresource("ws://127.0.0.1:8080/sock", origin_rules), true);
+  assert.equal(is_denied_subresource("ws://127.0.0.1:9090/sock", origin_rules), false);
+  assert.equal(is_denied_subresource("wss://socket.example:8443/sock", origin_rules), true);
+});
+
+test("AG-CR-110 HOLD-6: empty or comma-only BCM_ALLOW_SITES / BCM_DENY_SITES fail startup", () => {
+  for (const env of [
+    { BCM_ALLOW_SITES: "" },
+    { BCM_ALLOW_SITES: "   " },
+    { BCM_ALLOW_SITES: "," },
+    { BCM_ALLOW_SITES: " , " },
+    { BROWSER_COMPANION_ALLOW_SITES: "" },
+    { BCM_DENY_SITES: "" },
+    { BCM_DENY_SITES: "," },
+    { BROWSER_COMPANION_DENY_SITES: " , " },
+    { BCM_BLOCK_SITES: "" },
+  ]) {
+    assert.throws(() => loadConfig({}, env), /Invalid/i, `expected startup failure for ${JSON.stringify(env)}`);
+  }
+  assert.throws(() => create_site_rules({ allow: "" }), /Invalid/i);
+  assert.throws(() => create_site_rules({ deny: "," }), /Invalid/i);
+});
+
+test("AG-CR-110 HOLD-7: blocked URLs are redacted (credentials, query, fragment stripped)", () => {
+  assert.equal(redact_site_url("https://user:secret@bank.example/pay?token=abc#top"), "https://bank.example/pay");
+  assert.equal(redact_site_url("javascript:alert(1)"), "javascript:[redacted]");
+  const rules = create_site_rules({ deny: ["bank.example"] });
+  const dec = evaluate_site_url("https://bank.example/pay?token=topsecret#frag", rules);
+  assert.equal(dec.allowed, false);
+  assert.equal(dec.url, "https://bank.example/pay");
+  assert.doesNotMatch(dec.url, /topsecret|frag/);
+});
+
+test("AG-CR-110 HOLD-9: Public Suffix List rejects bare and multi-label public suffix wildcards", () => {
+  for (const broad of ["*.com", "*.org", "*.co.uk", "*.github.io", "*.appspot.com", "*.com.au"]) {
+    assert.throws(() => normalize_site_pattern(broad), /too broad|public suffix/i, `expected PSL rejection for ${broad}`);
+  }
+  assert.equal(normalize_site_pattern("*.a.github.io"), "*.a.github.io");
+  assert.equal(normalize_site_pattern("*.internal.corp"), "*.internal.corp");
+});
+
+test("AG-CR-110 HOLD-4 & HOLD-5: fail closed on unknown session, intercept install failure, and unverifiable frames", async () => {
+  const profile_dir = make_temp_profile("bcm-sr-fc-");
+  try {
+    const cfg = loadConfig({ profileDir: profile_dir, deny_sites: ["denied.example"] }, {});
+    const companion = new Companion(cfg);
+    const internals = companion as unknown as {
+      handle_fetch_request_paused(h: unknown, bk: string, params: unknown, sid?: string): Promise<void>;
+      enable_site_rule_interception(h: unknown, sid: string): Promise<void>;
+      disallowed_frame_decision(h: unknown, sid: string, fid?: string): Promise<{ allowed: boolean; reason: string } | undefined>;
+    };
+
+    // Unknown session must fail closed with Fetch.failRequest (BlockedByClient), never continueRequest.
+    const sent: Array<{ method: string; params: any }> = [];
+    const fake_handle = {
+      protocol: "cdp",
+      client: {
+        protocol: "cdp",
+        async send(method: string, params: any) {
+          sent.push({ method, params });
+          if (method === "Fetch.enable") throw new Error("intercept install failed");
+          if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", url: "https://allowed.example/" }, childFrames: [] } };
+          return {};
+        },
+      },
+    };
+    await internals.handle_fetch_request_paused(
+      fake_handle,
+      "chrome",
+      { requestId: "r1", request: { url: "https://allowed.example/" }, resourceType: "Document" },
+      "unknown-session",
+    );
+    assert.equal(sent[0]?.method, "Fetch.failRequest");
+    assert.equal(sent[0]?.params?.errorReason, "BlockedByClient");
+
+    // Failed Fetch.enable must throw (fail closed, refuse tab).
+    await assert.rejects(() => internals.enable_site_rule_interception(fake_handle, "s1"), /intercept install failed/);
+
+    // Frame ID missing from frameTree must fail closed.
+    const missing_frame = await internals.disallowed_frame_decision(fake_handle, "s1", "ghost-frame-id");
+    assert.equal(missing_frame?.allowed, false);
+    assert.match(missing_frame?.reason ?? "", /could not be verified/i);
+  } finally {
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+
+test("AG-CR-110 HOLD-4b, HOLD-5b & HOLD-8: current-page refusal, Firefox missing intercept ID, and real privacy reconciliation", async () => {
+  const profile_dir = make_temp_profile("bcm-sr-h8-");
+  try {
+    const cfg = loadConfig({ profileDir: profile_dir, deny_sites: ["denied.example"] }, {});
+    const companion = new Companion(cfg);
+    const internals = companion as unknown as {
+      assert_current_page_allowed(h: unknown, tid: string, sid: string, action: string): Promise<void>;
+      render_blocked_page(h: unknown, tid: string, sid: string, decision: unknown): Promise<{ rendered: boolean; data_url: string }>;
+    };
+
+    // HOLD-5b: assert_current_page_allowed refuses actions when the tab's current top-level URL is denied.
+    const fake_handle_denied = {
+      protocol: "cdp",
+      client: {
+        protocol: "cdp",
+        async send(method: string) {
+          if (method === "Target.getTargetInfo") return { targetInfo: { url: "https://denied.example/account" } };
+          if (method === "Page.navigate") return { errorText: "net::ERR_FAILED" };
+          return {};
+        },
+      },
+    };
+    await assert.rejects(
+      () => internals.assert_current_page_allowed(fake_handle_denied, "t1", "s1", "extract content from"),
+      /Refused to extract content from/i,
+    );
+
+    // HOLD-8: render_blocked_page reports rendered: false when Page.navigate fails (never assumes un-locked).
+    const dec = evaluate_site_url("https://denied.example/login", cfg.site_rules);
+    const render_res = await internals.render_blocked_page(fake_handle_denied, "t1", "s1", dec);
+    assert.equal(render_res.rendered, false);
+  } finally {
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -547,6 +758,38 @@ async function run_live_site_rule_suite(opts: { browser_bin: string; prefix: str
       assert.doesNotMatch(popup.url, /^(javascript|blob):/i, `popup must not stay on ${popup.url}`);
       assert.doesNotMatch(popup.url, /^http:\/\/127\.0\.0\.1:/, `popup must not stay on denied origin ${popup.url}`);
     }
+
+    // HOLD-3: opener-less popup (noopener) to a denied URL must not hit the denied server.
+    await companion.click(tid, { selector: "#pop-noopener" });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(srv.hits.get("/popup-noopener") ?? 0, 0, "noopener popup to denied URL must not reach denied server");
+
+    // HOLD-3: WebSocket (ws:) and Worker fetch() to a denied host must be blocked.
+    await companion.navigateTab(tid, `http://localhost:${srv.port}/worker-page`);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(srv.hits.get("/ws-denied") ?? 0, 0, "WebSocket to denied host must be blocked");
+    assert.equal(srv.hits.get("/worker-fetch") ?? 0, 0, "Worker fetch to denied host must be blocked");
+
+    // HOLD-2: network mock works on allowed URL; clearing mocks keeps site-rule interception enabled.
+    await companion.add_network_mock(tid, {
+      url_pattern: `http://localhost:${srv.port}/api/data`,
+      status: 200,
+      body: "mocked-api",
+    });
+    await companion.navigateTab(tid, `http://localhost:${srv.port}/start`);
+    const mocked_fetch = await companion.evaluatePage(tid, "fetch('/api/data').then((r) => r.text())");
+    assert.equal(mocked_fetch.value, "mocked-api", "network mock should fulfill allowed URL");
+    await companion.clear_network_mocks(tid);
+    // After clearing mocks, site rules must STILL intercept and block redirects/links/subresources.
+    const post_clear_redir = await companion.navigateTab(tid, `http://localhost:${srv.port}/redir`);
+    assert.equal(post_clear_redir.site_rule_blocked, true, "site rules must stay active after clear_network_mocks");
+    assert.equal(srv.hits.get("/redirect-target") ?? 0, 0);
+
+    // HOLD-7: blocked_url redacts query strings and fragments.
+    const redacted_nav = await companion.navigateTab(tid, `http://127.0.0.1:${srv.port}/secret-q?token=secret123#frag`);
+    assert.equal(redacted_nav.site_rule_blocked, true);
+    assert.equal(redacted_nav.blocked_url, `http://127.0.0.1:${srv.port}/secret-q`);
+    assert.doesNotMatch(String(redacted_nav.blocked_url), /secret123|frag/);
   } finally {
     await companion.stop({ force: true }).catch(() => undefined);
     await srv.close();

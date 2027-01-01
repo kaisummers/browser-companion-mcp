@@ -3,9 +3,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { CompanionConfig } from "./config.js";
 import { Companion } from "./companion.js";
+import { VALID_BLOCK_REASONS } from "./network_mock.js";
+import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 
-export const VERSION = "0.5.0-rc.2";
+export const VERSION = "0.5.0";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 
@@ -38,6 +40,13 @@ const targetId = z.string().min(1).optional().describe("Owned tab targetId from 
 export interface ServerOptions {
   /** Supplies the relay-forwarded X-Agent-Name for the request currently being dispatched (relay mode). */
   getRelayAgentName?: (requestId: string | number | undefined) => string | undefined;
+  /** Optional upper bound on blocking tool waits (e.g. relay mode keeps waits below the 60 s relay timeout). */
+  max_tool_wait_ms?: number;
+}
+
+function effective_wait_ms(requested_ms: number | undefined, default_ms: number, cap_ms: number | undefined): number | undefined {
+  if (cap_ms === undefined) return requested_ms;
+  return Math.min(requested_ms ?? default_ms, cap_ms);
 }
 
 export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
@@ -211,7 +220,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       pollMs: z.number().int().min(100).max(5000).optional().describe("Metadata polling interval in ms (default 500)."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, { timeoutMs, pollMs }))));
+  }, async ({ targetId, timeoutMs, pollMs }) => run(companion, async () => json(await companion.waitForPrivacyRelease(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 240_000, serverOptions.max_tool_wait_ms),
+    pollMs,
+  }))));
 
   // ---------- input ----------
   const point = {
@@ -307,19 +319,33 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     annotations: { readOnlyHint: true },
   }, async ({ targetId, maxTextChars, maxElements }) => run(companion, async () => json(await companion.extractPage(targetId, { maxTextChars, maxElements }))));
 
+  // AG-CR-075 (1): find elements by plain description.
+  server.registerTool("find_element", {
+    title: "Find elements by description",
+    description: "Find elements in an owned tab by a plain description (for example 'the Sign up button' or 'search box'). Matches locally against extract_page data (labels, text, placeholders, roles) and returns ranked selectors usable by click, type_text, fill_form and wait_for. Says when nothing matches. Never returns field values. Refused while the privacy lock is on.",
+    inputSchema: {
+      targetId,
+      description: z.string().min(1).max(300).describe("Plain description of the element."),
+      maxResults: z.number().int().min(1).max(20).optional().describe("Maximum matches to return (default 5)."),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId, description, maxResults }) => run(companion, async () => json(await companion.findElement(targetId, { description, maxResults }))));
+
   server.registerTool("screenshot_tab", {
     title: "Screenshot owned tab",
-    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file.",
+    description: "Vision fallback: capture a PNG/WebP screenshot of an owned tab (viewport or full page) and return it as MCP image content. Optionally save to a file. Optional region (CSS pixels) with scale returns a close-up of that region.",
     inputSchema: {
       targetId,
       format: z.enum(["png", "webp"]).optional(),
       fullPage: z.boolean().optional(),
       savePath: z.string().optional().describe("Optional filename or path inside the companion screenshots folder (<profileDir>/screenshots or BCM_SCREENSHOT_DIR). Paths outside that folder or via symlinks are refused."),
       quality: z.number().int().min(0).max(100).optional().describe("WebP quality."),
+      region: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).optional().describe("Optional close-up region in CSS pixels (x, y, width, height)."),
+      scale: z.number().min(0.1).max(4).optional().describe("Zoom factor for region (default 2, up to 4). Needs region."),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, format, fullPage, savePath, quality }) => run(companion, async () => {
-    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality });
+  }, async ({ targetId, format, fullPage, savePath, quality, region, scale }) => run(companion, async () => {
+    const s = await companion.screenshot(targetId, { format, fullPage, savePath, quality, region, scale });
     return { content: [{ type: "text", text: JSON.stringify(s.meta) }, { type: "image", data: s.base64, mimeType: s.mimeType }] };
   }));
 
@@ -341,7 +367,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       timeoutMs: z.number().int().min(100).max(120000).optional().describe("Default 15000."),
     },
     annotations: { readOnlyHint: true },
-  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, a))));
+  }, async (a) => run(companion, async () => json(await companion.waitFor(a.targetId, {
+    ...a,
+    timeoutMs: effective_wait_ms(a.timeoutMs, 15_000, serverOptions.max_tool_wait_ms),
+  }))));
 
   server.registerTool("set_handover", {
     title: "Show on-page handover signal",
@@ -354,7 +383,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "After handing over with set_handover, wait until the page URL changes (or contains urlContains), using URL metadata only. Default timeout 60000 ms.",
     inputSchema: { targetId, timeoutMs: z.number().int().min(100).max(120000).optional(), urlContains: z.string().optional() },
     annotations: { readOnlyHint: true },
-  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, { timeoutMs, urlContains }))));
+  }, async ({ targetId, timeoutMs, urlContains }) => run(companion, async () => json(await companion.waitForUser(targetId, {
+    timeoutMs: effective_wait_ms(timeoutMs, 60_000, serverOptions.max_tool_wait_ms),
+    urlContains,
+  }))));
 
   server.registerTool("fill_form", {
     title: "Fill form fields without submitting",
@@ -377,6 +409,51 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     annotations: { readOnlyHint: true },
   }, async ({ targetId, level, contains, limit, clear }) => run(companion, async () => json(await companion.getConsoleLogs(targetId, { level, contains, limit, clear }))));
 
+  server.registerTool("add_network_mock", {
+    title: "Add network mock or block rule for owned tab",
+    description: "Intercept matching http(s) requests on an owned tab and either fulfill them with a local test response (status, headers, content_type, body) or block them. Rules are scoped to the owned tab, honour the privacy lock, never affect other tabs, and clear automatically when the tab closes.",
+    inputSchema: {
+      targetId,
+      url_pattern: z.string().min(1).max(2048).describe("URL pattern to match (http/https glob with * or ?, exact URL, /path, or substring)."),
+      method: z.string().min(2).max(16).optional().describe("Optional HTTP method filter (e.g. GET, POST)."),
+      action: z.enum(["fulfill", "block"]).optional().describe("Whether to fulfill with test data (default) or block the request."),
+      status: z.number().int().min(100).max(599).optional().describe("HTTP status code for fulfill (default 200)."),
+      headers: z.record(z.string(), z.string()).optional().describe("Optional response headers for fulfill (max 64 headers, no CR/LF)."),
+      content_type: z.string().min(1).max(256).optional().describe("Optional Content-Type header shortcut (e.g. application/json)."),
+      body: z.string().optional().describe("Optional response body text (or base64 when body_base64 is true; max 1 MiB)."),
+      body_base64: z.boolean().optional().describe("Set true if body is base64-encoded binary data."),
+      delay_ms: z.number().int().min(0).max(30000).optional().describe("Optional simulated latency in ms (0-30000)."),
+      error_reason: z.enum(VALID_BLOCK_REASONS).optional().describe("Optional failure reason when action is block (default BlockedByClient)."),
+    },
+  }, async (a) => run(companion, async () => json(await companion.add_network_mock(a.targetId, {
+    url_pattern: a.url_pattern,
+    method: a.method,
+    action: a.action,
+    status: a.status,
+    headers: a.headers,
+    content_type: a.content_type,
+    body: a.body,
+    body_base64: a.body_base64,
+    delay_ms: a.delay_ms,
+    error_reason: a.error_reason,
+  }))));
+
+  server.registerTool("list_network_mocks", {
+    title: "List network mock rules on owned tab",
+    description: "List active network mock and block rules registered on an owned tab, including hit counts.",
+    inputSchema: { targetId },
+    annotations: { readOnlyHint: true },
+  }, async ({ targetId }) => run(companion, async () => json(await companion.list_network_mocks(targetId))));
+
+  server.registerTool("clear_network_mocks", {
+    title: "Clear network mock rules on owned tab",
+    description: "Remove a single network mock rule by rule_id, or clear all network mock rules on an owned tab and disable interception.",
+    inputSchema: {
+      targetId,
+      rule_id: z.string().min(1).optional().describe("Optional rule_id to remove; omit to clear all rules on the tab."),
+    },
+  }, async ({ targetId, rule_id }) => run(companion, async () => json(await companion.clear_network_mocks(targetId, rule_id))));
+
   server.registerTool("get_network_logs", {
     title: "Read network logs of an owned tab",
     description: "Read-only network requests (method, URL, status, duration, failure) captured for an owned tab. Headers, cookies and bodies are never captured; tokens in URLs are redacted. Nothing is captured or returned while the privacy lock is on.",
@@ -396,7 +473,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("upload_file", {
     title: "Upload files to a file input",
-    description: "Set files on a file input in an owned tab. Only files inside the companion uploads folder (<profile>/companion-uploads) or folders listed in BCM_UPLOAD_DIRS are allowed.",
+    description: upload_file_tool_description(companion.active_upload_dir()),
     inputSchema: { targetId, selector: z.string().min(1), files: z.array(z.string().min(1)).min(1).max(20) },
   }, async ({ targetId, selector, files }) => run(companion, async () => json(await companion.uploadFile(targetId, { selector, files }))));
 
@@ -417,11 +494,68 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
   }, async (a) => run(companion, async () => json(await companion.setViewport(a.targetId, a))));
 
+  server.registerTool("set_emulation", {
+    title: "Emulate location, time zone, language, media preferences, or offline mode",
+    description: "Override per-tab emulation settings on one owned tab: location ({ latitude, longitude, accuracy? }), IANA timezone, BCP-47 language, color_scheme (dark | light | no-preference | system), reduced_motion (reduce | no-preference | system), and offline (true | false). Pass null for any setting or reset: true to restore normal behaviour. Settings not supported by Firefox WebDriver BiDi are reported in unsupported.",
+    inputSchema: {
+      targetId,
+      location: z.object({
+        latitude: z.number(),
+        longitude: z.number(),
+        accuracy: z.number().optional(),
+      }).nullable().optional(),
+      timezone: z.string().nullable().optional(),
+      language: z.string().nullable().optional(),
+      color_scheme: z.enum(["dark", "light", "no-preference", "system"]).nullable().optional(),
+      reduced_motion: z.enum(["reduce", "no-preference", "system"]).nullable().optional(),
+      offline: z.boolean().nullable().optional(),
+      reset: z.boolean().optional(),
+    },
+  }, async (a) => run(companion, async () => json(await companion.set_emulation(a.targetId, a))));
+
   server.registerTool("recording", {
     title: "Record an owned tab to local frames",
     description: "Start, stop or check an optional recording of an owned tab as PNG frames in <profile>/companion-recordings. Off by default, shows a REC indicator, limited to maxSeconds (default 60, max 300), and paused while the privacy lock is on.",
     inputSchema: { targetId, action: z.enum(["start", "stop", "status"]), maxSeconds: z.number().int().min(5).max(300).optional(), intervalMs: z.number().int().min(250).max(5000).optional() },
   }, async ({ targetId, action, maxSeconds, intervalMs }) => run(companion, async () => json(await companion.recording(targetId, { action, maxSeconds, intervalMs }))));
+
+  server.registerTool("request_user_browser_session", {
+    title: "Request opt-in access to the user's running browser",
+    description:
+      "Ask the user at runtime to grant temporary access to selected tab(s) in their personal Chromium browser via the opt-in User Session Bridge extension (no restart required). Issues a 6-digit visual confirmation code and waits for the user to click 'Accept AI into browser session'. Once approved, call browser_status (or pass wait_for_approval: true) to receive the grant_id and opaque tab_handle values. Isolated companion mode remains the default; Firefox returns 'not supported yet'.",
+    inputSchema: {
+      reason: z.string().max(240).optional(),
+      scope: z.enum(["active_tab", "selected_tabs"]).optional(),
+      ttl_seconds: z.number().int().min(60).max(3600).optional(),
+      browser: z.enum(["chromium", "firefox"]).optional(),
+      wait_for_approval: z.boolean().optional(),
+      wait_timeout_seconds: z.number().int().min(1).max(95).optional(),
+    },
+  }, async ({ reason, scope, ttl_seconds, browser, wait_for_approval, wait_timeout_seconds }) =>
+    run(companion, async () => json(await companion.request_user_browser_session({ reason, scope, ttl_seconds, browser, wait_for_approval, wait_timeout_seconds }))));
+
+  server.registerTool("user_browser_tab_action", {
+    title: "Act on a granted user-browser tab",
+    description:
+      "Run a named, fixed read operation (read_page_summary, read_visible_text, read_safe_elements) or an allowlisted CDP method on a tab the user granted in the opt-in User Session Bridge using its opaque tab_handle (utab_...) from browser_status or approval. Raw numeric tab IDs and arbitrary JavaScript evaluation are refused. Every action passes the caller-ownership, grant, origin-lock, privacy-lock, and deny-sites checks.",
+    inputSchema: {
+      tab_handle: z.string().min(1).optional(),
+      tab_id: z.number().int().min(1).optional(),
+      operation: z.enum(["read_page_summary", "read_visible_text", "read_safe_elements"]).optional(),
+      method: z.string().max(80).optional(),
+      params: z.record(z.unknown()).optional(),
+    },
+  }, async ({ tab_handle, tab_id, operation, method, params }) =>
+    run(companion, async () => json(await companion.user_browser_tab_action({ tab_handle, tab_id, operation, method, params }))));
+
+  server.registerTool("end_user_browser_session", {
+    title: "End active user-browser session",
+    description: "Immediately revoke an active user-browser session grant (or all grants), detach chrome.debugger from granted tabs, and destroy the session token.",
+    inputSchema: {
+      grant_id: z.string().min(1).optional(),
+    },
+  }, async ({ grant_id }) =>
+    run(companion, async () => json(await companion.end_user_browser_session(grant_id))));
 
   return { server, companion };
 }
@@ -430,7 +564,14 @@ export async function startStdioServer(config: CompanionConfig): Promise<void> {
   const { server, companion } = createServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const shutdown = () => { companion.disconnectAll(); process.exit(0); };
+  let shutting_down = false;
+  const shutdown = () => {
+    if (shutting_down) return;
+    shutting_down = true;
+    // Wait for geolocation grants to be restored before exiting, but never hang shutdown.
+    const exit_timer = setTimeout(() => process.exit(0), 4000);
+    void companion.disconnectAll().then(() => process.exit(0), () => process.exit(0));
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   process.stdin.on("close", shutdown);
