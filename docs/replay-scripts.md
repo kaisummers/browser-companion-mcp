@@ -19,7 +19,7 @@ The first script needs internet access. For the other three, start the local dem
 python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts/site
 ```
 
-Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser.
+Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser. If you don't see the demo page, stop.
 
 Choose a private folder for scripts. On Linux or macOS, run this from the root of the installed package or repository:
 
