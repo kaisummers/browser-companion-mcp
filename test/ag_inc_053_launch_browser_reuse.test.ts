@@ -26,7 +26,9 @@ function find_firefox(): string | undefined {
   });
 }
 
-const real_firefox = find_firefox();
+const system_firefox = "/usr/lib/firefox-esr/firefox-esr";
+// The release refuses user-writable browsers, so prefer the distro's system-owned Firefox.
+const real_firefox = process.platform === "linux" && fs.existsSync(system_firefox) ? system_firefox : find_firefox();
 
 type fixture = {
   dir: string;
