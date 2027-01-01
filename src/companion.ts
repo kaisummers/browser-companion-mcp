@@ -5883,12 +5883,6 @@ export class Companion {
    * to "prompt" on reconnect, unless this process has since taken the same origin over again.
    */
   private async reconcile_stale_geo_grants(h: BrowserHandle, browser_key: string): Promise<void> {
-    if (this.isBidi(h)) {
-      for (const key of Array.from(this.stale_geo_grants)) {
-        if (key.startsWith(browser_key + "\n")) this.stale_geo_grants.delete(key);
-      }
-      return;
-    }
     const stale_origins = new Set<string>();
     for (const key of this.stale_geo_grants) {
       const [scope, origin] = key.split("\n");
@@ -5945,12 +5939,6 @@ export class Companion {
         if (!mgr) return;
         const h = await this.with_geo_timeout(mgr.connect());
         if (!h) return;
-        if (this.isBidi(h)) {
-          for (const tid of this.geo_grants.tabs_in_scope(scope)) {
-            for (const origin of this.geo_grants.origins_of_tab(scope, tid)) this.geo_grants.drop(scope, tid, origin);
-          }
-          return;
-        }
         const origins = new Set<string>();
         for (const tid of this.geo_grants.tabs_in_scope(scope)) {
           for (const origin of this.geo_grants.origins_of_tab(scope, tid)) origins.add(origin);
