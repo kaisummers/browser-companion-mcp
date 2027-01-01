@@ -287,7 +287,7 @@ The server exposes 43 MCP tools:
 | --- | --- |
 | `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
 | `list_browsers` | Installed supported browsers with protocol (`cdp` or `bidi`), allowlist status, running state, loopback debug port and owned tab counts |
-| `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`) |
+| `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`). A binary path must be an installed browser allowed by `--allowed-browsers`, or the exact binary the operator configured with `--browser` or `BROWSER_COMPANION_BIN`; other executables are refused |
 | `stop_browser` | Gracefully close companion browsers (only if verified to use the companion profile); no orphans. Optional `browser` stops one browser; optional `force: true` also terminates a verified stale companion-owned PID left over from a previous daemon (Snap Firefox via its systemd user scope when direct signals are denied). On an attached browser that holds personal tabs, only companion-owned tabs are closed |
 | `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand. Default `focusMode: "background"` places new windows at the bottom of the window stack (kept at bottom with GNOME helper v3+, or minimised fallback) and reports `window_placement` / `background_fallback` |
 | `list_owned_tabs` | List owned tabs across all running browser instances (with `targetId`, `browser`, `tag`, URL, title; optional `browser` filter) |

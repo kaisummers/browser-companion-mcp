@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - launch_browser path allowlist
+
+### Security
+- `launch_browser` applies `--allowed-browsers` to binary paths as well as browser keys. Custom executables are accepted only if they match the binary the operator configured with `--browser` or `BROWSER_COMPANION_BIN`, comparing canonical paths.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed

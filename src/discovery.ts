@@ -320,6 +320,60 @@ export function findBrowserBinary(explicit?: string, env: NodeJS.ProcessEnv = pr
   return { path: p, name };
 }
 
+/** Authorize an explicit MCP browser name or path without executing anything. */
+export function authorize_browser_path(
+  requested: string,
+  configured: string | undefined,
+  allowed: BrowserKey[],
+  detected: InstalledBrowserInfo[] = [],
+): string {
+  const refuse = (reason: string): never => {
+    throw new Error(
+      reason + ". Allowed browsers: " + (allowed.join(", ") || "none") +
+      (configured && allowed.includes(browserKeyFromBinary(configured)) ? "; configured browser: " + JSON.stringify(configured) : "") +
+      ". Use an allowed browser key or the path of an installed allowed browser. Only the custom binary configured by the operator with --browser or BROWSER_COMPANION_BIN is accepted.",
+    );
+  };
+  const canonical = (p: string): string | undefined => {
+    try {
+      return fs.realpathSync.native(findBrowserBinary(p).path);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const label = JSON.stringify(String(requested).slice(0, 200));
+  if (typeof requested !== "string" || !requested.trim() || requested.includes(String.fromCharCode(0))) {
+    return refuse("Browser " + label + " is not permitted");
+  }
+  const target = canonical(requested);
+  if (!target) return refuse("Browser " + label + " is not permitted");
+
+  let trusted_path: string | undefined;
+  let key: BrowserKey | undefined;
+  if (configured && canonical(configured) === target) {
+    trusted_path = findBrowserBinary(configured).path;
+    key = browserKeyFromBinary(trusted_path);
+  } else {
+    const candidates: InstalledBrowserInfo[] = [
+      ...detected,
+      ...candidateBinaries().map((p): InstalledBrowserInfo => ({ browser: browserKeyFromBinary(p), installed: true, executablePath: p })),
+    ];
+    for (const candidate of candidates) {
+      if (!candidate.installed || !candidate.executablePath || candidate.browser === "custom") continue;
+      if (canonical(candidate.executablePath) !== target) continue;
+      trusted_path = findBrowserBinary(candidate.executablePath).path;
+      key = candidate.browser;
+      break;
+    }
+  }
+  if (!trusted_path || !key) return refuse("Browser " + label + " is not permitted");
+  if (!allowed.includes(key)) {
+    return refuse('Browser "' + key + '" is not allowed');
+  }
+  return trusted_path;
+}
+
 export function browserKeyFromBinary(binPath: string): BrowserKey {
   return familyOfBinary(binPath) ?? "custom";
 }

@@ -29,6 +29,7 @@ import {
 } from "./owned-state.js";
 import {
   type InstalledBrowserInfo,
+  authorize_browser_path,
   browserKeyFromBinary,
   detectInstalledBrowsers,
   resolvePrimaryBrowserKey,
@@ -1051,9 +1052,12 @@ export class Companion {
         profileDir: manager.profileDir,
       };
     }
+    const authorized_path = !knownKey && opts.browser !== undefined
+      ? authorize_browser_path(opts.browser, this.config.browserBin, this.getAllowedBrowsers(), this.detectBrowsersFn())
+      : undefined;
     const { handle: h, browserKey: primaryKey } = await this.launchPrimaryBrowser({
       headless: opts.headless,
-      browserBin: knownKey ? undefined : opts.browser,
+      browserBin: authorized_path,
       restoreSession: opts.restoreSession,
       useNewSlot: opts.useNewSlot,
     });
