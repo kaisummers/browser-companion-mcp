@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { Companion } from "../src/companion.js";
 import { loadConfig } from "../src/config.js";
+import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function find_firefox(): string | null {
   const env_bin = process.env.BCM_TEST_FIREFOX;
@@ -109,5 +110,7 @@ test("AG-INC-050 (Firefox): geolocation emulation, early console.warn, iphone-se
     await comp.disconnectAll().catch(() => {});
     srv.close();
     fs.rmSync(prof, { recursive: true, force: true });
+    // AG-INC-044: remove the snap-safe Firefox profile mapped under ~/browser-companion-mcp/firefox-profiles.
+    remove_snap_safe_firefox_profiles([prof]);
   }
 });
