@@ -181,7 +181,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | --- | --- | --- |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | auto-detect (see [Browser resolution](#browser-resolution)) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
-| `--tools <groups\|all>` | `BCM_TOOLS` (`BROWSER_COMPANION_TOOLS`) | `all` (standard groups `core`, `forms`, `debug`, `display`; restricted groups only when named; see [Tool groups](#tool-groups-load-only-the-tools-you-need-ag-cr-111)) |
+| `--tools <groups\|standard>` | `BCM_TOOLS` (`BROWSER_COMPANION_TOOLS`) | `standard` (standard groups `core`, `forms`, `debug`, `display`; restricted groups only when named; see [Tool groups](#tool-groups-load-only-the-tools-you-need-ag-cr-111)) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (Firefox WebDriver BiDi port; falls back to a free loopback port if 9222 is taken) |
 | `--cdp-port <n>` (`0` = auto) | `BCM_CDP_PORT` | unset — Chromium-family uses `--remote-debugging-pipe` (zero TCP port) by default; set to opt into TCP CDP |
@@ -336,11 +336,11 @@ All tab tools accept `targetId`; it may be omitted when exactly one owned tab is
 
 ### Tool groups: load only the tools you need (AG-CR-111)
 
-Start the server with `--tools` to load only some tool groups, which leaves more of the AI's context free. The default is `all`, which loads the standard groups `core`, `forms`, `debug` and `display`.
+Start the server with `--tools` to load only some tool groups, which leaves more of the AI's context free. The default is `standard`, which loads the standard groups `core`, `forms`, `debug` and `display`. `all` is the old name for `standard` and behaves exactly the same.
 
 `--tools` saves context. It is not a privacy control: `core` can still click, type, extract page content and take screenshots.
 
-The restricted groups `network_mock` and `user_browser` are not loaded by `all`. Name them explicitly, for example `--tools all,network_mock` or `--tools core,user_browser`. `end_user_browser_session` is always loaded, so a granted personal-browser session can always be ended.
+The restricted groups `network_mock` and `user_browser` are not loaded by `standard`. Name them explicitly, for example `--tools standard,network_mock` or `--tools core,user_browser`. `end_user_browser_session` is always loaded, so a granted personal-browser session can always be ended.
 
 ```bash
 browser-companion-mcp --tools core,forms
@@ -355,13 +355,13 @@ BCM_TOOLS=core,debug browser-companion-mcp
 | `display` | `set_window_bounds`, `set_window_stack`, `hide_cursor`, `set_tab_working`, `set_handover`, `wait_for_user`, `set_viewport`, `set_emulation`, `recording` | 9 | 2083 |
 | `network_mock` (restricted) | `add_network_mock`, `list_network_mocks`, `clear_network_mocks` | 3 | 850 |
 | `user_browser` (restricted) | `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session` | 3 | 630 |
-| `all` (default) | standard groups, plus `end_user_browser_session` | 39 | 8653 |
-| every group | all registered tools, `--tools all,network_mock,user_browser` | 44 | 10020 |
+| `standard` (default; old name `all`) | standard groups, plus `end_user_browser_session` | 39 | 8653 |
+| every group | all registered tools, `--tools standard,network_mock,user_browser` | 44 | 10020 |
 
 Token counts are approximate: `Math.ceil(JSON.stringify(tools).length / 4)` over the real `tools/list` definitions of each group, measured on this branch. Groups can be combined with commas, for example `--tools core,forms,debug`.
 
 - `--tools` overrides `BCM_TOOLS`, which overrides `BROWSER_COMPANION_TOOLS`.
-- An unknown group name or an empty list stops startup with an error that lists the valid groups: `core`, `forms`, `debug`, `display`, `network_mock`, `user_browser`, `all`.
+- An unknown group name or an empty list stops startup with an error that lists the valid groups: `core`, `forms`, `debug`, `display`, `network_mock`, `user_browser`, `standard` (or its old name `all`).
 - The choice is fixed at startup. No MCP tool can turn a group back on.
 - `tools/list` shows only the loaded tools. Calling a tool outside the loaded groups fails closed with `isError: true` and the message `tool '<name>' is disabled by --tools configuration`.
 - `browser_status` reports the active groups and the loaded tool count under `tool_groups`.
