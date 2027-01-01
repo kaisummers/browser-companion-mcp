@@ -370,6 +370,16 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
     const server = http.createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      const locked_fixture =
+        (url.pathname === "/flow" && url.searchParams.get("v") === "privacy-locked") ||
+        (["/delta3-closed-host", "/delta3-choice", "/delta3-walk"].includes(url.pathname) && url.searchParams.get("privacy-locked") === "1");
+      if (locked_fixture) {
+        const original_end = res.end.bind(res);
+        res.end = ((chunk?: unknown, ...args: unknown[]) => {
+          if (typeof chunk === "string") chunk = chunk.replace("</body>", '<input id="fixture_password" type="password" /></body>');
+          return (original_end as (...values: unknown[]) => typeof res)(chunk, ...args);
+        }) as typeof res.end;
+      }
       if (url.pathname === "/flow") {
         const version = url.searchParams.get("v") ?? "1";
         const btn_html =
@@ -508,6 +518,49 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
             const el = document.getElementById("frame_pw");
             el.type = "text";
           </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-plain-inner") {
+        res.end(`<!doctype html><html><head><title>Plain frame</title></head><body>
+          <input id="frame_field" name="notes" type="text" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-plain-frames") {
+        const port = (server.address() as { port: number }).port;
+        res.end(`<!doctype html><html><head><title>Plain frames</title></head><body>
+          <iframe id="same" src="/delta3-plain-inner"></iframe>
+          <iframe id="cross" src="http://localhost:${port}/delta3-plain-inner"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-locked-frames") {
+        const port = (server.address() as { port: number }).port;
+        res.end(`<!doctype html><html><head><title>Locked frames</title></head><body>
+          <iframe id="same" src="/delta3-password-inner"></iframe>
+          <iframe id="cross" src="http://localhost:${port}/delta3-password-inner"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-password-inner") {
+        res.end(`<!doctype html><html><head><title>Password frame</title></head><body>
+          <input id="frame_field" name="notes" type="password" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-dynamic-switch") {
+        res.end(`<!doctype html><html><head><title>Switch during recording</title></head><body>
+          <input id="ordinary" name="ordinary" type="text" />
+          <input id="changed" name="changed" type="text" value="ExistingPrivateValue-M5" />
+          <button id="switch" type="button">Change field</button>
+          <script>
+            document.getElementById("switch").addEventListener("click", () => {
+              const field = document.getElementById("changed");
+              field.type = "password";
+              setTimeout(() => { field.type = "text"; }, 100);
+            });
+          <\/script>
         </body></html>`);
         return;
       }
@@ -1143,7 +1196,7 @@ async function frame_refs(companion: Companion, tab_id: string): Promise<{ same?
   for (const fr of frames) {
     const ref = String(fr.ref ?? "");
     const url = String(fr.url ?? "");
-    const inner = url.includes("/delta3-frame-inner") || url.includes("/delta3-ever-inner");
+    const inner = url.includes("/delta3-plain-inner") || url.includes("/delta3-frame-inner") || url.includes("/delta3-ever-inner");
     if (inner && ref.startsWith("frame=")) out.same = ref;
     if (inner && ref.startsWith("xframe=")) out.cross = ref;
   }
@@ -1158,6 +1211,69 @@ async function assert_delta3_security_findings(
   const open = (path: string, tag: string) => companion.openTab({ url: `${base_url}${path}`, ...(browser ? { browser } : {}), tag });
   const keeper = await open("/flow?v=1", "d3-keeper");
   void keeper;
+
+  // Chromium: write to frames on a page with no password box.
+  if (!browser) {
+    {
+      const opened = await open("/delta3-plain-frames", "d3-m1-plain");
+      const tab_id = String(opened.targetId);
+      try {
+        await companion.waitFor(tab_id, { timeoutMs: 2000 }).catch(() => undefined);
+        const refs = await frame_refs(companion, tab_id);
+        for (const kind of ["same", "cross"] as const) {
+          const ref = kind === "same" ? refs.same : refs.cross;
+          assert.ok(ref, `${kind} plain frame ref missing: ` + JSON.stringify(refs));
+          const filled = await companion.fillForm(tab_id, [{ selector: `${ref} >> #frame_field`, value: "Plain frame text" }]);
+          const fields = (filled.fields ?? []) as Array<Record<string, unknown>>;
+          assert.equal(fields.length, 1, JSON.stringify(filled));
+          assert.equal(fields[0]!.status, "set", JSON.stringify(filled));
+          assert.equal(fields[0]!.value, "[sensitive value set]", "frame input must remain redacted");
+        }
+        const actual = await companion.evaluatePage(tab_id, "document.getElementById('same').contentDocument.getElementById('frame_field').value");
+        assert.equal(actual.value, "Plain frame text");
+        await companion.extractPage(tab_id);
+      } finally {
+        await companion.closeTab(tab_id);
+      }
+    }
+
+    // All sensitive frame and form cases must refuse access once a password is present.
+    const locked_cases = [
+      ["/delta3-locked-frames", "frame=#same >> #frame_field"],
+      ["/delta3-locked-frames", "frame=#cross >> #frame_field"],
+      ["/flow?v=privacy-locked", "#does-not-exist"],
+      ["/delta3-closed-host?privacy-locked=1", "#closed-host"],
+      ["/delta3-choice?privacy-locked=1", "#choice"],
+      ["/delta3-walk?privacy-locked=1", "#plain_child"],
+      ["/delta3-tab", "#start"],
+    ] as const;
+    for (const [page, selector] of locked_cases) {
+      const opened = await open(page, "d3-locked");
+      const tab_id = String(opened.targetId);
+      try {
+        const secret = "LockedDeltaPrivateValue";
+        try {
+          const result = await companion.replay_script(tab_id, {
+            script: {
+              schema_version: 1,
+              recorded_at: new Date().toISOString(),
+              steps: [{ step: 1, action: "fill_form", fields: [{ selector, value: secret }] }],
+            },
+          });
+          assert.equal(result.status, "privacy_locked", `${page}: ${result.message}`);
+          assert.equal(JSON.stringify(result).includes(secret), false);
+        } catch (err) {
+          if (!(err instanceof PrivacyStandOffError)) throw err;
+          assert.equal(String(err).includes(secret), false);
+        }
+        await assert.rejects(() => companion.fillForm(tab_id, [{ selector, value: secret }]), PrivacyStandOffError, page);
+        await assert.rejects(() => companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-locked" }), PrivacyStandOffError, page);
+        await assert.rejects(() => companion.extractPage(tab_id), PrivacyStandOffError, page);
+      } finally {
+        await companion.closeTab(tab_id);
+      }
+    }
+  }
 
   // M1: Firefox in-frame fill rechecks after focus and before the write.
   {
@@ -1246,6 +1362,48 @@ async function assert_delta3_security_findings(
     await assert.rejects(() => companion.extractPage(tab_id), PrivacyStandOffError);
     await assert.rejects(() => companion.screenshot(tab_id, {}), PrivacyStandOffError);
     await companion.closeTab(tab_id);
+  }
+
+  // M5, another path: start recording on an ordinary page, then briefly make a field a password.
+  if (!browser) {
+    const switched = await open("/delta3-dynamic-switch", "d3-m5-dynamic");
+    const switched_id = String(switched.targetId);
+    try {
+      await companion.record_script(switched_id, { action: "start", keep_typed_text: true, name: "d3-m5-dynamic" });
+      const ordinary = await companion.fillForm(switched_id, [{ selector: "#ordinary", value: "Ordinary public text" }]);
+      assert.equal(((ordinary.fields ?? []) as Array<Record<string, unknown>>)[0]?.value, "Ordinary public text");
+      await companion.click(switched_id, { selector: "#switch" }).catch((err: unknown) => {
+        if (!(err instanceof PrivacyStandOffError)) throw err;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const secret = "SwitchedFieldPrivateValue-M5";
+      const outputs: unknown[] = [];
+      for (const action of [
+        () => companion.fillForm(switched_id, [{ selector: "#changed", value: secret }]),
+        () => companion.typeText(switched_id, { selector: "#changed", text: secret }),
+        () => companion.replay_script(switched_id, {
+          script: {
+            schema_version: 1,
+            recorded_at: new Date().toISOString(),
+            steps: [{ step: 1, action: "fill_form", fields: [{ selector: "#changed", value: secret }] }],
+          },
+        }),
+        () => companion.extractPage(switched_id),
+        () => companion.screenshot(switched_id, {}),
+      ]) {
+        await assert.rejects(async () => { outputs.push(await action()); }, PrivacyStandOffError);
+      }
+      const stopped_switch = await companion.record_script(switched_id, { action: "stop", save_path: "d3-m5-dynamic.json" });
+      const saved_switch = fs.readFileSync(String(stopped_switch.saved_to), "utf8");
+      for (const value of [secret, "ExistingPrivateValue-M5"]) {
+        assert.equal(saved_switch.includes(value), false, "switched password must not be saved");
+        assert.equal(JSON.stringify({ outputs, stopped_switch }).includes(value), false, "switched password must not be returned");
+      }
+      await companion.navigateTab(switched_id, `${base_url}/flow?v=1`, { force: true });
+      await companion.extractPage(switched_id);
+    } finally {
+      await companion.closeTab(switched_id);
+    }
   }
 
   // L6: plaintext-only descendants and open shadow content of a sensitive host are sensitive.

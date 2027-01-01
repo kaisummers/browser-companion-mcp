@@ -592,23 +592,30 @@ test("stop_browser exits cleanly with no orphan processes", async () => {
 void spawn;
 
 test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand secondary browser, cross-instance parity & clean teardown", async () => {
-  // Create a custom wrapper binary pointing to the installed Chrome binary so we have two distinct
-  // browser keys ("custom" as primary + "chrome" as secondary) on any Linux box with Chrome installed.
+  // Use two distinct system-installed browsers without changing any launch checks.
   const chromeBin = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((p) => fs.existsSync(p));
   assert.ok(chromeBin, "expected a Chromium-family binary on this machine");
   const secondaryKey = chromeBin!.includes("chromium") ? "chromium" : "chrome";
-
+  const primary = [
+    ["/usr/bin/brave-browser", "brave"],
+    ["/usr/bin/brave-browser-stable", "brave"],
+    ["/usr/bin/microsoft-edge", "edge"],
+    ["/usr/bin/google-chrome", "chrome"],
+    ["/usr/bin/google-chrome-stable", "chrome"],
+    ["/usr/bin/chromium", "chromium"],
+    ["/usr/bin/chromium-browser", "chromium"],
+  ].find(([binary, key]) => key !== secondaryKey && fs.existsSync(binary!));
+  assert.ok(primary, "expected a second Chromium-family browser on this machine");
+  const primary_browser = primary![0]!;
+  const primary_key = primary![1]!;
   const mbDir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-mb-it-"));
-  const binDir = path.join(mbDir, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  const customBin = path.join(binDir, "custom-companion-browser");
-  fs.writeFileSync(customBin, "#!/bin/sh\nexec " + JSON.stringify(chromeBin) + ' "$@"\n', { mode: 0o755 });
+
   const mbProfile = path.join(mbDir, "profile");
 
   const startMbClient = async (extraArgs: string[]) => {
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--browser", customBin, ...extraArgs],
+      args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--browser", primary_browser, ...extraArgs],
       env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: mbProfile, BROWSER_COMPANION_PORT: "0", BCM_CDP_PORT: "0", BROWSER_COMPANION_HEADLESS: "1" } as Record<string, string>,
       stderr: "pipe",
     });
@@ -629,8 +636,8 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
   try {
     const lb0 = await callOn(restrictedClient, "list_browsers");
     assert.equal(lb0.isError, false, lb0.text);
-    assert.equal(lb0.json.primaryBrowser, "custom");
-    assert.deepEqual(lb0.json.allowedBrowsers, ["custom"]);
+    assert.equal(lb0.json.primaryBrowser, primary_key);
+    assert.deepEqual(lb0.json.allowedBrowsers, [primary_key]);
     const denied = await callOn(restrictedClient, "open_tab", { url: baseUrl + "/safe", browser: secondaryKey });
     assert.equal(denied.isError, true);
     assert.match(denied.text, /--allowed-browsers/);
@@ -647,7 +654,7 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
 
     const tPrimary = await callOn(mbClient, "open_tab", { url: baseUrl + "/safe", tag: "mb-primary" });
     assert.equal(tPrimary.isError, false, tPrimary.text);
-    assert.equal(tPrimary.json.browser, "custom");
+    assert.equal(tPrimary.json.browser, primary_key);
 
     // Launch secondary browser on demand via open_tab({ browser: secondaryKey })
     const tSecondary = await callOn(mbClient, "open_tab", { url: baseUrl + "/other", browser: secondaryKey, tag: "mb-secondary" });
@@ -657,7 +664,7 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
     // list_browsers shows both running on distinct loopback CDP ports with tabCount: 1 each
     const lb = await callOn(mbClient, "list_browsers");
     assert.equal(lb.isError, false, lb.text);
-    const customRow = lb.json.browsers.find((b: any) => b.browser === "custom");
+    const customRow = lb.json.browsers.find((b: any) => b.browser === primary_key);
     const secRow = lb.json.browsers.find((b: any) => b.browser === secondaryKey);
     assert.equal(customRow.running, true);
     assert.equal(customRow.cdpPort, primaryPort);
@@ -670,7 +677,7 @@ test("multi-browser E2E: list_browsers, allowlist enforcement, on-demand seconda
     // list_owned_tabs returns tabs across both instances with browser field
     const tabsAll = await callOn(mbClient, "list_owned_tabs");
     assert.equal(tabsAll.json.count, 2);
-    assert.deepEqual(tabsAll.json.tabs.map((t: any) => t.browser).sort(), ["custom", secondaryKey].sort());
+    assert.deepEqual(tabsAll.json.tabs.map((t: any) => t.browser).sort(), [primary_key, secondaryKey].sort());
     const tabsSecOnly = await callOn(mbClient, "list_owned_tabs", { browser: secondaryKey });
     assert.equal(tabsSecOnly.json.count, 1);
     assert.equal(tabsSecOnly.json.tabs[0].targetId, tSecondary.json.targetId);
