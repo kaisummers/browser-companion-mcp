@@ -309,7 +309,7 @@ describe("AG-CR-112 run_script unit tests", () => {
   test("validate_run_script rejects unsafe URLs, unknown actions, and malformed steps", () => {
     assert.throws(() => validate_run_script({ schema_version: 2, steps: [] }), /schema_version/);
     assert.throws(
-      () => validate_run_script({ schema_version: 1, steps: [{ action: "evaluate_page", expression: "alert(1)" }] }),
+      () => validate_run_script({ schema_version: 1, steps: [{ action: "not_a_tool", expression: "alert(1)" }] }),
       /unsupported action/,
     );
     assert.throws(
