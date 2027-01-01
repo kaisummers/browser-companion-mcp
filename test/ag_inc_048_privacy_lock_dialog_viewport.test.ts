@@ -89,7 +89,23 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const comp = new Companion(loadConfig({ profileDir: dir, headless: true, ...(browser_bin ? { browser: browser_bin } : {}), port: 0 }, {}));
-  const open = async (p: string) => String(((await comp.openTab({ url: base_url + p })) as { targetId: string }).targetId);
+  const previous_tabs = new Set<string>();
+  const reusable_tabs = new Set<string>();
+  const open = async (p: string) => {
+    if (label === "firefox") {
+      // Firefox can stall a new page while earlier tabs still have modal dialogs open.
+      // The previous case has finished its privacy checks; closing its tab also removes its dialog.
+      for (const id of previous_tabs) {
+        if (reusable_tabs.has(id)) continue;
+        const closed = await with_timeout(comp.closeTab(id, { force: true }), 8000, "close previous test tab");
+        assert.equal(closed.count, 1, label + ": close previous test tab");
+        previous_tabs.delete(id);
+      }
+    }
+    const id = String(((await comp.openTab({ url: base_url + p })) as { targetId: string }).targetId);
+    previous_tabs.add(id);
+    return id;
+  };
   const failures: string[] = [];
   const check = (ok: boolean, msg: string) => { if (!ok) failures.push(`${label}: ${msg}`); };
   try {
@@ -97,6 +113,7 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
 
     // ---- Unlocked tab: set_viewport and handle_dialog keep working ----
     const normal = await open("/");
+    reusable_tabs.add(normal);
     const sized = (await comp.setViewport(normal, { width: 420, height: 760 })) as { viewport?: { width?: number } };
     assert.equal(sized.viewport?.width, 420, `${label}: set_viewport applies on an unlocked tab`);
     const reset = (await comp.setViewport(normal, { reset: true })) as { reset?: boolean };
@@ -133,6 +150,7 @@ async function run_inc_048(browser_bin: string | undefined, label: string): Prom
 
     // ---- Privacy-locked tab (password field): set_viewport refused, including reset ----
     const acct = await open("/account");
+    reusable_tabs.add(acct);
     await assert.rejects(() => comp.evaluatePage(acct, "1+1"), (e: unknown) => e instanceof PrivacyStandOffError, `${label}: /account is privacy-locked`);
     const set_err = await error_of(() => with_timeout(comp.setViewport(acct, { width: 390, height: 844 }), 10000, "locked set_viewport"));
     check(set_err instanceof PrivacyStandOffError, `set_viewport must refuse a privacy-locked tab; got ${set_err === undefined ? "success" : String(set_err)}`);
