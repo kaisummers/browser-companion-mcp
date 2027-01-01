@@ -2,9 +2,33 @@
  * Shared element sensitivity classifier used across replay scripts (AG-CR-112),
  * form filling, and element-reference tools.
  *
+ * Delegates creation-history and ever-password tracking to src/field_history.ts so
+ * !15 (fill_form / recordings / replay) and !51 (privacy lock) share one rule.
+ *
  * SECURITY INVARIANT: never reads input .value or arbitrary page text outside
  * accessible labels (<label for>, wrapping <label>, aria-labelledby).
  */
+
+import {
+  FIELD_HISTORY_IN_PAGE_API_JS,
+  FIELD_HISTORY_WATCH_SCRIPT,
+  FIELD_HISTORY_WORLD,
+} from "./field_history.js";
+
+export {
+  FieldHistoryStore,
+  FIELD_HISTORY_IN_PAGE_API_JS,
+  FIELD_HISTORY_WATCH_SCRIPT,
+  FIELD_HISTORY_WORLD,
+  make_field_identity_key,
+  scan_pierced_snapshot_fields,
+  type DocumentFieldHistory,
+  type FieldIdentity,
+  type FieldState,
+  type FieldVerdict,
+  type SnapshotFieldHit,
+  type SnapshotFieldScan,
+} from "./field_history.js";
 
 export const SENSITIVE_PERSON_ENTERS_NOTE = "person enters this";
 
@@ -45,25 +69,10 @@ export function is_sensitive_field_hint(selector?: string, label?: string): bool
 /**
  * Single shared in-page classifier for sensitive form controls and contenteditable
  * fields, embedded by recording, fill_form, read-back, replay, and element-ref checks.
- *
- * Covers:
- * - type="password" (and remembers elements once seen as type="password" even if toggled to type="text")
- * - all autocomplete tokens (ignoring empty/trailing whitespace), including current-password,
- *   new-password, one-time-code, webauthn, and all cc-* tokens
- * - camelCase and snake_case names, ids, aria-label, placeholder
- * - accessible names from <label for>, wrapping <label>, and aria-labelledby
- * - contenteditable fields and descendants inside a sensitive contenteditable host
  */
-export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
-  const bcm_ever_password_els = (() => {
-    try {
-      const stored = globalThis[Symbol.for("bcm.ever_password_isolated")];
-      if (stored && typeof stored.has === "function") return stored;
-      const created = new WeakSet();
-      Object.defineProperty(globalThis, Symbol.for("bcm.ever_password_isolated"), { value: created, configurable: false, enumerable: false, writable: false });
-      return created;
-    } catch { return null; }
-  })();
+export const SENSITIVE_ELEMENT_CLASSIFIER_JS =
+  FIELD_HISTORY_IN_PAGE_API_JS +
+  String.raw`
   const bcm_split_sensitive_tokens = (raw) =>
     String(raw || "")
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -145,19 +154,6 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     if (card_re.test(hay)) return { sensitive: true, reason: "payment-card" };
     return { sensitive: false, reason: null };
   };
-  const bcm_ever_password_mark = Symbol.for("bcm.ever_password");
-  const bcm_has_ever_password_mark = (el) => {
-    try {
-      if (el && el[bcm_ever_password_mark] === true) return true;
-    } catch {}
-    try {
-      if (el && typeof el.getAttribute === "function" && el.getAttribute("data-bcm-ever-password") === "1") return true;
-    } catch {}
-    try {
-      if (bcm_ever_password_els?.has(el)) return true;
-    } catch {}
-    return false;
-  };
   const bcm_composed_parent = (node) => {
     if (!node) return null;
     if (node.parentElement) return node.parentElement;
@@ -172,52 +168,11 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     const v = String(node.getAttribute("contenteditable") || "").toLowerCase();
     return v === "" || v === "true" || v === "plaintext-only";
   };
-  const bcm_frame_history_unknown = () => {
-    let framed = false;
-    try { framed = typeof window !== "undefined" && window.top != null && window !== window.top; } catch { framed = true; }
-    if (!framed) return false;
-    try {
-      const state = globalThis[Symbol.for("bcm.ever_password_isolated_state")];
-      if (!state || state.doc !== document) return true;
-      return state.installed_at_start !== true;
-    } catch { return true; }
-  };
-  const bcm_is_text_box = (el) => {
-    if (!el || !el.tagName) return false;
-    const tag = String(el.tagName).toLowerCase();
-    if (tag === "textarea") return true;
-    if (el.isContentEditable) return true;
-    if (tag !== "input") return false;
-    const type = String(el.getAttribute && el.getAttribute("type") || "text").toLowerCase();
-    return !["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden", "range", "color"].includes(type);
-  };
-  const bcm_shadow_history_unknown = (el) => {
-    try {
-      if (!el || typeof el.getRootNode !== "function") return false;
-      let root = el.getRootNode();
-      for (let hops = 0; root && hops < 64; hops++) {
-        const is_shadow = root.nodeType === 11 && !!root.host && (root.mode === "open" || root.mode === "closed");
-        if (!is_shadow) return false;
-        const known = globalThis[Symbol.for("bcm.ever_password_shadow_roots")];
-        if (root.mode === "closed" || !known || typeof known.has !== "function" || !known.has(root)) return true;
-        root = typeof root.host.getRootNode === "function" ? root.host.getRootNode() : null;
-      }
-      // More nesting than the walk allows: history cannot be confirmed.
-      return !!root;
-    } catch { return true; }
-  };
   const bcm_classify_sensitive_element = (el) => {
-    if (bcm_frame_history_unknown() && bcm_is_text_box(el)) return { sensitive: true, reason: "frame-history-unknown" };
-    if (el && (bcm_is_text_box(el) || ["INPUT", "TEXTAREA", "SELECT"].includes(String(el.tagName || "").toUpperCase())) && bcm_shadow_history_unknown(el)) {
-      try {
-        const scan_now = globalThis[Symbol.for("bcm.ever_password_scan")];
-        if (typeof scan_now === "function") scan_now();
-      } catch {}
-      return { sensitive: true, reason: "shadow-history-unknown" };
-    }
     const direct = bcm_classify_single_element(el);
     if (direct.sensitive) return direct;
-    if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
+    const history_verdict = get_field_verdict(el);
+    if (history_verdict.sensitive) return history_verdict;
     let cur = el;
     const seen = new Set();
     let hops = 0;
@@ -257,96 +212,5 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
   };
 `;
 
-export const EVER_PASSWORD_WORLD = "bcm";
-
-/**
- * Always-on isolated-world watcher. Remembers elements that are or were type=password
- * in a WeakSet on the isolated global. It patches nothing, adds no page globals and
- * sets no DOM attributes. Human-verification pages are left untouched.
- */
-export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
-(() => {
-  const parsed_host = String(location.hostname || "").toLowerCase();
-  const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
-  const where = String(location.pathname || "").toLowerCase();
-  if (host === "challenges.cloudflare.com" || host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || where.includes("/cdn-cgi/")
-    || host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") || host === "recaptcha.net" || host.endsWith(".recaptcha.net") || ((host === "google.com" || host.endsWith(".google.com")) && where.startsWith("/recaptcha"))) return;
-  const key = Symbol.for("bcm.ever_password_isolated");
-  const state_key = Symbol.for("bcm.ever_password_isolated_state");
-  let state = globalThis[state_key];
-  if (!state || typeof state !== "object") {
-    state = { doc: null, installed_at_start: false };
-    try { Object.defineProperty(globalThis, state_key, { value: state, configurable: false, enumerable: false, writable: false }); } catch { globalThis[state_key] = state; }
-  }
-  // Isolated-world globals can survive a frame navigation (about:blank first, then the real document).
-  // Rebind the observer when the document object changes. Only a binding made while the document is still loading counts as document start.
-  if (state.doc === document) return;
-  const at_start = document.readyState === "loading";
-  state.doc = document;
-  state.installed_at_start = at_start;
-  let remembered;
-  try {
-    remembered = globalThis[key];
-    if (!remembered || typeof remembered.add !== "function") {
-      remembered = new WeakSet();
-      Object.defineProperty(globalThis, key, { value: remembered, configurable: false, enumerable: false, writable: false });
-    }
-  } catch { remembered = new WeakSet(); }
-  const remember = (el) => {
-    if (!el || el.nodeType !== 1) return;
-    try { remembered.add(el); } catch {}
-  };
-  const scan = (root) => {
-    if (!root) return;
-    try {
-      if (root.nodeType === 1 && String(root.getAttribute && root.getAttribute("type") || "").toLowerCase() === "password") remember(root);
-    } catch {}
-    let nodes = [];
-    try { nodes = root.querySelectorAll ? root.querySelectorAll("*") : []; } catch { nodes = []; }
-    for (const node of nodes) {
-      try {
-        if (String(node.getAttribute && node.getAttribute("type") || "").toLowerCase() === "password") remember(node);
-      } catch {}
-      try { if (node.shadowRoot) observe(node.shadowRoot); } catch {}
-    }
-  };
-  const observed = new WeakSet();
-  const shadow_key = Symbol.for("bcm.ever_password_shadow_roots");
-  let shadow_roots = globalThis[shadow_key];
-  if (!shadow_roots || typeof shadow_roots.has !== "function") {
-    shadow_roots = new WeakSet();
-    Object.defineProperty(globalThis, shadow_key, { value: shadow_roots, configurable: false, enumerable: false, writable: false });
-  }
-  const observe = (root) => {
-    if (!root || observed.has(root)) { scan(root); return; }
-    observed.add(root);
-    try {
-      const mo = new MutationObserver((records) => {
-        for (const rec of records) {
-          if (rec.type === "attributes" && rec.attributeName === "type") {
-            const old = String(rec.oldValue || "").toLowerCase();
-            const now = String(rec.target && rec.target.getAttribute && rec.target.getAttribute("type") || "").toLowerCase();
-            if (old === "password" || now === "password") remember(rec.target);
-          }
-          if (rec.addedNodes) {
-            for (const node of rec.addedNodes) scan(node);
-          }
-        }
-        scan(root);
-      });
-      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
-      // Roots first found after loading may already have changed a password box to text.
-      // Watch them from now on, but do not treat their history as known.
-      if (root !== document && at_start && document.readyState === "loading" && root.mode === "open") shadow_roots.add(root);
-    } catch {}
-    scan(root);
-  };
-  const start = () => { try { if (state.doc === document) observe(document); } catch {} };
-  start();
-  Object.defineProperty(globalThis, Symbol.for("bcm.ever_password_scan"), {
-    value: () => { if (state.doc === document) scan(document); },
-    configurable: true, enumerable: false, writable: true,
-  });
-  try { document.addEventListener("DOMContentLoaded", start, true); } catch {}
-})();
-`;
+export const EVER_PASSWORD_WORLD = FIELD_HISTORY_WORLD;
+export const EVER_PASSWORD_WATCH_SCRIPT = FIELD_HISTORY_WATCH_SCRIPT;
