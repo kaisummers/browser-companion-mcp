@@ -669,7 +669,7 @@ export class Companion {
   private async get_tab_groups_extension_status(
     instances: Array<{ browserKey: BrowserKey; handle: BrowserHandle }>,
   ): Promise<Record<string, unknown>> {
-    let bundled_version = "0.5.0";
+    let bundled_version = "0.6.0-beta.1";
     try {
       const dir = bundledExtensionDir();
       if (dir) {
