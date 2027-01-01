@@ -7990,7 +7990,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
       const associated_label = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : "";
       text = e.getAttribute("aria-label") || associated_label || e.getAttribute("placeholder") || e.getAttribute("title") || e.getAttribute("name") || "";
     } else {
-      text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? e.value : "") || "";
+      text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? (bcm_hide_field(e) ? bcm_hidden_value : e.value) : "") || "";
     }
     return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: bcm_redact_limit(text.toString().trim().replace(/\\s+/g, " "), 160), ref: ref(p, e) };
   };
@@ -8002,7 +8002,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
       const sr = el.shadowRoot;
       shadowHosts.push({
         host: el.tagName.toLowerCase(), ref: sp,
-        text: bcm_redact_limit((sr.textContent || "").trim().replace(/\\s+/g, " "), MAX_TEXT),
+        text: bcm_redact_limit(bcm_text_without_hidden(sr).trim().replace(/\\s+/g, " "), MAX_TEXT),
         formFields: Array.from(sr.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, sp)),
         interactive: Array.from(sr.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, sp)),
       });

@@ -810,10 +810,12 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
   };
   const bcm_create_redactor = () => {
     const hidden = new Set();
+    const short_lines = new Set();
     const add = (v) => {
       if (v === undefined || v === null) return;
       const text = String(v);
-      if (!text.trim()) return;
+      // A very short fragment would blank ordinary words all over the page: hide it only as a whole line.
+      if (text.trim().length < 4) { short_lines.add(text.trim()); return; }
       hidden.add(text);
       hidden.add(text.trim().replace(/\s+/g, " ").trim());
     };
@@ -827,21 +829,12 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
         const editable = ce !== null && ce.toLowerCase() !== "false" && !(el.parentElement && el.parentElement.isContentEditable);
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || editable) {
           if (bcm_hide_field(el)) {
-            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-              add(el.value);
-              add(el.getAttribute("value"));
-            }
+            // Input and select values never appear in the page's text, and are hidden on the field itself.
+            // Only text that the page also renders (textarea defaults, editors) needs removing from it.
             if (tag === "TEXTAREA" || editable) {
               add(el.defaultValue);
               add(el.textContent);
               add(el.innerText);
-              chunks.push(el);
-            }
-            if (tag === "SELECT") {
-              for (const op of Array.from(el.selectedOptions || [])) {
-                add(op.value);
-                add(op.text);
-              }
               chunks.push(el);
             }
           }
@@ -858,18 +851,32 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
       while ((n = walker.nextNode())) add(n.nodeValue);
     }
     const values = Array.from(hidden).filter(Boolean).sort((a, b) => b.length - a.length);
+    // Stands in for the marker until the end, so nothing is ever replaced inside "[hidden]".
+    const mark = "\uE0B7";
     const replace_text = (text) => {
-      let out = text;
+      let out = text.split(bcm_hidden_value).join(mark);
+      if (short_lines.size) out = out.split("\n").map((line) => short_lines.has(line.trim()) ? mark : line).join("\n");
       for (const v of values) {
-        if (out.includes(v)) out = out.split(v).join(bcm_hidden_value);
+        if (out.includes(v)) {
+          // Whole words only: "item" must not blank part of "items".
+          const word = (c) => c !== undefined && c !== "" && /[\p{L}\p{N}_]/u.test(c);
+          let from = 0, done = "";
+          for (let at = out.indexOf(v); at !== -1; at = out.indexOf(v, from)) {
+            const end = at + v.length;
+            const inside = (word(out[at - 1]) && word(v[0])) || (word(out[end]) && word(v[v.length - 1]));
+            done += out.slice(from, at) + (inside ? v : mark);
+            from = end;
+          }
+          out = done + out.slice(from);
+        }
         else if (v.length > 1) {
           // Labels and truncated text may contain only the beginning of a value.
-          if (out.length && v.startsWith(out) && out.length < v.length) out = bcm_hidden_value;
+          if (out.length && v.startsWith(out) && out.length < v.length) out = mark;
         }
       }
-      return out;
+      return out.split(mark).join(bcm_hidden_value);
     };
-    const keep_keys = new Set(["url", "lang", "selector", "ref", "frameId", "tag", "role", "host"]);
+    const keep_keys = new Set(["url", "href", "title", "lang", "selector", "ref", "frameId", "tag", "role", "host"]);
     const walk = (v, key) => {
       if (typeof v === "string") return keep_keys.has(key) ? v : replace_text(v);
       if (Array.isArray(v)) return v.map((x) => walk(x, key));
@@ -881,6 +888,22 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
       return v;
     };
     return { replace_text, walk: (data) => walk(data, "") };
+  };
+  // Text of a shadow root, with "[hidden]" in place of editors and text areas whose history is unknown.
+  const bcm_text_without_hidden = (root) => {
+    let inside = null;
+    const walker = document.createTreeWalker(root, 5, { acceptNode: (n) => {
+      if (inside && inside.contains(n)) return 2;
+      if (n.nodeType !== 1) return 1;
+      const ce = n.getAttribute("contenteditable");
+      const holds_text = String(n.tagName || "").toUpperCase() === "TEXTAREA" || (ce !== null && ce.toLowerCase() !== "false");
+      if (!holds_text || !(n.textContent || "").trim() || !bcm_hide_field(n)) return 3;
+      inside = n;
+      return 1;
+    } });
+    let out = "", n;
+    while ((n = walker.nextNode())) out += n.nodeType === 1 ? " " + bcm_hidden_value + " " : n.nodeValue;
+    return out;
   };
   let bcm_redactor = null;
   const bcm_get_redactor = () => bcm_redactor || (bcm_redactor = bcm_create_redactor());
