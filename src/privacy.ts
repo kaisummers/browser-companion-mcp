@@ -168,7 +168,8 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
   // see an unmodified main world while privacy stand-off remains strictly enforced.
   try {
     const loc = w.location;
-    const host = String(loc && loc.hostname || '').toLowerCase();
+    const parsed_host = String(loc && loc.hostname || '').toLowerCase();
+    const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
     const pathname = String(loc && loc.pathname || '').toLowerCase();
     let skip_reason = null;
     if (host === 'cloudflareaccess.com' || host.endsWith('.cloudflareaccess.com') || pathname.includes('/cdn-cgi/access')) {
