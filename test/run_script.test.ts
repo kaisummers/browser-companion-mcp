@@ -835,7 +835,7 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
   before(async () => {
     ({ server, base_url } = await start_fixture_server());
     profile_dir = make_temp_dir("bcm-run-script-");
-    const config = loadConfig({ profileDir: profile_dir, headless: true });
+    const config = loadConfig({ profileDir: profile_dir, headless: true, ...(process.env.BCM_TEST_CHROME ? { browser: process.env.BCM_TEST_CHROME } : {}) });
     companion = new Companion(config);
     await companion.launch({ headless: true });
   });
