@@ -1212,8 +1212,19 @@ export class BrowserManager {
       try {
         browser_identity = capture_browser_launch_identity(fs.realpathSync.native(bin.path), [bin.path]);
       } catch (err) {
-        if (is_browser_identity_error(err)) throw err;
-        throw new Error(BROWSER_IDENTITY_ERROR + " (" + bin.path + ").");
+        const automatic = !(opts.browserBin ?? this.config.browserBin);
+        if (is_browser_identity_error(err)) {
+          if (automatic && err instanceof Error) {
+            err.message += " The default browser file " + bin.path + " was refused. Move it later on PATH or remove it from PATH to use another installed browser.";
+          }
+          throw err;
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          BROWSER_IDENTITY_ERROR + " (" + bin.path + "): refused " + bin.path + " because it could not be read: " + reason + "." +
+          (automatic ? " This browser was selected automatically. Move it later on PATH or remove it from PATH to use another installed browser, or choose a system-owned browser with --browser <path> or BROWSER_COMPANION_BIN." : ""),
+          { cause: err },
+        );
       }
     }
     const spawn_path = browser_spawn_path(browser_identity);
