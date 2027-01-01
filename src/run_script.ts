@@ -140,6 +140,7 @@ export interface ActiveScriptRecording {
   steps: RunScriptStep[];
   replaying: boolean;
   keep_typed_text: boolean;
+  dropped_steps?: number;
 }
 
 export interface ScriptFileSummary {

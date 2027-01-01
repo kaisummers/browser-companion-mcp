@@ -574,7 +574,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       step_delay_ms: z.number().int().min(0).max(5000).optional().describe("Optional pause between steps in milliseconds."),
     },
   }, async ({ targetId, script_path, script, stop_on_error, step_delay_ms }) =>
-    run(companion, async () => json(await companion.replay_script(targetId, { script_path, script, stop_on_error, step_delay_ms })), { targetId }));
+    run(companion, async () => json(await companion.replay_script(targetId, { script_path, script, stop_on_error, step_delay_ms, ...(serverOptions.max_tool_wait_ms !== undefined ? { max_duration_ms: serverOptions.max_tool_wait_ms } : {}) })), { targetId }));
 
   return { server, companion };
 }

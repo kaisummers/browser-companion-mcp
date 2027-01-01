@@ -55,18 +55,9 @@ export function is_sensitive_field_hint(selector?: string, label?: string): bool
  * - contenteditable fields and descendants inside a sensitive contenteditable host
  */
 export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
-  const bcm_ever_password_key = Symbol.for("bcm.ever_password_elements");
-  const bcm_ever_password_els = (() => {
-    try {
-      const g = globalThis;
-      if (!g[bcm_ever_password_key] || typeof g[bcm_ever_password_key].add !== "function") {
-        Object.defineProperty(g, bcm_ever_password_key, { value: new WeakSet(), configurable: false, enumerable: false, writable: false });
-      }
-      return g[bcm_ever_password_key];
-    } catch {
-      return null;
-    }
-  })();
+  // Do not publish Symbol.for("bcm.ever_password_elements") on the page global.
+  // The sticky mark lives on the element (own property and data attribute) instead.
+  const bcm_ever_password_els = null;
   const bcm_split_sensitive_tokens = (raw) =>
     String(raw || "")
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -122,7 +113,11 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     if (!el || el === document.body || el === document.documentElement) return { sensitive: false, reason: null };
     const type = String(el.getAttribute?.("type") || "").toLowerCase();
     if (type === "password") {
-      try { bcm_ever_password_els?.add(el); } catch {}
+      try {
+        if (el[bcm_ever_password_mark] !== true) {
+          Object.defineProperty(el, bcm_ever_password_mark, { value: true, configurable: false, enumerable: false, writable: false });
+        }
+      } catch {}
       return { sensitive: true, reason: "password-field" };
     }
     if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };

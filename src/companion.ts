@@ -6505,7 +6505,10 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   private append_script_step(target_id: string, build_step: (step_num: number) => RunScriptStep): void {
     const rec = this.script_recordings.get(target_id);
     if (!rec || rec.replaying || (this.script_suppress_depth.get(target_id) ?? 0) > 0) return;
-    if (rec.steps.length >= MAX_SCRIPT_STEPS) return;
+    if (rec.steps.length >= MAX_SCRIPT_STEPS) {
+      rec.dropped_steps = (rec.dropped_steps ?? 0) + 1;
+      return;
+    }
     rec.steps.push(build_step(rec.steps.length + 1));
     rec.site_checks.push(this.note_script_site(target_id, rec));
   }
@@ -6733,12 +6736,13 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       step_count: script.steps.length,
       person_enters_steps,
       script,
+      ...(rec.dropped_steps ? { dropped_steps: rec.dropped_steps, message: `Recording reached ${MAX_SCRIPT_STEPS} steps and dropped ${rec.dropped_steps} later step(s).` } : {}),
     };
   }
 
   async replay_script(
     target_id: string | undefined,
-    p: { script_path?: string; script?: unknown; stop_on_error?: boolean; step_delay_ms?: number },
+    p: { script_path?: string; script?: unknown; stop_on_error?: boolean; step_delay_ms?: number; max_duration_ms?: number },
   ): Promise<ReplayScriptResult> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(target_id, "replay a script on");
     // TODO(AG-CR-111): once !12 lands on staging, each replay step must call check_replay_step_tool_group so replay cannot run tools from groups that are not loaded.
@@ -6759,6 +6763,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
 
     const results: ReplayStepResult[] = [];
     let completed_steps = 0;
+    const replay_started = Date.now();
+    const max_duration_ms = typeof p.max_duration_ms === "number" && p.max_duration_ms > 0 ? p.max_duration_ms : undefined;
     const allowed_origins = allowed_script_origins(script, await this.getTargetUrl(h, id).catch(() => undefined));
 
     this.push_script_suppress(id);
@@ -6766,6 +6772,22 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       for (let i = 0; i < script.steps.length; i++) {
         const step = script.steps[i];
         const step_num = i + 1;
+        if (max_duration_ms !== undefined && Date.now() - replay_started >= max_duration_ms) {
+          const msg = `Stopped before step ${step_num} (${step.action}): relay replay time limit reached. Next step is ${step_num}.`;
+          results.push({ step: step_num, action: step.action, status: "failed", detail: msg });
+          return {
+            ok: false,
+            status: "failed",
+            target_id: id,
+            ...(loaded_path ? { script_path: loaded_path } : {}),
+            completed_steps,
+            total_steps: script.steps.length,
+            failed_step: step_num,
+            failed_action: step.action,
+            message: msg,
+            results,
+          };
+        }
         const step_selector =
           "selector" in step && typeof step.selector === "string" ? step.selector : undefined;
 
@@ -7019,11 +7041,14 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
               });
               break;
             case "wait_for": {
+              const remaining_ms = max_duration_ms === undefined ? undefined : Math.max(1, max_duration_ms - (Date.now() - replay_started));
+              const requested_wait = step.timeout_ms;
+              const capped_wait = remaining_ms === undefined ? requested_wait : Math.min(requested_wait ?? remaining_ms, remaining_ms);
               const wr = await this.waitFor(id, {
                 ...(step.selector ? { selector: step.selector } : {}),
                 ...(step.text ? { text: step.text } : {}),
                 ...(step.url_contains ? { urlContains: step.url_contains } : {}),
-                ...(step.timeout_ms !== undefined ? { timeoutMs: step.timeout_ms } : {}),
+                ...(capped_wait !== undefined ? { timeoutMs: capped_wait } : {}),
               });
               if (!wr.met || wr.timedOut) {
                 throw new Error(`wait_for timed out waiting for ${step.selector ?? step.text ?? step.url_contains ?? "condition"}`);
