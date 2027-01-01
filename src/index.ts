@@ -6,6 +6,9 @@ import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
+import { rotate_identity_key } from "./identity_key_store.js";
+import { load_or_create_bridge_client_key } from "./pin_store.js";
+import { start_relay_bridge } from "./bridge.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
 import { UserBrowserSessionManager, parse_deny_sites_list, resolve_configured_deny_sites } from "./user_browser_session.js";
@@ -30,6 +33,8 @@ Usage: browser-companion-mcp [options]
        browser-companion-mcp install-native-host [--extension-id <id>] [--browser chrome|brave|edge|chromium|all]
        browser-companion-mcp uninstall-native-host [--browser chrome|brave|edge|chromium|all]
        browser-companion-mcp --native-host
+       browser-companion-mcp rotate-identity [--instance <name>] --confirm
+       browser-companion-mcp bridge --relay <wss-url> [--pin <fingerprint-or-pubkey>] [--instance <name>] [--relay-token <tok>] [--trust-on-first-use] [--replace-pin] [--e2ee-require-v2] [--print-client-pubkey]
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
@@ -94,6 +99,22 @@ Transport Modes (default: stdio):
   --relay-takeover             Take over the relay companion slot even if another companion is connected
                                (logged; env BCM_RELAY_TAKEOVER=1). Without it, a companion waits while the slot is in use.
 
+Pinned Relay Client Bridge & Identity Key (AG-CR-243):
+  bridge                       Run local stdio MCP client bridge over E2EE relay (only supported relay client)
+    --relay <wss-url>          Relay WebSocket URL (env BCM_RELAY_URL)
+    --pin <fp-or-pubkey>       Companion Ed25519 identity pubkey, grouped SHA-256 fingerprint, or bcm-pin-v1: code
+                               (env BCM_BRIDGE_PIN); saved per instance in owner-only 0600 file once verified
+    --instance <name>          Instance name, 1-32 chars [A-Za-z0-9_-], no dots (env BCM_INSTANCE, default "default")
+    --relay-token, --token     Bearer token for relay auth (env BCM_RELAY_TOKEN)
+    --trust-on-first-use       Prompt on /dev/tty to confirm fingerprint locally when no pin is saved (fails closed if non-interactive)
+    --replace-pin              Explicitly replace a saved pin after out-of-band key rotation (requires --pin <new>)
+    --e2ee-require-v2          Require e2ee_v2 and reject legacy e2ee_v1 frames (env BCM_E2EE_REQUIRE_V2=1)
+    --print-client-pubkey      Print this instance's bridge X25519 public key (for companion --e2ee-peer-pubkey) and exit
+
+  rotate-identity              Rotate the lasting per-instance companion Ed25519 identity key (requires --confirm)
+    --instance <name>          Instance name (env BCM_INSTANCE, default "default")
+    --confirm                  Required confirmation flag; rotating invalidates all pinned client bridges
+
 Other environment variables:
   BROWSER_COMPANION_HOST       Must be 127.0.0.1, localhost or ::1; anything else is refused
   BROWSER_COMPANION_EXTRA_ARGS Extra browser flags (cannot override debugging or profile flags)
@@ -119,6 +140,100 @@ try {
     const res = await uninstallGnomeHelper();
     process.stdout.write(res.message);
     process.exit(0);
+  }
+  if (subcmd === "rotate-identity") {
+    const argv_rest = process.argv.slice(3);
+    let instance: string | undefined = process.env.BCM_INSTANCE;
+    let confirm = false;
+    for (let i = 0; i < argv_rest.length; i++) {
+      const a = argv_rest[i];
+      const eq = a.indexOf("=");
+      const [flag, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, undefined];
+      const val = () => {
+        const v = inline ?? argv_rest[++i];
+        if (v === undefined) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (flag === "--confirm") confirm = true;
+      else if (flag === "--instance") instance = val();
+      else if (flag === "-h" || flag === "--help") {
+        process.stdout.write(HELP);
+        process.exit(0);
+      } else {
+        throw new Error(`Unknown argument for rotate-identity: ${a}`);
+      }
+    }
+    const res = await rotate_identity_key({ instance, confirm });
+    process.stdout.write(
+      `Rotated companion identity key for instance "${res.identity.instance}" (${res.identity.storage}).\n` +
+        (res.previous_fingerprint_grouped ? `Previous fingerprint sha256: ${res.previous_fingerprint_grouped}\n` : "") +
+        `New identity public key:     ${res.identity.public_key_b64}\n` +
+        `New fingerprint sha256:      ${res.identity.fingerprint_grouped}\n` +
+        `Update each client bridge out of band with: --pin "${res.identity.fingerprint_grouped}" --replace-pin\n`,
+    );
+    process.exit(0);
+  }
+  if (subcmd === "bridge") {
+    const argv_rest = process.argv.slice(3);
+    let relay_url: string | undefined = process.env.BCM_RELAY_URL;
+    let token: string | undefined = process.env.BCM_RELAY_TOKEN;
+    let pin: string | undefined = process.env.BCM_BRIDGE_PIN;
+    let instance: string | undefined = process.env.BCM_INSTANCE;
+    let trust_on_first_use = false;
+    let replace_pin = false;
+    let e2ee_require_v2 = /^(1|true|yes)$/i.test((process.env.BCM_E2EE_REQUIRE_V2 ?? "").trim());
+    let print_client_pubkey = false;
+    for (let i = 0; i < argv_rest.length; i++) {
+      const a = argv_rest[i];
+      const eq = a.indexOf("=");
+      const [flag, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, undefined];
+      const val = () => {
+        const v = inline ?? argv_rest[++i];
+        if (v === undefined) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (flag === "--relay") relay_url = val();
+      else if (flag === "--relay-token" || flag === "--token") token = val();
+      else if (flag === "--pin") pin = val();
+      else if (flag === "--instance") instance = val();
+      else if (flag === "--trust-on-first-use") trust_on_first_use = true;
+      else if (flag === "--replace-pin") replace_pin = true;
+      else if (flag === "--e2ee-require-v2") e2ee_require_v2 = true;
+      else if (flag === "--print-client-pubkey") print_client_pubkey = true;
+      else if (flag === "-h" || flag === "--help") {
+        process.stdout.write(HELP);
+        process.exit(0);
+      } else {
+        throw new Error(`Unknown argument for bridge: ${a}`);
+      }
+    }
+    if (print_client_pubkey) {
+      const pair = load_or_create_bridge_client_key({ instance });
+      process.stdout.write(pair.publicKeyBase64Url + "\n");
+      process.exit(0);
+    }
+    if (!relay_url || !relay_url.trim()) {
+      throw new Error("bridge requires --relay <wss-url> (or BCM_RELAY_URL).");
+    }
+    const handle = await start_relay_bridge({
+      relay_url,
+      token,
+      instance,
+      pin,
+      trust_on_first_use,
+      replace_pin,
+      e2ee_require_v2,
+      on_fatal_error: () => {
+        void handle.close().finally(() => process.exit(1));
+      },
+    });
+    const shutdown = () => {
+      void handle.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.stdin.resume();
+    await new Promise(() => {});
   }
   const native_host_launch = detect_native_host_launch(process.argv.slice(2), read_pinned_user_session_extension_id());
   if (native_host_launch === "rejected_extension") {
@@ -279,6 +394,7 @@ try {
       e2eePeerPubKey: transport.e2eePeerPubKey,
       e2eeRequireV2: transport.e2ee_require_v2,
       takeover: transport.relayTakeover,
+      instance: config.instance,
       onPermanentClose: () => {
         void handle.close().finally(() => process.exit(1));
       },

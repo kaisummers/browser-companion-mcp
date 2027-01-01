@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { CompanionConfig } from "./config.js";
@@ -15,6 +17,14 @@ import {
 } from "./e2ee.js";
 import { headerValue } from "./agent-brand.js";
 import { isLoopbackHost } from "./http.js";
+import {
+  derive_kx_v2_salt,
+  generate_kx_nonce,
+  load_or_create_identity_key,
+  sign_ephemeral_key_exchange,
+  type Ed25519IdentityKeyPair,
+  type IdentityKeyStoreOptions,
+} from "./identity_key_store.js";
 
 export const RELAY_SUBPROTOCOL = "mcp-relay-v1";
 export const PERMANENT_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4004]);
@@ -48,12 +58,19 @@ export interface RelayClientOptions {
    * Every takeover is logged.
    */
   takeover?: boolean;
+  /** Companion instance name used to scope the lasting Ed25519 identity key (default: "default"). */
+  instance?: string;
+  /** Pre-loaded lasting Ed25519 identity key (optional; loaded or created per instance if omitted). */
+  identity_key?: Ed25519IdentityKeyPair;
+  /** Override options for the lasting identity key store (data_dir, disable_keyring, etc.). */
+  identity_key_store_options?: IdentityKeyStoreOptions;
   onPermanentClose?: (code: number, reason: string) => void;
 }
 
 export interface RelayClientHandle {
   companion: Companion;
   e2ee?: E2eeSession;
+  identity_key?: Ed25519IdentityKeyPair;
   readonly connected: boolean;
   readonly sessionId?: string;
   readonly permanentCloseCode?: number;
@@ -77,6 +94,8 @@ interface RelayKeyExchangeFrame {
   salt?: string;
   v?: E2eeVersion;
   supportedVersions?: string[];
+  reply?: boolean;
+  clientNonce?: string;
 }
 
 interface RelayMcpRequestFrame {
@@ -184,7 +203,7 @@ interface PendingRelayRequest {
   cleanup?: () => void;
 }
 
-class RelayMcpTransport implements Transport {
+export class RelayMcpTransport implements Transport {
   onmessage?: (message: JSONRPCMessage) => void;
   onclose?: () => void;
   onerror?: (error: Error) => void;
@@ -373,6 +392,13 @@ export async function startRelayClient(
   }
 
   const allow_v1_fallback = !options.e2eeRequireV2;
+  const is_temp_profile = path.resolve(config.profileDir).startsWith(path.resolve(os.tmpdir()) + path.sep);
+  const identity_opts: IdentityKeyStoreOptions = options.identity_key_store_options ?? {
+    instance: options.instance ?? config.instance,
+    ...(is_temp_profile ? { data_dir: path.join(config.profileDir, "identity"), disable_keyring: true } : {}),
+  };
+  const identity_key = options.identity_key ?? (await load_or_create_identity_key(identity_opts));
+
   const e2ee = e2eeEnabled
     ? new E2eeSession({
         pinnedPeerPubKey: options.e2eePeerPubKey,
@@ -384,15 +410,26 @@ export async function startRelayClient(
   // Local stderr only. This fingerprint is not a relay frame and must not be taken from the relay.
   if (e2ee) {
     log(
-      "browser-companion-mcp: companion E2EE public key " +
-        e2ee.publicKeyBase64Url +
+      "browser-companion-mcp: companion identity public key " +
+        identity_key.public_key_b64 +
         " fingerprint sha256 " +
+        identity_key.fingerprint_grouped +
+        " (local only; give this to the client bridge via --pin out of band; do not trust a fingerprint received through the relay). " +
+        "Persisted across restarts (" +
+        identity_key.storage +
+        "); rotate only with: browser-companion-mcp rotate-identity --confirm. " +
+        "Session ephemeral X25519 key fingerprint sha256 " +
         e2ee_public_key_fingerprint(e2ee.publicKeyBase64Url) +
-        " (local only; give this to the client out of band; do not trust a fingerprint received through the relay). The companion key is generated for this process.",
+        ".",
     );
   }
   let active_e2ee_version: E2eeVersion = allow_v1_fallback ? E2EE_VERSION : E2EE_V2_VERSION;
   let legacy_warning_sent = false;
+  /** Goes up each time a greeting changes the session keys. An answer goes only to the session that asked. */
+  let session_epoch = 0;
+  let last_plain_greeting: string | undefined;
+  /** Clients that have greeted with a fresh random value. They never go back to a greeting without one. */
+  const clients_with_nonce = new Set<string>();
   const warn_legacy_e2ee = (): void => {
     if (legacy_warning_sent) return;
     legacy_warning_sent = true;
@@ -488,6 +525,7 @@ export async function startRelayClient(
           pubKey: e2ee.publicKeyBase64Url,
           v: E2EE_V2_VERSION,
           supportedVersions: supported_e2ee_versions,
+          ...sign_ephemeral_key_exchange(identity_key, e2ee.publicKeyBase64Url),
         });
       }
       return;
@@ -498,17 +536,44 @@ export async function startRelayClient(
       const kx = frame as unknown as RelayKeyExchangeFrame;
       if (typeof kx.pubKey !== "string") return;
       try {
-        const wasReady = e2ee.isReady && e2ee.peerPublicKeyBase64Url === kx.pubKey;
-        e2ee.setPeerPublicKey(kx.pubKey, kx.salt);
+        const has_client_nonce = typeof kx.clientNonce === "string" && kx.clientNonce.trim().length > 0;
+        const client_key = kx.pubKey.trim();
+        if (!has_client_nonce && clients_with_nonce.has(client_key)) {
+          // Without the client's random value, the relay could choose the salt and bring an earlier session's keys back.
+          throw new Error("This client must send a fresh clientNonce.");
+        }
+        const companion_nonce = has_client_nonce ? generate_kx_nonce() : undefined;
+        const effective_salt = has_client_nonce && companion_nonce
+          ? derive_kx_v2_salt(kx.clientNonce!.trim(), companion_nonce)
+          : kx.salt;
+        e2ee.setPeerPublicKey(kx.pubKey, effective_salt);
+        const plain_greeting = has_client_nonce ? undefined : JSON.stringify([client_key, effective_salt ?? null]);
+        if (has_client_nonce || plain_greeting !== last_plain_greeting) session_epoch += 1;
+        last_plain_greeting = plain_greeting;
+        if (has_client_nonce) clients_with_nonce.add(client_key);
         if (kx.v === E2EE_V2_VERSION || kx.supportedVersions?.includes(E2EE_V2_VERSION)) {
           active_e2ee_version = E2EE_V2_VERSION;
         }
-        if (!wasReady) {
+        if (!kx.reply) {
+          const reply_version: E2eeVersion = has_client_nonce ? E2EE_V2_VERSION : active_e2ee_version;
           sendFrame({
             type: "key_exchange",
             pubKey: e2ee.publicKeyBase64Url,
-            v: E2EE_V2_VERSION,
-            supportedVersions: supported_e2ee_versions,
+            v: reply_version,
+            supportedVersions: has_client_nonce ? [E2EE_V2_VERSION] : supported_e2ee_versions,
+            reply: true,
+            ...sign_ephemeral_key_exchange(
+              identity_key,
+              e2ee.publicKeyBase64Url,
+              has_client_nonce && companion_nonce
+                ? {
+                    e2ee_version: reply_version,
+                    client_pub_key_b64: kx.pubKey.trim(),
+                    client_nonce_b64: kx.clientNonce!.trim(),
+                    companion_nonce_b64: companion_nonce,
+                  }
+                : undefined,
+            ),
           });
         }
       } catch (err) {
@@ -540,9 +605,18 @@ export async function startRelayClient(
         let local_detail = "The encrypted request failed authentication or decryption.";
         let error_response_aad: string | undefined;
         let error_response_version: E2eeVersion | undefined;
+        let asked_in_epoch = session_epoch;
+        const session_has_changed = (): boolean => {
+          if (asked_in_epoch === session_epoch) return false;
+          // Another session may be using the same request number, so it must not see this answer, or an error for it.
+          log("browser-companion-mcp: dropped an answer for a client session that has ended.");
+          return true;
+        };
         try {
           if (!e2ee.isReady && req.e2ee.senderPubKey) {
             e2ee.setPeerPublicKey(req.e2ee.senderPubKey);
+            session_epoch += 1;
+            asked_in_epoch = session_epoch;
           }
           const env_version = req.e2ee.v;
           const req_aad = env_version === E2EE_V2_VERSION
@@ -573,6 +647,7 @@ export async function startRelayClient(
             frameAgentName,
           );
           const resp = await dispatchFrame(unpacked.payload, effective_agent_name);
+          if (session_has_changed()) return;
           local_detail = "Encrypting or sending the response to the decrypted request failed.";
           if (resp) {
             sendFrame({
@@ -584,6 +659,7 @@ export async function startRelayClient(
             sendFrame({ type: "mcp_ack", id: corrId });
           }
         } catch {
+          if (session_has_changed()) return;
           let encrypted_error: E2eeEnvelope | undefined;
           if (decrypted && error_response_aad !== undefined && error_response_version !== undefined) {
             try {
@@ -822,6 +898,7 @@ export async function startRelayClient(
   return {
     companion,
     e2ee,
+    identity_key,
     get connected() { return connected; },
     get sessionId() { return sessionId; },
     get permanentCloseCode() { return permanentCloseCode; },
