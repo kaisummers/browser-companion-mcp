@@ -138,6 +138,15 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
   return { reason, crossOriginFrames };
 })()`;
 
+/** Boolean check evaluated in the page immediately before a title label changes it. */
+export const PRIVACY_TITLE_BLOCKED_SCRIPT = `(() => { try {
+  const KNOWN_IDP_HOSTS = new Set(${JSON.stringify([...KNOWN_IDP_HOSTS])});
+  const AUTH_PATH_RE = new RegExp(${JSON.stringify(AUTH_PATH_RE.source)}, 'i');
+  const detectSensitiveUrl = ${detectSensitiveUrl.toString()};
+  if (typeof location !== 'undefined' && detectSensitiveUrl(location.href)) return true;
+  return Boolean(${PRIVACY_BOOLEAN_CHECK_SCRIPT}.reason);
+} catch { return true; } })()`;
+
 /**
  * AG-CR-024/027: sticky boolean privacy watch. Records (without reading values) whether a private field
  * was present at any moment since the previous call, so entries/frames captured while a private field

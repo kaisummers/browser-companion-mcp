@@ -68,6 +68,7 @@ import { check_gnome_helper_status, type GnomeHelperVersionStatus } from "./gnom
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
+  PRIVACY_TITLE_BLOCKED_SCRIPT,
   privacy_watch_script,
   snapshot_has_private_field,
   PRIVACY_WATCH_SCRIPT,
@@ -380,6 +381,8 @@ export class Companion {
   private appliedTitleLabels = new Set<string>();
   /** AG-INC-046: tabs whose current document carries BCM main-world label/indicator injections. */
   private main_world_labelled = new Set<string>();
+  /** Number of privacy locks engaged per tab, to detect a lock while a title label is in flight. */
+  private title_lock_epochs = new Map<string, number>();
   /** AG-INC-046: tabs on which CDP Runtime.enable is currently active (console capture is lazy). */
   private runtime_console_enabled = new Set<string>();
   /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
@@ -1734,23 +1737,58 @@ export class Companion {
     if (ctx?.targetId && (this.is_privacy_sensitive(ctx.targetId) || Boolean(detectSensitiveUrl(await this.getTargetUrl(h, ctx.targetId).catch(() => undefined))))) {
       return undefined;
     }
-    const titleLabel = this.tabLabel(ctx?.targetId);
+    const target_id = ctx?.targetId;
+    // The URL lookup above yields; a privacy lock may have engaged in the meantime.
+    if (target_id && this.is_privacy_sensitive(target_id)) return undefined;
+    const titleLabel = this.tabLabel(target_id);
     this.appliedTitleLabels.add(titleLabel);
-    if (ctx?.targetId && !this.is_privacy_sensitive(ctx.targetId)) this.main_world_labelled.add(ctx.targetId);
-    const guarded = await this.evaluateOverlay<string>(
-      h,
-      sessionId,
-      titlePrefixGuardScript({ label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) }),
-      ctx,
-    );
-    if (typeof guarded === "string" && guarded.length > 0) return guarded;
+    if (target_id) this.main_world_labelled.add(target_id);
+    const lock_epoch = target_id ? this.title_lock_epochs.get(target_id) ?? 0 : 0;
+    const title_script = titlePrefixGuardScript({
+      label: titleLabel,
+      tag,
+      working,
+      previousLabels: this.previousTitleLabels(titleLabel),
+      ...(target_id ? { privacy_check: PRIVACY_TITLE_BLOCKED_SCRIPT } : {}),
+    });
+    const locked_now = () => Boolean(target_id && (
+      this.is_privacy_sensitive(target_id) || (this.title_lock_epochs.get(target_id) ?? 0) !== lock_epoch
+    ));
     try {
-      const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
-      const next = applyCompanionPrefix(cur, { label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) });
-      await this.evaluate(h, sessionId, 'document.title = ' + JSON.stringify(next));
-      return next;
-    } catch {
-      return undefined;
+      const guarded = await this.evaluateOverlay<string | { privacy_skipped: true }>(h, sessionId, title_script, ctx);
+      if (locked_now()) return undefined;
+      if (typeof guarded === "object" && guarded !== null && guarded.privacy_skipped) {
+        if (target_id) this.main_world_labelled.delete(target_id);
+        return undefined;
+      }
+      if (typeof guarded === "string" && guarded.length > 0) return guarded;
+      try {
+        const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
+        if (locked_now()) return undefined;
+        if (target_id) {
+          // The same guarded script handles an empty title, so the fallback cannot bypass privacy checks.
+          const fallback = await this.evaluate<string | { privacy_skipped: true }>(h, this.sessions.get(target_id) ?? sessionId, title_script);
+          if (typeof fallback === "string") return fallback;
+          if (fallback && typeof fallback === "object" && fallback.privacy_skipped) this.main_world_labelled.delete(target_id);
+          return undefined;
+        }
+        const next = applyCompanionPrefix(cur, { label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) });
+        await this.evaluate(h, sessionId, 'document.title = ' + JSON.stringify(next));
+        return next;
+      } catch {
+        return undefined;
+      }
+    } finally {
+      // A lock may have cleaned up before this label reached the page.
+      if (target_id && locked_now() && !this.dialogBlocking(sessionId, target_id)) {
+        this.main_world_labelled.delete(target_id);
+        const cleanup_label = this.titleLabelFor(target_id);
+        await this.evaluate(
+          h,
+          this.sessions.get(target_id) ?? sessionId,
+          privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label)),
+        ).catch(() => undefined);
+      }
     }
   }
 
@@ -1829,6 +1867,7 @@ export class Companion {
       lockedAt: new Date().toISOString(),
     };
     this.privacyLocks.set(targetId, state);
+    this.title_lock_epochs.set(targetId, (this.title_lock_epochs.get(targetId) ?? 0) + 1);
     {
       // AG-CR-024: entries captured on the sensitive page are never kept.
       const o = this.observations.get(targetId);
