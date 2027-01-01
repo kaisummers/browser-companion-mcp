@@ -100,8 +100,8 @@ test("MCP server exposes the expected tools", async () => {
     "add_network_mock", "browser_status", "clear_network_mocks", "click", "close_all_owned_tabs", "close_tab", "close_tabs_by_tag", "drag", "end_user_browser_session", "evaluate_page",
     "extract_page", "fill_form", "find_element", "focus_tab", "get_console_logs", "get_downloads", "get_network_logs", "handle_dialog", "hide_cursor", "launch_browser", "list_browsers",
     "list_network_mocks", "list_owned_tabs", "move_mouse", "navigate_tab", "open_tab", "press_key", "record_script", "recording", "replay_script", "request_user_browser_session", "screenshot_tab",
-    "scroll", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "user_browser_tab_action", "wait_for",
-    "wait_for_privacy_release",
+    "scroll", "set_emulation", "set_handover", "set_tab_working", "set_viewport", "set_window_bounds", "set_window_stack", "stop_browser", "type_text", "upload_file", "user_browser_tab_action",
+    "wait_for", "wait_for_privacy_release",
     "wait_for_user",
   ]);
 });

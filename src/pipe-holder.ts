@@ -4,11 +4,19 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { Readable, Writable } from "node:stream";
+import type { Duplex, Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { get_process_start_time, verify_process_start_time } from "./companion-identity.js";
 import { LOOPBACK } from "./config.js";
 import { is_profile_in_use_error } from "./profile-slots.js";
+import {
+  build_windows_pipe_name,
+  verify_windows_pipe_helper,
+  verify_windows_token_file,
+  windows_holder_dir,
+  WindowsPipeBroker,
+  type verify_windows_token_opts,
+} from "./windows_pipe_holder.js";
 
 /**
  * AG-INC-024 (0.5.0-rc.2): Minimal detached browser control holder for BOTH Chromium CDP
@@ -83,6 +91,12 @@ export interface PipeHolderLaunchSpec {
   /** Optional override for BiDi claim deadline (defaults to HOLDER_BIDI_CLAIM_TIMEOUT_MS). */
   startup_timeout_ms?: number;
   env?: Record<string, string>;
+  /** AG-CR-185: Windows named pipe path (\\.\pipe\bcm-...) when running on win32. */
+  pipe_name?: string;
+  /** AG-CR-185: verified bcm-win-pipe-helper.exe path. */
+  helper_path?: string;
+  /** AG-CR-185: optional expected SHA-256 override for helper verification. */
+  expected_helper_sha256?: string;
 }
 
 export interface PipeHolderSpawnedEvent {
@@ -226,9 +240,20 @@ export function pipe_holder_paths(
   browser_key = "chromium",
   protocol: HolderProtocol = "cdp",
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  launch_id?: string,
 ): PipeHolderPaths {
-  if (process.platform === "win32") {
-    throw new Error("Unix-socket browser holder is only supported on Linux and macOS (Windows named-pipe holder is not in 0.5.0).");
+  if (platform === "win32") {
+    if (protocol !== "cdp") {
+      throw new Error("Windows named-pipe holder is only supported for Chromium-family CDP (Firefox stays on loopback BiDi).");
+    }
+    const win_dir = windows_holder_dir(companion_id, browser_key, env);
+    const pipe_name = build_windows_pipe_name(companion_id, browser_key, launch_id);
+    return {
+      dir: win_dir,
+      socket_path: pipe_name,
+      token_path: path.win32.join(win_dir, HOLDER_CDP_TOKEN_NAME),
+    };
   }
   const clean_id = companion_id.replace(/[^a-zA-Z0-9._-]/g, "_");
   const clean_key = browser_key.replace(/[^a-zA-Z0-9._-]/g, "_") || "chromium";
@@ -362,10 +387,21 @@ export function is_holder_process_alive(
   holder_start_time: string | undefined,
   companion_id?: string,
   browser_key?: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    require_start_time?: boolean;
+    is_pid_alive?: (pid: number) => boolean;
+    verify_start_time?: (pid: number, start_time: string) => boolean;
+  } = {},
 ): boolean {
+  const platform = opts.platform ?? process.platform;
+  const check_alive = opts.is_pid_alive ?? pid_alive;
+  const check_start = opts.verify_start_time ?? verify_process_start_time;
   if (!holder_pid || !Number.isInteger(holder_pid) || holder_pid <= 0) return false;
-  if (!pid_alive(holder_pid)) return false;
-  if (holder_start_time && !verify_process_start_time(holder_pid, holder_start_time)) return false;
+  if (!check_alive(holder_pid)) return false;
+  const must_have_start = opts.require_start_time === true || platform === "win32";
+  if (must_have_start && (!holder_start_time || !holder_start_time.trim())) return false;
+  if (holder_start_time && !check_start(holder_pid, holder_start_time)) return false;
   const cmd = cmdline_of(holder_pid);
   if (cmd) {
     if (!cmd.includes("pipe-holder")) return false;
@@ -390,7 +426,17 @@ export function cleanup_stale_holder_files(opts: {
   if (opts.holder_pid && is_holder_process_alive(opts.holder_pid, opts.holder_start_time, opts.companion_id, opts.browser_key)) {
     return false;
   }
-  if (opts.socket_path) {
+  // AG-CR-185: on Windows a live holder PID with no recorded start time cannot be proven stale
+  // (missing start time fails closed), so never delete its token while that PID is alive.
+  if (
+    process.platform === "win32" &&
+    opts.holder_pid && Number.isInteger(opts.holder_pid) && opts.holder_pid > 0 &&
+    (!opts.holder_start_time || !opts.holder_start_time.trim()) &&
+    pid_alive(opts.holder_pid)
+  ) {
+    return false;
+  }
+  if (opts.socket_path && !opts.socket_path.startsWith("\\\\.\\pipe\\")) {
     try { fs.rmSync(opts.socket_path, { force: true }); } catch { /* ignore */ }
   }
   if (opts.token_path) {
@@ -399,8 +445,14 @@ export function cleanup_stale_holder_files(opts: {
   return true;
 }
 
-/** Read and validate the 0600 holder token file (rejecting symlinks or group/world-accessible files). */
-export function read_holder_token(token_path: string): string {
+/** Read and validate the private holder token file (0600 on POSIX, owner-only ACL on Windows). */
+export function read_holder_token(
+  token_path: string,
+  opts: { platform?: NodeJS.Platform; windows_opts?: verify_windows_token_opts } = {},
+): string {
+  if ((opts.platform ?? process.platform) === "win32") {
+    return verify_windows_token_file(token_path, opts.windows_opts);
+  }
   const uid = current_uid();
   const st = fs.lstatSync(token_path);
   if (st.isSymbolicLink() || !st.isFile()) {
@@ -459,6 +511,7 @@ export async function spawn_pipe_holder(
     [entry, "--companion-id", spec.companion_id, "--browser-key", spec.browser_key],
     {
       detached: true,
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     },
@@ -767,6 +820,15 @@ async function run_holder_daemon(): Promise<void> {
   const protocol: HolderProtocol = spec.protocol === "bidi" ? "bidi" : "cdp";
   const sock_name = protocol === "bidi" ? HOLDER_BIDI_SOCKET_NAME : HOLDER_CDP_SOCKET_NAME;
   const tok_name = protocol === "bidi" ? HOLDER_BIDI_TOKEN_NAME : HOLDER_CDP_TOKEN_NAME;
+
+  if (process.platform === "win32") {
+    if (protocol !== "cdp") {
+      fail_startup(new Error("Windows named-pipe holder supports Chromium-family CDP only."));
+      return;
+    }
+    await run_windows_cdp_holder_daemon(spec, fail_startup);
+    return;
+  }
 
   try {
     ensure_and_verify_holder_dir(spec.socket_dir);
@@ -1143,6 +1205,194 @@ async function run_holder_daemon(): Promise<void> {
     token_path,
     ...(bidi_session_id ? { bidi_session_id } : {}),
     ...(browser_label ? { browser_label } : {}),
+  };
+  process.stdout.write(JSON.stringify(ready) + "\n");
+}
+
+async function run_windows_cdp_holder_daemon(
+  spec: PipeHolderLaunchSpec,
+  fail_startup: (err: unknown, extra?: { reason?: string; log_tail?: string }) => void,
+): Promise<void> {
+  const verified = verify_windows_pipe_helper({
+    helper_path: spec.helper_path,
+    expected_sha256: spec.expected_helper_sha256,
+    platform: "win32",
+  });
+  if (!verified.ok || !verified.helper_path) {
+    fail_startup(new Error(verified.reason ?? "Windows pipe helper verification failed."));
+    return;
+  }
+  const pipe_name = spec.pipe_name ?? build_windows_pipe_name(spec.companion_id, spec.browser_key);
+  const token_path = path.win32.join(spec.socket_dir, HOLDER_CDP_TOKEN_NAME);
+  const token = crypto.randomBytes(32).toString("hex");
+  const expected_token_buf = Buffer.from(token, "utf8");
+
+  let broker: WindowsPipeBroker;
+  try {
+    broker = new WindowsPipeBroker(verified.helper_path, {
+      pipe_name,
+      holder_dir: spec.socket_dir,
+      token_path,
+      token_data: token + "\n",
+      browser_bin: spec.browser_bin,
+      browser_args: spec.args,
+    });
+  } catch (err) {
+    fail_startup(err);
+    return;
+  }
+
+  let active_client: Duplex | null = null;
+  let browser_buf: Buffer = Buffer.alloc(0);
+  let shutting_down = false;
+  const relay = new HolderFrameRelay();
+
+  const cleanup_token = () => {
+    // Q1: delete cdp.token only if this holder wrote it. A colliding holder must not remove the live token.
+    try {
+      if (!fs.existsSync(token_path)) return;
+      const current = fs.readFileSync(token_path, 'utf8').trim();
+      if (current !== token) return;
+      fs.rmSync(token_path, { force: true });
+    } catch { /* ignore */ }
+  };
+
+  const terminate_and_exit = async (code: number): Promise<void> => {
+    if (shutting_down) return;
+    shutting_down = true;
+    if (active_client && !active_client.destroyed) {
+      try { active_client.destroy(); } catch { /* ignore */ }
+    }
+    active_client = null;
+    try {
+      broker.to_browser.write(JSON.stringify({ id: 2_147_483_000, method: "Browser.close", params: {} }) + "\0", "utf8");
+    } catch { /* ignore */ }
+    await sleep(300);
+    broker.shutdown();
+    cleanup_token();
+    process.exit(code);
+  };
+
+  broker.from_browser.on("data", (chunk: Buffer | string) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    browser_buf = browser_buf.length === 0 ? buf : Buffer.concat([browser_buf, buf]);
+    for (;;) {
+      const nul = browser_buf.indexOf(0);
+      if (nul < 0) break;
+      const raw = browser_buf.subarray(0, nul).toString("utf8");
+      browser_buf = browser_buf.subarray(nul + 1);
+      if (!raw) continue;
+      let parsed: Record<string, unknown> | undefined;
+      try { parsed = JSON.parse(raw) as Record<string, unknown>; } catch { continue; }
+      if (!parsed || typeof parsed !== "object") continue;
+      const out = relay.rewrite_browser_message(parsed);
+      if (!out || !active_client || active_client.destroyed) continue;
+      try { active_client.write(JSON.stringify(out) + "\0", "utf8"); } catch { /* ignore */ }
+    }
+  });
+
+  broker.on_client((client: Duplex) => {
+    let authed = false;
+    let buf: Buffer = Buffer.alloc(0);
+    const auth_timer = setTimeout(() => {
+      if (!authed) client.destroy();
+    }, HOLDER_AUTH_TIMEOUT_MS);
+    auth_timer.unref();
+
+    const release = () => {
+      clearTimeout(auth_timer);
+      if (active_client === client) {
+        active_client = null;
+        relay.next_epoch();
+      }
+    };
+
+    client.on("data", (chunk: Buffer) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (!authed) {
+        const nul = buf.indexOf(0);
+        if (nul < 0) {
+          if (buf.length > HOLDER_MAX_AUTH_BYTES) client.destroy();
+          return;
+        }
+        clearTimeout(auth_timer);
+        const token_frame = buf.subarray(0, nul);
+        buf = buf.subarray(nul + 1);
+        if (!constant_time_equal(token_frame, expected_token_buf)) {
+          client.destroy();
+          return;
+        }
+        if (active_client && !active_client.destroyed) {
+          try {
+            client.end(JSON.stringify({ bcmHolder: "busy" } satisfies PipeHolderControlReply) + "\0", "utf8", () => {
+              client.destroy();
+            });
+          } catch {
+            client.destroy();
+          }
+          return;
+        }
+        authed = true;
+        active_client = client;
+        relay.next_epoch();
+        const reply: PipeHolderControlReply = {
+          bcmHolder: "ok",
+          protocol: "cdp",
+          staleSessionIds: [...relay.attached_sessions],
+        };
+        client.write(JSON.stringify(reply) + "\0", "utf8");
+      }
+
+      for (;;) {
+        const nul = buf.indexOf(0);
+        if (nul < 0) break;
+        const frame = buf.subarray(0, nul);
+        buf = buf.subarray(nul + 1);
+        if (frame.length === 0) continue;
+        let parsed: Record<string, unknown> | undefined;
+        try { parsed = JSON.parse(frame.toString("utf8")) as Record<string, unknown>; } catch { continue; }
+        if (!parsed || typeof parsed !== "object") continue;
+        if (parsed.bcmHolder === "shutdown") {
+          void terminate_and_exit(0);
+          return;
+        }
+        const rewritten = relay.rewrite_client_message(parsed);
+        try { broker.to_browser.write(JSON.stringify(rewritten) + "\0", "utf8"); } catch { /* ignore */ }
+      }
+    });
+
+    client.on("close", release);
+    client.on("error", release);
+  });
+
+  broker.on_browser_exit(() => {
+    void terminate_and_exit(0);
+  });
+
+  let broker_ready: { browser_pid: number; browser_start_time?: string };
+  try {
+    broker_ready = await broker.ready;
+  } catch (err) {
+    broker.shutdown();
+    cleanup_token();
+    fail_startup(err);
+    return;
+  }
+
+  process.on("SIGTERM", () => { void terminate_and_exit(0); });
+  process.on("SIGINT", () => { void terminate_and_exit(0); });
+
+  // AG-CR-185: use get_process_start_time (same PowerShell .NET Ticks source as verification)
+  // rather than the helper's Win32 FILETIME, which has a different epoch (1601 vs 0001).
+  const ready: PipeHolderReady = {
+    ok: true,
+    protocol: "cdp",
+    holder_pid: process.pid,
+    holder_start_time: get_process_start_time(process.pid) ?? undefined,
+    browser_pid: broker_ready.browser_pid,
+    browser_start_time: get_process_start_time(broker_ready.browser_pid) ?? undefined,
+    socket_path: pipe_name,
+    token_path,
   };
   process.stdout.write(JSON.stringify(ready) + "\n");
 }

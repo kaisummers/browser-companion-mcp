@@ -62,6 +62,8 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
 **Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+When the optional Windows named-pipe holder is enabled, cdp.token is stored so only the current user and SYSTEM can read it. Other programs running as the same user can still read that token.
+
 
 ## Getting started (0.5.0)
 
@@ -170,7 +172,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 - Uses subprotocol `mcp-relay-v1` and `Authorization: Bearer <token>`.
 - Refuses cleartext `ws://` on non-loopback hosts.
 - Reconnects with exponential backoff and stops cleanly on permanent auth/revocation close codes (`4001`, `4003`, `4004`, `1008`).
-- With `--e2ee`, all MCP payloads are encrypted with `e2ee_v1` (X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and plaintext `mcp_request` frames are refused. `--e2ee` on `--relay` also requires `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) holding the MCP client's public key; without it the companion stops at startup. The pin matters because the key exchange passes through the relay: only a pinned client key lets the companion be sure it is talking to that client. Without a pin, encryption alone cannot rule out a relay that answers the key exchange itself.
+- Relay mode always encrypts MCP payloads (`e2ee_v1` / `e2ee_v2`: X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and refuses plaintext `mcp_request` frames. `--e2ee` is optional because `--relay` implies encryption. `--relay` requires `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) holding the MCP client's public key; without it the companion stops at startup. `BCM_E2EE=0` is refused. There is no off switch. The pin matters because the key exchange passes through the relay: only a pinned client key lets the companion be sure it is talking to that client. Without a pin, encryption alone cannot rule out a relay that answers the key exchange itself. That companion-side pin does not pin the companion's key on the client. Relay confidentiality for the client's requests also needs the client to pin the companion's public key, obtained out of band. Without that client-side pin, a relay could substitute the companion key and read those requests. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` to connect with a pinned companion identity key (rotate the companion's lasting identity key only with `browser-companion-mcp rotate-identity --confirm`). Clients that do not pin the companion key are unsupported and unsafe. Never use the relay status field `companionPubKey` as the pin.
 - The companion keeps its record of used messages across repeated key exchanges, so re-sending the client's key does not make an earlier encrypted message acceptable again. The record holds the last 10,000 messages of the running process.
 
 ## Configuration
@@ -209,8 +211,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only |
 | `--relay <wss-url>` | `BCM_RELAY_URL` | none (outbound `wss://` relay; `ws://` loopback-only) |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
-| `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
+| `--e2ee` | `BCM_E2EE=1` | optional on `--relay`, where encryption is always on; local mode keeps the previous meaning. `BCM_E2EE=0` is refused in relay mode |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required on `--relay`) |
 | `--e2ee-require-v2` | `BCM_E2EE_REQUIRE_V2=1` (`true`/`yes`) | off (P): require `e2ee_v2` on `--relay` and reject legacy `e2ee_v1` from the first frame. Even when off, a session that authenticates `e2ee_v2` is pinned to `e2ee_v2` and refuses later `e2ee_v1` frames, including after re-key |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
@@ -321,6 +323,7 @@ The server exposes 43 MCP tools:
 | `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
+| `set_emulation` | Per-tab emulation overrides: `location`, `timezone`, `language`, `color_scheme`, `reduced_motion`, `offline`, or `reset: true` (Firefox reports unsupported media settings cleanly) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
 | `find_element` | Find elements in an owned tab by a plain description; ranked selectors, says when nothing matches, never returns field values |
 | `record_script` | Record owned-tab actions as a plain, readable JSON run script (`start`, `stop`, `status`, `save`, `list`); password fields and privacy-locked inputs are never saved and are kept as `"person enters this"`. Confined to `<profile>/scripts` (or `BCM_SCRIPT_DIR`). |
@@ -513,7 +516,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). The pinned client public key stops a relay from answering the key exchange itself. A missing pin is refused. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (which verifies the companion's `e2ee_kx_v2` Ed25519 identity signature and saves the pin in an owner-only `0600` file per instance). Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and decrypt the client's requests. With both pins verified out of band, MCP payloads stay end-to-end encrypted; outer transport metadata (connection timing, frame sizes, correlation IDs) remains visible to the relay. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Documentation

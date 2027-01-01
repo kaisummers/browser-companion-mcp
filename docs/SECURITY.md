@@ -11,13 +11,17 @@ What the `v0.5.0` local companion enforces today:
 
 - **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.
-- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (`AG-INC-006` hardening heritage).
+- **Automatic privacy stand-off:** Pauses agent access on login, 2FA, passkey, OAuth, and payment pages until the user finishes (privacy stand-off; not `AG-INC-006`, which is relay key substitution when the peer key is not pinned).
 - **Single allowlisted upload directory:** `upload_file` accepts files only inside one configured upload directory and rejects filesystem root resolution (`AG-CR-140`).
 - **Outbound `wss://` relay + `e2ee_v1`:**
   - Cleartext `ws://` is refused off loopback.
   - Relay auth token is read from `BCM_RELAY_TOKEN` (never CLI arguments).
-  - `--e2ee --e2ee-peer-pubkey <key>` runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces and replay-nonce tracking (`MAX_SEEN_NONCES = 10_000`).
-  - `--e2ee` without a pinned peer public key is refused so a relay cannot MITM the key exchange.
+  - Relay mode always runs X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM with replay protection. `--e2ee` is optional because `--relay` implies encryption.
+  - `--relay` without `--e2ee-peer-pubkey` / `BCM_E2EE_PEER_PUBKEY` is refused, so a relay cannot MITM the key exchange toward the companion. `BCM_E2EE=0` is refused at startup. There is no off switch.
+  - `--e2ee-peer-pubkey` pins the **client's** key on the companion. It does not pin the companion's key on the client. At relay startup the companion prints its public key and SHA-256 fingerprint on local stderr only.
+  - The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (requires `e2ee_v2` with no `e2ee_v1` downgrade; sends a fresh 32-byte `clientNonce` per connection, mixes `clientNonce` + companion's `companionNonce` into HKDF salt, and verifies the companion's `e2ee_kx_v2` Ed25519 signature over `(kx_v, e2ee_version, identityPubKey, ephemeralPubKey, clientPubKey, clientNonce, companionNonce)`; stores pin in an owner-only `0600` file per instance; fails closed on mismatch, bad permissions, plaintext, or post-verify relay disconnect; strips control characters from relay error logs). The companion's lasting Ed25519 identity key is stored in the OS keyring or an owner-only `0600` file and rotates only with `rotate-identity --confirm`. Clients that do not pin the companion key are unsupported and unsafe. With both pins verified out of band, MCP payloads are end-to-end encrypted; outer relay metadata (connection timing, frame sizes, correlation IDs) remains visible to the relay. Never use the relay status field `companionPubKey` as the pin.
+  - **Relay error replies:** Errors after decrypting a relay request return only the fixed code `invalid_request` or `internal_error`. A request that fails authentication or decryption returns `E2EE_DECRYPT_FAILED`. These error frames never include exception messages or plaintext. When possible, the error frame also carries an encrypted `e2ee` envelope (same AAD as `mcp_response`, containing `{"code": ..., "detail": ...}`). If encryption fails, only the fixed code is sent.
+  - **Legacy format:** Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only.
 
 ---
 
@@ -62,8 +66,13 @@ Pre-release / staging-gated target architecture for suite-level notifications, k
 
 ## 4. Project Tracking References
 
-- `AG-INC-006`: Privacy stand-off and browser isolation hardening heritage.
+- `AG-INC-006`: Relay key substitution when the peer key is not pinned, and replay after a repeated key exchange. This id was previously cited here for the privacy stand-off; that citation was wrong.
 - `AG-CR-140`: Single allowlisted upload directory boundary for `upload_file`.
 - `AG-CR-169`: `e2ee_v1` → `e2ee_v2` cryptographic hardening roadmap.
 - `AG-CR-170`: Strict MCP tool input schemas (`additionalProperties: false`).
 - `AG-CR-171`: Externalise inline CSS/JS in legacy docs pages for strict CSP parity.
+
+- **Answers stay with the session that asked (B10):** the companion records the greeting under which each encrypted request arrived. If a later greeting changes the session keys before the answer is ready, the answer or error is dropped and noted only in the companion's local log. A restarted bridge can reuse request numbers, so an old answer must not be sealed with the new session's keys.
+- **No return to a greeting without `clientNonce` (B11):** after a client public key has sent a `clientNonce`, a greeting from that key without one is refused, and the relay's own `salt` is not used for it. Both nonces travel in the open, so a dishonest relay could otherwise rebuild an earlier salt.
+- **Keyring marker and rotation (B7, B12):** finding an existing identity key in the OS keyring writes the owner-only `companion-identity-key.keyring` marker if it is missing. `rotate-identity --confirm` refuses while that marker is present and the keyring is unavailable, because the old key would still be in the keyring and could come back.
+- **Unknown outcome:** when the relay connection drops after verification, the bridge fails closed and, for every request it had sent and not yet answered, writes a JSON-RPC error to stdout: code `-32004`, `data.code` `outcome_unknown`, message "The outcome is unknown: the connection ended before the answer arrived, and the action may have run. Check the page state before retrying." Callers must check page state before retrying an action that changes a page. No answer does not mean the action did not run.

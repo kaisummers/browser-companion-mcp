@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -161,6 +162,149 @@ describe("AG-CR-112 run_script unit tests", () => {
     assert.throws(() => load_run_script("plain.json", scripts_dir), /single-link/);
   });
 
+
+  test("M4: classifier handles trailing autocomplete whitespace, webauthn, all cc-*, camelCase, and accessible names", () => {
+    const generated = build_sensitive_target_check_script("#field");
+    const classify = (
+      attrs: Record<string, string>,
+      opts?: {
+        wrapping_label?: string;
+        for_label?: string;
+        labelledby_map?: Record<string, string>;
+      },
+    ) => {
+      const el: Record<string, unknown> = {
+        tagName: "INPUT",
+        id: attrs.id ?? "",
+        getAttribute(name: string) { return attrs[name] ?? null; },
+        closest(sel: string) {
+          return sel === "label" && opts?.wrapping_label ? { textContent: opts.wrapping_label } : null;
+        },
+      };
+      const for_labels = opts?.for_label && attrs.id
+        ? [{ getAttribute: (n: string) => (n === "for" ? attrs.id : null), textContent: opts.for_label }]
+        : [];
+      const doc = {
+        body: {},
+        documentElement: {},
+        activeElement: el,
+        querySelector() { return el; },
+        querySelectorAll(sel: string) { return sel === "label[for]" ? for_labels : []; },
+        getElementById(id: string) {
+          return opts?.labelledby_map && opts.labelledby_map[id] ? { textContent: opts.labelledby_map[id] } : null;
+        },
+      };
+      el.ownerDocument = doc;
+      el.getRootNode = () => doc;
+      const bcmFind = () => ({ el });
+      return new Function("document", "bcmFind", `return ${generated};`) (doc, bcmFind) as {
+        sensitive: boolean;
+        reason: string | null;
+      };
+    };
+
+    // Trailing whitespace and mid-list tokens
+    assert.equal(classify({ type: "text", autocomplete: "current-password " }).sensitive, true);
+    assert.equal(classify({ type: "text", autocomplete: "one-time-code  " }).sensitive, true);
+    assert.equal(classify({ type: "text", autocomplete: "current-password extra-token" }).sensitive, true);
+    // webauthn suffix
+    assert.equal(classify({ type: "text", autocomplete: "username webauthn" }).sensitive, true);
+    // All cc-* tokens
+    for (const cc of ["cc-name", "cc-given-name", "cc-family-name", "cc-type", "cc-number", "cc-exp", "cc-csc"]) {
+      assert.equal(classify({ type: "text", autocomplete: cc }).sensitive, true, cc);
+    }
+    // camelCase and snake_case names/ids
+    assert.equal(classify({ type: "text", name: "userPassword" }).sensitive, true);
+    assert.equal(classify({ type: "text", id: "creditCardNumber" }).sensitive, true);
+    assert.equal(classify({ type: "text", name: "myOtpCode" }).sensitive, true);
+    assert.equal(is_sensitive_field_hint("#userPassword"), true);
+    // Accessible names: <label for>, wrapping <label>, aria-labelledby
+    assert.equal(classify({ type: "text", id: "f1" }, { for_label: "Password" }).sensitive, true);
+    assert.equal(classify({ type: "text", id: "f2" }, { wrapping_label: "Passcode" }).sensitive, true);
+    assert.equal(
+      classify({ type: "text", id: "f3", "aria-labelledby": "lbl_a" }, { labelledby_map: { lbl_a: "Security Code" } }).sensitive,
+      true,
+    );
+    // Fields labelled as OTP
+    assert.equal(classify({ type: "text", id: "c1" }, { for_label: "Enter OTP" }).sensitive, true);
+    assert.equal(classify({ type: "text", id: "c2" }, { wrapping_label: "One-time code" }).sensitive, true);
+    // Contenteditable fields (direct and descendant)
+    const ce_host = {
+      tagName: "DIV",
+      isContentEditable: true,
+      id: "secretEditor",
+      getAttribute(name: string) { return name === "aria-label" ? "Recovery Secret" : name === "contenteditable" ? "true" : null; },
+      closest() { return null; },
+    };
+    const ce_child = {
+      tagName: "SPAN",
+      isContentEditable: true,
+      id: "",
+      getAttribute() { return null; },
+      closest(sel: string) { return sel.includes("contenteditable") ? ce_host : null; },
+    };
+    const ce_doc = { body: {}, documentElement: {}, activeElement: ce_child, querySelector() { return ce_child; }, querySelectorAll() { return []; }, getElementById() { return null; } };
+    const ce_res = new Function("document", "bcmFind", `return ${generated};`) (ce_doc, () => ({ el: ce_child })) as { sensitive: boolean };
+    assert.equal(ce_res.sensitive, true, "descendant inside sensitive contenteditable host must be sensitive");
+    // Sticky type=password -> type=text stays sensitive once seen as password
+    let current_type = "password";
+    const toggle_el: Record<string, unknown> = {
+      tagName: "INPUT",
+      id: "plain_id",
+      getAttribute(name: string) { return name === "type" ? current_type : null; },
+      closest() { return null; },
+    };
+    const toggle_doc = { body: {}, documentElement: {}, activeElement: toggle_el, querySelector() { return toggle_el; }, querySelectorAll() { return []; }, getElementById() { return null; } };
+    toggle_el.ownerDocument = toggle_doc;
+    toggle_el.getRootNode = () => toggle_doc;
+    const run_toggle = () => new Function("document", "bcmFind", `return ${generated};`) (toggle_doc, () => ({ el: toggle_el })) as { sensitive: boolean };
+    assert.equal(run_toggle().sensitive, true, "type=password must be sensitive");
+    current_type = "text";
+    assert.equal(run_toggle().sensitive, true, "switched type=password -> type=text must stay sensitive");
+    // Non-sensitive control stays clean
+    assert.equal(classify({ type: "text", id: "city", name: "homeCity" }, { for_label: "City" }).sensitive, false);
+  });
+
+  test("L6/L7/L9: load refuses FIFOs without hanging, refuses symlinked parent dirs, and redacts malformed JSON errors", () => {
+    const root = make_temp_dir("bcm-script-l679-");
+    const outside = make_temp_dir("bcm-script-l679-out-");
+    dirs.push(root, outside);
+    const scripts_dir = path.join(root, "scripts");
+    fs.mkdirSync(scripts_dir, { recursive: true, mode: 0o700 });
+
+    // L9: malformed JSON must not echo file content in the thrown error message
+    const canary = "CANARY_SECRET_L9_DO_NOT_ECHO";
+    const bad_json = path.join(scripts_dir, "bad.json");
+    fs.writeFileSync(bad_json, `{ ${canary} not json`, { mode: 0o600 });
+    assert.throws(
+      () => load_run_script("bad.json", scripts_dir),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /invalid JSON syntax/i);
+        assert.equal(msg.includes(canary), false, "parse error must not echo file contents");
+        return true;
+      },
+    );
+
+    if (process.platform !== "win32") {
+      // L6: FIFO must fail immediately without blocking
+      const fifo = path.join(scripts_dir, "pipe.json");
+      execFileSync("mkfifo", [fifo]);
+      assert.throws(() => load_run_script("pipe.json", scripts_dir), /single-link regular file/);
+
+      // L7: parent directory symlink pointing outside root is refused on save and load
+      const sym_parent = path.join(scripts_dir, "escaped");
+      fs.symlinkSync(outside, sym_parent);
+      const demo: RunScript = {
+        schema_version: RUN_SCRIPT_SCHEMA_VERSION,
+        recorded_at: "2026-12-26T00:00:00.000Z",
+        steps: [{ step: 1, action: "click", selector: "#go" }],
+      };
+      assert.throws(() => save_run_script(demo, "escaped/out.json", scripts_dir), /escapes scripts directory|symbolic link/);
+      assert.throws(() => load_run_script("escaped/out.json", scripts_dir), /escapes scripts directory|symbolic link/);
+    }
+  });
+
   test("validate_run_script rejects unsafe URLs, unknown actions, and malformed steps", () => {
     assert.throws(() => validate_run_script({ schema_version: 2, steps: [] }), /schema_version/);
     assert.throws(
@@ -231,6 +375,62 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
           <input id="named" name="user_password" type="text" />
           <label for="nick">Nickname</label>
           <input id="nick" name="nickname" type="text" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/closed-shadow") {
+        res.end(`<!doctype html><html><head><title>Closed Shadow</title></head><body>
+          <div id="closed-host"></div>
+          <button id="focus-closed" type="button">Focus closed</button>
+          <script>
+            const host = document.getElementById("closed-host");
+            const sr = host.attachShadow({ mode: "closed" });
+            const inp = document.createElement("input");
+            inp.id = "inner";
+            inp.type = "text";
+            sr.appendChild(inp);
+            window.__focus_closed = () => inp.focus();
+            document.getElementById("focus-closed").addEventListener("click", () => inp.focus());
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/otp-and-tab") {
+        res.end(`<!doctype html><html><head><title>OTP and Tab</title></head><body>
+          <input id="box1" name="box1" type="text" maxlength="1" oninput="if(this.value.length>=1) document.getElementById('otp2').focus();" />
+          <input id="otp2" name="otpCode" type="text" />
+          <input id="user" name="username_plain" type="text" />
+          <input id="secret_after_tab" type="text" autocomplete="current-password " />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/replay-race") {
+        res.end(`<!doctype html><html><head><title>Replay Race</title></head><body>
+          <input id="step1" name="step1" type="text" oninput="const s2 = document.getElementById('step2'); s2.setAttribute('autocomplete', 'current-password'); s2.setAttribute('name', 'userPassword');" />
+          <input id="step2" name="notes" type="text" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/classifier-m4") {
+        res.end(`<!doctype html><html><head><title>Classifier M4</title></head><body>
+          <label for="lbl_for">Password</label>
+          <input id="lbl_for" type="text" />
+          <label>Passcode <input id="lbl_wrap" type="text" /></label>
+          <span id="aria_ref">Security Code</span>
+          <input id="lbl_aria" type="text" aria-labelledby="aria_ref" />
+          <input id="wa_field" type="text" autocomplete="username webauthn" />
+          <input id="cc_field" type="text" autocomplete="cc-name " />
+          <input id="camel_field" name="userPassword" type="text" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/l5-fill") {
+        res.end(`<!doctype html><html><head><title>L5 Fill</title></head><body>
+          <div id="sec_picker" role="combobox" aria-label="Secret Token" tabindex="0" onclick="document.getElementById('sec_list').style.display='block'">Choose</div>
+          <div id="sec_list" role="listbox" style="display:none">
+            <div role="option" onclick="document.getElementById('sec_picker').textContent='AlphaSecret'; document.getElementById('sec_list').style.display='none';">AlphaSecret</div>
+          </div>
+          <input id="flip_field" name="field_a" type="text" oninput="this.setAttribute('autocomplete', 'cc-number');" />
         </body></html>`);
         return;
       }
@@ -342,6 +542,161 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
   assert.equal(JSON.stringify(replay_fill).includes("ReplayFillShown-GGG"), false);
 
   await companion.closeTab(tab_id);
+}
+
+async function assert_delta2_security_findings(
+  companion: Companion,
+  base_url: string,
+  browser?: "firefox",
+): Promise<void> {
+  // M1: closed shadow root fails closed on recording and replay
+  {
+    const opened = await companion.openTab({ url: `${base_url}/closed-shadow`, ...(browser ? { browser } : {}), tag: "m1-closed-shadow" });
+    const tab_id = String(opened.targetId);
+    await companion.click(tab_id, { selector: "#focus-closed" });
+    await companion.record_script(tab_id, { action: "start", name: "m1-closed" });
+    await companion.typeText(tab_id, { text: "ClosedShadowSecret-M1" });
+    await companion.pressKey(tab_id, "X");
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "m1-closed.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    assert.equal(saved.includes("ClosedShadowSecret-M1"), false, "closed shadow root text must never be saved");
+    const parsed = JSON.parse(saved) as RunScript;
+    assert.equal(parsed.steps.length, 2);
+    for (const st of parsed.steps) {
+      assert.equal("person_enters" in st && st.person_enters === true, true, "closed shadow step must be person_enters");
+    }
+
+    // Replay into focused closed shadow root must pause for person
+    await companion.click(tab_id, { selector: "#focus-closed" });
+    const rep_type = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{ step: 1, action: "type_text", text: "ReplayClosed-M1" }],
+      },
+    });
+    assert.equal(rep_type.status, "paused_for_person", rep_type.message);
+
+    const rep_press = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{ step: 1, action: "press_key", key: "Y" }],
+      },
+    });
+    assert.equal(rep_press.status, "paused_for_person", rep_press.message);
+    await companion.closeTab(tab_id);
+  }
+
+  // M2 + M3: auto-advancing split OTP and Tab inside type_text (recording + replay abort)
+  {
+    const opened = await companion.openTab({ url: `${base_url}/otp-and-tab`, ...(browser ? { browser } : {}), tag: "m2-otp-tab" });
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "m2-flow" });
+    await companion.typeText(tab_id, { selector: "#box1", text: "1234" });
+    await companion.typeText(tab_id, { selector: "#user", text: "alice\tTabSecret99" });
+    await companion.click(tab_id, { selector: "#user" });
+    await companion.pressKey(tab_id, "Tab");
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "m2-flow.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    assert.equal(saved.includes("1234"), false, "auto-advancing OTP digits must not be saved");
+    assert.equal(saved.includes("TabSecret99"), false, "post-Tab secret must not be saved");
+    const parsed = JSON.parse(saved) as RunScript;
+    const type_steps = parsed.steps.filter((st) => st.action === "type_text");
+    assert.equal(type_steps.length, 2);
+    for (const st of type_steps) {
+      assert.equal("person_enters" in st && st.person_enters === true, true);
+    }
+    const press_steps = parsed.steps.filter((st) => st.action === "press_key");
+    assert.equal(press_steps.length, 1);
+    assert.equal("person_enters" in press_steps[0] && press_steps[0].person_enters === true, true);
+
+    // M3 replay: Tab inside type_text must abort before typing secret into #secret_after_tab
+    await companion.navigateTab(tab_id, `${base_url}/otp-and-tab`, { force: true });
+    const rep_tab = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{ step: 1, action: "type_text", selector: "#user", text: "bob\tReplayTabSecret" }],
+      },
+    });
+    assert.equal(rep_tab.status, "paused_for_person", rep_tab.message);
+    const leaked = await companion.evaluatePage(tab_id, "document.getElementById('secret_after_tab').value");
+    assert.equal(leaked.value, "", "replay must abort before typing into post-Tab sensitive field");
+    await companion.closeTab(tab_id);
+  }
+
+  // M3: replay race — field 2 mutates into sensitive field while field 1 is filled
+  {
+    const opened = await companion.openTab({ url: `${base_url}/replay-race`, ...(browser ? { browser } : {}), tag: "m3-race" });
+    const tab_id = String(opened.targetId);
+    const rep_race = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{
+          step: 1,
+          action: "fill_form",
+          fields: [
+            { selector: "#step1", value: "trigger" },
+            { selector: "#step2", value: "RaceSecret-M3" },
+          ],
+        }],
+      },
+    });
+    assert.equal(rep_race.status, "paused_for_person", rep_race.message);
+    const step2_val = await companion.evaluatePage(tab_id, "document.getElementById('step2').value");
+    assert.equal(step2_val.value, "", "mutated sensitive field #step2 must not receive replayed secret");
+    await companion.closeTab(tab_id);
+  }
+
+  // M4: live DOM accessible names, webauthn, cc-name, camelCase
+  {
+    const opened = await companion.openTab({ url: `${base_url}/classifier-m4`, ...(browser ? { browser } : {}), tag: "m4-live" });
+    const tab_id = String(opened.targetId);
+    const m4_secrets = ["SecFor-1", "SecWrap-2", "SecAria-3", "SecWA-4", "SecCC-5", "SecCamel-6"];
+    await companion.record_script(tab_id, { action: "start", name: "m4-live" });
+    const fill_res = await companion.fillForm(tab_id, [
+      { selector: "#lbl_for", value: m4_secrets[0] },
+      { selector: "#lbl_wrap", value: m4_secrets[1] },
+      { selector: "#lbl_aria", value: m4_secrets[2] },
+      { selector: "#wa_field", value: m4_secrets[3] },
+      { selector: "#cc_field", value: m4_secrets[4] },
+      { selector: "#camel_field", value: m4_secrets[5] },
+    ]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "m4-live.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    const resp_json = JSON.stringify({ fill_res, stopped });
+    for (const sec of m4_secrets) {
+      assert.equal(saved.includes(sec), false, `saved script leaked ${sec}`);
+      assert.equal(resp_json.includes(sec), false, `MCP response leaked ${sec}`);
+    }
+    await companion.closeTab(tab_id);
+  }
+
+  // L5: custom picker redaction + mid-fill sensitivity mutation
+  {
+    const opened = await companion.openTab({ url: `${base_url}/l5-fill`, ...(browser ? { browser } : {}), tag: "l5-fill" });
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "l5-fill" });
+    const fill_res = await companion.fillForm(tab_id, [
+      { selector: "#sec_picker", value: "AlphaSecret" },
+      { selector: "#flip_field", value: "4111-MidFill-Secret" },
+    ]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "l5-fill.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    const resp_json = JSON.stringify({ fill_res, stopped });
+    assert.equal(saved.includes("AlphaSecret"), false, "sensitive custom picker value must not be saved");
+    assert.equal(resp_json.includes("AlphaSecret"), false, "sensitive custom picker value must be redacted in response");
+    assert.equal(saved.includes("4111-MidFill-Secret"), false, "mid-fill sensitive value must not be saved");
+    assert.equal(resp_json.includes("4111-MidFill-Secret"), false, "mid-fill sensitive value must be redacted in response");
+    const fields = (fill_res.fields ?? []) as Array<Record<string, unknown>>;
+    assert.equal(fields[0]?.sensitive, true);
+    assert.equal(fields[0]?.value, "[sensitive value set]");
+    assert.equal(fields[1]?.sensitive, true);
+    assert.equal(fields[1]?.value, "[sensitive value set]");
+    await companion.closeTab(tab_id);
+  }
 }
 
 describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () => {
@@ -481,6 +836,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     await assert_secret_fields_are_not_recorded_or_replayed(companion, base_url);
   });
 
+  test("M1-M4 and L5: closed shadow roots, OTP/Tab recording, replay races, classifier gaps, and custom picker/mid-fill redaction", async () => {
+    await assert_delta2_security_findings(companion, base_url);
+  });
+
   test("refuses non-owned tab IDs for record_script and replay_script", async () => {
     await assert.rejects(() => companion.record_script("NOT-OWNED-TAB", { action: "start" }), /not owned|owned/i);
     await assert.rejects(
@@ -513,6 +872,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Firefox)", { ski
 
   test("never records or replays shown-password and password-named text fields on Firefox", async () => {
     await assert_secret_fields_are_not_recorded_or_replayed(companion, base_url, "firefox");
+  });
+
+  test("M1-M4 and L5 on Firefox: closed shadow roots, OTP/Tab recording, replay races, classifier gaps, and custom picker/mid-fill redaction", async () => {
+    await assert_delta2_security_findings(companion, base_url, "firefox");
   });
 
   test("records and replays a three-step flow on Firefox and stops cleanly when step 2 fails", async () => {

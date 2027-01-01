@@ -13,6 +13,7 @@ import { loadConfig, parseArgs, instanceProfileDir } from "../src/config.js";
 import { startRelayClient, RELAY_SUBPROTOCOL } from "../src/relay.js";
 import { acquireInstanceLock, INSTANCE_LOCK_FILE } from "../src/instance-lock.js";
 import { fileURLToPath } from "node:url";
+import { E2eeSession } from "../src/e2ee.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -77,11 +78,11 @@ test("AG-CR-057: a second companion does not connect while another companion hol
   const relay = await createRelay();
   const cfg = loadConfig({ profileDir: fs.mkdtempSync(path.join(tmpRoot, "p-")), port: 0, headless: true }, {});
   const logs: string[] = [];
-  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-a", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {} });
+  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-a", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {} });
   let b: Awaited<ReturnType<typeof startRelayClient>> | undefined;
   try {
     await a.waitForOpen();
-    b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-a", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => logs.push(l) });
+    b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-a", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => logs.push(l) });
     await sleep(8000);
     assert.equal(relay.conns.length, 1, "B did not open a companion socket while A holds the slot");
     assert.equal(a.connected, true, "A was not displaced");
@@ -104,11 +105,11 @@ test("AG-CR-057: --relay-takeover takes the slot deliberately and every takeover
   const cfg = loadConfig({ profileDir: fs.mkdtempSync(path.join(tmpRoot, "p-")), port: 0, headless: true }, {});
   const logs: string[] = [];
   const aLogs: string[] = [];
-  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-b", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => aLogs.push(l) });
+  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-b", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => aLogs.push(l) });
   let b: Awaited<ReturnType<typeof startRelayClient>> | undefined;
   try {
     await a.waitForOpen();
-    b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-b", takeover: true, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => logs.push(l) });
+    b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key-b", takeover: true, e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: (l) => logs.push(l) });
     await b.waitForOpen();
     await sleep(500);
     assert.equal(relay.conns.length, 2);

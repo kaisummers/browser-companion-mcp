@@ -27,6 +27,8 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
 **Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+When the optional Windows named-pipe holder is enabled, cdp.token is stored so only the current user and SYSTEM can read it. Other programs running as the same user can still read that token.
+
 
 ## Multi-tab workflow (Chromium)
 
@@ -130,9 +132,7 @@ above always runs locally inside the companion process, whichever way you connec
 `browser-companion-mcp --http` serves MCP at `http://127.0.0.1:3847/mcp` (health check: `GET /healthz`). You can expose it
 privately with your own Cloudflare Tunnel or Tailscale Funnel.
 
-- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`. Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
-  if none is set, a random one is generated and printed once to stderr. Binding to a non-loopback host (`--host`) always
-  requires auth.
+- Bearer authentication (`Authorization: Bearer <token>` via `BCM_AUTH_TOKEN` / `--auth-token`, minimum 32 characters) is **always required** in `--http` mode, even on `127.0.0.1`; `--http` refuses to start if no token is set (or if the token is shorter than 32 characters). Active sessions are capped (`--http-max-sessions`, default `32`) and idle sessions expire after 30 minutes (`--http-session-ttl-ms`), skipping sessions with in-flight requests.
 - Browser requests from other origins are rejected (`403`) to protect localhost from CSRF / DNS rebinding. Use
   `--allowed-origins <csv>` only to allow specific extra origins.
 - `401 Unauthorized` means the Bearer token is missing or wrong.
@@ -143,19 +143,23 @@ relay, so no inbound port needs to be opened. Authenticate with `BCM_RELAY_TOKEN
 loopback; remote relays must use `wss://`.
 
 ### End-to-end encryption (`--e2ee`, `--e2ee-peer-pubkey`)
-Without `--e2ee`, relay traffic is protected by TLS between the companion and the relay, and the relay can read MCP
-payloads. With `--e2ee`, payloads are encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) and plaintext requests
-are refused. The key exchange itself passes through the relay, so `--e2ee` on `--relay` also requires
-`--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) with the MCP client's public key; without it the companion
-stops at startup. With the client's key pinned, the companion only accepts that client, and the relay only forwards
-ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
+Relay mode always uses end-to-end encryption (`e2ee_v1` / `e2ee_v2`: X25519 + HKDF-SHA256 + AES-256-GCM). `--e2ee` is
+optional because `--relay` implies it. `--relay` with `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) and
+without `--e2ee` works. Without that pin the companion stops at startup. There is no off switch: `--no-e2ee` is not a
+flag, and `BCM_E2EE=0` (or `false`, `no`, `off`) is refused at startup. Plaintext relay requests are refused. With the client's key pinned, the companion only accepts that client. That pin does not make the
+relay unable to read the client's requests: the client must also pin the companion's public key,
+obtained out of band. Without that client-side pin, a relay could substitute the companion key and
+read those requests. Client-side pinning is not implemented in this repository. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
 of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
+
+At relay startup the companion prints its lasting Ed25519 identity public key and grouped SHA-256 fingerprint on local stderr (persisted per instance in the OS keyring or an owner-only `0600` file; per-session ephemeral X25519 keys still do the encryption). Give that fingerprint to the client bridge out of band via `--pin`. Do not take it from the relay. Rotate the lasting identity key only with `browser-companion-mcp rotate-identity --confirm`.
+
+The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Run `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey> [--instance <name>]` (use `--print-client-pubkey` to get the bridge's X25519 key for the companion's `--e2ee-peer-pubkey`, and `--pin <new> --replace-pin` after an explicit `rotate-identity --confirm`). Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and decrypt the client's requests. With both pins verified out of band, MCP payloads stay end-to-end encrypted while outer transport metadata (timing, frame sizes, correlation IDs) remains visible to the relay. Never use the relay status field `companionPubKey` as the pin.
 
 The companion prefers `e2ee_v2` (separate keys per direction and an encrypted agent name). During the transition it
 still accepts legacy `e2ee_v1` until the session has authenticated an `e2ee_v2` message; after that the session is
 pinned to `e2ee_v2` and refuses `e2ee_v1`, including after the key exchange is repeated. Pass `--e2ee-require-v2`
-(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P); the
-`e2ee_v1` fallback sunset is aligned with the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month).
+(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P).
 
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
@@ -235,6 +239,7 @@ When you explicitly want an AI to join a tab in your running Chromium-family bro
    - **Checked inside the extension before every command:** the extension service worker enforces the privacy lock and `--deny-sites` itself, and fails closed (it refuses commands until the native host has sent the configured deny list). It checks both the current URL and any pending navigation (`pendingUrl`), re-checks the origin right after each command and discards the result and revokes the grant if the origin changed, refuses all `DOM.*` commands (which could expose hidden input values), and refuses screenshots and frame-tree reads while the page contains a cross-origin subframe.
    - **Survives extension sleep:** grants are reloaded from `chrome.storage.session` whenever an alarm, tab/debugger event, or message arrives; expired grants and grants whose debugger is gone are detached and the cleaned state is saved.
    - **Local link:** the MCP server reaches the extension through the Native Messaging host over an authenticated `0600` local socket with a per-session 256-bit token; IPC lines are capped at 1 MiB, and group- or world-writable host binaries are refused.
+   - **Companion restart:** user-session grants made before a companion process restart are orphaned until they expire or are revoked from the extension popup.
 5. **Firefox:** returns `"not supported yet"` — Firefox does not allow an extension to attach a debugger to an existing personal tab without restarting Firefox; use the isolated companion Firefox window instead.
 
 ## Privacy and security in local mode and relay mode
@@ -261,7 +266,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). `--e2ee` is optional. A missing pin, or `BCM_E2EE=0`, stops startup. The pinned client public key stops a relay from impersonating that client to the companion. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Run `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey> [--instance <name>]` (use `--print-client-pubkey` to get the bridge's X25519 key for the companion's `--e2ee-peer-pubkey`, and `--pin <new> --replace-pin` after an explicit `rotate-identity --confirm`). Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and decrypt the client's requests. With both pins verified out of band, MCP payloads stay end-to-end encrypted while outer transport metadata (timing, frame sizes, correlation IDs) remains visible to the relay. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 ## Calling-agent brand labels
 
@@ -302,6 +307,7 @@ The bot cursor badge and the hand-over banner (agent working / your turn) show a
 - If a click opens an alert/confirm/prompt, the result reports `pageStatus.dialogOpen`; use `handle_dialog` to accept or dismiss it.
 - `upload_file` only accepts regular files in the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default). Place or copy files there before uploading. `get_downloads` lists files saved in `<profile>/companion-downloads`; downloads are never opened.
 - Refs from `extract_page`: `shadow=<host> >> <sel>`, `frame=<iframe> >> <sel>`, `xframe=<frameId> >> <sel>`.
+- `set_emulation` overrides per-tab `location` (`{ latitude, longitude, accuracy? }`), IANA `timezone`, BCP-47 `language`, `color_scheme` (`dark` / `light` / `no-preference` / `system`), `reduced_motion` (`reduce` / `no-preference` / `system`), and `offline` (`true` / `false`) on one owned tab, with `null` or `reset: true` to restore defaults. Chromium supports all six; Firefox WebDriver BiDi supports `location`, `timezone`, `language`, and `offline` and reports `color_scheme` and `reduced_motion` in `unsupported`. Refuses unowned and privacy-locked tabs.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked. `find_element` finds elements by plain description. `screenshot_tab` `region` (`x`, `y`, `width`, `height` in CSS pixels) with `scale` (default 2, up to 4) returns a close-up.
 - `set_viewport` emulates phone sizes and `reset: true` restores normal. `recording` saves PNG frames locally and pauses while privacy-locked.
 - `record_script` records actions taken in an owned tab as a plain, readable JSON list of steps under `<profile>/scripts` (or `BCM_SCRIPT_DIR`, mode `0600`). Typed text for password/OTP/card fields or any field on a privacy-locked page is never saved and is kept as `"person enters this"`.
@@ -319,3 +325,5 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 - **LLM TL;DR (Markdown):** `docs/LLM_TLDR.md`
 - **Integration & Recovery Contract:** `docs/INTEGRATION.md`
 - **Locked Brand & Logo Guide (Final v20):** `docs/brand.html` (Human) · `docs/BRAND.md` (AI-optimised)
+
+If the relay connection drops while the bridge is waiting for an answer, the bridge exits and writes a JSON-RPC error for each request it had already sent and not yet answered: code `-32004`, `data.code` `outcome_unknown`. The message says the outcome is unknown, the action may have run, and the page state should be checked before retrying. No answer does not mean the action did not run.

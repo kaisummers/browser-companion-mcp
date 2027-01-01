@@ -511,7 +511,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
           targetInfo: { targetId: context, type: "page", url, title: "" },
         });
       }
-      this.emit("Page.frameNavigated", { frame: { id: context, url, ...(parent_id ? { parentId: parent_id } : {}) } }, owner);
+      // AG-CR-191 delta #2: fragmentNavigated stays on the same document and must not clear the private-interval cutoff.
+      const same_document = method === "browsingContext.fragmentNavigated";
+      this.emit("Page.frameNavigated", { frame: { id: context, url, ...(parent_id ? { parentId: parent_id } : {}), ...(same_document ? { sameDocument: true } : {}) }, ...(same_document ? { sameDocument: true } : {}) }, owner);
     } else if (method === "browsingContext.domContentLoaded") {
       this.emit("Page.domContentEventFired", { frameId: context, ...(parent_id ? { parentId: parent_id } : {}) }, owner);
     } else if (method === "browsingContext.load") {
@@ -545,6 +547,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
       this.emit("Network.requestWillBeSent", {
         requestId: req_id,
         type: undefined,
+        timestamp: params?.timestamp,
         request: { url: params?.request?.url, method: params?.request?.method },
       }, owner);
       if (params?.isBlocked) {
@@ -772,7 +775,8 @@ export class BidiProtocolAdapter implements ProtocolClient {
           "script.evaluate",
           {
             expression: String(params.expression ?? ""),
-            target: { context },
+            // AG-CR-191 / AG-INC-048: an optional sandbox runs the script in a realm the page cannot tamper with.
+            target: typeof params.sandbox === "string" && params.sandbox ? { context, sandbox: params.sandbox } : { context },
             awaitPromise: Boolean(params.awaitPromise),
             resultOwnership: "none",
           },
@@ -936,7 +940,9 @@ export class BidiProtocolAdapter implements ProtocolClient {
         // Evaluate in a (child) browsing context. Returns by value.
         const res = await this.raw.send<any>("script.evaluate", {
           expression: String(params.expression ?? ""),
-          target: { context: String(params.frameId ?? "") },
+          target: typeof params.sandbox === "string" && params.sandbox
+            ? { context: String(params.frameId ?? ""), sandbox: params.sandbox }
+            : { context: String(params.frameId ?? "") },
           awaitPromise: true,
           resultOwnership: "none",
         }, timeoutMs);
@@ -945,6 +951,38 @@ export class BidiProtocolAdapter implements ProtocolClient {
           return { result: {}, exceptionDetails: { text, exception: { description: text } } } as T;
         }
         return { result: { value: deserializeRemoteValue(res.result) } } as T;
+      }
+
+      case "BCM.inspectElementShadow": {
+        const context = String(params.frameId ?? sessionId ?? "");
+        const expression = String(params.expression ?? "null");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression,
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 2, includeShadowTree: "all" },
+        }, timeoutMs);
+        const node_val = res?.result?.value;
+        const shadow_root = node_val && typeof node_val === "object" ? node_val.shadowRoot ?? null : null;
+        return {
+          found: Boolean(res?.result && res.result.type === "node"),
+          has_shadow: Boolean(shadow_root && shadow_root.type === "node"),
+          shadow_mode: shadow_root?.value?.mode ?? null,
+        } as T;
+      }
+
+      case "BCM.closedShadowPrivate": {
+        // AG-INC-048: browser-side serialization of the document including closed shadow roots.
+        const context = String(params.frameId ?? sessionId ?? "");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression: "document",
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 64, includeShadowTree: "all" },
+        }, timeoutMs);
+        return { tree: res?.result ?? null } as T;
       }
 
       case "Page.createIsolatedWorld": {
@@ -981,14 +1019,91 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return {} as T;
       }
 
+      case "Browser.grantPermissions": {
+        // AG-INC-050: Map CDP Browser.grantPermissions (used by set_emulation geolocation) onto BiDi permissions.setPermission.
+        const origin = typeof params.origin === "string" ? params.origin : "";
+        const perms = Array.isArray(params.permissions) ? params.permissions : [];
+        if (!origin || perms.length === 0) return {} as T;
+        for (const p of perms) {
+          const name = typeof p === "string" ? p : "";
+          if (!name) continue;
+          try {
+            await this.raw.send("permissions.setPermission", {
+              descriptor: { name },
+              state: "granted",
+              origin,
+            }, timeoutMs);
+          } catch (err) {
+            if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+              return { unsupported: true, reason: "Permission overrides are not supported by this Firefox version." } as T;
+            }
+            throw err;
+          }
+        }
+        return {} as T;
+      }
+
+      case "Browser.setPermission": {
+        // AG-INC-050: Map CDP Browser.setPermission (e.g. geolocation) onto WebDriver BiDi permissions.setPermission.
+        const perm_obj = params.permission && typeof params.permission === "object"
+          ? (params.permission as { name?: unknown })
+          : undefined;
+        const name = typeof perm_obj?.name === "string" ? perm_obj.name : "";
+        const origin = typeof params.origin === "string" ? params.origin : "";
+        const raw_setting = typeof params.setting === "string" ? params.setting : "prompt";
+        const state = raw_setting === "granted" ? "granted" : raw_setting === "denied" ? "denied" : "prompt";
+        if (!name || !origin) return {} as T;
+        try {
+          await this.raw.send("permissions.setPermission", {
+            descriptor: { name },
+            state,
+            origin,
+          }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Permission overrides are not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
       case "Emulation.setDeviceMetricsOverride": {
         const context = sessionId ?? "";
-        await this.raw.send("browsingContext.setViewport", {
-          context,
-          viewport: { width: Math.round(Number(params.width)), height: Math.round(Number(params.height)) },
-          devicePixelRatio: typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : null,
-        }, timeoutMs);
-        return {} as T;
+        const width = Math.round(Number(params.width));
+        const height = Math.round(Number(params.height));
+        const dpr = typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : null;
+        // AG-INC-050: On headed Linux/Wayland Firefox, browsingContext.setViewport can stall for 30s when
+        // the window manager refuses to shrink below its minimum toolbar width (e.g. iphone-se 375px + DPR).
+        const primary_timeout = Math.min(timeoutMs, 8_000);
+        try {
+          await this.raw.send("browsingContext.setViewport", {
+            context,
+            viewport: { width, height },
+            devicePixelRatio: dpr,
+          }, primary_timeout);
+          return {} as T;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/timed out/i.test(msg)) throw err;
+          // Fallback: apply devicePixelRatio first, then retry viewport (clamping narrow widths if needed).
+          const fallback_timeout = Math.min(timeoutMs, 5_000);
+          if (dpr !== null) {
+            await this.raw.send("browsingContext.setViewport", { context, devicePixelRatio: dpr }, fallback_timeout).catch(() => undefined);
+          }
+          try {
+            await this.raw.send("browsingContext.setViewport", {
+              context,
+              viewport: { width: Math.max(width, 500), height },
+            }, fallback_timeout);
+          } catch {
+            // Keep DPR/current size rather than failing with a 30s timeout on headed Wayland/GTK.
+          }
+          return {
+            applied_with_fallback: true,
+            note: "Firefox window manager constrained narrow viewport resize; applied best-effort viewport/DPR without stalling.",
+          } as T;
+        }
       }
 
       case "Emulation.clearDeviceMetricsOverride": {
@@ -1000,6 +1115,86 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Emulation.setTouchEmulationEnabled":
       case "Emulation.setEmitTouchEventsForMouse": {
         return { unsupported: true } as T;
+      }
+
+      case "Emulation.setGeolocationOverride": {
+        const context = sessionId ?? "";
+        const coordinates = {
+          latitude: Number(params.latitude),
+          longitude: Number(params.longitude),
+          ...(typeof params.accuracy === "number" ? { accuracy: params.accuracy } : {}),
+        };
+        try {
+          await this.raw.send("emulation.setGeolocationOverride", { contexts: [context], coordinates }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Geolocation emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.clearGeolocationOverride": {
+        const context = sessionId ?? "";
+        try {
+          await this.raw.send("emulation.setGeolocationOverride", { contexts: [context], coordinates: null }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Geolocation emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setTimezoneOverride": {
+        const context = sessionId ?? "";
+        const timezone = typeof params.timezoneId === "string" && params.timezoneId.length > 0 ? params.timezoneId : null;
+        try {
+          await this.raw.send("emulation.setTimezoneOverride", { contexts: [context], timezone }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Time zone emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setLocaleOverride": {
+        const context = sessionId ?? "";
+        const locale = typeof params.locale === "string" && params.locale.length > 0 ? params.locale : null;
+        try {
+          await this.raw.send("emulation.setLocaleOverride", { contexts: [context], locale }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Language/locale emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
+      }
+
+      case "Emulation.setEmulatedMedia": {
+        return {
+          unsupported: true,
+          reason: "Emulated media features (color_scheme and reduced_motion) are not supported by Firefox WebDriver BiDi.",
+        } as T;
+      }
+
+      case "Network.emulateNetworkConditions": {
+        const context = sessionId ?? "";
+        const networkConditions = params.offline ? { type: "offline" } : null;
+        try {
+          await this.raw.send("emulation.setNetworkConditions", { contexts: [context], networkConditions }, timeoutMs);
+          return {} as T;
+        } catch (err) {
+          if (err instanceof BidiError && (err.errorCode === "unknown command" || err.errorCode === "unsupported operation")) {
+            return { unsupported: true, reason: "Offline network emulation is not supported by this Firefox version." } as T;
+          }
+          throw err;
+        }
       }
 
       case "Fetch.enable": {
@@ -1063,6 +1258,25 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Fetch.continueRequest": {
         await this.raw.send("network.continueRequest", { request: String(params.requestId ?? "") }, timeoutMs);
         return {} as T;
+      }
+
+      case "Page.addScriptToEvaluateOnNewDocument": {
+        await this.raw.send("script.addPreloadScript", {
+          functionDeclaration: "() => { " + String(params.source ?? "") + "; }",
+        }, timeoutMs);
+        return {} as T;
+      }
+
+      case "BCM.closedShadowPrivate": {
+        const context = String(params.frameId ?? sessionId ?? "");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression: "document",
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 64, includeShadowTree: "all" },
+        }, timeoutMs);
+        return { tree: res?.result ?? null } as T;
       }
 
       default:

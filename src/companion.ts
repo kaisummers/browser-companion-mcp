@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,11 +36,15 @@ import {
 import { OwnershipStore, OwnedTab } from "./ownership.js";
 import { get_process_start_time } from "./companion-identity.js";
 import { default_screenshot_dir, resolve_safe_screenshot_path } from "./screenshot-path.js";
+import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport, type GeoGrantRecord } from "./emulation.js";
 import {
   MAX_SCRIPT_STEPS,
   PERSON_ENTERS_NOTE,
   RUN_SCRIPT_SCHEMA_VERSION,
+  SENSITIVE_ELEMENT_CLASSIFIER_JS,
+  SensitiveTargetError,
   build_sensitive_target_check_script,
+  build_target_element_locator_script,
   default_script_dir,
   default_script_filename,
   is_sensitive_field_hint,
@@ -84,10 +89,16 @@ import {
   type OsStackResult,
   type StackDepth,
 } from "./window-focus.js";
+import { get_gnome_helper_version_os } from "./window-focus.js";
+import { check_gnome_helper_status, type GnomeHelperVersionStatus } from "./gnome-helper.js";
 import {
   detectSensitiveUrl,
   PRIVACY_BOOLEAN_CHECK_SCRIPT,
+  privacy_watch_script,
+  snapshot_has_private_field,
   PRIVACY_WATCH_SCRIPT,
+  scan_privacy_snapshot,
+  dom_mutation_may_be_sensitive,
   PrivacyReason,
   PrivacyStandOffError,
   PrivacyState,
@@ -95,9 +106,12 @@ import {
 import {
   UserBrowserSessionManager,
   UserBrowserSessionError,
+  is_opaque_tab_handle,
   type EndUserBrowserSessionResult,
   type RequestUserBrowserSessionInput,
   type RequestUserBrowserSessionResult,
+  type UserBrowserSessionStatus,
+  type WaitForApprovalResult,
 } from "./user_browser_session.js";
 import {
   NativeIpcClient,
@@ -128,7 +142,24 @@ import {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const STARTER_URLS = new Set(["", "about:blank", "about:home", "about:newtab", "chrome://newtab/", "brave://newtab/"]);
+const STARTER_URLS = new Set([
+  "",
+  "about:blank",
+  "about:home",
+  "about:newtab",
+  "about:welcome",
+  "about:firefoxview",
+  "about:sessionrestore",
+  "about:privatebrowsing",
+  "chrome://newtab/",
+  "brave://newtab/",
+]);
+
+function is_starter_url(raw_url: string | undefined): boolean {
+  const u = (raw_url ?? "").trim();
+  if (STARTER_URLS.has(u)) return true;
+  return u.startsWith("about:blank#") || u.startsWith("about:blank?");
+}
 
 export interface CompanionOptions {
   /** Injectable browser detector (tests). */
@@ -145,6 +176,7 @@ export interface CompanionOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable OS-level window raise helper (tests). */
   raiseWindowOs?: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  getGnomeHelperVersionOs?: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   /** Injectable owned-browser PID state store (tests). */
   ownedBrowsers?: OwnedBrowserStore;
   /** Injectable companion-owned PID termination helper (tests). */
@@ -331,6 +363,7 @@ export class Companion {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly raiseWindowOsFn: (opts: OsRaiseOptions) => Promise<OsRaiseResult>;
+  private readonly get_gnome_helper_version_fn: (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
   private readonly keep_windows_behind_os_fn: (
     pid: number | undefined,
     ms: number,
@@ -356,6 +389,16 @@ export class Companion {
   private script_recordings = new Map<string, ActiveScriptRecording>();
   private script_suppress_depth = new Map<string, number>();
   private privacyCheckedUrl = new Map<string, string>();
+  /** AG-INC-048: main-frame navigation generation. A DOM privacy check records the generation it started in. */
+  private privacy_doc_seq = new Map<string, number>();
+  private privacy_checked_seq = new Map<string, number>();
+  /** AG-INC-048: Chromium browser-side DOM baseline for dialog privacy (CDP DOM domain, never page script). */
+  private dom_baseline = new Map<string, { verified: boolean; dirty: boolean; gen: number }>();
+  private dom_tracking_sessions = new Set<string>();
+  /** AG-INC-048: fresh privacy result for the dialog currently open (clean only when verified while it is open). */
+  private dialog_fresh = new Map<string, "clean" | "sensitive" | "unverified">();
+  /** AG-INC-048: original dialog text, kept so a dialog redacted at capture can be shown once freshly verified clean. */
+  private dialog_original = new Map<string, DialogInfo>();
   /** Firefox reports an <object>/<embed> load as a navigation of the top context itself. tab -> embedded URLs in flight. */
   private embedded_top_loads = new Map<string, Set<string>>();
   private hookedClients = new WeakSet<object>();
@@ -369,6 +412,25 @@ export class Companion {
   private runtime_console_enabled = new Set<string>();
   /** AG-INC-046: CDP timestamps of console entries already stored, so replays after Runtime re-enable never duplicate. */
   private console_seen_stamps = new Map<string, Set<string>>();
+  /**
+   * AG-CR-191: epoch ms through which console entries on a tab may have been emitted while a private
+   * field was showing. Lazy Chromium Runtime.enable replays earlier console messages after an
+   * intervening privacy probe has already consumed the sticky seen flag, so replayed entries at or
+   * before this time are dropped even when the later probe reports seen=false.
+   */
+  private private_until_ms = new Map<string, number>();
+  /** AG-CR-191 delta #2: per-session random slot/brand for the main-world privacy watcher (never Symbol.for). */
+  private readonly privacy_watch_slot = "bcm_" + crypto.randomBytes(16).toString("hex");
+  private readonly privacy_watch_brand = "bcm_" + crypto.randomBytes(16).toString("hex");
+  /** AG-CR-191 delta #3: per-session read token for probe(); closed over by the watcher, never stored on window. */
+  private readonly privacy_watch_read_token = crypto.randomBytes(16).toString("hex");
+  /** Top-level targets whose current document has already installed the main-world watcher. */
+  private privacy_watch_installed = new Set<string>();
+  /** Browser handles that already have the document-start privacy watcher preload. */
+  private privacy_preload_handles = new WeakSet<object>();
+  private privacy_preload_sessions = new Set<string>();
+  /** Emission timestamps for pending console entries (not returned to callers). */
+  private log_emitted_at_ms = new WeakMap<object, number>();
   /** AG-CR-119: optional validated local PNG icon for the configured in-house agent (monogram otherwise). */
   private readonly agent_icon_override: agent_icon_override;
 
@@ -381,6 +443,8 @@ export class Companion {
     this.companion_id = this.browser.companionId;
     fs.mkdirSync(this.browser.profileDir, { recursive: true, mode: 0o700 });
     this.ownership = new OwnershipStore(this.browser.profileDir, { companionId: this.companion_id });
+    this.geo_grants.on_change = () => this.persist_geo_grants();
+    this.load_persisted_geo_grants();
     this.custom_owned_browsers = Boolean(opts.ownedBrowsers);
     this.ownedBrowsers =
       opts.ownedBrowsers ??
@@ -396,6 +460,7 @@ export class Companion {
       validate_upload_dir_config(undefined, { env: this.env, platform: this.platform, create_default: true });
     }
     this.raiseWindowOsFn = opts.raiseWindowOs ?? raiseBrowserWindowOs;
+    this.get_gnome_helper_version_fn = opts.getGnomeHelperVersionOs ?? get_gnome_helper_version_os;
     this.keep_windows_behind_os_fn = opts.keep_windows_behind_os ?? keepNewWindowsBehindOs;
     this.set_window_stack_os_fn = opts.set_window_stack_os ?? set_window_stack_os;
     // H5: pass configured --deny-sites into the MCP-side manager and publish them for --native-host.
@@ -525,6 +590,18 @@ export class Companion {
   /** Disconnect CDP sockets for primary and all secondary browser instances without killing detached browsers. */
   /** AG-CR-021/027: remove handover banners and recording indicators, stop recordings and timers. */
   private async clearAllSignals(): Promise<void> {
+    // Restore geolocation permissions granted by set_emulation before the browsers go away,
+    // because Chromium persists granted permissions in the profile.
+    await this.stale_geo_reconcile.catch(() => undefined);
+    for (const scope of this.geo_grants.scopes()) {
+      const mgr = this.getManagerForKey(scope as BrowserKey);
+      if (!mgr) continue;
+      const h = await mgr.connect().catch(() => undefined);
+      if (!h) continue;
+      for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+        await this.release_geo_grants_for_tab(h, scope, tid);
+      }
+    }
     for (const [tid, o] of this.observations) {
       if (o.recording?.timer) clearInterval(o.recording.timer);
       o.recording = undefined;
@@ -545,7 +622,11 @@ export class Companion {
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
   }
 
-  disconnectAll(): void {
+  async disconnectAll(): Promise<void> {
+    // AG-CR-115: the browser keeps running for reconnect, so restore geolocation grants made by
+    // set_emulation before detaching; otherwise the restarted server has an empty tracker and
+    // can never revoke them. Best-effort and bounded so one broken session cannot block detach.
+    await this.revoke_tracked_geo_grants_before_detach();
     for (const o of this.observations.values()) if (o.recording?.timer) clearInterval(o.recording.timer);
     if (this.handoverTimer) { clearInterval(this.handoverTimer); this.handoverTimer = undefined; }
     void this.user_browser_session.end_user_browser_session().catch(() => {});
@@ -571,6 +652,10 @@ export class Companion {
     const owned = this.ownership.list();
     const lockedCount = [...this.privacyLocks.entries()].filter(([id, st]) => st.locked && live.has(id)).length;
     const anyRunning = Boolean(s.running) || instances.length > 0;
+    const [ubs_status, gnome_helper] = await Promise.all([
+      this.get_user_browser_session_status(),
+      this.get_gnome_helper_status(),
+    ]);
     return {
       ...s,
       primaryBrowser: this.tryPrimaryBrowserKey() ?? null,
@@ -583,8 +668,120 @@ export class Companion {
       totalPageTabs: live.size,
       ownershipStateFile: this.ownership.file,
       browsersRunningWithNoTabs: await this.browsersRunningWithNoTabs(),
-      user_browser_session: this.user_browser_session.get_status(),
+      user_browser_session: ubs_status,
+      gnome_helper,
+      extensions: {
+        user_session_bridge: {
+          connected: Boolean(ubs_status.native_host_connected),
+          host_version: ubs_status.host_version ?? null,
+          extension_version: ubs_status.extension_version ?? null,
+          version_match: ubs_status.version_match ?? null,
+          ...(ubs_status.version_warning ? { warning: ubs_status.version_warning } : {}),
+        },
+        tab_groups: await this.get_tab_groups_extension_status(instances),
+        gnome_focus_helper: gnome_helper,
+      },
     };
+  }
+
+  /** AG-CR-201: Check running GNOME Focus Helper version via Ping() vs bundled metadata.json. */
+  async get_gnome_helper_status(): Promise<GnomeHelperVersionStatus> {
+    return check_gnome_helper_status({
+      platform: this.platform,
+      env: this.env,
+      get_version: this.get_gnome_helper_version_fn,
+    });
+  }
+
+  /** AG-CR-204: Report bundled vs runtime loaded Tab Groups MV3 helper version. */
+  private async get_tab_groups_extension_status(
+    instances: Array<{ browserKey: BrowserKey; handle: BrowserHandle }>,
+  ): Promise<Record<string, unknown>> {
+    let bundled_version = "0.5.0";
+    try {
+      const dir = bundledExtensionDir();
+      if (dir) {
+        const raw = fs.readFileSync(path.join(dir, "manifest.json"), "utf8");
+        const parsed = JSON.parse(raw) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          bundled_version = parsed.version.trim();
+        }
+      }
+    } catch { /* fallback */ }
+
+    let loaded_version: string | null = null;
+    for (const inst of instances) {
+      if (this.isBidi(inst.handle)) continue;
+      try {
+        const sw = await this.extensionWorkerSession(inst.handle, inst.browserKey);
+        if (!sw) continue;
+        const ver = await this.evaluate<string>(inst.handle, sw, "globalThis.__browserCompanion?.version ?? ''");
+        if (typeof ver === "string" && ver.trim()) {
+          loaded_version = ver.trim();
+          break;
+        }
+      } catch { /* best-effort */ }
+    }
+    const version_match = loaded_version === null ? null : loaded_version === bundled_version;
+    return {
+      bundled_version,
+      loaded_version,
+      loaded: loaded_version !== null,
+      version_match,
+      ...(version_match === false
+        ? { warning: `Tab Groups helper v${loaded_version} does not match bundled v${bundled_version}. Restart the companion browser to load the updated extension.` }
+        : {}),
+    };
+  }
+
+  /** BCM-UBS-2 + AG-INC-049: Query live user-browser session status from the native host (scoped to this companion). */
+  async get_user_browser_session_status(): Promise<UserBrowserSessionStatus> {
+    try {
+      const reply = await this.user_session_ipc.request({ op: "get_status" }, 2_000);
+      if (reply.ok === true && reply.result && typeof reply.result === "object") {
+        return {
+          ...(reply.result as UserBrowserSessionStatus),
+          native_host_connected: true,
+        };
+      }
+    } catch {
+      // Fall through to local status with native_host_connected: false on IPC errors/unavailability.
+    }
+    return {
+      ...this.user_browser_session.get_status({ companion_id: this.user_session_ipc.companion_id }, { include_raw_tab_ids: false }),
+      native_host_connected: false,
+    };
+  }
+
+  /** BCM-UBS-2: Wait for the user to approve or deny a pending user-browser session request. */
+  async wait_for_user_browser_session(request_id: string, timeout_ms = 90_000): Promise<WaitForApprovalResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
+    const clamped = Math.min(Math.max(Math.floor(timeout_ms), 50), 95_000);
+    try {
+      const reply = await this.user_session_ipc.request(
+        { op: "wait_for_approval", request_id, agent_id: active_agent, timeout_ms: clamped },
+        clamped + 5_000,
+      );
+      if (reply.ok === true && reply.result) return reply.result as WaitForApprovalResult;
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "wait_for_approval_failed"),
+        String(reply.message ?? reply.error ?? "wait_for_approval_failed"),
+      );
+    } catch (err) {
+      if ((err as Error).message !== "native_host_unavailable") throw err;
+    }
+    return this.user_browser_session.wait_for_approval(
+      request_id,
+      { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent },
+      clamped,
+    );
   }
 
   /** AG-CR-131: Request explicit user approval to join selected tab(s) in the user's running browser. */
@@ -611,7 +808,34 @@ export class Companion {
         ...input,
         agent_id: active_agent,
       });
-      if (reply.ok === true && reply.result) return reply.result as RequestUserBrowserSessionResult;
+      if (reply.ok === true && reply.result) {
+        const req_result = reply.result as RequestUserBrowserSessionResult;
+        if (input.wait_for_approval && req_result.status === "pending_user_approval" && req_result.request_id) {
+          const wait_ms = (input.wait_timeout_seconds ?? 90) * 1000;
+          const waited = await this.wait_for_user_browser_session(req_result.request_id, wait_ms);
+          if (waited.status === "approved") {
+            return {
+              ...req_result,
+              ok: true,
+              status: "approved",
+              grant_id: waited.grant_id,
+              expires_at: waited.expires_at,
+              granted_tab_handles: waited.granted_tab_handles,
+              granted_tabs: waited.granted_tabs,
+              message: "User approved the browser session. Use the returned opaque tab_handle values with user_browser_tab_action.",
+            };
+          }
+          if (waited.status === "denied" || waited.status === "expired") {
+            return {
+              ...req_result,
+              ok: false,
+              status: waited.status,
+              message: waited.status === "denied" ? "User denied the browser session request." : "Browser session approval request expired.",
+            };
+          }
+        }
+        return req_result;
+      }
       throw new Error(String(reply.error ?? "native_host_request_failed"));
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
@@ -632,35 +856,83 @@ export class Companion {
    * Always routed through the native host's execute_on_granted_tab / run_named_read_on_granted_tab gate.
    */
   async user_browser_tab_action(input: {
-    tab_id: number;
+    tab_handle?: string;
+    tab_id?: number;
     operation?: string;
     method?: string;
     params?: Record<string, unknown>;
     extra_args?: Record<string, unknown>;
+    grant_id?: string;
+    agent_id?: string;
   }): Promise<unknown> {
+    if (!is_opaque_tab_handle(input.tab_handle)) {
+      throw new UserBrowserSessionError(
+        "opaque_tab_handle_required",
+        "Refusing user_browser_tab_action: an opaque tab_handle (utab_...) from browser_status or approval is required; raw numeric tab_id is not accepted.",
+      );
+    }
+    const call_ctx = agentCallStore.getStore();
+    const active_agent =
+      input.agent_id ??
+      pickAgentLabel({
+        paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+        headerName: call_ctx?.headerName,
+        clientInfoName: call_ctx?.clientInfoName,
+        configName: this.config.agentName,
+        fallback: DEFAULT_AGENT_LABEL,
+      });
     try {
-      const reply = await this.user_session_ipc.request({ op: "user_tab_action", ...input });
+      const reply = await this.user_session_ipc.request({
+        op: "user_tab_action",
+        tab_handle: input.tab_handle,
+        operation: input.operation,
+        method: input.method,
+        params: input.params,
+        extra_args: input.extra_args,
+        grant_id: input.grant_id,
+        agent_id: active_agent,
+      });
       if (reply.ok === true) return reply.result;
-      throw new UserBrowserSessionError(String(reply.error ?? "user_tab_action_failed"), String(reply.message ?? reply.error ?? "user_tab_action_failed"));
+      throw new UserBrowserSessionError(
+        String(reply.error ?? "user_tab_action_failed"),
+        String(reply.message ?? reply.error ?? "user_tab_action_failed"),
+      );
     } catch (err) {
       if ((err as Error).message !== "native_host_unavailable") throw err;
     }
+    const caller = { companion_id: this.user_session_ipc.companion_id, agent_id: active_agent, grant_id: input.grant_id };
     if (input.operation !== undefined) {
-      return this.user_browser_session.run_named_read_on_granted_tab(input.tab_id, input.operation, input.extra_args);
+      return this.user_browser_session.run_named_read_on_granted_handle(input.tab_handle, input.operation, input.extra_args, caller);
     }
-    return this.user_browser_session.execute_on_granted_tab(input.tab_id, `mcp:${input.method ?? ""}`, input.method ?? "", input.params);
+    return this.user_browser_session.execute_on_granted_handle(
+      input.tab_handle,
+      `mcp:${input.method ?? ""}`,
+      input.method ?? "",
+      input.params,
+      caller,
+    );
   }
 
-  /** AG-CR-131: Immediately revoke an active user-browser session grant (or all grants) and detach debuggers. */
+  /** AG-CR-131 + AG-INC-049: Immediately revoke this companion's active user-browser session grant (or all of its own grants). */
   async end_user_browser_session(grant_id?: string): Promise<EndUserBrowserSessionResult> {
+    const call_ctx = agentCallStore.getStore();
+    const active_agent = pickAgentLabel({
+      paramName: call_ctx?.paramName ?? call_ctx?.sessionParamName,
+      headerName: call_ctx?.headerName,
+      clientInfoName: call_ctx?.clientInfoName,
+      configName: this.config.agentName,
+      fallback: DEFAULT_AGENT_LABEL,
+    });
     try {
-      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id });
+      const reply = await this.user_session_ipc.request({ op: "end_user_browser_session", grant_id, agent_id: active_agent });
       if (reply.ok === true && reply.result) return reply.result as EndUserBrowserSessionResult;
       // Low: a running native host that replied ok:false (or an unusable reply) is a failure, not a fallback.
       return {
         ok: false,
+        error: typeof reply.error === "string" ? reply.error : "end_user_browser_session_failed",
         revoked_grant_ids: [],
-        detached_tab_ids: [],
+        detached_tab_handles: [],
+        detached_tab_count: 0,
         cleared_pending_requests: 0,
       };
     } catch (err) {
@@ -668,13 +940,18 @@ export class Companion {
       if ((err as Error).message !== "native_host_unavailable") {
         return {
           ok: false,
+          error: (err as Error).message,
           revoked_grant_ids: [],
-          detached_tab_ids: [],
+          detached_tab_handles: [],
+          detached_tab_count: 0,
           cleared_pending_requests: 0,
         };
       }
     }
-    return this.user_browser_session.end_user_browser_session(grant_id);
+    return this.user_browser_session.end_user_browser_session(grant_id, {
+      companion_id: this.user_session_ipc.companion_id,
+      agent_id: active_agent,
+    });
   }
 
   async listBrowsers(): Promise<Record<string, unknown>> {
@@ -826,7 +1103,16 @@ export class Companion {
   }
 
   private syncStateStoresToProfileDir(profileDir: string): void {
+    const prev_geo_file = this.geo_grants_file();
     this.ownership.setProfileDir(profileDir);
+    const next_geo_file = this.geo_grants_file();
+    if (prev_geo_file !== next_geo_file && fs.existsSync(prev_geo_file)) {
+      try {
+        if (fs.existsSync(next_geo_file)) fs.rmSync(prev_geo_file, { force: true });
+        else fs.renameSync(prev_geo_file, next_geo_file);
+      } catch { /* keep going; load below is best-effort */ }
+    }
+    if (this.geo_grants_loaded_path !== next_geo_file) this.load_persisted_geo_grants();
     if (!this.custom_owned_browsers) {
       this.ownedBrowsers.setFilePath(ownedBrowsersStatePath(profileDir));
     }
@@ -1212,6 +1498,7 @@ export class Companion {
 
   private ensureClientEventHooks(h: BrowserHandle, browserKey: BrowserKey): void {
     if (this.hookedClients.has(h.client)) return;
+    this.queue_stale_geo_reconcile(h, browserKey);
     this.hookedClients.add(h.client);
     // Clear any stale cached sessions belonging to an earlier ProtocolClient for this browser.
     const prefix = browserKey + ":";
@@ -1227,12 +1514,17 @@ export class Companion {
         void this.handle_fetch_request_paused(h, browserKey, params, sessionId);
         return;
       }
+      if (method.startsWith("DOM.") && sessionId) {
+        const dom_tid = this.sessionToTarget.get(browserKey + ":" + sessionId);
+        if (dom_tid) this.note_dom_mutation(dom_tid, method, params);
+      }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
         if (navTid) this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        void this.release_geo_grants_for_tab(h, browserKey, params.targetId);
         this.observations.delete(params.targetId);
         this.script_recordings.delete(params.targetId);
         this.script_suppress_depth.delete(params.targetId);
@@ -1244,6 +1536,9 @@ export class Companion {
         const tid = params.targetInfo.targetId as string | undefined;
         if (tid && this.ownership.isOwned(tid)) {
           const url = typeof params.targetInfo.url === "string" ? params.targetInfo.url : undefined;
+          if (this.geo_grants.origins_of_tab(browserKey, tid).length > 0 || this.observations.get(tid)?.emulation?.location) {
+            void sync_tab_geo_origin(this.geo_transport(h, browserKey, tid), tid, this.observations.get(tid)?.emulation, url).catch(() => undefined);
+          }
           const prev = this.privacyLocks.get(tid);
           const urlReason = detectSensitiveUrl(url);
           if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
@@ -1271,6 +1566,7 @@ export class Companion {
             this.child_frame_urls.delete(tid);
             this.embedded_top_loads.delete(tid);
             this.top_nav_loading.add(tid);
+            this.forget_privacy_dom_check(tid);
             this.mark_nav_privacy_pending(tid, nav_url);
           }
         }
@@ -1300,6 +1596,7 @@ export class Companion {
             this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
           } else if (!is_child && is_commit && !phantom_embedded_top) {
             this.top_nav_loading.add(tid);
+            this.forget_privacy_dom_check(tid);
             this.mark_nav_privacy_pending(tid, frameUrl);
           }
           const child_done = is_child && (
@@ -1569,6 +1866,7 @@ export class Companion {
       const o = this.observations.get(targetId);
       if (o) { o.pendConsole = []; o.pendNetwork = []; }
     }
+    this.redact_stored_dialog(targetId, true);
     this.workingTabs.delete(targetId);
     // AG-INC-046: Runtime.enable must never be active on a privacy-locked / verification page.
     await this.disable_runtime_console(h, targetId, sessionId);
@@ -1621,6 +1919,13 @@ export class Companion {
     this.mark_nav_privacy_pending(tid, url);
   }
 
+  /** AG-INC-048: a new main-frame document has not passed a DOM privacy check yet. */
+  private forget_privacy_dom_check(tid: string): void {
+    this.privacyCheckedUrl.delete(tid);
+    this.privacy_checked_seq.delete(tid);
+    this.privacy_doc_seq.set(tid, (this.privacy_doc_seq.get(tid) ?? 0) + 1);
+  }
+
   private clear_nav_privacy_state(tid: string): void {
     this.nav_privacy_pending.delete(tid);
     this.top_nav_loading.delete(tid);
@@ -1653,6 +1958,113 @@ export class Companion {
     this.mark_nav_privacy_pending(tid, url);
   }
 
+  /** AG-INC-048: true only when a real DOM privacy check finished for this tab's current document and URL. */
+  private privacy_dom_checked(target_id: string, current_url: string | undefined): boolean {
+    // AG-INC-048: a child frame that has not been reconciled leaves the tab unverified.
+    if ((this.unchecked_frames.get(target_id)?.size ?? 0) > 0) return false;
+    const checked_url = this.privacyCheckedUrl.get(target_id);
+    if (!checked_url) return false;
+    if ((this.privacy_checked_seq.get(target_id) ?? 0) !== (this.privacy_doc_seq.get(target_id) ?? 0)) return false;
+    // Capture-time callers may not know the URL yet; a recorded check for this document is enough then.
+    if (!current_url) return true;
+    return checked_url === current_url;
+  }
+
+  private note_privacy_dom_check(target_id: string, url: string, doc_seq_at_start: number): void {
+    // A navigation that started while the check ran means the result belongs to the previous document.
+    if ((this.privacy_doc_seq.get(target_id) ?? 0) !== doc_seq_at_start) return;
+    this.privacyCheckedUrl.set(target_id, url);
+    this.privacy_checked_seq.set(target_id, doc_seq_at_start);
+  }
+
+  /** AG-INC-048: hide dialog text whenever the tab is locked, or a dialog is open on a document with no clean DOM check. */
+  private async dialog_text_hidden(h: BrowserHandle, target_id: string): Promise<boolean> {
+    if (this.privacyLocks.get(target_id)?.locked) return true;
+    const url = await this.getTargetUrl(h, target_id);
+    if (detectSensitiveUrl(url)) return true;
+    if (this.observations.get(target_id)?.dialog) {
+      // AG-INC-048: show dialog text only when this document already passed a clean DOM check (no unchecked
+      // child frames) AND the fresh dialog-time check is clean. A fresh result never overrides an unverified document.
+      if (this.privacy_dom_checked(target_id, url) && this.dialog_fresh.get(target_id) === "clean") return false;
+      return true;
+    }
+    return false;
+  }
+
+  private redact_dialog_info(dialog: DialogInfo, hidden: boolean): DialogInfo {
+    if (!hidden) return { ...dialog };
+    return { type: dialog.type, message: "[hidden while privacy lock is on]", openedAt: dialog.openedAt };
+  }
+
+  private redact_stored_dialog(target_id: string, hidden: boolean): void {
+    const o = this.observations.get(target_id);
+    if (!o?.dialog) return;
+    if (hidden) {
+      o.dialog = this.redact_dialog_info(o.dialog, true);
+      return;
+    }
+    const original = this.dialog_original.get(target_id);
+    if (original) o.dialog = { ...original };
+  }
+
+  /**
+   * AG-INC-048: fresh boolean-only privacy result for the dialog currently open.
+   * Firefox BiDi still answers script evaluation while a dialog is open, run in a BiDi sandbox the page
+   * cannot tamper with, plus a browser-side closed-shadow snapshot. Chromium blocks DOM commands while a
+   * dialog is open, so it relies on the CDP DOM baseline and mutation tracking recorded before it opened.
+   */
+  private async fresh_dialog_privacy(h: BrowserHandle, target_id: string, session_id: string): Promise<"clean" | "sensitive" | "unverified"> {
+    if (!this.observations.get(target_id)?.dialog) return "unverified";
+    if (this.isBidi(h)) {
+      const live = await this.live_dialog_dom_check(h, target_id, session_id);
+      this.dialog_fresh.set(target_id, live);
+      return live;
+    }
+    return this.dialog_fresh.get(target_id) ?? "unverified";
+  }
+
+  private async live_dialog_dom_check(h: BrowserHandle, target_id: string, session_id: string): Promise<"clean" | "sensitive" | "unverified"> {
+    const timeout_ms = 1500;
+    try {
+      const r = await h.client.send<{ result?: { value?: { reason?: PrivacyReason | null; crossOriginFrames?: string[] } }; exceptionDetails?: unknown }>(
+        "Runtime.evaluate",
+        { expression: PRIVACY_BOOLEAN_CHECK_SCRIPT, sandbox: "bcm_privacy", returnByValue: true },
+        session_id,
+        timeout_ms,
+      );
+      if (r.exceptionDetails || !r.result?.value) return "unverified";
+      const res = r.result.value;
+      if (res.reason) return "sensitive";
+      const shadow = await this.bidi_closed_shadow_privacy(h, session_id, session_id, timeout_ms);
+      if (shadow !== "clean") return shadow;
+      const tree = await this.frameTree(h, session_id).catch(() => null);
+      if (!tree) return "unverified";
+      for (const f of tree) {
+        if (f.depth > 0 && detectSensitiveUrl(f.url)) return "sensitive";
+      }
+      const children = tree.filter((n) => n.depth > 0);
+      if ((res.crossOriginFrames?.length ?? 0) > 0 || children.length > 0) {
+        for (const f of children) {
+          const fr = await this.evalInFrame<{ reason?: PrivacyReason | null }>(h, session_id, f.frameId, PRIVACY_BOOLEAN_CHECK_SCRIPT, timeout_ms, "bcm_privacy").catch(() => null);
+          if (!fr) return "unverified";
+          if (fr.reason) return "sensitive";
+          const child_shadow = await this.bidi_closed_shadow_privacy(h, session_id, f.frameId, timeout_ms);
+          if (child_shadow !== "clean") return child_shadow;
+        }
+      }
+      return "clean";
+    } catch {
+      return "unverified";
+    }
+  }
+
+  /** AG-INC-048: browser-side Firefox view of closed shadow roots in one browsing context. Errors fail closed. */
+  private async bidi_closed_shadow_privacy(h: BrowserHandle, session_id: string, frame_id: string, timeout_ms: number): Promise<"clean" | "sensitive" | "unverified"> {
+    const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, session_id, timeout_ms).catch(() => null);
+    if (!hit || hit.tree === undefined || hit.tree === null) return "unverified";
+    return scan_privacy_snapshot(hit.tree);
+  }
+
   private async reconcilePrivacy(
     h: BrowserHandle,
     targetId: string,
@@ -1660,7 +2072,37 @@ export class Companion {
     opts: { forceDomCheck?: boolean; navComplete?: boolean } = {},
   ): Promise<PrivacyState> {
     // AG-CR-025: never run page scripts while a dialog blocks the page.
-    if (this.observations.get(targetId)?.dialog) return this.privacyLocks.get(targetId) ?? { locked: false };
+    if (this.observations.get(targetId)?.dialog) {
+      const dialog_existing = this.privacyLocks.get(targetId);
+      if (dialog_existing?.locked) {
+        this.redact_stored_dialog(targetId, true);
+        return dialog_existing;
+      }
+      // AG-INC-048: the URL is metadata, so a sensitive URL still locks the tab while a dialog is open.
+      const dialog_url = await this.getTargetUrl(h, targetId);
+      const dialog_url_reason = detectSensitiveUrl(dialog_url);
+      if (dialog_url_reason) {
+        const state: PrivacyState = { locked: true, reason: dialog_url_reason, lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
+        this.privacyLocks.set(targetId, state);
+        const o = this.observations.get(targetId);
+        if (o) { o.pendConsole = []; o.pendNetwork = []; }
+        this.redact_stored_dialog(targetId, true);
+        this.workingTabs.delete(targetId);
+        await this.disable_runtime_console(h, targetId, sessionId);
+        return state;
+      }
+      // AG-INC-048: a blocking dialog stops later DOM checks on Chromium, so verify freshly for this dialog:
+      // Firefox can still run the boolean check; Chromium uses the document-start hook's pre-dialog report.
+      // Anything not freshly verified clean fails closed. The stand-off is not stored, so the tab is usable
+      // again once the dialog is gone and the DOM check runs.
+      const fresh = await this.fresh_dialog_privacy(h, targetId, sessionId);
+      if (fresh !== "clean" || !this.privacy_dom_checked(targetId, dialog_url)) {
+        this.redact_stored_dialog(targetId, true);
+        return { locked: true, reason: fresh === "sensitive" ? "password-field" : "auth-url", lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
+      }
+      this.redact_stored_dialog(targetId, false);
+      return dialog_existing ?? { locked: false };
+    }
     const pending_at_start = this.nav_privacy_pending.get(targetId);
     const clear_nav_pending = (force = false) => {
       if (!pending_at_start || this.nav_privacy_pending.get(targetId) !== pending_at_start) return;
@@ -1670,6 +2112,7 @@ export class Companion {
       this.nav_privacy_pending.delete(targetId);
     };
     const url = await this.getTargetUrl(h, targetId);
+    const doc_seq_at_start = this.privacy_doc_seq.get(targetId) ?? 0;
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
@@ -1736,19 +2179,84 @@ export class Companion {
 
     if (domReason) {
       clear_nav_pending(true);
-      if (url) this.privacyCheckedUrl.set(targetId, url);
+      if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
       if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
         return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
       }
       return existing;
     }
 
-    if (url) this.privacyCheckedUrl.set(targetId, url);
+    if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
     if (opts.navComplete) clear_nav_pending();
+    // AG-INC-048: refresh the Chromium browser-side DOM baseline while no dialog blocks DOM commands.
+    if (!this.isBidi(h)) await this.refresh_dom_baseline(h, targetId, sessionId);
     if (existing?.locked) {
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
     return { locked: false };
+  }
+
+  private async enable_dom_tracking(h: BrowserHandle, sessionId: string): Promise<void> {
+    if (this.dom_tracking_sessions.has(sessionId)) return;
+    try {
+      await h.client.send("DOM.enable", {}, sessionId);
+      this.dom_tracking_sessions.add(sessionId);
+    } catch {
+      // Without DOM events a later baseline cannot be trusted; dialogs then fail closed.
+    }
+  }
+
+  /** AG-INC-048: a CDP DOM event after the clean baseline invalidates it when it could add a sensitive field. */
+  private note_dom_mutation(tid: string, method: string, params: any): void {
+    const baseline = this.dom_baseline.get(tid);
+    if (!baseline) return;
+    baseline.gen += 1;
+    if (method === "DOM.documentUpdated") {
+      baseline.verified = false;
+      baseline.dirty = true;
+      return;
+    }
+    if (dom_mutation_may_be_sensitive(method, params)) baseline.dirty = true;
+  }
+
+  private chromium_dialog_baseline_clean(tid: string): boolean {
+    const baseline = this.dom_baseline.get(tid);
+    return Boolean(baseline?.verified) && !baseline?.dirty;
+  }
+
+  /**
+   * AG-INC-048: take a browser-side CDP DOM snapshot (pierce includes open and closed shadow roots and
+   * same-origin child documents) and mark it as the clean baseline only if it is clean, no child frame is
+   * unchecked or out of process, and no mutation arrived while the snapshot was taken.
+   */
+  private async refresh_dom_baseline(h: BrowserHandle, tid: string, sessionId: string): Promise<void> {
+    if (this.observations.get(tid)?.dialog) return;
+    await this.enable_dom_tracking(h, sessionId);
+    const baseline = this.dom_baseline.get(tid) ?? { verified: false, dirty: true, gen: 0 };
+    this.dom_baseline.set(tid, baseline);
+    const gen_at_start = baseline.gen;
+    let result: "clean" | "sensitive" | "unverified" = "unverified";
+    try {
+      if (!this.dom_tracking_sessions.has(sessionId)) throw new Error("dom tracking unavailable");
+      const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId, 5000);
+      result = scan_privacy_snapshot(doc?.root);
+      if (result === "clean") {
+        const tree = await this.frameTree(h, sessionId);
+        if (!tree.length) result = "unverified";
+        // Out-of-process frames report mutations on their own session after the dialog event; fail closed.
+        if (tree.some((f) => f.oopif)) result = "unverified";
+        if ((this.unchecked_frames.get(tid)?.size ?? 0) > 0) result = "unverified";
+      }
+    } catch {
+      result = "unverified";
+    }
+    if (baseline.gen !== gen_at_start && result === "clean") {
+      // A mutation landed while snapshotting; keep the previous state unless it was already dirty.
+      if (!baseline.verified) baseline.dirty = true;
+      return;
+    }
+    baseline.verified = result === "clean";
+    baseline.dirty = result !== "clean";
   }
 
   /** Enforce both tab ownership and privacy stand-off before any content-reading or input tool runs. */
@@ -2450,6 +2958,13 @@ export class Companion {
     }
     let window_placement: "foreground" | "bottom_of_stack" | "minimized_fallback" | "existing_window";
     let background_fallback = false;
+    const gnome_helper_status = isLinuxWayland(this.platform, this.env)
+      ? await this.get_gnome_helper_status().catch(() => null)
+      : null;
+    const gnome_helper_warning =
+      gnome_helper_status && gnome_helper_status.applicable && !gnome_helper_status.up_to_date && gnome_helper_status.installed_version > 0
+        ? gnome_helper_status.upgrade_warning
+        : undefined;
     let background_fallback_reason: string | undefined;
     if (!opts.newWindow) {
       window_placement = "existing_window";
@@ -2488,6 +3003,7 @@ export class Companion {
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
       ...(navWarning ? { warning: navWarning } : {}),
       ...(navTimedOut ? { loadPending: true } : {}),
+      ...(gnome_helper_warning ? { gnome_helper_warning } : {}),
     };
   }
 
@@ -2635,6 +3151,10 @@ export class Companion {
     // network events arriving during observer setup are never dropped by handleObservationEvent.
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+    await this.ensure_privacy_preload(h, sessionId).catch(() => undefined);
+    // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so track browser-side
+    // DOM mutations from a clean CDP snapshot taken before any dialog opens. No page script is trusted.
+    if (!this.isBidi(h)) await this.enable_dom_tracking(h, sessionId);
     this.obs(targetId).enabled = false;
     // A fresh session starts with every CDP domain disabled.
     this.runtime_console_enabled.delete(targetId);
@@ -2870,15 +3390,19 @@ export class Companion {
         if (typeof dt === "string" && dt.trim()) infoTitle = dt.trim();
       }
     }
-    const osRaise = await this.raiseWindowOsFn({
-      pid: h.pid,
-      browserKey,
-      title: isLocked ? "" : infoTitle || undefined,
-      privacyLocked: isLocked,
-      skipNotify: extReparented,
-      platform: this.platform,
-      env: this.env,
-    }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
+    // AG-CR-203: A headless browser has no OS window — never invoke OS window-raise (risk of raising an unrelated window).
+    const is_headless = Boolean(h.headless);
+    const osRaise: OsRaiseResult = is_headless
+      ? { attempted: false, raised: false, method: "protocol" }
+      : await this.raiseWindowOsFn({
+          pid: h.pid,
+          browserKey,
+          title: isLocked ? "" : infoTitle || undefined,
+          privacyLocked: isLocked,
+          skipNotify: extReparented,
+          platform: this.platform,
+          env: this.env,
+        }).catch((): OsRaiseResult => ({ attempted: false, raised: false, method: "protocol" }));
 
     if (extReparented || osRaise.raised) {
       await sleep(50);
@@ -2906,17 +3430,22 @@ export class Companion {
     }
 
     const runningCount = onWayland ? (await this.getRunningInstances().catch(() => [])).length : 1;
-    const raiseMethod = osRaise.raised
-      ? osRaise.method
-      : extReparented
-        ? "extension-reparent"
-        : extFocused
-          ? "extension"
-          : "protocol";
+    const raiseMethod = is_headless
+      ? "headless"
+      : osRaise.raised
+        ? osRaise.method
+        : extReparented
+          ? "extension-reparent"
+          : extFocused
+            ? "extension"
+            : "protocol";
 
     let windowRaised: boolean;
     let caveat: string | undefined;
-    if (osRaise.raised || extReparented) {
+    if (is_headless) {
+      windowRaised = false;
+      caveat = "Browser is running in headless mode; there is no OS window to raise.";
+    } else if (osRaise.raised || extReparented) {
       windowRaised = visibilityState !== "hidden";
     } else if (onWayland && wasMinimized) {
       windowRaised = false;
@@ -2952,6 +3481,7 @@ export class Companion {
     this.unchecked_frames.delete(id);
     this.child_frame_urls.delete(id);
     this.top_nav_loading.add(id);
+    this.forget_privacy_dom_check(id);
     this.mark_nav_privacy_pending(id, safe);
     const doNav = async () => {
       const r = await h.client.send<{ errorText?: string }>("Page.navigate", { url: safe }, sessionId);
@@ -3025,12 +3555,15 @@ export class Companion {
           await h.client.send("Target.closeTarget", { targetId: id });
           closed.push(id);
         } catch { /* already gone */ }
+        await this.release_geo_grants_for_tab(h, key, id);
         if (sid) this.sessionToTarget.delete(key + ":" + sid);
         this.sessions.delete(id);
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
         this.clear_nav_privacy_state(id);
+        const tab_obs = this.observations.get(id);
+        if (tab_obs) tab_obs.emulation = undefined;
       }
     }
     this.ownership.remove(ids);
@@ -3063,7 +3596,7 @@ export class Companion {
     if (sizeGiven && opts.windowState !== undefined && opts.windowState !== "normal") {
       throw new Error("width/height can only be set together with windowState \"normal\" (or no windowState).");
     }
-    const { h, targetId: id } = await this.requireOwned(targetId, "resize the window of");
+    const { h, targetId: id } = await this.requireInteractiveOwned(targetId, "resize the window of");
     const windowId = await this.windowIdOf(h, id);
     if (windowId === undefined) throw new Error("Could not find the window of this tab.");
     for (const t of await this.liveTargets(h)) {
@@ -3136,7 +3669,7 @@ export class Companion {
       throw new Error('depth must be "top", "bottom", or a non-negative integer (0 = top).');
     }
 
-    const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "change the stack depth of");
+    const { h, targetId: id, sessionId, browserKey } = await this.requireInteractiveOwned(targetId, "change the stack depth of");
     const windowId = await this.windowIdOf(h, id);
     if (windowId === undefined) throw new Error("Could not find the window of this tab.");
     for (const t of await this.liveTargets(h)) {
@@ -3236,7 +3769,11 @@ export class Companion {
    * did not launch (an attached browser, such as the user's own) is never stopped here, and neither is a
    * browser that still holds any other page.
    */
-  private async stopEmptyLaunchedBrowsers(keys: Iterable<BrowserKey>): Promise<Array<Record<string, unknown>>> {
+  private async stopEmptyLaunchedBrowsers(
+    keys: Iterable<BrowserKey>,
+    just_closed_ids: Iterable<string> = [],
+  ): Promise<Array<Record<string, unknown>>> {
+    const just_closed = new Set(just_closed_ids);
     const out: Array<Record<string, unknown>> = [];
     const primaryKey = this.tryPrimaryBrowserKey() ?? "custom";
     for (const key of new Set(keys)) {
@@ -3245,19 +3782,46 @@ export class Companion {
       const running = await mgr.findRunning().catch(() => undefined);
       if (!running) continue;
       const verified = this.lookupVerifiedOwnedRecord(key);
-      if (!verified || verified.pid !== running.pid) continue;
-      let h: BrowserHandle;
-      try { h = await mgr.connect(); } catch { continue; }
-      let pages: Array<{ targetId: string; type: string; url: string }>;
-      try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
-      // Give the browser a moment to finish closing targets.
-      if (pages.length > 0) {
-        await sleep(300);
-        try { pages = (await this.liveTargets(h)).filter((t) => t.type === "page"); } catch { continue; }
+      const same_companion = Boolean(verified && (
+        verified.pid === running.pid ||
+        (verified.companionId && running.companionId && verified.companionId === running.companionId)
+      ));
+      if (!same_companion) continue;
+      const owned_on_key = this.ownership.list().filter((t) => (t.browser ?? primaryKey) === key);
+      let h: BrowserHandle | undefined;
+      try { h = await mgr.connect(); } catch { h = undefined; }
+      let pages: Array<{ targetId: string; type: string; url: string }> = [];
+      if (h) {
+        try {
+          pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+        } catch {
+          // AG-INC-050: Closing the last Firefox BiDi tab can close the last window so getTree fails while
+          // the BiDi holder/browser process is still alive. If no owned tabs remain on this browser, treat as empty.
+          if (owned_on_key.length > 0) continue;
+          pages = [];
+        }
+        // Give the browser a moment to finish closing targets.
+        if (pages.length > 0) {
+          await sleep(300);
+          try {
+            pages = (await this.liveTargets(h)).filter((t) => t.type === "page");
+          } catch {
+            if (owned_on_key.length > 0) continue;
+            pages = [];
+          }
+        }
+      } else if (owned_on_key.length > 0) {
+        continue;
       }
       const starters = new Set(mgr.getStarterTargetIds());
-      const leftoverOnly = pages.every((t) => !this.ownership.isOwned(t.targetId) && (starters.has(t.targetId) || STARTER_URLS.has((t.url ?? "").trim())));
-      if (!leftoverOnly) continue;
+      // AG-INC-050: Firefox WebDriver BiDi refuses to close the last browsingContext in a browser, leaving
+      // that just-closed owned tab in getTree(). Treat targets we just closed as leftover when 0 owned tabs remain.
+      const leftover_only = pages.every(
+        (t) =>
+          !this.ownership.isOwned(t.targetId) &&
+          (just_closed.has(t.targetId) || starters.has(t.targetId) || is_starter_url(t.url)),
+      );
+      if (!leftover_only) continue;
       const r = await mgr.stop();
       if (r.stopped) {
         for (const t of this.ownership.list()) {
@@ -3302,7 +3866,7 @@ export class Companion {
     }
     const keys = this.browserKeysOf( [targetId]);
     const closed = await this.closeIds([targetId]);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3310,7 +3874,7 @@ export class Companion {
     const ids = this.ownership.byTag(tag).map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { tag, closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3318,7 +3882,7 @@ export class Companion {
     const ids = this.ownership.list().map((t) => t.targetId);
     const keys = this.browserKeysOf(ids);
     const closed = await this.closeIds(ids);
-    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys);
+    const stoppedEmptyBrowsers = await this.stopEmptyLaunchedBrowsers(keys, closed);
     return { closed, count: closed.length, ...(stoppedEmptyBrowsers.length ? { stoppedEmptyBrowsers } : {}) };
   }
 
@@ -3534,7 +4098,11 @@ export class Companion {
     });
   }
 
-  async typeText(targetId: string | undefined, p: { text: string; selector?: string; clear?: boolean; submit?: boolean }): Promise<Record<string, unknown>> {
+  async typeText(
+    targetId: string | undefined,
+    p: { text: string; selector?: string; clear?: boolean; submit?: boolean },
+    opts?: { abort_if_sensitive?: boolean },
+  ): Promise<Record<string, unknown>> {
     let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
     try {
       owned = await this.requireInteractiveOwned(targetId, "type text into");
@@ -3547,8 +4115,28 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = owned;
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
+    const recording = this.is_recording_script(id);
+    const abort_if_sensitive = Boolean(opts?.abort_if_sensitive);
+    const guard_keys = recording || abort_if_sensitive;
+    let recorded_sensitive = false;
+    let recorded_reason = "";
+    const check_now = async (sel?: string, frame_id?: string): Promise<void> => {
+      if (!guard_keys) return;
+      if (!abort_if_sensitive && recorded_sensitive) return;
+      const cur_sid = this.sessions.get(id) ?? sessionId;
+      const effective_sel = sel ?? (frame_id ? `xframe=${frame_id} >> ` : undefined);
+      const sens = frame_id && !sel
+        ? await this.check_frame_active_sensitivity(h, cur_sid, id, frame_id)
+        : await this.check_target_sensitivity(h, cur_sid, id, effective_sel);
+      if (sens.sensitive) {
+        if (abort_if_sensitive) throw new SensitiveTargetError(sens.reason);
+        recorded_sensitive = true;
+        recorded_reason = sens.reason;
+      }
+    };
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
+      if (p.selector) await check_now(p.selector);
       const txm = p.selector && !this.isBidi(h) ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(p.selector) : null;
       const tFrame = txm && (await this.isOopif(h, sessionId, txm[1])) ? txm : null;
       if (tFrame) {
@@ -3561,6 +4149,7 @@ export class Companion {
   f.el.focus();
   const root = f.el.getRootNode(); return root.activeElement === f.el || f.el.contains(root.activeElement);`));
         if (!ok) throw new Error(`Could not focus element for typing: ${p.selector}`);
+        await check_now(undefined, tFrame[1]);
         if (p.clear) {
           await this.evalInFrame(h, sessionId, tFrame[1], withHelpers(`
   const f = bcmFind(${jsString(tFrame[2])});
@@ -3568,15 +4157,19 @@ export class Companion {
   return true;`));
           await this.pressKeyOn(h, fsid, "Delete");
         }
-        for (const ch of Array.from(p.text)) {
+        const chars = Array.from(p.text);
+        for (let idx = 0; idx < chars.length; idx++) {
+          if (idx > 0) await check_now(undefined, tFrame[1]);
+          const ch = chars[idx];
           if (ch === "\n") { await this.pressKeyOn(h, fsid, "Enter"); continue; }
-          if (ch === "\t") { await this.pressKeyOn(h, fsid, "Tab"); continue; }
+          if (ch === "\t") { await this.pressKeyOn(h, fsid, "Tab"); await check_now(undefined, tFrame[1]); continue; }
           const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
           await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, fsid);
           await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, fsid);
         }
+        await check_now(undefined, tFrame[1]);
         if (p.submit) await this.pressKeyOn(h, fsid, "Enter");
-        return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+        return { targetId: id, typedChars: chars.length, submitted: !!p.submit };
       }
       if (p.selector) {
         const pt = await this.point(h, sessionId, { selector: p.selector });
@@ -3586,25 +4179,29 @@ export class Companion {
         await sleep(30);
       }
       await this.cursorHide(h, sessionId);
+      await check_now();
       if (p.clear) {
         await this.evaluate(h, sessionId, '(() => { const a = document.activeElement; if (a && typeof a.select === "function") a.select(); })()');
         await this.pressKeyOn(h, sessionId, "Delete");
       }
-      for (const ch of Array.from(p.text)) {
+      const chars = Array.from(p.text);
+      for (let idx = 0; idx < chars.length; idx++) {
+        if (idx > 0) await check_now();
+        const ch = chars[idx];
         if (ch === "\n") { await this.pressKeyOn(h, sessionId, "Enter"); continue; }
-        if (ch === "\t") { await this.pressKeyOn(h, sessionId, "Tab"); continue; }
+        if (ch === "\t") { await this.pressKeyOn(h, sessionId, "Tab"); await check_now(); continue; }
         const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
         await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, sessionId);
         await h.client.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, windowsVirtualKeyCode: vk }, sessionId);
       }
+      await check_now();
       if (p.submit) await this.pressKeyOn(h, sessionId, "Enter");
       await this.borderPulse(h, sessionId, 450);
-      return { targetId: id, typedChars: Array.from(p.text).length, submitted: !!p.submit };
+      return { targetId: id, typedChars: chars.length, submitted: !!p.submit };
     });
     if (this.is_recording_script(id)) {
-      const sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id, p.selector);
-      if (sens.sensitive) {
-        this.append_script_step(id, (n) => make_person_enters_type_step(n, p.selector, sens.reason));
+      if (recorded_sensitive) {
+        this.append_script_step(id, (n) => make_person_enters_type_step(n, p.selector, recorded_reason));
       } else {
         this.append_script_step(id, (n) => ({
           step: n,
@@ -3619,7 +4216,12 @@ export class Companion {
     return { ...res, pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before) };
   }
 
-  async pressKey(targetId: string | undefined, key: string, modifiers: string[] = []): Promise<Record<string, unknown>> {
+  async pressKey(
+    targetId: string | undefined,
+    key: string,
+    modifiers: string[] = [],
+    opts?: { abort_if_sensitive?: boolean },
+  ): Promise<Record<string, unknown>> {
     let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
     try {
       owned = await this.requireInteractiveOwned(targetId, "send key to");
@@ -3632,17 +4234,35 @@ export class Companion {
     const { h, targetId: id, sessionId, browserKey } = owned;
     await this.enableObservers(h, browserKey, id, sessionId);
     const before = await this.pageSnapshot(h, id, sessionId);
+    const recording = this.is_recording_script(id);
+    const abort_if_sensitive = Boolean(opts?.abort_if_sensitive);
+    let recorded_sensitive = false;
+    let recorded_reason = "";
     const res = await this.withWorkingTitle(h, id, sessionId, async () => {
       await this.borderPulse(h, sessionId, 450);
       await this.cursorHide(h, sessionId);
+      if (recording || abort_if_sensitive) {
+        const pre_sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id);
+        if (pre_sens.sensitive) {
+          if (abort_if_sensitive) throw new SensitiveTargetError(pre_sens.reason);
+          recorded_sensitive = true;
+          recorded_reason = pre_sens.reason;
+        }
+      }
       const parsed = parse_press_key(key, modifiers);
       await this.pressKeyOn(h, sessionId, key, modifiers);
+      if (recording && !recorded_sensitive) {
+        const post_sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id);
+        if (post_sens.sensitive) {
+          recorded_sensitive = true;
+          recorded_reason = post_sens.reason;
+        }
+      }
       return { targetId: id, key: parsed.key, modifiers: parsed.modifiers };
     });
     if (this.is_recording_script(id)) {
-      const sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id);
-      if (sens.sensitive) {
-        this.append_script_step(id, (n) => make_person_enters_press_key_step(n, sens.reason));
+      if (recorded_sensitive) {
+        this.append_script_step(id, (n) => make_person_enters_press_key_step(n, recorded_reason));
       } else {
         this.append_script_step(id, (n) => ({
           step: n,
@@ -3794,6 +4414,14 @@ export class Companion {
   // ============================================================================================
 
   private observations = new Map<string, TabObservation>();
+  /** Geolocation permissions granted by set_emulation, refcounted per browser scope, origin and owned tab. */
+  private readonly geo_grants = new GeoGrantTracker();
+  /** Grants loaded from disk that a previous companion process left behind (crash/kill). */
+  private readonly stale_geo_grants = new Set<string>();
+  private stale_geo_reconcile: Promise<void> = Promise.resolve();
+  private geo_grants_loading = false;
+  /** Grants file already loaded by this process; a later launch_browser on the same profile must not reload it over live state. */
+  private geo_grants_loaded_path: string | null = null;
   private downloadConfigured = new WeakSet<object>();
   private downloadDirs = new Map<string, string>();
 
@@ -3871,58 +4499,101 @@ export class Companion {
     const o = this.obs(tid);
     const locked = Boolean(this.privacyLocks.get(tid)?.locked) || Boolean(detectSensitiveUrl(this.ownership.get(tid)?.url));
     if (method === "Page.javascriptDialogOpening") {
-      o.dialog = {
+      const dialog_url = this.ownership.get(tid)?.url;
+      // AG-INC-048: Chromium decides from the browser-side DOM baseline and the mutations delivered before
+      // this event (Blink emits them synchronously). Firefox re-checks live in a BiDi sandbox while open.
+      this.dialog_fresh.set(tid, this.isBidi(h) ? "unverified" : this.chromium_dialog_baseline_clean(tid) ? "clean" : "unverified");
+      // AG-INC-048: keep the text only while it is unverified; output paths redact unless freshly verified clean.
+      const original: DialogInfo = {
         type: String(params?.type ?? "alert"),
-        message: locked ? "[hidden while privacy lock is on]" : sanitizeText(String(params?.message ?? ""), 500),
-        ...(params?.defaultPrompt && !locked ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
+        message: sanitizeText(String(params?.message ?? ""), 500),
+        ...(params?.defaultPrompt ? { defaultPrompt: sanitizeText(String(params.defaultPrompt), 200) } : {}),
         openedAt: new Date().toISOString(),
       };
+      // Redact at capture unless the document had already passed a clean DOM check; never keep text of a locked tab.
+      if (locked || detectSensitiveUrl(dialog_url)) {
+        this.dialog_original.delete(tid);
+        o.dialog = this.redact_dialog_info(original, true);
+      } else {
+        // Keep the original privately; store it in the clear only when already verified clean for this dialog.
+        this.dialog_original.set(tid, original);
+        const verified_clean = this.privacy_dom_checked(tid, dialog_url) && this.dialog_fresh.get(tid) === "clean";
+        o.dialog = verified_clean ? { ...original } : this.redact_dialog_info(original, true);
+      }
       return;
     }
-    if (method === "Page.javascriptDialogClosed") { o.dialog = undefined; return; }
+    if (method === "Page.javascriptDialogClosed") {
+      o.dialog = undefined;
+      this.dialog_fresh.delete(tid);
+      this.dialog_original.delete(tid);
+      return;
+    }
     if (method === "Inspector.targetCrashed" || method === "Target.targetCrashed") { o.crashed = true; return; }
     if (method === "Page.frameNavigated" && !params?.frame?.parentId) { o.crashed = false; this.main_world_labelled.delete(tid); }
     // AG-CR-024: nothing is captured while the privacy lock is on.
     if (locked) { o.pendConsole = []; o.pendNetwork = []; return; }
-    if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId && !params?.sameDocument && !params?.frame?.sameDocument) {
       // A main-frame navigation: entries still waiting for their privacy check cannot be attributed safely.
       o.navSeq++;
       o.pendConsole = [];
       o.pendNetwork = [];
+      // AG-CR-191: the previous document's private-interval cutoff does not carry into the new document.
+      // Its pending entries were just dropped, and already-delivered console events are de-duplicated by stamp.
+      // A same-document fragment navigation keeps the same document, so its cutoff and watcher stay.
+      this.private_until_ms.delete(tid);
+      this.privacy_watch_installed.delete(tid);
     }
     const isLog = method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded" || method.startsWith("Network.");
     if (!isLog) return;
     if (method.startsWith("Network.") && method !== "Network.requestWillBeSent" && o.droppedRequests.has(String(params?.requestId ?? ""))) return;
     if ((method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") && typeof params?.timestamp === "number") {
-      // AG-INC-046: Runtime.enable replays earlier console messages; skip ones already stored.
-      const stamp = method + ":" + params.timestamp;
+      // AG-INC-046 + AG-INC-050: Runtime.enable replays earlier console messages; include level + text so
+      // distinct Firefox BiDi log.entryAdded events emitted in the same millisecond (e.g. console.log + console.warn)
+      // are never dropped as duplicate replays.
+      const detail = method === "Runtime.consoleAPICalled"
+        ? String(params?.type ?? "log") + ":" + consoleArgsText(params?.args)
+        : String(params?.exceptionDetails?.text ?? "");
+      const stamp = method + ":" + params.timestamp + ":" + detail;
       let seen = this.console_seen_stamps.get(tid);
       if (!seen) { seen = new Set(); this.console_seen_stamps.set(tid, seen); }
       if (seen.has(stamp)) return;
       seen.add(stamp);
       if (seen.size > 4000) seen.delete(seen.values().next().value as string);
     }
+    const note_console_time = (entry: object, ts: unknown) => {
+      if (typeof ts === "number" && Number.isFinite(ts)) this.log_emitted_at_ms.set(entry, ts);
+    };
     if (method === "Runtime.consoleAPICalled") {
-      o.pendConsole.push({ at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) });
+      const entry = { at: new Date().toISOString(), level: String(params?.type ?? "log"), text: sanitizeText(consoleArgsText(params?.args)) };
+      note_console_time(entry, params?.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Runtime.exceptionThrown") {
       const d = params?.exceptionDetails ?? {};
-      o.pendConsole.push({
+      const entry = {
         at: new Date().toISOString(), level: "pageerror",
         text: sanitizeText(String(d.exception?.description ?? d.text ?? "Uncaught error")),
         ...(d.url ? { url: sanitizeUrl(d.url) } : {}),
         ...(typeof d.lineNumber === "number" ? { line: d.lineNumber + 1 } : {}),
-      });
+      };
+      note_console_time(entry, params?.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Log.entryAdded") {
       const e = params?.entry ?? {};
-      o.pendConsole.push({ at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) });
+      const entry = { at: new Date().toISOString(), level: String(e.level ?? "info"), text: sanitizeText(String(e.text ?? "")), ...(e.url ? { url: sanitizeUrl(e.url) } : {}) };
+      note_console_time(entry, e.timestamp);
+      o.pendConsole.push(entry);
     } else if (method === "Network.requestWillBeSent") {
-      o.pendNetwork.push({
+      const entry = {
         id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(),
         method: String(params?.request?.method ?? "GET"),
         url: sanitizeUrl(params?.request?.url),
         ...(params?.type ? { type: String(params.type) } : {}),
         ...(params?.redirectResponse ? { status: params.redirectResponse.status } : {}),
-      });
+      };
+      // CDP wallTime is epoch seconds; BiDi timestamp is epoch milliseconds.
+      if (typeof params?.wallTime === "number" && Number.isFinite(params.wallTime)) this.log_emitted_at_ms.set(entry, params.wallTime * 1000);
+      else if (typeof params?.timestamp === "number" && Number.isFinite(params.timestamp)) this.log_emitted_at_ms.set(entry, params.timestamp);
+      o.pendNetwork.push(entry);
     } else {
       o.pendNetwork.push({ id: String(params?.requestId ?? ""), at: new Date().toISOString(), startedAt: Date.now(), method: "", url: "", failed: "__update__:" + method + ":" + JSON.stringify({ s: params?.response?.status, t: params?.type, e: params?.errorText }) });
     }
@@ -3946,33 +4617,164 @@ export class Companion {
    * AG-CR-024: boolean-only privacy probe that also reports whether a private field was present at any
    * moment since the previous probe (sticky page watch), including cross-site frames.
    */
+  private note_private_until(targetId: string, until: unknown): void {
+    if (typeof until !== "number" || !Number.isFinite(until)) return;
+    const prev = this.private_until_ms.get(targetId) ?? 0;
+    if (until > prev) this.private_until_ms.set(targetId, until);
+  }
+
+  /**
+   * AG-CR-191 review follow-up: the page can tamper with its own Date.now or the watcher state, so the
+   * page-supplied private_until_ms is never trusted to zero, omit, or lower the cutoff.
+   * - When the probe reports a private field now or seen since the last probe, the cutoff is at least the
+   *   companion's own clock: page time can only extend it.
+   * - A supplied value that is not a positive finite number is treated as tampering and fails closed to the
+   *   companion clock, but only while no cutoff is stored yet, so later clean probes cannot keep advancing
+   *   the cutoff and hide benign logs emitted after the private interval.
+   * - A clean probe with a normal historical value only records that value (never the companion clock).
+   */
+  private record_private_until(
+    targetId: string,
+    res: { private_until_ms?: number | null } | null | undefined,
+    seen_or_now: boolean,
+  ): void {
+    const companion_now = Date.now();
+    const page_until = res?.private_until_ms;
+    const supplied = page_until !== null && page_until !== undefined;
+    const positive_finite = typeof page_until === "number" && Number.isFinite(page_until) && page_until > 0;
+    // AG-CR-191 review follow-up: a page-supplied time is capped near the companion clock, so a page that
+    // sets Date.now to a huge value cannot push the cutoff into the far future and blind capture.
+    const capped_page_until = positive_finite ? Math.min(page_until, companion_now + MAX_PAGE_CLOCK_SKEW_MS) : null;
+    if (seen_or_now) {
+      this.note_private_until(targetId, capped_page_until !== null ? Math.max(companion_now, capped_page_until) : companion_now);
+      return;
+    }
+    if (supplied && !positive_finite) {
+      if (!this.private_until_ms.has(targetId)) this.note_private_until(targetId, companion_now);
+      return;
+    }
+    // A clean probe never extends the cutoff into the future: otherwise repeated clean probes while the
+    // page keeps a huge clock would keep pushing the cutoff forward.
+    if (typeof page_until === "number" && capped_page_until !== null && page_until <= companion_now + MAX_PAGE_CLOCK_SKEW_MS) this.note_private_until(targetId, capped_page_until);
+  }
+
+  /** Evaluate PRIVACY_WATCH_SCRIPT outside the page's main world. Never enables the CDP Runtime domain. */
+  private async eval_privacy_watch_isolated<T>(h: BrowserHandle, sessionId: string): Promise<T> {
+    if (this.isBidi(h)) {
+      const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+        "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), sandbox: "bcm_priv", returnByValue: true, awaitPromise: true }, sessionId);
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+      return r.result.value as T;
+    }
+    const tree = await h.client.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
+    const world = await h.client.send<{ executionContextId: number }>(
+      "Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: "bcm_priv" }, sessionId);
+    const r = await h.client.send<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+      "Runtime.evaluate", { expression: privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), contextId: world.executionContextId, returnByValue: true, awaitPromise: true }, sessionId);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result.value as T;
+  }
+
   private async probePrivate(h: BrowserHandle, targetId: string, sessionId: string): Promise<{ now: boolean; seen: boolean; failed: boolean }> {
-    if (this.privacyLocks.get(targetId)?.locked) return { now: true, seen: true, failed: false };
+    if (this.privacyLocks.get(targetId)?.locked) {
+      this.note_private_until(targetId, Date.now());
+      return { now: true, seen: true, failed: false };
+    }
     if (this.observations.get(targetId)?.dialog) return { now: false, seen: false, failed: true };
     const url = await this.getTargetUrl(h, targetId).catch(() => undefined);
-    if (detectSensitiveUrl(url)) return { now: true, seen: true, failed: false };
+    if (detectSensitiveUrl(url)) {
+      this.note_private_until(targetId, Date.now());
+      return { now: true, seen: true, failed: false };
+    }
     let now = false, seen = false;
     try {
-      const res = await this.evaluate<{ reason?: string | null; crossOriginFrames?: string[]; seen?: boolean }>(h, sessionId, PRIVACY_WATCH_SCRIPT);
-      now = Boolean(res?.reason);
-      seen = Boolean(res?.seen) || now;
-      if (res?.crossOriginFrames?.length) {
-        for (const src of res.crossOriginFrames) if (detectSensitiveUrl(src)) { now = true; seen = true; }
+      type watch_result = { reason?: string | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null };
+      await this.ensure_privacy_preload(h, sessionId);
+      const expect_installed = this.privacy_watch_installed.has(targetId);
+      const res = await this.evaluate<watch_result>(h, sessionId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, expect_installed, this.privacy_watch_read_token));
+      // AG-CR-191 delta #3: probe() returns null when the read token does not match; fail closed.
+      if (!res || typeof res !== "object") throw new Error("privacy watch unavailable");
+      this.privacy_watch_installed.add(targetId);
+      // AG-CR-191: the same watcher also runs in an isolated world (Chromium) / BiDi sandbox (Firefox), whose
+      // globals and Date the page cannot reach. It catches light-DOM transients even if the page deletes or
+      // rewrites the main-world watcher state. The main-world watcher stays authoritative for late
+      // attachShadow hooks, which an isolated realm cannot intercept.
+      const iso = await this.eval_privacy_watch_isolated<watch_result>(h, sessionId).catch(() => null);
+      now = Boolean(res?.reason) || Boolean(iso?.reason);
+      seen = Boolean(res?.seen) || Boolean(iso?.seen) || now;
+      this.record_private_until(targetId, res, Boolean(res?.reason) || Boolean(res?.seen));
+      if (iso) this.record_private_until(targetId, iso, Boolean(iso.reason) || Boolean(iso.seen));
+      const cross_origin_frames = [...(res?.crossOriginFrames ?? []), ...(iso?.crossOriginFrames ?? [])];
+      if (cross_origin_frames.length) {
+        for (const src of cross_origin_frames) if (detectSensitiveUrl(src)) { now = true; seen = true; this.note_private_until(targetId, Date.now()); }
         if (!now) {
           const tree = await this.frameTree(h, sessionId).catch(() => []);
           const kids = tree.filter((n) => n.depth > 0 || n.oopif);
           for (const f of kids) {
-            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean }>(h, sessionId, f.frameId, PRIVACY_WATCH_SCRIPT, 5000).catch(() => null);
+            const fr = await this.evalInFrame<{ reason?: string | null; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, f.frameId, privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token), 5000).catch(() => null);
             if (fr?.reason) now = true;
             if (fr?.reason || fr?.seen) seen = true;
+            if (fr) this.record_private_until(targetId, fr, Boolean(fr.reason || fr.seen));
           }
         }
       }
     } catch {
       return { now, seen, failed: true };
     }
-    void targetId;
+    const snap = await this.closed_shadow_snapshot_private(h, sessionId).catch(() => true);
+    if (snap) {
+      now = true;
+      seen = true;
+      this.note_private_until(targetId, Date.now());
+    }
     return { now, seen, failed: false };
+  }
+
+  /** Install the privacy watcher at document start so attachShadow is hooked before page scripts run. */
+  private async ensure_privacy_preload(h: BrowserHandle, sessionId: string): Promise<void> {
+    const source = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token);
+    // AG-CR-191 delta #3: mark registered only after registration succeeds, so a failed registration is retried.
+    if (this.isBidi(h)) {
+      if (this.privacy_preload_handles.has(h)) return;
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+      this.privacy_preload_handles.add(h);
+      return;
+    }
+    if (this.privacy_preload_sessions.has(sessionId)) return;
+    await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+    this.privacy_preload_sessions.add(sessionId);
+  }
+
+  /**
+   * AG-CR-191 delta #2: browser-side view of closed shadow roots, including declarative
+   * closed shadow roots and roots created by a pre-saved attachShadow.
+   * Does not enable Runtime and does not run page JavaScript.
+   */
+  private async closed_shadow_snapshot_private(h: BrowserHandle, sessionId: string): Promise<boolean> {
+    if (this.isBidi(h)) {
+      const tree = await this.frameTree(h, sessionId).catch(() => []);
+      const ids = tree.length ? tree.map((n) => n.frameId) : [sessionId];
+      for (const frame_id of ids) {
+        // AG-CR-191 delta #3: a scan error fails closed (private); a successful empty tree stays clean.
+        const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, sessionId).catch(() => null);
+        if (!hit || hit.tree === undefined || hit.tree === null) return true;
+        if (snapshot_has_private_field(hit.tree)) return true;
+      }
+      return false;
+    }
+    const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
+    if (!doc || doc.root === undefined || doc.root === null) return true;
+    if (snapshot_has_private_field(doc.root)) return true;
+    const tree = await this.frameTree(h, sessionId).catch(() => []);
+    for (const f of tree) {
+      if (!f.oopif) continue;
+      const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
+      if (!fsid) return true;
+      const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid).catch(() => null);
+      if (!child || child.root === undefined || child.root === null) return true;
+      if (snapshot_has_private_field(child.root)) return true;
+    }
+    return false;
   }
 
   private async flushPendingLogs(tid: string, attempt = 0): Promise<void> {
@@ -3995,8 +4797,25 @@ export class Companion {
       drop(); return;
     }
     if (pr.failed || pr.now || pr.seen) { drop(); return; }
-    for (const e of pc) pushConsole(o, e);
+    const private_until = this.private_until_ms.get(tid);
+    for (const e of pc) {
+      if (private_until !== undefined) {
+        const emitted = this.log_emitted_at_ms.get(e);
+        // Fail closed: a console entry with no emission time cannot be proven to be after the private interval.
+        if (emitted === undefined || emitted <= private_until) continue;
+      }
+      pushConsole(o, e);
+    }
     for (const n of pn) {
+      if (n.method !== "" && private_until !== undefined) {
+        const emitted = this.log_emitted_at_ms.get(n);
+        // Fail closed: a request that may have started during a private interval is dropped even if
+        // an earlier flush already consumed the sticky seen flag before this event arrived.
+        if (emitted === undefined || emitted <= private_until) {
+          o.droppedRequests.add(n.id);
+          continue;
+        }
+      }
       if (n.method !== "") {
         const { failed, ...rest } = n;
         const existing = o.network.find((x) => x.id === n.id);
@@ -4102,7 +4921,7 @@ export class Companion {
   }
 
   /** Evaluate in a frame. Top frame uses the tab session; child frames use isolated worlds (CDP) or the child context (BiDi). */
-  private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000): Promise<T> {
+  private async evalInFrame<T>(h: BrowserHandle, sessionId: string, frameId: string | undefined, expression: string, timeoutMs = 15_000, sandbox?: string): Promise<T> {
     let contextId: number | string | undefined;
     let useBidiFrame = false;
     if (frameId && this.isBidi(h)) {
@@ -4117,7 +4936,7 @@ export class Companion {
       contextId = w.executionContextId;
     }
     const r = useBidiFrame
-      ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression }, undefined, timeoutMs)
+      ? await h.client.send<any>("BCM.evaluateInFrame", { frameId, expression, ...(sandbox ? { sandbox } : {}) }, undefined, timeoutMs)
       : await h.client.send<any>("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}) }, sessionId, timeoutMs);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
     return r.result?.value as T;
@@ -4253,7 +5072,10 @@ export class Companion {
     const o = this.obs(targetId);
     if (o.dialog) {
       const inf = (await this.liveTargets(h)).find((t) => t.targetId === targetId);
-      return { url: inf?.url, dialogOpen: o.dialog, privacyLocked: Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
+      const dialog_privacy = await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId).catch(() => ({ locked: true } as PrivacyState));
+      const hidden = Boolean(dialog_privacy.locked) || await this.dialog_text_hidden(h, targetId);
+      this.redact_stored_dialog(targetId, hidden);
+      return { url: inf?.url, dialogOpen: this.redact_dialog_info(o.dialog, hidden), privacyLocked: Boolean(dialog_privacy.locked) || Boolean(this.privacyLocks.get(targetId)?.locked), crashed: Boolean(o.crashed), note: "A JavaScript dialog is open; use handle_dialog to accept or dismiss it." };
     }
     const privacy = o.crashed ? { locked: false } as PrivacyState : await this.reconcilePrivacy(h, targetId, this.sessions.get(targetId) ?? sessionId, { forceDomCheck: true }).catch(() => ({ locked: Boolean(this.privacyLocks.get(targetId)?.locked) } as PrivacyState));
     const sid = this.sessions.get(targetId) ?? sessionId;
@@ -4265,7 +5087,11 @@ export class Companion {
       ...(privacy.locked && privacy.reason ? { privacyReason: privacy.reason } : {}),
       crashed: Boolean(after.crashed),
     };
-    if (o.dialog) status.dialogOpen = o.dialog;
+    if (o.dialog) {
+      const hidden = Boolean(privacy.locked) || await this.dialog_text_hidden(h, targetId);
+      this.redact_stored_dialog(targetId, hidden);
+      status.dialogOpen = this.redact_dialog_info(o.dialog, hidden);
+    }
     if (before) status.urlChanged = (before.url ?? "") !== (after.url ?? info?.url ?? "");
     if (privacy.locked) return status; // safe metadata only while locked
     if (after.crashed) return status;
@@ -4354,7 +5180,9 @@ export class Companion {
         // Content conditions are never evaluated while locked; report them as not checked.
         for (const c of ["selector", "text", "settled"]) if (conds.includes(c)) results[c] = false;
       } else if (o.dialog) {
-        return { targetId: id, met: false, dialogOpen: o.dialog, waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
+        const hidden = locked || await this.dialog_text_hidden(h, id);
+        this.redact_stored_dialog(id, hidden);
+        return { targetId: id, met: false, dialogOpen: this.redact_dialog_info(o.dialog, hidden), waitedMs: Date.now() - started, message: "A JavaScript dialog is open; handle it with handle_dialog." };
       } else {
         try {
           if (p.selector) results.selector = await checkSelector();
@@ -4468,6 +5296,7 @@ export class Companion {
   async fillForm(
     targetId: string | undefined,
     fields: Array<{ selector?: string; label?: string; value?: string | boolean; checked?: boolean }>,
+    opts?: { abort_if_sensitive?: boolean },
   ): Promise<Record<string, unknown>> {
     let owned: { h: BrowserHandle; targetId: string; sessionId: string; browserKey: BrowserKey };
     try {
@@ -4486,7 +5315,7 @@ export class Companion {
       this.push_script_suppress(id);
       try {
         for (const f of fields) {
-          results.push(await this.fillOneField(h, id, f));
+          results.push(await this.fillOneField(h, id, f, opts));
         }
       } finally {
         this.pop_script_suppress(id);
@@ -4544,29 +5373,19 @@ export class Companion {
     h: BrowserHandle,
     id: string,
     f: { selector?: string; label?: string; value?: string | boolean; checked?: boolean },
+    opts?: { abort_if_sensitive?: boolean },
   ): Promise<Record<string, unknown>> {
     const sid = () => this.sessions.get(id) ?? "";
     const who = { ...(f.selector ? { selector: f.selector } : {}), ...(f.label ? { label: f.label } : {}) };
     if (!f.selector && !f.label) return { ...who, status: "not found", reason: "Provide selector or label." };
     if (this.privacyLocks.get(id)?.locked) return { ...who, status: "rejected", reason: "Privacy lock is on." };
+    const abort_if_sensitive = Boolean(opts?.abort_if_sensitive);
     const wanted = f.value;
     const wantChecked = f.checked ?? (typeof wanted === "boolean" ? wanted : undefined);
     // Step 1: inspect the field and perform script-safe sets (select, checkbox, radio, contenteditable) — never submits.
     const inspectExpr = withHelpers(`
-  const bcm_classify_fill_field = (node) => {
-    if (!node) return false;
-    const field_type = String(node.getAttribute("type") || "").toLowerCase();
-    if (field_type === "password") return true;
-    const ac = String(node.getAttribute("autocomplete") || "").toLowerCase();
-    const ac_last = ac.split(/\\s+/).pop() || "";
-    if (ac_last === "current-password" || ac_last === "new-password" || ac_last === "one-time-code") return true;
-    if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last)) return true;
-    const hay = [node.getAttribute("name"), node.getAttribute("id"), node.getAttribute("aria-label"), node.getAttribute("placeholder")].map((v) => String(v || "")).join(" ");
-    const pw_re = /(^|[-_.\\s])(password|passwd|passphrase|passcode|pwd|secret|token|pin)($|[-_.\\s])/i;
-    const otp_re = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
-    const card_re = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
-    return pw_re.test(hay) || otp_re.test(hay) || card_re.test(hay);
-  };
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
+  const abort_if_sensitive = ${JSON.stringify(abort_if_sensitive)};
   const wantSel = ${jsString(f.selector ?? "")};
   const wantLabel = ${jsString((f.label ?? "").trim().toLowerCase())};
   const norm = (s) => String(s || "").trim().replace(/\\s+/g, " ").toLowerCase();
@@ -4605,8 +5424,10 @@ export class Companion {
   const win = found.win || window;
   const tag = el.tagName.toLowerCase();
   const type = (el.getAttribute("type") || (tag === "input" ? "text" : "")).toLowerCase();
-  const sensitive = bcm_classify_fill_field(el);
-  const out = { tag, type, sensitive, disabled: !!(el.disabled || el.readOnly), ref: found.prefix !== undefined ? ((found.prefix ? found.prefix + " >> " : "") + bcmSelectorFor(el)) : wantSel };
+  const sens_verdict = bcm_classify_sensitive_element(el);
+  const sensitive = sens_verdict.sensitive;
+  const out = { tag, type, sensitive, sensitive_reason: sens_verdict.reason, disabled: !!(el.disabled || el.readOnly), ref: found.prefix !== undefined ? ((found.prefix ? found.prefix + " >> " : "") + bcmSelectorFor(el)) : wantSel };
+  if (abort_if_sensitive && sensitive) return { ...out, status: "paused_for_person", reason: sens_verdict.reason || "sensitive-field" };
   if (out.disabled) return { ...out, status: "rejected", reason: "Field is disabled or read-only." };
   const fire = (e, name) => e.dispatchEvent(new Event(name, { bubbles: true, composed: true }));
   const value = ${JSON.stringify(wanted ?? null)};
@@ -4667,6 +5488,7 @@ export class Companion {
     }
     const base: Record<string, unknown> = { ...who, ...(info?.ref ? { ref: info.ref } : {}), sensitive: typeof info?.sensitive === "boolean" ? info.sensitive : true };
     if (!info || info.status === "not found") return { ...base, status: "not found" };
+    if (info.status === "paused_for_person") return { ...base, sensitive: true, status: "paused_for_person", reason: info.reason ?? "sensitive-field" };
     if (info.status === "rejected") return { ...base, status: "rejected", reason: info.reason, ...(info.options ? { options: info.options } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
     if (info.status === "set") return { ...base, status: "set", ...(info.value !== undefined ? { value: base.sensitive === true ? (info.value ? "[sensitive value set]" : "") : info.value } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
 
@@ -4697,11 +5519,15 @@ export class Companion {
       const rb = await this.readBackField(h, id, info.ref).catch(() => undefined);
       if (!rb || !rb.found) return { ...base, status: "rejected", reason: "Field disappeared after setting." };
       const ok = rb.value === text;
-      const hide_x = base.sensitive === true || rb.sensitive === true;
-      return { ...base, status: ok ? "set" : "rejected", ...(hide_x ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }), ...(!ok ? { reason: "The page did not accept the value (read-back differs)." } : {}) };
+      const is_sens_x = base.sensitive === true || rb.sensitive === true;
+      return { ...base, sensitive: is_sens_x, status: ok ? "set" : "rejected", ...(is_sens_x ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }), ...(!ok ? { reason: "The page did not accept the value (read-back differs)." } : {}) };
     }
     if (!info.focused && typeof info.x === "number") {
       await this.click(id, { x: info.x, y: info.y }).catch(() => undefined);
+    }
+    if (abort_if_sensitive) {
+      const live_sens = await this.check_target_sensitivity(h, sid(), id);
+      if (live_sens.sensitive) throw new SensitiveTargetError(live_sens.reason);
     }
     const mods = this.platform === "darwin" ? ["Meta"] : ["Control"];
     if (!info.editable) {
@@ -4711,7 +5537,13 @@ export class Companion {
       await this.pressKeyOn(h, sid(), "Delete");
     } else {
       // Typing replaces the selection; for date-like inputs type digits directly.
-      for (const ch of Array.from(text)) {
+      const chars = Array.from(text);
+      for (let idx = 0; idx < chars.length; idx++) {
+        if (abort_if_sensitive && idx > 0) {
+          const live_sens = await this.check_target_sensitivity(h, sid(), id);
+          if (live_sens.sensitive) throw new SensitiveTargetError(live_sens.reason);
+        }
+        const ch = chars[idx];
         if (ch === "\n") continue; // never press Enter: fill_form must not submit
         const vk = /[a-zA-Z0-9]/.test(ch) ? ch.toUpperCase().charCodeAt(0) : 0;
         await h.client.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch, windowsVirtualKeyCode: vk }, sid());
@@ -4721,11 +5553,13 @@ export class Companion {
     await sleep(80);
     const rb = await this.readBackField(h, id, info.ref ?? f.selector ?? "").catch(() => undefined);
     if (!rb || !rb.found) return { ...base, status: "rejected", reason: "Field disappeared after typing." };
+    const is_sens = base.sensitive === true || rb.sensitive === true;
     const ok = rb.value === text || (text === "" && rb.value === "");
     return {
       ...base,
+      sensitive: is_sens,
       status: ok ? "set" : "rejected",
-      ...(base.sensitive === true || rb.sensitive === true ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }),
+      ...(is_sens ? { value: rb.value ? "[sensitive value set]" : "" } : { value: rb.value }),
       ...(!ok ? { reason: "The page did not accept the value (read-back differs)." } : {}),
     };
   }
@@ -4736,11 +5570,11 @@ export class Companion {
     const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(ref);
     if (m) { frameId = m[1]; local = m[2]; }
     const expr = withHelpers(`
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   let f; try { f = bcmFind(${jsString(local)}); } catch { f = null; }
   if (!f) return { found: false };
   const el = f.el;
-  const type = (el.getAttribute("type") || "").toLowerCase();
-  const sensitive = type === "password" || /^(cc-number|cc-csc)$/.test((el.getAttribute("autocomplete") || "").toLowerCase());
+  const sensitive = bcm_classify_sensitive_element(el).sensitive;
   if (el.isContentEditable) return { found: true, value: el.innerText.replace(/\\n$/, ""), sensitive };
   return { found: true, value: String(el.value ?? ""), sensitive };`);
     return this.evalInFrame(h, this.sessions.get(id) ?? "", frameId, expr);
@@ -4770,15 +5604,24 @@ export class Companion {
     await sleep(200);
     const ref = String(info.ref ?? "");
     const rb = await this.evalInFrame<any>(h, sid(), undefined, withHelpers(`
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   let f; try { f = bcmFind(${jsString(ref)}); } catch { f = null; }
   if (!f) return { found: false };
   const el = f.el;
+  const sensitive = bcm_classify_sensitive_element(el).sensitive;
   const hidden = el.querySelector && el.querySelector("input[type=hidden]");
   const shown = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") || String(el.value ?? "") || (hidden ? hidden.value : "");
-  return { found: true, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`)).catch(() => undefined);
+  return { found: true, sensitive, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`)).catch(() => undefined);
     const shown = String(rb?.shown ?? "");
+    const is_sens = base.sensitive === true || rb?.sensitive === true;
     const ok = Boolean(rb?.found) && (shown.toLowerCase().includes(wanted.trim().toLowerCase()) || String(rb?.value ?? "").toLowerCase() === wanted.trim().toLowerCase());
-    return { ...base, status: ok ? "set" : "rejected", value: shown, ...(ok ? {} : { reason: "The custom picker choice did not register (read-back differs)." }) };
+    return {
+      ...base,
+      sensitive: is_sens,
+      status: ok ? "set" : "rejected",
+      value: is_sens ? (shown ? "[sensitive value set]" : "") : shown,
+      ...(ok ? {} : { reason: "The custom picker choice did not register (read-back differs)." }),
+    };
   }
 
   // ---------- AG-CR-024: console & network logs ----------
@@ -5055,9 +5898,33 @@ export class Companion {
     targetId: string | undefined,
     p: { action?: "accept" | "dismiss"; promptText?: string } = {},
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "handle a dialog in");
+    const { h, targetId: id, sessionId } = p.action
+      ? await this.requireInteractiveOwned(targetId, "handle a dialog in")
+      : await this.requireOwned(targetId, "handle a dialog in");
     const o = this.obs(id);
-    if (!p.action) return { targetId: id, dialogOpen: o.dialog ?? null };
+    if (!p.action) {
+      const dialog = o.dialog ?? null;
+      if (!dialog) return { targetId: id, dialogOpen: null };
+      // AG-INC-048: metadata stays available while locked, but the dialog text never leaves a locked or unverified tab.
+      const privacy = await this.reconcilePrivacy(h, id, sessionId);
+      const hidden = Boolean(privacy.locked) || await this.dialog_text_hidden(h, id);
+      this.redact_stored_dialog(id, hidden);
+      if (hidden) {
+        return {
+          targetId: id,
+          dialogOpen: this.redact_dialog_info(dialog, true),
+          privacyLocked: true,
+        };
+      }
+      // Use the stored dialog: a dialog redacted at capture is restored above once freshly verified clean.
+      return { targetId: id, dialogOpen: this.redact_dialog_info(o.dialog ?? dialog, false) };
+    }
+    // AG-INC-050: Wait briefly for Page.javascriptDialogOpening if an action arrived right after triggering prompt/alert/confirm.
+    if (!o.dialog) {
+      for (let i = 0; i < 16 && !o.dialog; i++) {
+        await sleep(25);
+      }
+    }
     if (!o.dialog) return { targetId: id, handled: false, dialogOpen: null, message: "No dialog is open on this tab." };
     const dialog = o.dialog;
     await h.client.send("Page.handleJavaScriptDialog", { accept: p.action === "accept", ...(p.promptText !== undefined ? { promptText: p.promptText } : {}) }, sessionId);
@@ -5143,7 +6010,7 @@ export class Companion {
     targetId: string | undefined,
     p: { preset?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; touch?: boolean; orientation?: "portrait" | "landscape"; reset?: boolean },
   ): Promise<Record<string, unknown>> {
-    const { h, targetId: id, sessionId } = await this.requireOwned(targetId, "change the viewport of");
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change the viewport of");
     const o = this.obs(id);
     if (p.reset) {
       await h.client.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
@@ -5186,6 +6053,229 @@ export class Companion {
     o.viewport = { width, height, deviceScaleFactor: dsf, mobile, touch: touchApplied, ...(p.orientation ? { orientation: p.orientation } : {}) };
     const vp = await this.evaluate(h, sessionId, "({ width: innerWidth, height: innerHeight, devicePixelRatio, touchPoints: navigator.maxTouchPoints })").catch(() => undefined);
     return { targetId: id, requested: o.viewport, viewport: vp, ...(this.isBidi(h) && touch ? { note: "Touch emulation is not applied on Firefox." } : {}) };
+  }
+
+
+
+  private geo_grants_file(): string {
+    return path.join(path.dirname(this.ownership.file), "browser-companion-geo-grants.json");
+  }
+
+  private geo_grant_key(scope: string, origin: string, tab_id: string): string {
+    return scope + "\n" + origin + "\n" + tab_id;
+  }
+
+  private persist_geo_grants(): void {
+    if (this.geo_grants_loading) return;
+    const file = this.geo_grants_file();
+    try {
+      const records = this.geo_grants.records();
+      if (records.length === 0) {
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      const payload = { version: 1, companionId: this.companion_id, grants: records };
+      // Unpredictable name plus O_EXCL | O_NOFOLLOW: never write through a pre-planted file or symlink.
+      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(payload) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+    } catch {
+      /* persistence is best-effort; in-memory tracking still drives revocation */
+    }
+  }
+
+  /** Load grants persisted by a previous process so a crash/kill cannot orphan them. */
+  private load_persisted_geo_grants(): void {
+    const file = this.geo_grants_file();
+    this.geo_grants_loaded_path = file;
+    let parsed: { companionId?: string; grants?: GeoGrantRecord[] } | undefined;
+    let fd: number | undefined;
+    try {
+      if (!fs.lstatSync(file).isFile()) return; // refuse symlinks and non-regular files
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      parsed = JSON.parse(fs.readFileSync(fd, "utf8")) as { companionId?: string; grants?: GeoGrantRecord[] };
+    } catch {
+      return;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+    if (!parsed || !Array.isArray(parsed.grants)) return;
+    if (parsed.companionId && parsed.companionId !== this.companion_id) return;
+    this.geo_grants_loading = true;
+    try {
+      for (const rec of parsed.grants) {
+        if (!rec || typeof rec.scope !== "string" || typeof rec.origin !== "string" || !Array.isArray(rec.tab_ids)) continue;
+        if (!/^https?:\/\/[^/\s]+$/.test(rec.origin) || rec.scope.length > 64 || rec.origin.length > 512) continue;
+        for (const tab_id of rec.tab_ids) {
+          if (typeof tab_id !== "string" || tab_id.length === 0 || tab_id.length > 128) continue;
+          const key = this.geo_grant_key(rec.scope, rec.origin, tab_id);
+          if (this.geo_grants.origins_of_tab(rec.scope, tab_id).includes(rec.origin)) continue;
+          this.geo_grants.note_grant(rec.scope, tab_id, rec.origin);
+          this.stale_geo_grants.add(key);
+        }
+      }
+    } finally {
+      this.geo_grants_loading = false;
+    }
+  }
+
+  private queue_stale_geo_reconcile(h: BrowserHandle, browser_key: string): void {
+    if (this.stale_geo_grants.size === 0) return;
+    this.stale_geo_reconcile = this.stale_geo_reconcile
+      .then(() => this.reconcile_stale_geo_grants(h, browser_key))
+      .catch(() => undefined);
+  }
+
+  /**
+   * A previous companion process died without disconnectAll(). Its persisted grants are restored
+   * to "prompt" on reconnect, unless this process has since taken the same origin over again.
+   */
+  private async reconcile_stale_geo_grants(h: BrowserHandle, browser_key: string): Promise<void> {
+    if (this.isBidi(h)) {
+      for (const key of Array.from(this.stale_geo_grants)) {
+        if (key.startsWith(browser_key + "\n")) this.stale_geo_grants.delete(key);
+      }
+      return;
+    }
+    const stale_origins = new Set<string>();
+    for (const key of this.stale_geo_grants) {
+      const [scope, origin] = key.split("\n");
+      if (scope === browser_key && origin) stale_origins.add(origin);
+    }
+    for (const origin of stale_origins) {
+      const live_holder = this.geo_grants.records().some((rec) =>
+        rec.scope === browser_key && rec.origin === origin && rec.tab_ids.some((tab_id) => !this.stale_geo_grants.has(this.geo_grant_key(browser_key, origin, tab_id))),
+      );
+      if (!live_holder) {
+        const restored = await this.restore_geo_prompt_bounded(h, origin);
+        if (!restored) continue; // keep the persisted record so a later reconnect can retry
+      }
+      for (const tab_id of this.geo_grants.tabs_in_scope(browser_key)) {
+        const key = this.geo_grant_key(browser_key, origin, tab_id);
+        if (!this.stale_geo_grants.has(key)) continue;
+        this.stale_geo_grants.delete(key);
+        this.geo_grants.drop(browser_key, tab_id, origin);
+      }
+    }
+  }
+
+  private async with_geo_timeout<T>(work: Promise<T>, timeout_ms = 2000): Promise<T | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeout_ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Restore one origin's geolocation permission to "prompt". Returns false on error or timeout. */
+  private async restore_geo_prompt_bounded(h: BrowserHandle, origin: string): Promise<boolean> {
+    const failed = Symbol("failed");
+    const result = await this.with_geo_timeout<unknown>(
+      h.client.send("Browser.setPermission", { origin, permission: { name: "geolocation" }, setting: "prompt" }, undefined, 2000).catch(() => failed),
+    );
+    return result !== failed && result !== undefined;
+  }
+
+  /** Restore every tracked geolocation grant to "prompt" while CDP/BiDi sessions are still attached. */
+  private async revoke_tracked_geo_grants_before_detach(): Promise<void> {
+    await this.stale_geo_reconcile.catch(() => undefined);
+    const scopes = this.geo_grants.scopes();
+    if (scopes.length === 0) return;
+    await Promise.all(scopes.map(async (scope) => {
+      try {
+        const mgr = this.getManagerForKey(scope as BrowserKey);
+        if (!mgr) return;
+        const h = await this.with_geo_timeout(mgr.connect());
+        if (!h) return;
+        if (this.isBidi(h)) {
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+            for (const origin of this.geo_grants.origins_of_tab(scope, tid)) this.geo_grants.drop(scope, tid, origin);
+          }
+          return;
+        }
+        const origins = new Set<string>();
+        for (const tid of this.geo_grants.tabs_in_scope(scope)) {
+          for (const origin of this.geo_grants.origins_of_tab(scope, tid)) origins.add(origin);
+        }
+        for (const origin of origins) {
+          if (!(await this.restore_geo_prompt_bounded(h, origin))) continue;
+          for (const tid of this.geo_grants.tabs_in_scope(scope)) this.geo_grants.drop(scope, tid, origin);
+        }
+      } catch {
+        /* one broken browser must not block the others or the detach */
+      }
+    }));
+  }
+
+  /** Transport for geolocation-grant bookkeeping on a tab that may already be closing. */
+  private geo_transport(h: BrowserHandle, browser_key: string, tab_id: string): EmulationTransport {
+    const sid = this.sessions.get(tab_id);
+    return {
+      is_bidi: this.isBidi(h),
+      send: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, sid),
+      send_browser: (method, params) => h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression) => {
+        if (!sid) return undefined;
+        const val = await this.evaluate(h, sid, expression).catch(() => undefined);
+        return typeof val === "string" ? val : undefined;
+      },
+      browser_scope: browser_key,
+      geo_grants: this.geo_grants,
+      tab_id,
+    };
+  }
+
+  private async release_geo_grants_for_tab(h: BrowserHandle, browser_key: string, tab_id: string): Promise<void> {
+    if (this.geo_grants.origins_of_tab(browser_key, tab_id).length === 0) return;
+    await release_tab_geo_grants(this.geo_transport(h, browser_key, tab_id), tab_id).catch(() => undefined);
+  }
+
+  /** AG-CR-115: Per-tab emulation overrides (location, timezone, language, color_scheme, reduced_motion, offline). */
+  async set_emulation(
+    targetId: string | undefined,
+    input: EmulationInput,
+  ): Promise<EmulationResult> {
+    const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "change emulation settings on");
+    await this.stale_geo_reconcile;
+    const tab_obs = this.obs(id);
+    if (!tab_obs.emulation) tab_obs.emulation = {};
+    const transport = {
+      is_bidi: this.isBidi(h),
+      send: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, sessionId),
+      send_browser: (method: string, params?: Record<string, unknown>) =>
+        h.client.send<Record<string, unknown>>(method, params ?? {}, undefined, 5000),
+      evaluate_string: async (expression: string): Promise<string | undefined> => {
+        const val = await this.evaluate(h, sessionId, expression);
+        return typeof val === "string" ? val : undefined;
+      },
+      browser_scope: this.ownership.get(id)?.browser ?? this.tryPrimaryBrowserKey() ?? "custom",
+
+      geo_grants: this.geo_grants,
+      tab_id: id,
+    };
+    const result = await apply_emulation(id, transport, tab_obs.emulation, input);
+    if (Object.keys(result.active).length === 0 && !tab_obs.emulation.original_user_agent) {
+      tab_obs.emulation = undefined;
+    }
+    return result;
   }
 
   async recording(
@@ -5293,6 +6383,96 @@ export class Companion {
     rec.steps.push(build_step(rec.steps.length + 1));
   }
 
+  private async has_closed_shadow_root(
+    h: BrowserHandle,
+    session_id: string,
+    selector?: string,
+    label?: string,
+    explicit_frame_id?: string,
+  ): Promise<boolean> {
+    const frame_match = selector ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(selector) : null;
+    const frame_id = explicit_frame_id ?? (frame_match ? frame_match[1] : undefined);
+    const local_sel = frame_match ? frame_match[2] : selector;
+    const expr = withHelpers(`return ${build_target_element_locator_script(local_sel, local_sel ? undefined : label)};`);
+    try {
+      if (this.isBidi(h)) {
+        const res = await h.client.send<{ found?: boolean; has_shadow?: boolean; shadow_mode?: string | null }>(
+          "BCM.inspectElementShadow",
+          { frameId: frame_id ?? session_id, expression: expr },
+          session_id,
+          5000,
+        );
+        if (res?.has_shadow && res.shadow_mode !== "open") return true;
+        return false;
+      }
+      let target_sid = session_id;
+      let context_id: number | undefined;
+      if (frame_id && await this.isOopif(h, session_id, frame_id)) {
+        target_sid = await this.oopifSession(h, frame_id);
+      } else if (frame_id) {
+        const world = await h.client.send<{ executionContextId: number }>(
+          "Page.createIsolatedWorld",
+          { frameId: frame_id, worldName: "bcm", grantUniveralAccess: false },
+          session_id,
+        );
+        context_id = world.executionContextId;
+      }
+      const ev = await h.client.send<{ result?: { objectId?: string; subtype?: string }; exceptionDetails?: unknown }>(
+        "Runtime.evaluate",
+        { expression: expr, returnByValue: false, awaitPromise: false, ...(context_id !== undefined ? { contextId: context_id } : {}) },
+        target_sid,
+        5000,
+      );
+      if (ev.exceptionDetails) return true;
+      const object_id = ev.result?.objectId;
+      if (!object_id) return false;
+      try {
+        const desc = await h.client.send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
+          "DOM.describeNode",
+          { objectId: object_id, depth: 1, pierce: true },
+          target_sid,
+          5000,
+        );
+        const roots = desc?.node?.shadowRoots ?? [];
+        return roots.some((sr) => sr.shadowRootType !== "open");
+      } finally {
+        await h.client.send("Runtime.releaseObject", { objectId: object_id }, target_sid, 2000).catch(() => undefined);
+      }
+    } catch {
+      // Fail closed: if we cannot inspect whether the host has a closed shadow root, treat it as sensitive.
+      return true;
+    }
+  }
+
+  private async check_frame_active_sensitivity(
+    h: BrowserHandle,
+    session_id: string,
+    target_id: string,
+    frame_id: string,
+  ): Promise<{ sensitive: boolean; reason: string }> {
+    const lock = this.privacyLocks.get(target_id);
+    if (lock?.locked) return { sensitive: true, reason: lock.reason ?? "privacy-lock" };
+    try {
+      const expression = withHelpers(`return ${build_sensitive_target_check_script()};`);
+      const probe = await this.evalInFrame<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(
+        h,
+        session_id,
+        frame_id,
+        expression,
+      );
+      if (!probe || typeof probe.sensitive !== "boolean") return { sensitive: true, reason: "sensitivity-check-failed" };
+      if (probe.sensitive) return { sensitive: true, reason: probe.reason ?? "sensitive-field" };
+      if (probe.may_have_closed_shadow) {
+        if (await this.has_closed_shadow_root(h, session_id, undefined, undefined, frame_id)) {
+          return { sensitive: true, reason: "closed-shadow-root" };
+        }
+      }
+    } catch {
+      return { sensitive: true, reason: "sensitivity-check-failed" };
+    }
+    return { sensitive: false, reason: "" };
+  }
+
   private async check_target_sensitivity(
     h: BrowserHandle,
     session_id: string,
@@ -5307,10 +6487,15 @@ export class Companion {
       const frame_match = selector ? /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(selector) : null;
       const expression = withHelpers(`return ${build_sensitive_target_check_script(frame_match ? frame_match[2] : selector, selector ? undefined : label)};`);
       const probe = frame_match
-        ? await this.evalInFrame<{ sensitive?: boolean; reason?: string | null }>(h, session_id, frame_match[1], expression)
-        : await this.evaluate<{ sensitive?: boolean; reason?: string | null }>(h, session_id, expression);
+        ? await this.evalInFrame<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, frame_match[1], expression)
+        : await this.evaluate<{ sensitive?: boolean; reason?: string | null; may_have_closed_shadow?: boolean }>(h, session_id, expression);
       if (!probe || typeof probe.sensitive !== "boolean") return { sensitive: true, reason: "sensitivity-check-failed" };
       if (probe.sensitive) return { sensitive: true, reason: probe.reason ?? "sensitive-field" };
+      if (probe.may_have_closed_shadow) {
+        if (await this.has_closed_shadow_root(h, session_id, selector, label)) {
+          return { sensitive: true, reason: "closed-shadow-root" };
+        }
+      }
     } catch {
       // Fail closed: a probe that cannot inspect the target must not be treated as safe.
       return { sensitive: true, reason: "sensitivity-check-failed" };
@@ -5508,12 +6693,16 @@ export class Companion {
                   results,
                 };
               }
-              await this.typeText(id, {
-                text: step.text ?? "",
-                ...(step.selector ? { selector: step.selector } : {}),
-                ...(step.clear !== undefined ? { clear: step.clear } : {}),
-                ...(step.submit !== undefined ? { submit: step.submit } : {}),
-              });
+              await this.typeText(
+                id,
+                {
+                  text: step.text ?? "",
+                  ...(step.selector ? { selector: step.selector } : {}),
+                  ...(step.clear !== undefined ? { clear: step.clear } : {}),
+                  ...(step.submit !== undefined ? { submit: step.submit } : {}),
+                },
+                { abort_if_sensitive: true },
+              );
               break;
             }
             case "fill_form": {
@@ -5534,9 +6723,27 @@ export class Companion {
                     results,
                   };
                 }
+                const field_sid = this.sessions.get(id) ?? sessionId;
+                const field_privacy = await this.reconcilePrivacy(h, id, field_sid, { forceDomCheck: true });
+                if (field_privacy.locked) {
+                  const msg = `Stopped at step ${step_num} (fill_form): privacy lock is active (${field_privacy.reason ?? "sensitive page"}).`;
+                  results.push({ step: step_num, action: step.action, status: "privacy_locked", detail: msg });
+                  return {
+                    ok: false,
+                    status: "privacy_locked",
+                    target_id: id,
+                    ...(loaded_path ? { script_path: loaded_path } : {}),
+                    completed_steps,
+                    total_steps: script.steps.length,
+                    failed_step: step_num,
+                    failed_action: step.action,
+                    message: msg,
+                    results,
+                  };
+                }
                 const sens = await this.check_target_sensitivity(
                   h,
-                  this.sessions.get(id) ?? sessionId,
+                  field_sid,
                   id,
                   field.selector,
                   field.label,
@@ -5558,21 +6765,39 @@ export class Companion {
                     results,
                   };
                 }
-              }
-              const form_res = await this.fillForm(
-                id,
-                step.fields.map((f) => ({
-                  ...(f.selector ? { selector: f.selector } : {}),
-                  ...(f.label ? { label: f.label } : {}),
-                  ...(f.value !== undefined ? { value: f.value } : {}),
-                  ...(f.checked !== undefined ? { checked: f.checked } : {}),
-                })),
-              );
-              const field_results = Array.isArray(form_res.fields) ? (form_res.fields as Array<Record<string, unknown>>) : [];
-              const bad = field_results.find((fr) => fr.status !== "set");
-              if (bad) {
-                const who = String(bad.selector ?? bad.label ?? "field");
-                throw new Error(`Field "${who}" ${String(bad.status ?? "failed")}${bad.reason ? ": " + String(bad.reason) : ""}`);
+                const form_res = await this.fillForm(
+                  id,
+                  [{
+                    ...(field.selector ? { selector: field.selector } : {}),
+                    ...(field.label ? { label: field.label } : {}),
+                    ...(field.value !== undefined ? { value: field.value } : {}),
+                    ...(field.checked !== undefined ? { checked: field.checked } : {}),
+                  }],
+                  { abort_if_sensitive: true },
+                );
+                const field_results = Array.isArray(form_res.fields) ? (form_res.fields as Array<Record<string, unknown>>) : [];
+                const fr = field_results[0];
+                if (fr?.status === "paused_for_person") {
+                  const who = String(fr.selector ?? fr.label ?? "field");
+                  const msg = `Stopped at step ${step_num} (fill_form ${who}): target is sensitive (${String(fr.reason ?? "sensitive-field")}); ${PERSON_ENTERS_NOTE}.`;
+                  results.push({ step: step_num, action: step.action, status: "paused_for_person", detail: msg });
+                  return {
+                    ok: false,
+                    status: "paused_for_person",
+                    target_id: id,
+                    ...(loaded_path ? { script_path: loaded_path } : {}),
+                    completed_steps,
+                    total_steps: script.steps.length,
+                    failed_step: step_num,
+                    failed_action: step.action,
+                    message: msg,
+                    results,
+                  };
+                }
+                if (!fr || fr.status !== "set") {
+                  const who = String(fr?.selector ?? fr?.label ?? field.selector ?? field.label ?? "field");
+                  throw new Error(`Field "${who}" ${String(fr?.status ?? "failed")}${fr?.reason ? ": " + String(fr.reason) : ""}`);
+                }
               }
               break;
             }
@@ -5594,7 +6819,7 @@ export class Companion {
                   results,
                 };
               }
-              await this.pressKey(id, step.key ?? "", step.modifiers ?? []);
+              await this.pressKey(id, step.key ?? "", step.modifiers ?? [], { abort_if_sensitive: true });
               break;
             }
             case "scroll":
@@ -5640,6 +6865,23 @@ export class Companion {
           if (step_delay_ms > 0 && i + 1 < script.steps.length) await sleep(step_delay_ms);
         } catch (err) {
           const detail = (err as Error).message ?? String(err);
+          if (err instanceof SensitiveTargetError) {
+            const msg = `Stopped at step ${step_num} (${step.action}${step_selector ? " " + step_selector : ""}): target is sensitive (${err.reason}); ${PERSON_ENTERS_NOTE}.`;
+            results.push({ step: step_num, action: step.action, status: "paused_for_person", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+            return {
+              ok: false,
+              status: "paused_for_person",
+              target_id: id,
+              ...(loaded_path ? { script_path: loaded_path } : {}),
+              completed_steps,
+              total_steps: script.steps.length,
+              failed_step: step_num,
+              failed_action: step.action,
+              ...(step_selector ? { failed_selector: step_selector } : {}),
+              message: msg,
+              results,
+            };
+          }
           if (err instanceof PrivacyStandOffError) {
             const msg = `Stopped at step ${step_num} (${step.action}): privacy lock is active (${err.reason}).`;
             results.push({ step: step_num, action: step.action, status: "privacy_locked", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
@@ -5821,6 +7063,8 @@ function extractScript(maxText: number, maxEls: number): string {
 }
 
 const MAX_LOG_RETURN = 500;
+/** AG-CR-191: largest amount a page-supplied private-interval time may lead the companion clock. */
+const MAX_PAGE_CLOCK_SKEW_MS = 1000;
 
 interface FrameNode { frameId: string; parentId?: string; url: string; depth: number; oopif?: boolean }
 

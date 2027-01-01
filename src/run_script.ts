@@ -2,6 +2,18 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeUrl } from "./observe.js";
+import {
+  SENSITIVE_ELEMENT_CLASSIFIER_JS,
+  SensitiveTargetError,
+  is_sensitive_field_hint,
+  split_sensitive_tokens,
+} from "./sensitivity.js";
+export {
+  SENSITIVE_ELEMENT_CLASSIFIER_JS,
+  SensitiveTargetError,
+  is_sensitive_field_hint,
+  split_sensitive_tokens,
+};
 import { validateUrl } from "./urls.js";
 
 /**
@@ -148,70 +160,28 @@ export interface ReplayScriptResult {
   results: ReplayStepResult[];
 }
 
-const SENSITIVE_HINT_RE =
-  /(?:^|[^a-z0-9])(pass(?:word|wd|code|phrase)?|pwd|otp|totp|mfa|2fa|two[-_\s]?factor|verification[-_\s]?code|security[-_\s]?code|auth[-_\s]?code|one[-_\s]?time[-_\s]?code|cvv|cvc|csc|card[-_\s]?(?:number|num|no|code)|credit[-_\s]?card|cc[-_\s]?(?:number|csc|cvv|cvc|exp)|secret|api[-_\s]?key|access[-_\s]?token|refresh[-_\s]?token|private[-_\s]?key)(?:$|[^a-z0-9])/i;
-
-/**
- * Pure heuristic check on a selector or visible label for sensitive input fields.
- * Used as defense-in-depth alongside DOM type/autocomplete checks and tab privacy locks.
- */
-export function is_sensitive_field_hint(selector?: string, label?: string): boolean {
-  if (selector && SENSITIVE_HINT_RE.test(selector)) return true;
-  if (label && SENSITIVE_HINT_RE.test(label)) return true;
-  return false;
-}
-
-/**
- * Boolean-only in-page check for whether the targeted element (or activeElement) is a password,
- * OTP/MFA, or payment-card input. SECURITY INVARIANT: never reads .value or page text.
- * Runs in the page world, so it only classifies; callers fail closed when the probe cannot run.
- */
-export function build_sensitive_target_check_script(selector?: string, label?: string): string {
-  return `(() => {
-    const otp_re = /(^|[-_.\\s])(otp|totp|mfa|2fa|passcode|verification[-_]?code|security[-_]?code|auth[-_]?code)($|[-_.\\s])/i;
-    const card_re = /(^|[-_.\\s])(cc|card)[-_]?(number|num|no)|cardnumber|credit[-_]?card|cc[-_]?(csc|cvv|cvc)|(^|[-_.\\s])(cvv|cvc|csc)($|[-_.\\s])/i;
-    const pw_re = /(^|[-_.\\s])(password|passwd|passphrase|passcode|pwd|secret|token|pin)($|[-_.\\s])/i;
-    const sel = ${JSON.stringify(selector ?? null)};
-    const want_label = ${JSON.stringify((label ?? "").trim().toLowerCase() || null)};
-    const classify = (el) => {
-      if (!el || el === document.body || el === document.documentElement) return { sensitive: false, reason: null };
-      const type = String(el.getAttribute?.("type") || "").toLowerCase();
-      if (type === "password") return { sensitive: true, reason: "password-field" };
-      const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
-      const ac_last = ac.split(/\\s+/).pop() || "";
-      if (ac_last === "current-password" || ac_last === "new-password") return { sensitive: true, reason: "password-field" };
-      if (ac_last === "one-time-code") return { sensitive: true, reason: "mfa-otp" };
-      if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last)) return { sensitive: true, reason: "payment-card" };
-      const name = String(el.getAttribute?.("name") || "");
-      const id = String(el.getAttribute?.("id") || "");
-      const aria = String(el.getAttribute?.("aria-label") || "");
-      const ph = String(el.getAttribute?.("placeholder") || "");
-      const hay = [name, id, aria, ph].join(" ");
-      if (pw_re.test(hay)) return { sensitive: true, reason: "password-field" };
-      if (otp_re.test(hay)) return { sensitive: true, reason: "mfa-otp" };
-      if (card_re.test(hay)) return { sensitive: true, reason: "payment-card" };
-      return { sensitive: false, reason: null };
-    };
-    const deep_active = () => {
-      let el = document.activeElement;
-      const seen = new Set();
-      while (el && !seen.has(el)) {
-        seen.add(el);
-        if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
-        const tag = String(el.tagName || "").toLowerCase();
-        if (tag === "iframe" || tag === "frame") {
-          let cd = null;
-          try { cd = el.contentDocument; } catch { cd = null; }
-          if (!cd) return { blocked: true, el };
-          const inner = cd.activeElement;
-          if (!inner || inner === cd.body || inner === cd.documentElement) break;
-          el = inner;
-          continue;
-        }
-        break;
+const TARGET_LOCATOR_HELPERS_JS = String.raw`
+  const bcm_deep_active_element = () => {
+    let el = document.activeElement;
+    const seen = new Set();
+    while (el && !seen.has(el)) {
+      seen.add(el);
+      if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+      const tag = String(el.tagName || "").toLowerCase();
+      if (tag === "iframe" || tag === "frame") {
+        let cd = null;
+        try { cd = el.contentDocument; } catch { cd = null; }
+        if (!cd) return { blocked: true, reason: "cross-origin-frame", el };
+        const inner = cd.activeElement;
+        if (!inner || inner === cd.body || inner === cd.documentElement) break;
+        el = inner;
+        continue;
       }
-      return { blocked: false, el };
-    };
+      break;
+    }
+    return { blocked: false, reason: null, el };
+  };
+  const bcm_resolve_target_element = (sel, want_label) => {
     let el = null;
     if (sel) {
       try {
@@ -221,12 +191,12 @@ export function build_sensitive_target_check_script(selector?: string, label?: s
         } else {
           el = document.querySelector(sel);
         }
-      } catch { return { sensitive: true, reason: "sensitivity-check-failed" }; }
-      if (!el) return { sensitive: true, reason: "target-not-found" };
-      return classify(el);
+      } catch { return { error: "sensitivity-check-failed", el: null }; }
+      if (!el) return { error: "target-not-found", el: null };
+      return { error: null, el };
     }
     if (want_label) {
-      const norm = (v) => String(v || "").trim().replace(/\\s+/g, " ").toLowerCase();
+      const norm = (v) => String(v || "").trim().replace(/\s+/g, " ").toLowerCase();
       const cands = [];
       const collect = (root) => {
         for (const node of root.querySelectorAll("input, textarea, select, [contenteditable=true]")) cands.push(node);
@@ -255,12 +225,57 @@ export function build_sensitive_target_check_script(selector?: string, label?: s
         const sc = score(node);
         if (sc > best) { best = sc; el = node; }
       }
-      if (!el) return { sensitive: true, reason: "target-not-found" };
-      return classify(el);
+      if (!el) return { error: "target-not-found", el: null };
+      return { error: null, el };
     }
-    const active = deep_active();
-    if (active.blocked) return { sensitive: true, reason: "cross-origin-frame" };
-    return classify(active.el);
+    const active = bcm_deep_active_element();
+    if (active.blocked) return { error: active.reason || "cross-origin-frame", el: active.el };
+    return { error: null, el: active.el };
+  };
+  const bcm_can_host_closed_shadow = (el) => {
+    if (!el || el === document.documentElement) return false;
+    if (el.shadowRoot) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (!tag) return false;
+    if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "a" || tag === "option" || tag === "label" || tag === "img") {
+      return false;
+    }
+    return true;
+  };
+`;
+
+/**
+ * Boolean-only in-page check for whether the targeted element (or activeElement) is a password,
+ * OTP/MFA, WebAuthn, or payment-card input. SECURITY INVARIANT: never reads .value or page text.
+ * Also reports `may_have_closed_shadow` so the companion can inspect the node via CDP/BiDi and
+ * fail closed on uninspectable closed shadow roots.
+ */
+export function build_sensitive_target_check_script(selector?: string, label?: string): string {
+  return `(() => {
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
+${TARGET_LOCATOR_HELPERS_JS}
+    const sel = ${JSON.stringify(selector ?? null)};
+    const want_label = ${JSON.stringify((label ?? "").trim().toLowerCase() || null)};
+    const resolved = bcm_resolve_target_element(sel, want_label);
+    if (resolved.error) return { sensitive: true, reason: resolved.error, may_have_closed_shadow: false };
+    const el = resolved.el;
+    const verdict = bcm_classify_sensitive_element(el);
+    if (verdict.sensitive) return { ...verdict, may_have_closed_shadow: false };
+    return { sensitive: false, reason: null, may_have_closed_shadow: bcm_can_host_closed_shadow(el) };
+  })()`;
+}
+
+/**
+ * Returns the resolved target DOM element itself (used by CDP DOM.describeNode and BiDi
+ * includeShadowTree="all" to detect closed shadow roots on the focused/targeted host).
+ */
+export function build_target_element_locator_script(selector?: string, label?: string): string {
+  return `(() => {
+${TARGET_LOCATOR_HELPERS_JS}
+    const sel = ${JSON.stringify(selector ?? null)};
+    const want_label = ${JSON.stringify((label ?? "").trim().toLowerCase() || null)};
+    const resolved = bcm_resolve_target_element(sel, want_label);
+    return resolved.error ? null : (resolved.el || null);
   })()`;
 }
 
@@ -668,12 +683,129 @@ function nofollow_flag(): number {
   return typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
 }
 
+function nonblock_flag(): number {
+  return typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+}
+
+function directory_flag(): number {
+  return typeof fs.constants.O_DIRECTORY === "number" ? fs.constants.O_DIRECTORY : 0;
+}
+
 function assert_plain_script_file(st: fs.Stats, dest: string, action: "save" | "load"): void {
   if (st.isSymbolicLink()) {
     throw new Error(`Refusing to ${action} symbolic link script: ${dest}`);
   }
   if (!st.isFile() || st.nlink > 1) {
     throw new Error(`Refusing to ${action} script that is not a single-link regular file: ${dest}`);
+  }
+}
+
+interface PinnedScriptDirectory {
+  dir_fd: number | undefined;
+  dir_dev: number;
+  dir_ino: number;
+  dir_path: string;
+  real_root: string;
+}
+
+/**
+ * Pin the parent directory of a script file inside `real_root`.
+ * Verifies every path component from `real_root` down to `dir_path` has no symlink, opens a
+ * directory fd with O_NOFOLLOW | O_DIRECTORY (on POSIX), re-checks `realpathSync.native` after
+ * opening, and confirms `fstatSync(dir_fd)` dev/ino matches the confined canonical directory.
+ *
+ * Residual limit (L7): Node's built-in `node:fs` does not expose `openat(2)` / `renameat(2)` /
+ * `unlinkat(2)`, so a narrow kernel-level TOCTOU window remains between the re-check and the
+ * path-based `openSync`/`renameSync` syscall if a same-UID local attacker swaps the parent
+ * directory in that microsecond. Full elimination requires native `openat`/`renameat`.
+ */
+function pin_script_directory(dir_path: string, real_root: string): PinnedScriptDirectory {
+  const rel = path.relative(real_root, dir_path);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to access script directory outside ${real_root}`);
+  }
+  let cur = real_root;
+  const root_st = fs.lstatSync(cur);
+  if (root_st.isSymbolicLink() || !root_st.isDirectory()) {
+    throw new Error(`Refusing to access non-directory scripts root: ${cur}`);
+  }
+  if (rel) {
+    for (const seg of rel.split(path.sep)) {
+      if (!seg || seg === ".") continue;
+      cur = path.join(cur, seg);
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing to traverse symbolic link or non-directory in scripts path: ${cur}`);
+      }
+    }
+  }
+
+  let dir_fd: number | undefined;
+  let dir_st: fs.Stats;
+  if (process.platform === "win32") {
+    dir_st = fs.lstatSync(dir_path);
+  } else {
+    try {
+      dir_fd = fs.openSync(dir_path, fs.constants.O_RDONLY | nofollow_flag() | directory_flag());
+      dir_st = fs.fstatSync(dir_fd);
+    } catch (err) {
+      if (dir_fd !== undefined) {
+        try { fs.closeSync(dir_fd); } catch { /* already closed */ }
+      }
+      throw err;
+    }
+  }
+
+  try {
+    if (!dir_st.isDirectory()) {
+      throw new Error(`Script parent path is not a directory: ${dir_path}`);
+    }
+    const pinned: PinnedScriptDirectory = {
+      dir_fd,
+      dir_dev: dir_st.dev,
+      dir_ino: dir_st.ino,
+      dir_path,
+      real_root,
+    };
+    verify_pinned_script_directory(pinned);
+    return pinned;
+  } catch (err) {
+    if (dir_fd !== undefined) {
+      try { fs.closeSync(dir_fd); } catch { /* already closed */ }
+    }
+    throw err;
+  }
+}
+
+function verify_pinned_script_directory(pinned: PinnedScriptDirectory): void {
+  const real_dir = fs.realpathSync.native(pinned.dir_path);
+  if (real_dir !== pinned.real_root && !is_inside_root(pinned.real_root, real_dir)) {
+    throw new Error(`Refusing to access script directory that escaped ${pinned.real_root}`);
+  }
+  const current_st = fs.lstatSync(pinned.dir_path);
+  if (current_st.isSymbolicLink() || !current_st.isDirectory()) {
+    throw new Error(`Script parent directory was replaced with a symlink or non-directory: ${pinned.dir_path}`);
+  }
+  if (current_st.dev !== pinned.dir_dev || current_st.ino !== pinned.dir_ino) {
+    throw new Error(`Script parent directory changed during operation: ${pinned.dir_path}`);
+  }
+}
+
+function release_pinned_script_directory(pinned: PinnedScriptDirectory | undefined): void {
+  if (pinned && pinned.dir_fd !== undefined) {
+    try { fs.closeSync(pinned.dir_fd); } catch { /* already closed */ }
+    pinned.dir_fd = undefined;
+  }
+}
+
+function write_full_buffer_sync(fd: number, buf: Buffer): void {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+    if (written <= 0) {
+      throw new Error("Short write while saving run script.");
+    }
+    offset += written;
   }
 }
 
@@ -684,39 +816,37 @@ export function save_run_script(
 ): { saved_to: string; bytes: number } {
   const validated = validate_run_script(script);
   const dest = resolve_safe_script_path(file_path, allowed_root);
+  const real_root = fs.realpathSync.native(allowed_root);
   const dir = path.dirname(dest);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    const existing = fs.lstatSync(dest);
-    assert_plain_script_file(existing, dest, "save");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
+  const pinned = pin_script_directory(dir, real_root);
+  let fd: number | undefined;
+  let tmp_created = false;
+  const tmp = path.join(dir, `.bcm-script-${randomBytes(6).toString("hex")}.tmp`);
   const payload = JSON.stringify(validated, null, 2) + "\n";
   const buf = Buffer.from(payload, "utf8");
-  const tmp = path.join(dir, `.bcm-script-${randomBytes(6).toString("hex")}.tmp`);
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    nofollow_flag();
-  let fd: number | undefined;
   try {
-    fd = fs.openSync(tmp, flags, 0o600);
-    fs.writeSync(fd, buf, 0, buf.length, 0);
-    try { fs.fchmodSync(fd, 0o600); } catch { /* Windows does not enforce POSIX mode bits */ }
-  } catch (err) {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* already closed */ }
-      fd = undefined;
+    try {
+      const existing = fs.lstatSync(dest);
+      assert_plain_script_file(existing, dest, "save");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    try { fs.unlinkSync(tmp); } catch { /* temp may not exist */ }
-    throw err;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-  try {
-    // Re-check immediately before rename so a symlink or hard link swapped in is still refused.
+    verify_pinned_script_directory(pinned);
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      nofollow_flag();
+    fd = fs.openSync(tmp, flags, 0o600);
+    tmp_created = true;
+    write_full_buffer_sync(fd, buf);
+    try { fs.fchmodSync(fd, 0o600); } catch { /* Windows does not enforce POSIX mode bits */ }
+    fs.closeSync(fd);
+    fd = undefined;
+
+    // Re-verify parent directory and destination immediately before rename.
+    verify_pinned_script_directory(pinned);
     try {
       const existing = fs.lstatSync(dest);
       assert_plain_script_file(existing, dest, "save");
@@ -724,9 +854,21 @@ export function save_run_script(
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     fs.renameSync(tmp, dest);
+    tmp_created = false;
   } catch (err) {
-    try { fs.unlinkSync(tmp); } catch { /* already renamed or removed */ }
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+      fd = undefined;
+    }
+    if (tmp_created) {
+      try { fs.unlinkSync(tmp); } catch { /* temp may already be gone */ }
+    }
     throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    release_pinned_script_directory(pinned);
   }
   return { saved_to: dest, bytes: buf.length };
 }
@@ -736,11 +878,18 @@ export function load_run_script(
   allowed_root: string,
 ): { script_path: string; script: RunScript } {
   const dest = resolve_safe_script_path(file_path, allowed_root);
+  const real_root = fs.realpathSync.native(allowed_root);
+  const dir = path.dirname(dest);
+  if (!fs.existsSync(dir)) {
+    throw new Error(`Run script not found: ${dest}`);
+  }
+  const pinned = pin_script_directory(dir, real_root);
   let fd: number | undefined;
   let parsed: unknown;
   try {
+    verify_pinned_script_directory(pinned);
     try {
-      fd = fs.openSync(dest, fs.constants.O_RDONLY | nofollow_flag());
+      fd = fs.openSync(dest, fs.constants.O_RDONLY | nofollow_flag() | nonblock_flag());
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") throw new Error(`Run script not found: ${dest}`);
@@ -754,14 +903,23 @@ export function load_run_script(
     if (st.size > MAX_SCRIPT_BYTES) {
       throw new Error(`Run script exceeds maximum size (${MAX_SCRIPT_BYTES} bytes): ${dest}`);
     }
+    verify_pinned_script_directory(pinned);
+    const dest_st = fs.lstatSync(dest);
+    if (dest_st.isSymbolicLink() || dest_st.dev !== st.dev || dest_st.ino !== st.ino) {
+      throw new Error(`Run script changed during open: ${dest}`);
+    }
     const raw = fs.readFileSync(fd, "utf8");
     try {
       parsed = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(`Failed to parse run script JSON (${dest}): ${(err as Error).message}`);
+    } catch {
+      // L9: never echo file contents in JSON parse errors.
+      throw new Error(`Failed to parse run script JSON (${path.basename(dest)}): invalid JSON syntax.`);
     }
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    release_pinned_script_directory(pinned);
   }
   return { script_path: dest, script: validate_run_script(parsed) };
 }

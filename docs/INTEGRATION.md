@@ -161,8 +161,8 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only | Extra browser `Origin` values allowed to call `/mcp`; requests with any other `Origin` get `403` (requests without `Origin`, i.e. non-browser clients, are allowed) |
 | `--relay <wss-url>` | `BCM_RELAY_URL` (alias `BROWSER_COMPANION_RELAY_URL`) | none | Connect outbound to a vendor-neutral `mcp-relay-v1` WebSocket relay (`ws://` only on loopback); cannot be combined with `--http` |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` (alias `BROWSER_COMPANION_RELAY_TOKEN`) | none | Sent as `Authorization: Bearer <token>` on the relay upgrade. Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
-| `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay`; requires `--e2ee-peer-pubkey`, otherwise the companion stops at startup |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required with `--e2ee`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
+| `--e2ee` | `BCM_E2EE=1` | optional on `--relay` | Encryption is always on in relay mode. `BCM_E2EE=0` is refused |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required on `--relay`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off | Take over a relay companion slot another companion holds (logged) |
 
 ## Profile slots: automatic fallback when a profile is in use (0.5.0)
@@ -259,7 +259,7 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
-This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the relay only forwards ciphertext.
+This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>`. That pins the client's key on the companion. MCP payloads are end-to-end encrypted only when both peers verify each other's pin out of band (outer transport metadata such as timing, frame sizes, and correlation IDs remains visible to the relay). Without the client-side pin, a relay could substitute the companion key. The only supported way to use relay mode is the local stdio MCP bridge: `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey> [--instance <name>]` (run with `--print-client-pubkey` first to pass the bridge's X25519 key to the companion's `--e2ee-peer-pubkey`; rotate the companion's lasting Ed25519 identity key only with `rotate-identity --confirm` and update the bridge with `--pin <new> --replace-pin`). Clients that do not pin the companion key are unsupported and unsafe. Never use the relay status field `companionPubKey` as the pin.
 Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
@@ -358,7 +358,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). `--e2ee` is optional. A missing pin is refused. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (which verifies the companion's `e2ee_kx_v2` Ed25519 identity signature and saves the pin in an owner-only `0600` file). Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and decrypt the client's requests. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Cross-Browser QA Workflow (Multi-Browser Mode)
@@ -428,6 +428,33 @@ On Linux GNOME Wayland (GNOME Shell 45–51), `focus_tab` and foreground `open_t
 - Background windows & stack depth (helper v4): PID-only matching, click/focus unpins background windows, and `KeepBehind` disarms after 1 window. `open_tab` with `newWindow: true` and `focusMode: "background"` places the window at the bottom of the window stack and keeps it at the bottom across subsequent window restacks (without minimising it). `set_window_stack` uses `SetWindowStack(pid, titleHint, depth)` to place an owned window at any 0-based depth from the top, or pin it to `"bottom"`. Without helper v3 (or off GNOME Wayland), background windows and `depth: "bottom"` fall back to minimising and report `window_placement: "minimized_fallback"`.
 - Immediate fallback: When the helper is absent or not yet active in the current session, `focus_tab` falls back to `org.freedesktop.Notifications.Notify` with zero logoff (`notified: true`). Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
+### Per-Tab Emulation (`set_emulation`)
+
+Use `set_emulation` to test locale, geo, dark mode, reduced motion, or offline behaviour on a single owned tab without affecting other tabs:
+
+```json
+{
+  "targetId": "<owned-tab-id>",
+  "location": { "latitude": 51.5074, "longitude": -0.1278, "accuracy": 15 },
+  "timezone": "Europe/London",
+  "language": "en-GB",
+  "color_scheme": "dark",
+  "reduced_motion": "reduce",
+  "offline": false
+}
+```
+
+Pass `null` (or `"system"` for media features) to clear a single override, or `{ "reset": true }` to restore every setting on that tab.
+
+| Setting | Chromium (CDP) | Firefox (WebDriver BiDi) |
+| --- | --- | --- |
+| `location` | Supported | Supported |
+| `timezone` | Supported | Supported |
+| `language` | Supported | Supported |
+| `color_scheme` | Supported | Reported in `unsupported` |
+| `reduced_motion` | Supported | Reported in `unsupported` |
+| `offline` | Supported | Supported |
+
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
 
 ---
@@ -443,3 +470,5 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 - **Security Net v1.1 Process Gate:** Every staging MR passes the mandatory **24-point Pre-Review Self-Check** (`security-standard` Section 9) followed by `Web Security SME Bot` review before staging merge. Feature branches target `staging` only; `main` merges and releases require explicit owner approval.
 
 See `docs/API.md` (`docs/api.html`), `docs/SECURITY.md` (`docs/security.html`), and `docs/LLM_TLDR.md` for full schemas and protocol details.
+
+If the relay connection drops while the bridge is waiting for an answer, the bridge exits and writes a JSON-RPC error for each request it had already sent and not yet answered: code `-32004`, `data.code` `outcome_unknown`. The message says the outcome is unknown, the action may have run, and the page state should be checked before retrying. No answer does not mean the action did not run.

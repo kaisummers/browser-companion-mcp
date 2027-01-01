@@ -6,6 +6,9 @@ import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
+import { rotate_identity_key } from "./identity_key_store.js";
+import { load_or_create_bridge_client_key } from "./pin_store.js";
+import { start_relay_bridge } from "./bridge.js";
 import { installGnomeHelper, uninstallGnomeHelper } from "./gnome-helper.js";
 import { acquireInstanceLock } from "./instance-lock.js";
 import { UserBrowserSessionManager, parse_deny_sites_list, resolve_configured_deny_sites } from "./user_browser_session.js";
@@ -18,6 +21,7 @@ import {
   derive_chromium_extension_id_from_key,
   detect_native_host_launch,
   install_native_host_manifest,
+  uninstall_native_host_manifest,
   type NativeHostBrowser,
 } from "./native_messaging_host.js";
 import { active_upload_dir_path, validate_upload_dir_config } from "./upload_guard.js";
@@ -26,8 +30,11 @@ const HELP = `browser-companion-mcp ${VERSION} - MCP server for dedicated local 
 
 Usage: browser-companion-mcp [options]
        browser-companion-mcp install-gnome-helper | uninstall-gnome-helper
-       browser-companion-mcp install-native-host --extension-id <id> [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp install-native-host [--extension-id <id>] [--browser chrome|brave|edge|chromium|all]
+       browser-companion-mcp uninstall-native-host [--browser chrome|brave|edge|chromium|all]
        browser-companion-mcp --native-host
+       browser-companion-mcp rotate-identity [--instance <name>] --confirm
+       browser-companion-mcp bridge --relay <wss-url> [--pin <fingerprint-or-pubkey>] [--instance <name>] [--relay-token <tok>] [--trust-on-first-use] [--replace-pin] [--e2ee-require-v2] [--print-client-pubkey]
 
 Browser & CDP Options:
   --browser <path>             Browser binary (env BROWSER_COMPANION_BIN)
@@ -38,6 +45,7 @@ Browser & CDP Options:
   --port <n>                   Loopback debugging port for Firefox BiDi / port mode, 0 = auto
                                (env BROWSER_COMPANION_PORT, default 9222)
   --cdp-port <n>               Opt-in TCP CDP port for Chromium-family browsers, 0 = auto (env BCM_CDP_PORT).
+  --windows-pipe-holder        Opt-in Windows zero-port named-pipe holder for Chromium-family browsers (env BCM_WINDOWS_PIPE_HOLDER=1).
                                WARNING: opens a local control port that other local programs can reach.
                                Default on Linux/macOS: detached browser holder over a private 0700/0600 Unix
                                socket + 32-byte token (Chromium --remote-debugging-pipe with zero TCP ports;
@@ -83,13 +91,29 @@ Transport Modes (default: stdio):
 
   --relay <wss-url>            Connect outbound to a vendor-neutral WebSocket MCP relay (env BCM_RELAY_URL)
   --relay-token <tok>          Bearer token for --relay auth (env BCM_RELAY_TOKEN; falls back to --token)
-  --e2ee                       Enable e2ee_v1 (X25519 + HKDF-SHA256 + AES-256-GCM) on --relay; needs --e2ee-peer-pubkey (env BCM_E2EE=1)
-  --e2ee-peer-pubkey <b64url>  Pin client 32-byte X25519 public key, required with --e2ee on --relay (implies --e2ee; env BCM_E2EE_PEER_PUBKEY)
+  --e2ee                       Optional on --relay: encryption is always on there. Local stdio/http keep the previous meaning (env BCM_E2EE=1)
+  --e2ee-peer-pubkey <b64url>  Pin client 32-byte X25519 public key, required on --relay (env BCM_E2EE_PEER_PUBKEY)
   --e2ee-require-v2            Require e2ee_v2 on --relay and reject legacy e2ee_v1 from the first frame (env BCM_E2EE_REQUIRE_V2=1)
                                Default off during the e2ee_v1 transition (P): a session that authenticates e2ee_v2 is
                                pinned to e2ee_v2 and refuses later e2ee_v1 frames, including after re-key.
   --relay-takeover             Take over the relay companion slot even if another companion is connected
                                (logged; env BCM_RELAY_TAKEOVER=1). Without it, a companion waits while the slot is in use.
+
+Pinned Relay Client Bridge & Identity Key (AG-CR-243):
+  bridge                       Run local stdio MCP client bridge over E2EE relay (only supported relay client)
+    --relay <wss-url>          Relay WebSocket URL (env BCM_RELAY_URL)
+    --pin <fp-or-pubkey>       Companion Ed25519 identity pubkey, grouped SHA-256 fingerprint, or bcm-pin-v1: code
+                               (env BCM_BRIDGE_PIN); saved per instance in owner-only 0600 file once verified
+    --instance <name>          Instance name, 1-32 chars [A-Za-z0-9_-], no dots (env BCM_INSTANCE, default "default")
+    --relay-token, --token     Bearer token for relay auth (env BCM_RELAY_TOKEN)
+    --trust-on-first-use       Prompt on /dev/tty to confirm fingerprint locally when no pin is saved (fails closed if non-interactive)
+    --replace-pin              Explicitly replace a saved pin after out-of-band key rotation (requires --pin <new>)
+    --e2ee-require-v2          Require e2ee_v2 and reject legacy e2ee_v1 frames (env BCM_E2EE_REQUIRE_V2=1)
+    --print-client-pubkey      Print this instance's bridge X25519 public key (for companion --e2ee-peer-pubkey) and exit
+
+  rotate-identity              Rotate the lasting per-instance companion Ed25519 identity key (requires --confirm)
+    --instance <name>          Instance name (env BCM_INSTANCE, default "default")
+    --confirm                  Required confirmation flag; rotating invalidates all pinned client bridges
 
 Other environment variables:
   BROWSER_COMPANION_HOST       Must be 127.0.0.1, localhost or ::1; anything else is refused
@@ -119,6 +143,100 @@ try {
     process.stdout.write(res.message);
     process.exit(0);
   }
+  if (subcmd === "rotate-identity") {
+    const argv_rest = process.argv.slice(3);
+    let instance: string | undefined = process.env.BCM_INSTANCE;
+    let confirm = false;
+    for (let i = 0; i < argv_rest.length; i++) {
+      const a = argv_rest[i];
+      const eq = a.indexOf("=");
+      const [flag, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, undefined];
+      const val = () => {
+        const v = inline ?? argv_rest[++i];
+        if (v === undefined) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (flag === "--confirm") confirm = true;
+      else if (flag === "--instance") instance = val();
+      else if (flag === "-h" || flag === "--help") {
+        process.stdout.write(HELP);
+        process.exit(0);
+      } else {
+        throw new Error(`Unknown argument for rotate-identity: ${a}`);
+      }
+    }
+    const res = await rotate_identity_key({ instance, confirm });
+    process.stdout.write(
+      `Rotated companion identity key for instance "${res.identity.instance}" (${res.identity.storage}).\n` +
+        (res.previous_fingerprint_grouped ? `Previous fingerprint sha256: ${res.previous_fingerprint_grouped}\n` : "") +
+        `New identity public key:     ${res.identity.public_key_b64}\n` +
+        `New fingerprint sha256:      ${res.identity.fingerprint_grouped}\n` +
+        `Update each client bridge out of band with: --pin "${res.identity.fingerprint_grouped}" --replace-pin\n`,
+    );
+    process.exit(0);
+  }
+  if (subcmd === "bridge") {
+    const argv_rest = process.argv.slice(3);
+    let relay_url: string | undefined = process.env.BCM_RELAY_URL;
+    let token: string | undefined = process.env.BCM_RELAY_TOKEN;
+    let pin: string | undefined = process.env.BCM_BRIDGE_PIN;
+    let instance: string | undefined = process.env.BCM_INSTANCE;
+    let trust_on_first_use = false;
+    let replace_pin = false;
+    let e2ee_require_v2 = /^(1|true|yes)$/i.test((process.env.BCM_E2EE_REQUIRE_V2 ?? "").trim());
+    let print_client_pubkey = false;
+    for (let i = 0; i < argv_rest.length; i++) {
+      const a = argv_rest[i];
+      const eq = a.indexOf("=");
+      const [flag, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, undefined];
+      const val = () => {
+        const v = inline ?? argv_rest[++i];
+        if (v === undefined) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (flag === "--relay") relay_url = val();
+      else if (flag === "--relay-token" || flag === "--token") token = val();
+      else if (flag === "--pin") pin = val();
+      else if (flag === "--instance") instance = val();
+      else if (flag === "--trust-on-first-use") trust_on_first_use = true;
+      else if (flag === "--replace-pin") replace_pin = true;
+      else if (flag === "--e2ee-require-v2") e2ee_require_v2 = true;
+      else if (flag === "--print-client-pubkey") print_client_pubkey = true;
+      else if (flag === "-h" || flag === "--help") {
+        process.stdout.write(HELP);
+        process.exit(0);
+      } else {
+        throw new Error(`Unknown argument for bridge: ${a}`);
+      }
+    }
+    if (print_client_pubkey) {
+      const pair = load_or_create_bridge_client_key({ instance });
+      process.stdout.write(pair.publicKeyBase64Url + "\n");
+      process.exit(0);
+    }
+    if (!relay_url || !relay_url.trim()) {
+      throw new Error("bridge requires --relay <wss-url> (or BCM_RELAY_URL).");
+    }
+    const handle = await start_relay_bridge({
+      relay_url,
+      token,
+      instance,
+      pin,
+      trust_on_first_use,
+      replace_pin,
+      e2ee_require_v2,
+      on_fatal_error: () => {
+        void handle.close().finally(() => process.exit(1));
+      },
+    });
+    const shutdown = () => {
+      void handle.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.stdin.resume();
+    await new Promise(() => {});
+  }
   const native_host_launch = detect_native_host_launch(process.argv.slice(2), read_pinned_user_session_extension_id());
   if (native_host_launch === "rejected_extension") {
     process.stderr.write("Refusing native-host launch from a non-pinned extension origin.\n");
@@ -137,13 +255,13 @@ try {
       ...(published_deny_sites ?? []),
     ]);
     const manager = new UserBrowserSessionManager({ deny_sites });
-    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager });
+    const host = new NativeMessagingHost({ input: process.stdin, output: process.stdout, manager, host_version: VERSION });
     host.start();
     host.set_policy_loaded(deny_sites_available);
     if (deny_sites_available) host.configure_deny_sites(deny_sites);
     else process.stderr.write("deny_sites_unavailable: published deny-sites file missing or unreadable; user-tab commands stay blocked.\n");
     const ipc_server = new NativeIpcServer(ipc_runtime_dir, ipc_session_id);
-    await ipc_server.start((msg) => host.handle_mcp_ipc_request(msg));
+    await ipc_server.start((msg, auth_ctx) => host.handle_mcp_ipc_request(msg, auth_ctx));
     const shutdown = () => {
       void ipc_server.stop().finally(() => host.close().finally(() => process.exit(0)));
     };
@@ -164,21 +282,72 @@ try {
         browser_arg = argv_rest[++i].toLowerCase();
       }
     }
+    if (extension_ids.length === 0) {
+      const pinned = read_pinned_user_session_extension_id();
+      if (pinned) extension_ids.push(pinned);
+    }
     const valid_browsers: NativeHostBrowser[] =
       browser_arg === "all"
         ? ["chrome", "brave", "edge", "chromium"]
         : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
             b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
           ));
+    if (valid_browsers.length === 0) {
+      process.stderr.write(`Unsupported --browser value "${browser_arg}". Use chrome, brave, edge, chromium, or all.\n`);
+      process.exit(1);
+    }
     const host_path = path.resolve(process.argv[1] || "browser-companion-mcp");
-    const res = install_native_host_manifest({
-      host_path,
-      extension_ids,
-      browsers: valid_browsers.length > 0 ? valid_browsers : ["chrome", "brave", "edge", "chromium"],
-    });
-    process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
-    for (const file_path of res.written) {
-      process.stdout.write(`  - ${file_path}\n`);
+    try {
+      const res = install_native_host_manifest({
+        host_path,
+        extension_ids,
+        browsers: valid_browsers,
+        write_wrapper: true,
+      });
+      process.stdout.write(`Installed Native Messaging host manifest (${res.manifest.name}):\n`);
+      if (res.wrapper_path) {
+        process.stdout.write(`  Wrapper (0755): ${res.wrapper_path}\n`);
+      }
+      for (const file_path of res.written) {
+        process.stdout.write(`  - ${file_path}\n`);
+      }
+      for (const hint of res.windows_registry_hints) {
+        process.stdout.write(`  [Windows registry] ${hint}\n`);
+      }
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`Failed to install Native Messaging host: ${(err as Error).message}\n`);
+      process.exit(1);
+    }
+  }
+  if (subcmd === "uninstall-native-host") {
+    const argv_rest = process.argv.slice(3);
+    let browser_arg = "all";
+    for (let i = 0; i < argv_rest.length; i++) {
+      if (argv_rest[i] === "--browser" && argv_rest[i + 1]) {
+        browser_arg = argv_rest[++i].toLowerCase();
+      }
+    }
+    const valid_browsers: NativeHostBrowser[] =
+      browser_arg === "all"
+        ? ["chrome", "brave", "edge", "chromium"]
+        : (browser_arg.split(",").filter((b): b is NativeHostBrowser =>
+            b === "chrome" || b === "brave" || b === "edge" || b === "chromium",
+          ));
+    if (valid_browsers.length === 0) {
+      process.stderr.write(`Unsupported --browser value "${browser_arg}". Use chrome, brave, edge, chromium, or all.\n`);
+      process.exit(1);
+    }
+    const res = uninstall_native_host_manifest({ browsers: valid_browsers });
+    process.stdout.write(`Uninstalled Native Messaging host manifests:\n`);
+    for (const file_path of res.removed) {
+      process.stdout.write(`  Removed: ${file_path}\n`);
+    }
+    if (res.wrapper_removed) {
+      process.stdout.write(`  Removed wrapper: ${res.wrapper_removed}\n`);
+    }
+    if (res.removed.length === 0 && !res.wrapper_removed) {
+      process.stdout.write(`  (No manifests found for: ${valid_browsers.join(", ")})\n`);
     }
     for (const hint of res.windows_registry_hints) {
       process.stdout.write(`  [Windows registry] ${hint}\n`);
@@ -227,6 +396,7 @@ try {
       e2eePeerPubKey: transport.e2eePeerPubKey,
       e2eeRequireV2: transport.e2ee_require_v2,
       takeover: transport.relayTakeover,
+      instance: config.instance,
       onPermanentClose: () => {
         void handle.close().finally(() => process.exit(1));
       },

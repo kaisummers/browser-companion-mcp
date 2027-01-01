@@ -80,9 +80,10 @@
       <ul>
         <li><strong>Loopback-only browser control:</strong> Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port <code>--remote-debugging-pipe</code> (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in <code>--cdp-port</code> bind strictly to <code>127.0.0.1</code>.</li>
         <li><strong>Isolated profile &amp; strict tab ownership:</strong> Launches with a dedicated profile directory (never the user's personal profile). Only tabs opened via <code>open_tab</code> can be read, driven, or closed.</li>
-        <li><strong>Automatic privacy stand-off:</strong> Pauses agent reads, clicks, typing, and screenshots on login, 2FA, passkey, OAuth, and payment surfaces until the user completes the step (hardened following <code>AG-INC-006</code>).</li>
+        <li><strong>Automatic privacy stand-off:</strong> Pauses agent reads, clicks, typing, and screenshots on login, 2FA, passkey, OAuth, and payment surfaces until the user completes the step (privacy stand-off; <code>AG-INC-006</code> is relay key substitution, not this lock).</li>
         <li><strong>Allowlisted upload boundary:</strong> <code>upload_file</code> is restricted to a single configured upload directory and refuses paths resolving to the filesystem root (<code>AG-CR-140</code>).</li>
         <li><strong>Outbound <code>wss://</code> relay with <code>e2ee_v1</code>:</strong> Cleartext <code>ws://</code> is refused off loopback. The relay token is read from <code>BCM_RELAY_TOKEN</code> (never CLI flags). When <code>--e2ee</code> is enabled, the companion performs X25519 ECDH + HKDF-SHA256 (<code>info = "mcp-relay-e2ee-v1"</code>, 32-byte zero salt) + AES-256-GCM with 12-byte random nonces, tracks seen nonces (<code>MAX_SEEN_NONCES = 10,000</code>), and <strong>requires</strong> a pinned peer public key (<code>--e2ee-peer-pubkey</code>; refused without a pin).</li>
+        <li><strong>Relay error replies and legacy format:</strong> Errors after decrypting a relay request return only a fixed code, with details encrypted when possible. Legacy <code>e2ee_v1</code> is deprecated; (P) support ends on 31 March 2027. Relay content is hidden from the relay only if the client pins the companion's public key out of band, through the pinned client bridge that is coming. Without that pin, a relay could substitute the companion key.</li>
       </ul>
     </section>
 
@@ -168,7 +169,7 @@ Auth Binding : Per-module DPoP token (RFC 8693 app_id + audience aud) + mandator
           <tbody>
             <tr>
               <td><code>AG-INC-006</code></td>
-              <td>Privacy lock and browser session isolation hardening heritage.</td>
+              <td>Relay key substitution when the peer key is not pinned. Previously listed here as the privacy lock; that citation was wrong.</td>
             </tr>
             <tr>
               <td><code>AG-CR-140</code></td>

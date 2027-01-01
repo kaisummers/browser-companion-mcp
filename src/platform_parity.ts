@@ -161,7 +161,7 @@ export interface argv_command {
 
 /** Absolute path to a Windows System32 tool, so PATH cannot redirect taskkill/powershell. */
 export function windows_system_binary(
-  name: "taskkill.exe" | "powershell.exe" | "netstat.exe",
+  name: "taskkill.exe" | "powershell.exe" | "netstat.exe" | "icacls.exe",
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir;
@@ -461,6 +461,9 @@ export function describe_transport(opts: {
 }): transport_diagnostic {
   const { platform } = opts;
   if (opts.use_pipe) {
+    if (platform === "win32") {
+      return { platform, transport: "pipe", reason: "--remote-debugging-pipe via the detached Windows named-pipe holder (no TCP port)" };
+    }
     return { platform, transport: "pipe", reason: "--remote-debugging-pipe via the detached Unix-socket holder (no TCP port)" };
   }
   if (opts.is_firefox) {

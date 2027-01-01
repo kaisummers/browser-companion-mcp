@@ -36,6 +36,16 @@ function render_tab_picker(tabs) {
 
 async function init_popup() {
   const state = await chrome.runtime.sendMessage({ action: "get_state" });
+  const ver_el = document.getElementById("ext-version");
+  if (ver_el) {
+    const v = state?.extension_version || (chrome.runtime?.getManifest?.().version ?? "");
+    ver_el.textContent = v ? "v" + v : "";
+  }
+  const warn_el = document.getElementById("version-warning");
+  if (warn_el && state?.version_mismatch && state?.host_version) {
+    warn_el.textContent = `Version mismatch: extension v${state.extension_version} vs native host v${state.host_version}. Reload the updated extension build.`;
+    warn_el.classList.remove("hidden");
+  }
   const idle_view = document.getElementById("idle-view");
   const pending_view = document.getElementById("pending-view");
   const active_view = document.getElementById("active-view");

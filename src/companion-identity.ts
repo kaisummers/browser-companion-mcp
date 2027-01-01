@@ -136,7 +136,7 @@ export function get_process_start_time(
       const out = run_sync(
         windows_system_binary("powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_START_TIME_PS_EXPR(pid)],
-        { encoding: "utf8", timeout: 3000, windowsHide: true },
+        { encoding: "utf8", timeout: 8000, windowsHide: true },
       ).trim();
       return /^\d+$/.test(out) ? out : null;
     }
@@ -177,7 +177,7 @@ export async function get_process_start_time_async(
       const { stdout } = await run_async(
         windows_system_binary("powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_START_TIME_PS_EXPR(pid)],
-        { encoding: "utf8", timeout: 3000, windowsHide: true },
+        { encoding: "utf8", timeout: 8000, windowsHide: true },
       );
       const out = stdout.trim();
       return /^\d+$/.test(out) ? out : null;
