@@ -19,6 +19,7 @@ export {
   split_sensitive_tokens,
 };
 import { validateUrl } from "./urls.js";
+import { TOOL_GROUP_BY_TOOL } from "./tool_groups.js";
 
 /**
  * AG-CR-112: save an owned tab's actions as a plain, readable JSON run script and replay it
@@ -109,6 +110,11 @@ export type RunScriptStep =
       to_x: number;
       to_y: number;
       steps?: number;
+    }
+  | {
+      step: number;
+      action: "add_network_mock" | "list_network_mocks" | "clear_network_mocks" | "request_user_browser_session" | "user_browser_tab_action" | "end_user_browser_session" | "upload_file" | "get_downloads" | "handle_dialog" | "save_pdf" | "evaluate_page" | "get_console_logs" | "get_network_logs" | "performance_trace" | "audit_page" | "set_throttling" | "record_script" | "replay_script" | "set_window_bounds" | "set_window_stack" | "hide_cursor" | "set_tab_working" | "set_handover" | "wait_for_user" | "set_viewport" | "set_emulation" | "recording" | "browser_status" | "launch_browser" | "stop_browser" | "list_browsers" | "open_tab" | "close_tab" | "close_tabs_by_tag" | "close_all_owned_tabs" | "list_owned_tabs" | "focus_tab" | "wait_for_privacy_release" | "extract_page" | "find_element" | "screenshot_tab";
+      tool_group_step: true;
     }
   | {
       step: number;
@@ -694,6 +700,10 @@ function validate_step(raw: unknown, idx: number): RunScriptStep {
       };
     }
     default:
+      // Keep a known tool name so replay can refuse it when its tool group is not loaded.
+      if (Object.prototype.hasOwnProperty.call(TOOL_GROUP_BY_TOOL, action)) {
+        return { step: step_num, action: action as "add_network_mock", tool_group_step: true };
+      }
       throw new Error(`Invalid run script: unsupported action "${action}" at step ${step_num}.`);
   }
 }

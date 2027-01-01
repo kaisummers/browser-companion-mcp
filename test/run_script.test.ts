@@ -942,6 +942,34 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     await assert_delta3_security_findings(companion, base_url);
   });
 
+  test("replay refuses a hidden-group step and runs an enabled-group step", async () => {
+    const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, tag: "tool-group" });
+    const tab_id = String(opened.targetId);
+    const hidden = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{ step: 1, action: "add_network_mock" }],
+      },
+    });
+    assert.equal(hidden.ok, false, hidden.message);
+    assert.equal(hidden.completed_steps, 0);
+    assert.match(hidden.message, /add_network_mock/);
+    assert.match(hidden.message, /network_mock/);
+    assert.match(hidden.message, /disabled by --tools/);
+    const enabled = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        start_url: `${base_url}/flow?v=1`,
+        steps: [{ step: 1, action: "click", selector: "#apply-btn" }],
+      },
+    });
+    assert.equal(enabled.ok, true, enabled.message);
+    assert.equal(enabled.completed_steps, 1);
+    await companion.closeTab(tab_id);
+  });
+
   test("refuses non-owned tab IDs for record_script and replay_script", async () => {
     await assert.rejects(() => companion.record_script("NOT-OWNED-TAB", { action: "start" }), /not owned|owned/i);
     await assert.rejects(

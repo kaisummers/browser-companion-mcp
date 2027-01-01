@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { collect_candidates, rank_candidates } from "./find_element.js";
+import { DEFAULT_TOOL_GROUPS, check_replay_step_tool_group } from "./tool_groups.js";
 import { scale_png } from "./png_scale.js";
 import {
   BROWSER_KEYS,
@@ -6854,7 +6855,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     p: { script_path?: string; script?: unknown; stop_on_error?: boolean; step_delay_ms?: number; max_duration_ms?: number },
   ): Promise<ReplayScriptResult> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(target_id, "replay a script on");
-    // TODO(AG-CR-111): once !12 lands on staging, each replay step must call check_replay_step_tool_group so replay cannot run tools from groups that are not loaded.
+    // Each replay step calls check_replay_step_tool_group so a script cannot run a tool whose group is not loaded.
     const stop_on_error = p.stop_on_error !== false;
     const step_delay_ms = Math.max(0, Math.min(p.step_delay_ms ?? 0, 5000));
 
@@ -6883,6 +6884,25 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         const step_num = i + 1;
         if (max_duration_ms !== undefined && Date.now() - replay_started >= max_duration_ms) {
           const msg = `Stopped before step ${step_num} (${step.action}): relay replay time limit reached. Next step is ${step_num}.`;
+          results.push({ step: step_num, action: step.action, status: "failed", detail: msg });
+          return {
+            ok: false,
+            status: "failed",
+            target_id: id,
+            ...(loaded_path ? { script_path: loaded_path } : {}),
+            completed_steps,
+            total_steps: script.steps.length,
+            failed_step: step_num,
+            failed_action: step.action,
+            message: msg,
+            results,
+          };
+        }
+        const group_check = check_replay_step_tool_group(step.action, this.config.tool_groups ?? DEFAULT_TOOL_GROUPS);
+        if (!group_check.allowed || ("tool_group_step" in step && step.tool_group_step)) {
+          const msg = group_check.allowed
+            ? `Stopped at step ${step_num} (${step.action}): replay cannot run this tool.`
+            : `Stopped at step ${step_num}: ${group_check.message}`;
           results.push({ step: step_num, action: step.action, status: "failed", detail: msg });
           return {
             ok: false,
