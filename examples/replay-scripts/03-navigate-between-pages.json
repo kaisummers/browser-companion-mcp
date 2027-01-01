@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "name": "Navigate between two demo pages",
+  "recorded_at": "2027-01-01T00:00:00.000Z",
+  "start_url": "http://127.0.0.1:8765/index.html",
+  "steps": [
+    {
+      "step": 1,
+      "action": "navigate_tab",
+      "url": "http://127.0.0.1:8765/index.html"
+    },
+    {
+      "step": 2,
+      "action": "wait_for",
+      "text": "Demo home page",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 3,
+      "action": "click",
+      "selector": "#to-read"
+    },
+    {
+      "step": 4,
+      "action": "wait_for",
+      "url_contains": "/read.html",
+      "text": "Demo reading page",
+      "timeout_ms": 10000
+    },
+    {
+      "step": 5,
+      "action": "click",
+      "selector": "#to-home"
+    },
+    {
+      "step": 6,
+      "action": "wait_for",
+      "text": "Demo home page",
+      "timeout_ms": 10000
+    }
+  ]
+}
