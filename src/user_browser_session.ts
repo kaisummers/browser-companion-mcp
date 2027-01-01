@@ -333,9 +333,7 @@ export function canonical_deny_rule(raw_rule: unknown): string {
     const userinfo_end = [...shown.matchAll(/@|%40/gi)].reduce((end, match) => (match.index ?? 0) + match[0].length, 0);
     if (userinfo_end > 0) {
       const scheme = /^[a-z*][a-z0-9+.*-]*:\/\//i.exec(shown)?.[0] ?? "";
-      const userinfo = shown.slice(scheme.length, userinfo_end - (shown[userinfo_end - 1] === "@" ? 1 : 3));
-      const colon = userinfo.indexOf(":");
-      shown = scheme + (colon >= 0 ? userinfo.slice(0, colon) + ":***" : userinfo) + "@" + shown.slice(userinfo_end);
+      shown = scheme + "***@" + shown.slice(userinfo_end);
     }
     throw new Error("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": " + reason + ". Use a hostname, *.domain, or an HTTP(S) URL without user information.");
   };
@@ -352,7 +350,7 @@ export function canonical_deny_rule(raw_rule: unknown): string {
     const host_reason = (): string => {
       if (!decoded) return "host is empty";
       if (rule.includes("://") && !rule.startsWith("http://") && !rule.startsWith("https://")) return "unsupported URL scheme; use http:// or https://";
-      if (decoded.includes("@")) return "rules must not contain user information; remove the user:pass@ part and keep the host, for example change https://user:x@bank.com/ to https://bank.com/";
+      if (decoded.includes("@")) return "rules must not contain user information; remove the userinfo@ part and keep the host, for example change https://***@bank.com/ to https://bank.com/";
       if (/[/\\?#]/.test(decoded)) return "host contains a path, query, fragment or encoded separator; put paths only after the host in an http:// or https:// URL";
       if (decoded.includes("%")) return "host contains repeated or invalid percent-encoding";
       if (!decoded.startsWith("[") && decoded.includes("*")) return "wildcards are only supported as a leading *.";
@@ -381,7 +379,7 @@ export function canonical_deny_rule(raw_rule: unknown): string {
     const boundary = rest.search(/[/?#]/);
     const authority = boundary < 0 ? rest : rest.slice(0, boundary);
     const suffix = boundary < 0 ? "" : rest.slice(boundary);
-    if (authority.includes("@")) return fail("URL rules must not contain user information; remove the user:pass@ part and keep the host, for example change https://user:x@bank.com/ to https://bank.com/");
+    if (authority.includes("@")) return fail("URL rules must not contain user information; remove the userinfo@ part and keep the host, for example change https://***@bank.com/ to https://bank.com/");
     const parts = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(authority);
     if (!parts) return fail("URL authority is invalid; check the host and port");
     const hostname = canonical_host(parts[1], scheme);
