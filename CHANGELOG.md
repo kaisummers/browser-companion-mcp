@@ -16,6 +16,19 @@ All notable changes to `browser-companion-mcp` are documented here.
 - Upgrade note: these --deny-sites rules were accepted before and now stop the companion at startup with exit status 1: a host followed by a path (`bank.test/login`), a host followed by a port (`bank.test:443`), a wildcard scheme (`*://bank.test/*`), and rules with a user-information prefix (`user@bank.test`, `https://user@bank.test/`), as well as hosts with empty labels. Replace them with a host (`bank.test`), a subdomain wildcard (`*.bank.test`), or an HTTP(S) URL without user information; the startup error names the rule and the reason. For a URL containing user information, remove the `user:pass@` part and keep the host: for example, change `https://user:x@bank.com/` to `https://bank.com/`.
 - The previously accepted rule `*.` no longer blocks sites written with a trailing dot; use a host rule such as `bank.test`, which blocks both `bank.test` and `bank.test.`.
 
+## [Unreleased] - launch_browser path allowlist
+
+### Security
+- `launch_browser` applies `--allowed-browsers` to binary paths as well as browser keys. Custom executables are accepted only if they match the binary the operator configured with `--browser` or `BROWSER_COMPANION_BIN`, comparing canonical paths.
+- `launch_browser` path requests launch the canonical realpath and re-check the authorized device and inode before direct and pipe-holder spawns. Linux then verifies the started process before CDP or BiDi commands. Wrapper scripts are accepted only with their recorded interpreter and script path or a recorded static target; Firefox may use its recorded `firefox-bin`.
+- A configured binary is classified by its full canonical path, so `<dir>/chromium/chrome` stays chromium; the configured symlink's own name never decides the family. Browser paths outside the known install locations remain refused, and the error tells the operator to use `--browser`.
+- Executable identity is verified on every launch path: explicit path, browser key, default and secondary launches, in both direct and pipe-holder spawns.
+- On Linux, a native browser binary (including Firefox's firefox-bin, which is executed directly instead of through the firefox launcher) is started through the open file descriptor that was checked (/proc/self/fd/N), so swapping the name in between changes nothing. Wrapper scripts still start by name. A mismatch kill stops the whole descendant tree, including children that called setsid and double-fork descendants found by a per-launch environment token.
+- On Linux, a launch is refused when the browser file, a wrapper's interpreter, the Firefox firefox-bin, or any parent directory up to / can be modified by the running user, unless the operator starts Browser Companion with --allow-writable-browser (env BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER=1), which logs a warning once. This refusal is off on macOS until it has been tested there, and is not applied on Windows. A refused path tells the operator they can set their own browser with --browser.
+- After a mismatch kill, a temporary profile (under the OS temp directory) is deleted; a persistent profile is marked tainted and later launches refuse it with a warning that it may have been exposed, until the operator checks it and removes the profile or its browser-companion-profile-tainted marker.
+- The post-spawn identity check is Linux-only; it is a no-op on Windows and macOS.
+- With `--remote-debugging-pipe`, Chromium inherits the CDP pipe fds 3 and 4 at spawn, before the post-spawn identity check. A swapped process could see those fds before it is killed; it is killed before any CDP command is sent.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { open_checked_browser, verify_spawned_browser, type BrowserLaunchIdentity, type CheckedBrowserStart } from "./browser_launch_identity.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -82,6 +83,7 @@ export interface PipeHolderLaunchSpec {
   protocol?: HolderProtocol;
   browser_key: string;
   browser_bin: string;
+  browser_identity?: BrowserLaunchIdentity;
   args: string[];
   log_path: string;
   socket_dir: string;
@@ -1081,12 +1083,21 @@ async function run_holder_daemon(): Promise<void> {
     fs.mkdirSync(path.dirname(spec.log_path), { recursive: true, mode: 0o700 });
     try { log_offset_before = fs.statSync(spec.log_path).size; } catch { log_offset_before = 0; }
     log_fd = fs.openSync(spec.log_path, "a", 0o600);
-    browser_proc = spawn(spec.browser_bin, spec.args, {
+    // Chromium talks on fds 3 and 4, so the open browser file is passed after them.
+    const stdio: ("ignore" | "pipe" | number)[] = protocol === "cdp" ? ["ignore", log_fd, log_fd, "pipe", "pipe"] : ["ignore", log_fd, log_fd];
+    const start: CheckedBrowserStart = spec.browser_identity
+      ? open_checked_browser(spec.browser_identity, spec.browser_bin, stdio.length)
+      : { command: spec.browser_bin };
+    if (start.fd !== undefined) stdio.push(start.fd);
+    try {
+    browser_proc = spawn(start.command, spec.args, {
       detached: true,
-      stdio: protocol === "cdp" ? ["ignore", log_fd, log_fd, "pipe", "pipe"] : ["ignore", log_fd, log_fd],
+      argv0: spec.browser_bin,
+      stdio,
       // AG-INC-028: spec.env is already a complete environment; do NOT merge process.env back over it.
       env: spec.env ?? process.env,
     });
+    } finally { if (start.fd !== undefined) fs.closeSync(start.fd); }
     fs.closeSync(log_fd);
     log_fd = undefined;
   } catch (err) {
@@ -1107,6 +1118,16 @@ async function run_holder_daemon(): Promise<void> {
   }
 
   const spawned_pid = browser_proc.pid;
+  if (spec.browser_identity) {
+    try {
+      verify_spawned_browser(spawned_pid, spec.browser_identity);
+    } catch (err) {
+      try { server.close(); } catch { /* ignore */ }
+      cleanup_files();
+      fail_startup(err);
+      return;
+    }
+  }
   const spawned_start_time = get_process_start_time(spawned_pid) ?? undefined;
   const holder_start_time = get_process_start_time(process.pid) ?? undefined;
 

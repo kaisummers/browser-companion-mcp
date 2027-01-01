@@ -4,7 +4,7 @@
   "description": "MCP server for safe, tab-owned control of a dedicated local browser: Chromium-family browsers (Chrome, Brave, Edge, Chromium) over loopback CDP, and Firefox over WebDriver BiDi",
   "main": "dist/src/index.js",
   "scripts": {
-    "test": "npm run build && node scripts/lint_docs_facts.mjs && node --test dist/test/*.test.js",
+    "test": "npm run build && node scripts/lint_docs_facts.mjs && node --import ./scripts/test_writable_browser.mjs --test dist/test/*.test.js",
     "build": "tsc -p tsconfig.json && node scripts/build_release_manifest.mjs && node scripts/render_docs.mjs && node scripts/build_server_json.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pack:extensions": "node scripts/pack-extensions.mjs",

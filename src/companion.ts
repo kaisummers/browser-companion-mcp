@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { BrowserLaunchIdentity } from "./browser_launch_identity.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,7 @@ import {
 } from "./owned-state.js";
 import {
   type InstalledBrowserInfo,
+  authorize_browser_path,
   browserKeyFromBinary,
   detectInstalledBrowsers,
   resolvePrimaryBrowserKey,
@@ -1069,9 +1071,14 @@ export class Companion {
         profileDir: manager.profileDir,
       };
     }
+    let browser_identity: BrowserLaunchIdentity | undefined;
+    const authorized_path = !knownKey && opts.browser !== undefined
+      ? authorize_browser_path(opts.browser, this.config.browserBin, this.getAllowedBrowsers(), this.detectBrowsersFn(), (identity) => { browser_identity = identity; })
+      : undefined;
     const { handle: h, browserKey: primaryKey } = await this.launchPrimaryBrowser({
       headless: opts.headless,
-      browserBin: knownKey ? undefined : opts.browser,
+      browserBin: authorized_path,
+      ...(browser_identity ? { browser_identity } : {}),
       ...(knownKey ? { browser_key: knownKey } : {}),
       restoreSession: opts.restoreSession,
       useNewSlot: opts.useNewSlot,

@@ -63,6 +63,7 @@ Browser & CDP Options:
   --tack                       Allow open_tab to add a tab to a window that is already open (env BCM_TACK=1, default off:
                                every open_tab that does not name an owned window opens a new window)
   --allow-unsafe-urls          Allow file:, chrome:, javascript: etc. (env BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1)
+  --allow-writable-browser     Allow browser files or parent directories this user can modify (env BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER=1)
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"

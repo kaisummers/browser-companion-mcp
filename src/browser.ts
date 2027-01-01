@@ -1,5 +1,5 @@
 import { keepNewWindowsBehindOs } from "./window-focus.js";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -27,6 +27,7 @@ import {
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, familyOfBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { BROWSER_IDENTITY_ERROR, browser_launch_env, browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_profile_not_tainted, open_checked_browser, is_browser_identity_error, is_post_spawn_identity_error, taint_profile_after_mismatch, verify_spawned_browser, type BrowserLaunchIdentity, type CheckedBrowserStart } from "./browser_launch_identity.js";
 import {
   describe_transport,
   devtools_ws_url,
@@ -591,6 +592,7 @@ export type browser_launch_options = {
   headless?: boolean;
   browserBin?: string;
   browser_key?: BrowserKey;
+  browser_identity?: BrowserLaunchIdentity;
   restoreSession?: boolean;
   useNewSlot?: boolean;
 };
@@ -1238,6 +1240,7 @@ export class BrowserManager {
         }
         return result;
       } catch (err) {
+        if (is_browser_identity_error(err)) throw err;
         // A profile lock error from the browser itself: try the next slot when fallback is allowed.
         const msg = err instanceof Error ? err.message : String(err);
         const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
@@ -1259,6 +1262,18 @@ export class BrowserManager {
       return { ...h, reused: true };
     }
     const bin = findBrowserBinary(opts.browserBin ?? this.config.browserBin);
+    // Every launch path (explicit path, browser key, default and secondary) verifies the executable identity.
+    // Launches without an identity from authorize_browser_path record the resolved binary's canonical realpath here.
+    let browser_identity = opts.browser_identity;
+    if (!browser_identity) {
+      try {
+        browser_identity = capture_browser_launch_identity(fs.realpathSync.native(bin.path));
+      } catch (err) {
+        if (is_browser_identity_error(err)) throw err;
+        throw new Error(BROWSER_IDENTITY_ERROR + " (" + bin.path + ").");
+      }
+    }
+    const spawn_path = browser_spawn_path(browser_identity);
     const headless = opts.headless ?? this.config.headless;
     const restoreSession = opts.restoreSession ?? this.config.restoreSession;
 
@@ -1266,6 +1281,7 @@ export class BrowserManager {
       const safe = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(this.profileDir, bin.path));
       if (safe !== this.profileDir) this.profileDir = safe;
     }
+    check_profile_not_tainted(this.profileDir);
     fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
 
     if (isFirefoxBinary(bin.path)) {
@@ -1448,18 +1464,23 @@ export class BrowserManager {
       const log_offset_before = this.getFileSize(logPath);
       let ready: Awaited<ReturnType<typeof spawn_pipe_holder>>;
       try {
+        check_browser_before_spawn(browser_identity, spawn_path);
         ready = await spawn_pipe_holder({
           protocol,
           browser_key,
-          browser_bin: bin.path,
+          browser_bin: spawn_path,
+          browser_identity,
           args,
           log_path: logPath,
           socket_dir: holder_paths.dir,
           companion_id: this.companionId,
-          ...(use_bidi_holder ? { bidi_port: port, env: firefoxIsolatedEnv(this.profileDir) as Record<string, string> } : {}),
+          bidi_port: use_bidi_holder ? port : undefined,
+          env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env) as Record<string, string>,
           ...(this.platform === "win32" && use_pipe ? { pipe_name: holder_paths.socket_path, helper_path: verified_win_helper_path } : {}),
         });
       } catch (err) {
+        if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+        if (is_browser_identity_error(err)) throw err;
         // AG-INC-030: inspect ONLY bytes appended by THIS launch (plus holder's reason & slot lock check).
         const new_log = this.readBrowserLogSince(logPath, log_offset_before);
         const holder_reason = err instanceof PipeHolderStartupError ? err.reason : undefined;
@@ -1508,15 +1529,34 @@ export class BrowserManager {
     } else {
       direct_log_offset = this.getFileSize(logPath);
       const logFd = fs.openSync(logPath, "a", 0o600);
-      const child = spawn(bin.path, args, {
-        detached: true,
-        stdio: ["ignore", logFd, logFd],
-        env: isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env,
-      });
+      let start: CheckedBrowserStart = { command: spawn_path };
+      try {
+        start = open_checked_browser(browser_identity, spawn_path, 3);
+      } catch (err) {
+        fs.closeSync(logFd);
+        throw err;
+      }
+      let child: ChildProcess;
+      try {
+        child = spawn(start.command, args, {
+          detached: true,
+          argv0: spawn_path,
+          stdio: start.fd === undefined ? ["ignore", logFd, logFd] : ["ignore", logFd, logFd, start.fd],
+          env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env),
+        });
+      } finally {
+        if (start.fd !== undefined) fs.closeSync(start.fd);
+      }
       fs.closeSync(logFd);
       child.unref();
       if (!child.pid) throw new Error("Failed to spawn browser");
       launchedPid = child.pid;
+      try {
+        verify_spawned_browser(launchedPid, browser_identity);
+      } catch (err) {
+        if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+        throw err;
+      }
       if (!headless) await keepNewWindowsBehindOs(launchedPid, 20_000);
       const start_time = get_process_start_time(launchedPid) ?? undefined;
       marker = {

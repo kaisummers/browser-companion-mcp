@@ -88,7 +88,7 @@ async function startMcp() {
   transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "bin", "browser-companion-mcp"), "--allowed-browsers", "all", "--profile-dir", PROFILE_DIR, "--port", "0", "--label", LABEL],
-    env: { ...process.env, BCM_ALLOWED_BROWSERS: "all", BROWSER_COMPANION_PROFILE_DIR: PROFILE_DIR, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_LABEL: LABEL, BROWSER_COMPANION_HEADLESS: HEADLESS ? "1" : "0" },
+    env: { ...process.env, BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER: "1", BCM_ALLOWED_BROWSERS: "all", BROWSER_COMPANION_PROFILE_DIR: PROFILE_DIR, BROWSER_COMPANION_PORT: "0", BROWSER_COMPANION_LABEL: LABEL, BROWSER_COMPANION_HEADLESS: HEADLESS ? "1" : "0" },
     stderr: "pipe",
   });
   client = new Client({ name: "bcm-ci", version: "0.0.0" });
