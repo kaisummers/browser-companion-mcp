@@ -2470,7 +2470,10 @@ export class Companion {
       }
       inspections.set(f.frameId, inspected);
     }
-    return resolve_frame_snapshots(frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f ? f.parentId : undefined, depth: f.depth })), inspections);
+    // Chromium DOM.getDocument({ pierce: true }) already inlines non-OOPIF same-origin child frames
+    // into top; only top and OOPIF frames are separately snapshotted and resolved here.
+    const cdp_frames = frames.filter((f) => f.frameId === top.frameId || ("oopif" in f && f.oopif));
+    return resolve_frame_snapshots(cdp_frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f && typeof f.parentId === "string" ? f.parentId : undefined, depth: f.depth })), inspections);
   }
 
   /** Browser-side CDP CSS check for -webkit-text-security so lying page JS cannot hide stylesheet-masked inputs. */
