@@ -639,6 +639,8 @@ test("Item 5 (AG-INC-032): open_tab -> launch_browser -> read_page on fallback s
           return { targetInfo: { targetId: id, url: t?.url ?? "about:blank", title: t?.title ?? "" } } as T;
         }
         if (method === "Target.attachToTarget") return { sessionId: `sid-${params.targetId}` } as T;
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-root" } } } as T;
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 1 } as T;
         if (method === "Page.navigate") {
           const url = String(params.url ?? "about:blank");
           for (const [k, v] of initialTargets.entries()) {
@@ -650,7 +652,7 @@ test("Item 5 (AG-INC-032): open_tab -> launch_browser -> read_page on fallback s
         if (method === "Runtime.evaluate") {
           const expr = String(params.expression ?? "");
           if (expr.includes("document.readyState")) return { result: { value: "complete" } } as T;
-          if (expr.includes("innerText")) return { result: { value: { title: "Title " + browserKey, text: "Body from " + browserKey, url: "https://ok.test/" } } } as T;
+          if (expr.includes("innerText")) { const cur_url = [...initialTargets.values()].at(-1)?.url ?? "https://ok.test/"; return { result: { value: { title: "Title " + browserKey, text: "Body from " + browserKey, url: cur_url } } } as T; }
           if (expr.includes("password")) return { result: { value: { sensitive: false } } } as T;
           return { result: { value: "Title " + browserKey } } as T;
         }

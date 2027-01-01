@@ -255,7 +255,7 @@ async function startMockBidiServer(opts: { initialStarterContext?: boolean; acti
             result: encodeRemoteValue({ ready: "complete", href: c?.url ?? "https://example.com/" }),
           });
         }
-        if (expr.includes("cf-turnstile") || expr.includes("password-field")) {
+        if (!expr.includes("MAX_TEXT") && (expr.includes("cf-turnstile") || expr.includes("password-field"))) {
           const isAuth = c?.url.includes("/login");
           return replyOk({
             type: "success",
