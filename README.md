@@ -181,6 +181,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | --- | --- | --- |
 | `--browser <path>` | `BROWSER_COMPANION_BIN` | auto-detect (see [Browser resolution](#browser-resolution)) |
 | `--allowed-browsers <csv\|all>` | `BCM_ALLOWED_BROWSERS` (`BROWSER_COMPANION_ALLOWED_BROWSERS`) | primary startup browser only (strict single-browser isolation by default) |
+| `--tools <groups\|standard>` | `BCM_TOOLS` (`BROWSER_COMPANION_TOOLS`) | `standard` (standard groups `core`, `forms`, `debug`, `display`; restricted groups only when named; see [Tool groups](#tool-groups-load-only-the-tools-you-need-ag-cr-111)) |
 | `--profile-dir <path>` | `BROWSER_COMPANION_PROFILE_DIR` | `$XDG_DATA_HOME/browser-companion-mcp/profile` (default `~/.local/share/browser-companion-mcp/profile`) |
 | `--port <n>` (`0` = auto) | `BROWSER_COMPANION_PORT` | `9222` (Firefox WebDriver BiDi port; falls back to a free loopback port if 9222 is taken) |
 | `--cdp-port <n>` (`0` = auto) | `BCM_CDP_PORT` | unset — Chromium-family uses `--remote-debugging-pipe` (zero TCP port) by default; set to opt into TCP CDP |
@@ -287,7 +288,7 @@ The server exposes 43 MCP tools:
 | --- | --- |
 | `browser_status` | Running state, loopback port, pid, binary, profile dir, owned/total tab counts |
 | `list_browsers` | Installed supported browsers with protocol (`cdp` or `bidi`), allowlist status, running state, loopback debug port and owned tab counts |
-| `launch_browser` | Launch or reuse the dedicated companion browser (optional `browser` key or binary path, `headless`, `restoreSession`) |
+| `launch_browser` | Launch or reuse the requested companion browser (optional `browser` key or binary path, `headless`, `restoreSession`); rejects unsupported browsers and never reuses a different browser |
 | `stop_browser` | Gracefully close companion browsers (only if verified to use the companion profile); no orphans. Optional `browser` stops one browser; optional `force: true` also terminates a verified stale companion-owned PID left over from a previous daemon (Snap Firefox via its systemd user scope when direct signals are denied). On an attached browser that holds personal tabs, only companion-owned tabs are closed |
 | `open_tab` | Open a tab (`url`, optional `browser`, `tag`, `focus`, `newWindow`, `focusMode`) and record ownership; launches allowed secondary browsers on demand. Default `focusMode: "background"` places new windows at the bottom of the window stack (kept at bottom with GNOME helper v3+, or minimised fallback) and reports `window_placement` / `background_fallback` |
 | `list_owned_tabs` | List owned tabs across all running browser instances (with `targetId`, `browser`, `tag`, URL, title; optional `browser` filter) |
@@ -332,6 +333,38 @@ Element references: `extract_page` also returns `frames` and `shadowHosts`. Cont
 `click`, `type_text`, `press_key` and `navigate_tab` return a `pageStatus` object. `navigate_tab` and `close_tab` accept `force: true` to proceed past the unsaved-edits warning.
 
 All tab tools accept `targetId`; it may be omitted when exactly one owned tab is open.
+
+### Tool groups: load only the tools you need (AG-CR-111)
+
+Start the server with `--tools` to load only some tool groups, which leaves more of the AI's context free. The default is `standard`, which loads the standard groups `core`, `forms`, `debug` and `display`. `all` is the old name for `standard` and behaves exactly the same.
+
+`--tools` saves context. It is not a privacy control: `core` can still click, type, extract page content and take screenshots.
+
+The restricted groups `network_mock` and `user_browser` are not loaded by `standard`. Name them explicitly, for example `--tools standard,network_mock` or `--tools core,user_browser`. `end_user_browser_session` is always loaded, so a granted personal-browser session can always be ended.
+
+```bash
+browser-companion-mcp --tools core,forms
+BCM_TOOLS=core,debug browser-companion-mcp
+```
+
+| Group | Tools | Tools loaded | Approx. tokens |
+| --- | --- | --- | --- |
+| `core` | `browser_status`, `list_browsers`, `launch_browser`, `stop_browser`, `open_tab`, `list_owned_tabs`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`, `wait_for_privacy_release`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `extract_page`, `find_element`, `screenshot_tab`, `wait_for` | 22 | 5042 |
+| `forms` | `fill_form`, `upload_file`, `get_downloads`, `handle_dialog` (plus `save_pdf` when that change is merged) | 4 | 799 |
+| `debug` | `evaluate_page`, `get_console_logs`, `get_network_logs` (plus `performance_trace`, `audit_page`, `set_throttling`, `record_script` and `replay_script` when those changes are merged) | 3 | 618 |
+| `display` | `set_window_bounds`, `set_window_stack`, `hide_cursor`, `set_tab_working`, `set_handover`, `wait_for_user`, `set_viewport`, `set_emulation`, `recording` | 9 | 2083 |
+| `network_mock` (restricted) | `add_network_mock`, `list_network_mocks`, `clear_network_mocks` | 3 | 850 |
+| `user_browser` (restricted) | `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session` | 3 | 630 |
+| `standard` (default; old name `all`) | standard groups, plus `end_user_browser_session` | 39 | 8653 |
+| every group | all registered tools, `--tools standard,network_mock,user_browser` | 44 | 10020 |
+
+Token counts are approximate: `Math.ceil(JSON.stringify(tools).length / 4)` over the real `tools/list` definitions of each group, measured on this branch. Groups can be combined with commas, for example `--tools core,forms,debug`.
+
+- `--tools` overrides `BCM_TOOLS`, which overrides `BROWSER_COMPANION_TOOLS`.
+- An unknown group name or an empty list stops startup with an error that lists the valid groups: `core`, `forms`, `debug`, `display`, `network_mock`, `user_browser`, `standard` (or its old name `all`).
+- The choice is fixed at startup. No MCP tool can turn a group back on.
+- `tools/list` shows only the loaded tools. Calling a tool outside the loaded groups fails closed with `isError: true` and the message `tool '<name>' is disabled by --tools configuration`.
+- `browser_status` reports the active groups and the loaded tool count under `tool_groups`.
 
 ## Companion launcher
 
@@ -379,6 +412,7 @@ BCM_ALLOWED_BROWSERS=all browser-companion-mcp --relay wss://relay.example.com/c
 
 - **Discovery:** Call `list_browsers` to inspect installed browsers (`brave`, `chrome`, `chromium`, `edge`, `firefox`, plus `custom` when `--browser` points to a non-standard binary), their protocol (`cdp` or `bidi`), which ones are allowed, which ones are running, their loopback debug ports, and owned tab counts.
 - **On-demand launch with isolated profiles:** Pass `browser: "chrome"` (or `"brave"`, `"chromium"`, `"edge"`, `"firefox"`, `"custom"`) to `open_tab` or `launch_browser`. Secondary browsers launch on demand with their own isolated companion profile directory (`<profileDir>/browsers/<name>`, verified against all personal-profile overlap guards) and their own ephemeral loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox). When a Firefox profile path would sit under a hidden directory (such as `~/.local/share`) or under `/tmp` or `/var/tmp`, Firefox uses `~/browser-companion-mcp/firefox-profile` instead, because Snap Firefox cannot open hidden directories and has a private `/tmp`. Concurrent `open_tab` calls for the same browser share a single in-flight launch lock.
+- **Choosing a browser:** `launch_browser` reuses a running browser only if it is the same browser you requested, or if you omit `browser`. It rejects unsupported browsers, such as Safari, and lists the supported ones: `brave`, `chrome`, `chromium`, `edge`, `firefox` and `custom`. Paths to existing custom Chromium-family browsers are also accepted. To open a different allowed browser alongside the current one, use its browser name; a binary path for a different browser returns an error and leaves the running browser open.
 - **Full parity across instances:** Tab ownership, `list_owned_tabs` (includes `browser` on every tab entry plus an optional `browser` filter), title-prefix labeling, padlock privacy stand-off (`wait_for_privacy_release`), and `stop_browser` clean shutdown all work identically across every running browser instance. Native colored Tab Groups are Chromium-family only; Firefox tabs are marked by the title prefix.
 
 

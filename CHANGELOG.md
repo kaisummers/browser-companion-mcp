@@ -104,7 +104,12 @@ On most websites, replay stops at each box and waits for a person to type. Click
 - Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
 - **Background scrolling:** Scrolling in a window that's in the background can time out. Bring the window to the front and try again.
 
-## [Unreleased] - AG-CR-243
+### Additional details: AG-INC-053
+
+### Fixed
+- `launch_browser` rejects unsupported browsers, such as Safari, with an error listing the supported browsers. It reuses a running browser only when it matches the requested browser. If a different browser's binary path is requested, it returns an error instead of silently using the running browser (AG-INC-053).
+
+### Additional details: AG-CR-243
 
 ### Changed
 - **Breaking change in relay mode (AG-CR-243, AG-INC-006):** relay mode always uses end-to-end encryption with a pinned client key. There is no off switch and no sunset. `--relay` without `--e2ee` works when `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` holds the MCP client's public key. A missing pin stops startup. `BCM_E2EE=0`, `false`, `no` or `off` is refused at startup. `--no-e2ee` is not a flag and is rejected as an unknown argument. Local stdio and HTTP are unchanged.
@@ -122,12 +127,12 @@ On most websites, replay stops at each box and waits for a person to type. Click
 ### Deprecated
 - Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only.
 
-## [Unreleased] - AG-CR-033
+### Additional details: AG-CR-033
 
 ### Fixed
 - Relay API key store: check Secret Service lock state without unlocking, stop and kill external commands after 4 seconds, and run secret-tool only from `/usr/bin/secret-tool` or `/usr/local/bin/secret-tool`. If the lock state cannot be checked, secure storage is treated as unavailable.
 
-## [Unreleased] - AG-INC-047
+### Additional details: AG-INC-047
 
 ### Added
 - Relay API key store foundation (AG-CR-033): Linux Secret Service storage via `secret-tool`, one key slot per companion instance, availability probe that does not read the stored key, a locked-keyring result that is remembered for the process, and separate errors for an empty, whitespace, or overlong key. Not wired into start-up or a `connect` command yet.
@@ -176,6 +181,7 @@ On most websites, replay stops at each box and waits for a person to type. Click
 ## [0.5.0-rc.2] - unreleased
 
 ### Added
+- **AG-CR-111:** startup option `--tools` (env `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`, CLI overrides env) loads only the chosen tool groups: `core`, `forms`, `debug`, `display`, or `standard`. The default `standard` loads the standard groups `core`, `forms`, `debug` and `display`. `all` is the old name for `standard` and behaves exactly the same. Restricted groups `network_mock` and `user_browser` load only when named. `end_user_browser_session` is always loaded. `--tools` saves context and is not a privacy control. The selection is validated and frozen at startup. `tools/list` hides tools outside the loaded groups, and `tools/call` refuses them with `isError: true` and `tool '<name>' is disabled by --tools configuration`. `browser_status` reports the active groups and loaded tool count. Approximate token cost per group, from the real `tools/list` definitions: `core` 5042, `forms` 799, `debug` 618, `display` 2083, `network_mock` 850, `user_browser` 630, default `standard` 8653, every group 10020.
 - **AG-CR-115:** added `set_emulation` MCP tool for per-tab `location`, IANA `timezone`, BCP-47 `language`, `color_scheme`, `reduced_motion`, and `offline` emulation with per-setting clear and `reset: true`. Enforces tab ownership and privacy stand-off, isolates overrides to one owned tab, and cleanly reports Firefox WebDriver BiDi unsupported media features (`color_scheme`, `reduced_motion`) in `unsupported`.
 - **AG-CR-119:** the bot cursor badge and the hand-over banner show the controlling agent's icon. Until provider brand guidelines are reviewed, the icon is a monogram (initials in a circle, colour derived from the agent name). An optional local PNG for an in-house agent can be given with `--agent-icon` / `BCM_AGENT_ICON`, optionally pinned with `--agent-icon-sha256` / `BCM_AGENT_ICON_SHA256` (PNG only, max 256 KiB, max 512 x 512). Invalid icons fall back to the monogram. The icon is drawn on a canvas in a closed shadow root, never loaded from a URL. `browser_status` reports `agent_icon`.
 

@@ -78,6 +78,12 @@ Browser & CDP Options:
   --process-recovery           Allow terminating stale verified companion-owned browser PIDs (default on)
   --no-process-recovery        Refuse terminating stale companion-owned browser PIDs (env BCM_PROCESS_RECOVERY=0)
   --control-unopened-windows   Allow stop to act on a Firefox on a companion profile that this companion did not launch (env BCM_CONTROL_UNOPENED_WINDOWS=1, default off)
+  --tools <groups|standard>    Load only some tool groups, comma-separated: core, forms, debug, display, or standard
+                               (env BCM_TOOLS or BROWSER_COMPANION_TOOLS; CLI overrides env; default standard =
+                               core, forms, debug, display; all is the old name for standard). Restricted groups network_mock and user_browser load
+                               only when named. end_user_browser_session is always loaded. Fixed at startup;
+                               tools outside the loaded groups are hidden and refused. Saves context; not a
+                               privacy control (core can still click, type, extract and take screenshots)
 
 Transport Modes (default: stdio):
   --http                       Enable direct self-hosted Streamable HTTP MCP mode (/mcp and /healthz)
