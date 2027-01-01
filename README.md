@@ -51,7 +51,9 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 
 ### Upgrading to 0.6.0-beta.1
 
-- Upgrade note: --deny-sites rules are canonicalised at startup; an invalid rule, such as `.bank.com`, `bank.com/login` or a URL containing user information, stops the companion with exit status 1, so correct or remove that rule before upgrading.
+- Upgrade note: these --deny-sites rules were accepted before and now stop the companion at startup with exit status 1: a host followed by a path (`bank.test/login`), a host followed by a port (`bank.test:443`), a wildcard scheme (`*://bank.test/*`), and rules with a user-information prefix (`user@bank.test`, `https://user@bank.test/`), as well as hosts with empty labels. Replace them with a host (`bank.test`), a subdomain wildcard (`*.bank.test`), or an HTTP(S) URL without user information; the startup error names the rule and the reason. For a URL containing user information, remove the `user:pass@` part and keep the host: for example, change `https://user:x@bank.com/` to `https://bank.com/`.
+- The previously accepted rule `*.` no longer blocks sites written with a trailing dot; use a host rule such as `bank.test`, which blocks both `bank.test` and `bank.test.`.
+- Block a whole site, such as `bank.test`, rather than a single page such as `https://bank.test/admin`. Encoded paths (`%61dmin`), repeated slashes (`//admin`) and plain `http:` URLs can get past a single-page rule.
 
 ### Upgrading from 0.4.x
 

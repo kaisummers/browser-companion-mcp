@@ -134,7 +134,7 @@ test("BCM-CR-043 L1: companion and extension apply the same deny-sites rules", a
       assert.throws(() => ext.context.canonical_deny_rule(input), /Invalid --deny-sites rule:/, input);
       assert.equal(ext.storage.deny_sites_configured, false, input);
       assert.match(String(ack?.error), /Invalid --deny-sites rule:/, input);
-      assert.equal(String(ack?.error).includes("example"), false, "error must not echo credentials");
+      assert.equal(String(ack?.error).includes(":example@"), false, "error must not echo credentials");
     } else {
       assert.deepEqual(parse_deny_sites_list([input]), [expected], input);
       assert.deepEqual(new UserBrowserSessionManager({ deny_sites: [input] }).get_deny_sites(), [expected], input);
@@ -189,5 +189,33 @@ test("BCM-CR-043 L1: companion and extension apply the same deny-sites rules", a
       .replace("function is_site_denied(raw_url, deny_sites)", "function is_site_denied(raw_url)")
       .trim();
     assert.equal(normalise(companion), normalise(extension), name + " must be identical");
+  }
+});
+
+test("deny-sites errors name the rejected rule and the reason in both copies", () => {
+  const ext = load_extension();
+  const cases: Array<[string, string, string]> = [
+    [" BANK.test/login ", "BANK.test/login", "host contains a path"],
+    ["bank.test:443", "bank.test:443", "host rules cannot include a port"],
+    ["*://bank.test/*", "*://bank.test/*", "unsupported URL scheme"],
+    ["user@bank.test", "user@bank.test", "rules must not contain user information"],
+    ["https://user:secret@bank.test/", "https://user:***@bank.test/", "URL rules must not contain user information"],
+    ["bank..test", "bank..test", "host contains an empty label"],
+    ["https://bank.test:99999/", "https://bank.test:99999/", "invalid port"],
+  ];
+  for (const [input, shown, reason] of cases) {
+    const check = (error: unknown): boolean => {
+      assert.ok(error instanceof Error || (error && typeof error === "object" && "message" in error));
+      const message = String((error as Error).message);
+      assert.ok(message.startsWith("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": "), message);
+      assert.ok(message.includes(reason), message);
+      assert.equal(message.includes("secret"), false, message);
+      if (input.includes("@")) {
+        assert.ok(message.includes("remove the user:pass@ part and keep the host, for example change https://user:x@bank.com/ to https://bank.com/"), message);
+      }
+      return true;
+    };
+    assert.throws(() => parse_deny_sites_list(["other.test", input]), check, input);
+    assert.throws(() => ext.context.canonical_deny_rule(input), check, input);
   }
 });

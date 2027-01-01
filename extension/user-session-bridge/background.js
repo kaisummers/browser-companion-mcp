@@ -215,7 +215,15 @@ function extract_allowed_origin(raw_url) {
 /** H5: Canonical form of a --deny-sites rule; throws when the rule cannot be made canonical. */
 function canonical_deny_rule(raw_rule) {
   const fail = (reason) => {
-    throw new Error("Invalid --deny-sites rule: " + reason + ". Use a hostname, *.domain, or an HTTP(S) URL without user information.");
+    let shown = typeof raw_rule === "string" ? raw_rule.trim() : String(typeof raw_rule);
+    const userinfo_end = [...shown.matchAll(/@|%40/gi)].reduce((end, match) => (match.index ?? 0) + match[0].length, 0);
+    if (userinfo_end > 0) {
+      const scheme = /^[a-z*][a-z0-9+.*-]*:\/\//i.exec(shown)?.[0] ?? "";
+      const userinfo = shown.slice(scheme.length, userinfo_end - (shown[userinfo_end - 1] === "@" ? 1 : 3));
+      const colon = userinfo.indexOf(":");
+      shown = scheme + (colon >= 0 ? userinfo.slice(0, colon) + ":***" : userinfo) + "@" + shown.slice(userinfo_end);
+    }
+    throw new Error("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": " + reason + ". Use a hostname, *.domain, or an HTTP(S) URL without user information.");
   };
   if (typeof raw_rule !== "string")
     return fail("expected a string");
@@ -230,19 +238,29 @@ function canonical_deny_rule(raw_rule) {
     catch {
       return fail("invalid percent-encoding in the host");
     }
+    const host_reason = () => {
+      if (!decoded) return "host is empty";
+      if (rule.includes("://") && !rule.startsWith("http://") && !rule.startsWith("https://")) return "unsupported URL scheme; use http:// or https://";
+      if (decoded.includes("@")) return "rules must not contain user information; remove the user:pass@ part and keep the host, for example change https://user:x@bank.com/ to https://bank.com/";
+      if (/[/\\?#]/.test(decoded)) return "host contains a path, query, fragment or encoded separator; put paths only after the host in an http:// or https:// URL";
+      if (decoded.includes("%")) return "host contains repeated or invalid percent-encoding";
+      if (!decoded.startsWith("[") && decoded.includes("*")) return "wildcards are only supported as a leading *.";
+      if (!decoded.startsWith("[") && decoded.includes(":")) return "host rules cannot include a port; use an http:// or https:// URL to specify a port";
+      return "host contains invalid characters or is not a valid hostname";
+    };
     if (!decoded || /[\/\\?#@,\s%\u0000-\u001f\u007f]/.test(decoded))
-      return fail("invalid host");
+      return fail(host_reason());
     if (!decoded.startsWith("[") && (decoded.match(/:/g) || []).length > 1)
       decoded = "[" + decoded + "]";
     const ipv6 = decoded.startsWith("[") && decoded.endsWith("]");
     if (!ipv6 && /[:\[\]*]/.test(decoded))
-      return fail("invalid host or port");
+      return fail(host_reason());
     let hostname;
     try {
       hostname = new URL(scheme + "//" + decoded).hostname.toLowerCase();
     }
     catch {
-      return fail("invalid host");
+      return fail(host_reason());
     }
     if (hostname.endsWith("."))
       hostname = hostname.slice(0, -1);
@@ -258,10 +276,10 @@ function canonical_deny_rule(raw_rule) {
     const authority = boundary < 0 ? rest : rest.slice(0, boundary);
     const suffix = boundary < 0 ? "" : rest.slice(boundary);
     if (authority.includes("@"))
-      return fail("URL rules must not contain user information");
+      return fail("URL rules must not contain user information; remove the user:pass@ part and keep the host, for example change https://user:x@bank.com/ to https://bank.com/");
     const parts = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(authority);
     if (!parts)
-      return fail("invalid URL authority");
+      return fail("URL authority is invalid; check the host and port");
     const hostname = canonical_host(parts[1], scheme);
     let port = "";
     if (parts[2] !== undefined && parts[2] !== "") {
