@@ -282,6 +282,10 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
+### Tool groups (`--tools`)
+
+`--tools core,forms` (or `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`) loads only those tool groups. Groups: `core` (22 tools, about 5042 tokens), `forms` (4 tools, about 799 tokens), `debug` (3 tools, about 618 tokens), `display` (9 tools, about 2083 tokens). The default `all` loads the standard groups plus `end_user_browser_session` (39 tools, about 8653 tokens). Restricted groups `network_mock` (3 tools, about 850 tokens) and `user_browser` (3 tools, about 630 tokens) load only when named. `--tools` saves context; it is not a privacy control, because `core` can still click, type, extract and take screenshots. `--tools` overrides the environment. Unknown or empty group lists stop startup. The choice is fixed at startup; tools outside the loaded groups are hidden from `tools/list` and refused with `tool '<name>' is disabled by --tools configuration`. `browser_status` shows the active groups under `tool_groups`.
+
 ### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
 
 The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.

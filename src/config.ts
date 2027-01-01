@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
+import { type ToolGroupSelection, resolve_tool_groups } from "./tool_groups.js";
 import { validate_upload_dir_config } from "./upload_guard.js";
 
 export const DEFAULT_PORT = 9222;
@@ -67,6 +68,8 @@ export interface CompanionConfig {
   windows_pipe_holder?: boolean;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
+  /** AG-CR-111: startup-fixed, immutable tool group selection (default "all"). */
+  readonly tool_groups?: ToolGroupSelection;
   /** AG-CR-140: single directory upload_file may read from. */
   upload_dir?: string;
   /** AG-CR-140: true when upload_dir is the OS default rather than --upload-dir / BCM_UPLOAD_DIR. */
@@ -95,6 +98,7 @@ export interface CliOverrides {
   cdpPort?: number;
   windows_pipe_holder?: boolean;
   companionId?: string;
+  tools?: string;
   upload_dir?: string;
 }
 
@@ -279,6 +283,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--process-recovery": out.processRecoveryEnabled = true; break;
       case "--no-process-recovery": out.processRecoveryEnabled = false; break;
       case "--control-unopened-windows": out.control_unopened_windows = true; break;
+      case "--tools": out.tools = val(); break;
       case "--http": out.http = true; break;
       case "--http-port": {
         const p = Number(val());
@@ -344,7 +349,9 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const allowedBrowsers =
     overrides.allowedBrowsers ??
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });
+  const tool_groups = resolve_tool_groups(overrides.tools, env);
   return {
+    tool_groups,
     browserBin: overrides.browser ?? env.BROWSER_COMPANION_BIN ?? undefined,
     profileDir: path.resolve(overrides.profileDir ?? env.BROWSER_COMPANION_PROFILE_DIR ?? (instance ? instanceProfileDir(instance, env) : defaultProfileDir(env))),
     instance,
