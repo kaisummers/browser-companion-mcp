@@ -2846,6 +2846,19 @@ export class Companion {
       targetId = r.targetId;
     }
 
+    // AG-INC-047: on GNOME Wayland, activate a newly created foreground window immediately rather
+    // than waiting for page load (up to 15s), which otherwise leaves "Window is ready" + dock shake.
+    if (wantForeground && opts.newWindow && !h.headless && isLinuxWayland(this.platform, this.env)) {
+      await this.raiseWindowOsFn({
+        pid: h.pid,
+        browserKey,
+        privacyLocked: false,
+        skipNotify: true,
+        platform: this.platform,
+        env: this.env,
+      }).catch(() => undefined);
+    }
+
     const tab: OwnedTab = { targetId, tag: opts.tag, url, openedAt: new Date().toISOString(), browser: browserKey, owner, ...(newWindow ? { windowRoot: true } : {}) };
     this.ownership.add(tab);
     this.syncOwnedTargetsToState(browserKey, this.tryPrimaryBrowserKey() ?? "custom");
@@ -2942,7 +2955,7 @@ export class Companion {
     // Page.bringToFront) is refused by focus-stealing prevention ("Window is ready" + dock shake),
     // so a foreground open asks the GNOME helper to activate the window. Background opens never do.
     let foreground_raise: OsRaiseResult | undefined;
-    if (wantForeground && isLinuxWayland(this.platform, this.env)) {
+    if (wantForeground && !h.headless && isLinuxWayland(this.platform, this.env)) {
       const is_locked = Boolean(privacy.locked);
       foreground_raise = await this.raiseWindowOsFn({
         pid: h.pid,
