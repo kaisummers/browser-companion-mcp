@@ -585,9 +585,9 @@
     </section>
 
     <section id="gnome-helper">
-      <h2>GNOME Shell Focus Helper <!-- bcm:generated:gnome-helper-version -->v6<!-- /bcm:generated --> (Linux Wayland)</h2>
+      <h2>GNOME Shell Focus Helper <!-- bcm:generated:gnome-helper-version -->v7<!-- /bcm:generated --> (Linux Wayland)</h2>
       <p>
-        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version <!-- bcm:generated:gnome-helper-version -->v6<!-- /bcm:generated -->) exports a small,
+        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version <!-- bcm:generated:gnome-helper-version -->v7<!-- /bcm:generated -->) exports a small,
         scoped session D-Bus interface at <code>/org/gnome/Shell/Extensions/BrowserCompanionFocus</code> with no
         <code>Shell.Eval</code>:
       </p>
@@ -647,7 +647,7 @@
       <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
       <h3>Relay mode with end-to-end encryption</h3>
       <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
-      <h3>GNOME Shell helper v6 on GNOME Wayland</h3>
+      <h3>GNOME Shell helper v7 on GNOME Wayland</h3>
       <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta install-gnome-helper</code></pre></div>
       <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
       <h3>See every option</h3>
@@ -784,7 +784,7 @@
       <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
       <ul>
         <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live runtime + locked RippleWeave family target)</li>
-        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (<!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
+        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (<!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
         <li><a href="./SECURITY.md">docs/SECURITY.md</a> &amp; <a href="./security.html">docs/security.html</a> — Security &amp; Key Exchange (live <code>e2ee_v1</code>, target HPKE Base P-256, <code>wake_id</code>, transparency log, Security Net v1.1)</li>
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>

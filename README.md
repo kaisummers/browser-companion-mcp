@@ -116,7 +116,7 @@ The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AU
 export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
-**GNOME Shell helper v6 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
+**GNOME Shell helper v7 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
 npx -y browser-companion-mcp@beta install-gnome-helper
 ```
@@ -325,7 +325,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP tools:
+The server exposes <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -655,7 +655,7 @@ Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave
 
 - **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
 - **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live runtime vs locked Option B + `rippleweave_app_base` target architecture
-- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
 - **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
 - **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
 - **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
