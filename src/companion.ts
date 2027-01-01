@@ -41,6 +41,7 @@ import {
   MAX_SCRIPT_STEPS,
   PERSON_ENTERS_NOTE,
   RUN_SCRIPT_SCHEMA_VERSION,
+  EVER_PASSWORD_WATCH_SCRIPT,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   build_sensitive_target_check_script,
@@ -3152,6 +3153,7 @@ export class Companion {
     this.sessionToTarget.set(browserKey + ":" + sessionId, targetId);
     await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
     await this.ensure_privacy_preload(h, sessionId).catch(() => undefined);
+    await this.ensure_ever_password_preload(h, sessionId).catch(() => undefined);
     // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so track browser-side
     // DOM mutations from a clean CDP snapshot taken before any dialog opens. No page script is trusted.
     if (!this.isBidi(h)) await this.enable_dom_tracking(h, sessionId);
@@ -4251,9 +4253,10 @@ export class Companion {
       }
       const parsed = parse_press_key(key, modifiers);
       await this.pressKeyOn(h, sessionId, key, modifiers);
-      if (recording && !recorded_sensitive) {
+      if ((recording || abort_if_sensitive) && !recorded_sensitive) {
         const post_sens = await this.check_target_sensitivity(h, this.sessions.get(id) ?? sessionId, id);
         if (post_sens.sensitive) {
+          if (abort_if_sensitive) throw new SensitiveTargetError(post_sens.reason);
           recorded_sensitive = true;
           recorded_reason = post_sens.reason;
         }
@@ -4730,6 +4733,40 @@ export class Companion {
     return { now, seen, failed: false };
   }
 
+  private ever_password_preload_handles = new WeakSet<object>();
+  private ever_password_preload_sessions = new Set<string>();
+
+  /** Install the ever-password marker at document start, including frames and shadow roots. */
+  private async ensure_ever_password_preload(h: BrowserHandle, sessionId: string): Promise<void> {
+    const source = EVER_PASSWORD_WATCH_SCRIPT;
+    if (this.isBidi(h)) {
+      if (!this.ever_password_preload_handles.has(h)) {
+        await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+        this.ever_password_preload_handles.add(h);
+      }
+    } else if (!this.ever_password_preload_sessions.has(sessionId)) {
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+      this.ever_password_preload_sessions.add(sessionId);
+    }
+    // Also mark the current document and reachable child frames, for tabs attached after load.
+    await this.evaluate(h, sessionId, source).catch(() => undefined);
+    const tree = await this.frameTree(h, sessionId).catch(() => []);
+    for (const f of tree) {
+      if (!f.oopif && f.depth === 0) continue;
+      if (f.oopif) {
+        const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
+        if (!fsid) continue;
+        if (!this.isBidi(h) && !this.ever_password_preload_sessions.has(fsid)) {
+          await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source }, fsid).catch(() => undefined);
+          this.ever_password_preload_sessions.add(fsid);
+        }
+        await h.client.send("Runtime.evaluate", { expression: source, returnByValue: true }, fsid).catch(() => undefined);
+      } else {
+        await this.evalInFrame(h, sessionId, f.frameId, source).catch(() => undefined);
+      }
+    }
+  }
+
   /** Install the privacy watcher at document start so attachShadow is hooked before page scripts run. */
   private async ensure_privacy_preload(h: BrowserHandle, sessionId: string): Promise<void> {
     const source = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token);
@@ -4911,6 +4948,12 @@ export class Companion {
     if (existing) return existing;
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: frameId, flatten: true });
     this.oopifSessions.set(frameId, sessionId);
+    if (!this.isBidi(h) && !this.ever_password_preload_sessions.has(sessionId)) {
+      await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
+      await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: EVER_PASSWORD_WATCH_SCRIPT }, sessionId).catch(() => undefined);
+      this.ever_password_preload_sessions.add(sessionId);
+      await h.client.send("Runtime.evaluate", { expression: EVER_PASSWORD_WATCH_SCRIPT, returnByValue: true }, sessionId).catch(() => undefined);
+    }
     return sessionId;
   }
 
@@ -5315,7 +5358,24 @@ export class Companion {
       this.push_script_suppress(id);
       try {
         for (const f of fields) {
-          results.push(await this.fillOneField(h, id, f, opts));
+          const filled = await this.fillOneField(h, id, f, opts);
+          if (filled.sensitive !== true) {
+            const closed = await this.has_closed_shadow_root(
+              h,
+              this.sessions.get(id) ?? sessionId,
+              typeof filled.ref === "string" ? filled.ref : f.selector,
+              f.label,
+            );
+            if (closed) {
+              filled.sensitive = true;
+              if (typeof filled.value === "string" && filled.value && filled.value !== "[sensitive value set]") filled.value = "[sensitive value set]";
+              if (opts?.abort_if_sensitive) {
+                filled.status = "paused_for_person";
+                filled.reason = "closed-shadow-root";
+              }
+            }
+          }
+          results.push(filled);
         }
       } finally {
         this.pop_script_suppress(id);
@@ -5439,6 +5499,9 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     if (op.disabled) return { ...out, status: "rejected", reason: "Option is disabled." };
     el.value = op.value;
     fire(el, "input"); fire(el, "change");
+    const after_select = bcm_classify_sensitive_element(el);
+    if (after_select.sensitive) { out.sensitive = true; out.sensitive_reason = after_select.reason; }
+    if (abort_if_sensitive && out.sensitive) return { ...out, sensitive: true, status: "paused_for_person", reason: out.sensitive_reason || "sensitive-field" };
     const sel = el.options[el.selectedIndex];
     const ok = el.value === op.value;
     return { ...out, status: ok ? "set" : "rejected", value: sel ? (sel.label || sel.text) : el.value };
@@ -5452,6 +5515,9 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch {}
       el.click();
     }
+    const after_check = bcm_classify_sensitive_element(el);
+    if (after_check.sensitive) { out.sensitive = true; out.sensitive_reason = after_check.reason; }
+    if (abort_if_sensitive && out.sensitive) return { ...out, sensitive: true, status: "paused_for_person", reason: out.sensitive_reason || "sensitive-field" };
     return { ...out, status: el.checked === want ? "set" : "rejected", checked: el.checked };
   }
   if (type === "file") return { ...out, status: "rejected", reason: "Use upload_file for file inputs." };
@@ -5490,7 +5556,11 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     if (!info || info.status === "not found") return { ...base, status: "not found" };
     if (info.status === "paused_for_person") return { ...base, sensitive: true, status: "paused_for_person", reason: info.reason ?? "sensitive-field" };
     if (info.status === "rejected") return { ...base, status: "rejected", reason: info.reason, ...(info.options ? { options: info.options } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
-    if (info.status === "set") return { ...base, status: "set", ...(info.value !== undefined ? { value: base.sensitive === true ? (info.value ? "[sensitive value set]" : "") : info.value } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
+    if (info.status === "set") {
+      const set_sensitive = base.sensitive === true || info.sensitive === true;
+      if (abort_if_sensitive && set_sensitive) return { ...base, sensitive: true, status: "paused_for_person", reason: info.sensitive_reason || "sensitive-field" };
+      return { ...base, sensitive: set_sensitive, status: "set", ...(info.value !== undefined ? { value: set_sensitive ? (info.value ? "[sensitive value set]" : "") : info.value } : {}), ...(info.checked !== undefined ? { checked: info.checked } : {}) };
+    }
 
     if (info.status === "custom") {
       return this.fillCustomPicker(h, id, base, info, String(wanted ?? ""));
@@ -5500,9 +5570,29 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     const text = String(wanted ?? "");
     const xfill = typeof info.ref === "string" && this.isBidi(h) ? /^xframe=([^\s]+) >> /.exec(info.ref) : null;
     if (xfill) {
-      // Firefox: key events do not reach cross-site frames; set the value inside the frame instead.
-      await this.evalInFrame(h, sid(), xfill[1], withHelpers(`
-  let f; try { f = bcmFind(${jsString(String(info.ref).replace(/^xframe=[^\s]+ >> /, ""))}); } catch { f = null; }
+      // Firefox: key events do not reach framed fields reliably; set the value inside the frame instead.
+      const frame_id = xfill ? xfill[1] : undefined;
+      const local_ref = xfill ? String(info.ref).replace(/^xframe=[^\s]+ >> /, "") : String(info.ref ?? f.selector ?? "");
+      const recheck_frame_fill = async (): Promise<void> => {
+        const live = await this.check_target_sensitivity(h, sid(), id, f.selector ?? String(info.ref ?? ""), f.label);
+        if (live.sensitive) {
+          if (abort_if_sensitive) throw new SensitiveTargetError(live.reason);
+          base.sensitive = true;
+        }
+        if (await this.has_closed_shadow_root(h, sid(), f.selector ?? String(info.ref ?? ""), f.label)) {
+          if (abort_if_sensitive) throw new SensitiveTargetError("closed-shadow-root");
+          base.sensitive = true;
+        }
+      };
+      await this.evalInFrame(h, sid(), frame_id, withHelpers(`
+  let f; try { f = bcmFind(${jsString(local_ref)}); } catch { f = null; }
+  if (!f) return false;
+  try { f.el.focus(); } catch {}
+  return true;`)).catch(() => undefined);
+      await recheck_frame_fill();
+      await recheck_frame_fill();
+      await this.evalInFrame(h, sid(), frame_id, withHelpers(`
+  let f; try { f = bcmFind(${jsString(local_ref)}); } catch { f = null; }
   if (!f) return false;
   const el = f.el; const v = ${jsString(text)};
   try { el.focus(); } catch {}
@@ -5525,9 +5615,22 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     if (!info.focused && typeof info.x === "number") {
       await this.click(id, { x: info.x, y: info.y }).catch(() => undefined);
     }
-    if (abort_if_sensitive) {
-      const live_sens = await this.check_target_sensitivity(h, sid(), id);
-      if (live_sens.sensitive) throw new SensitiveTargetError(live_sens.reason);
+    const same_site_frame = this.isBidi(h) && typeof info.ref === "string" && /^frame=/.test(info.ref);
+    if (abort_if_sensitive || same_site_frame) {
+      const live_sens = await this.check_target_sensitivity(
+        h,
+        sid(),
+        id,
+        same_site_frame ? String(info.ref) : undefined,
+      );
+      if (live_sens.sensitive) {
+        if (abort_if_sensitive) throw new SensitiveTargetError(live_sens.reason);
+        base.sensitive = true;
+      }
+    }
+    if (same_site_frame && abort_if_sensitive) {
+      const live_again = await this.check_target_sensitivity(h, sid(), id, String(info.ref));
+      if (live_again.sensitive) throw new SensitiveTargetError(live_again.reason);
     }
     const mods = this.platform === "darwin" ? ["Meta"] : ["Control"];
     if (!info.editable) {
@@ -5577,7 +5680,12 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const sensitive = bcm_classify_sensitive_element(el).sensitive;
   if (el.isContentEditable) return { found: true, value: el.innerText.replace(/\\n$/, ""), sensitive };
   return { found: true, value: String(el.value ?? ""), sensitive };`);
-    return this.evalInFrame(h, this.sessions.get(id) ?? "", frameId, expr);
+    const rb = await this.evalInFrame<{ found: boolean; value?: string; sensitive?: boolean; text?: string }>(h, this.sessions.get(id) ?? "", frameId, expr);
+    if (rb?.found && rb.sensitive !== true) {
+      const closed = await this.has_closed_shadow_root(h, this.sessions.get(id) ?? "", ref);
+      if (closed) rb.sensitive = true;
+    }
+    return rb;
   }
 
   private async fillCustomPicker(h: BrowserHandle, id: string, base: Record<string, unknown>, info: any, wanted: string): Promise<Record<string, unknown>> {
@@ -5613,7 +5721,11 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const shown = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ") || String(el.value ?? "") || (hidden ? hidden.value : "");
   return { found: true, sensitive, shown: shown.slice(0, 200), value: hidden ? hidden.value : undefined };`)).catch(() => undefined);
     const shown = String(rb?.shown ?? "");
-    const is_sens = base.sensitive === true || rb?.sensitive === true;
+    let is_sens = base.sensitive === true || rb?.sensitive === true;
+    if (!is_sens) {
+      const closed = await this.has_closed_shadow_root(h, sid(), ref || undefined);
+      if (closed) is_sens = true;
+    }
     const ok = Boolean(rb?.found) && (shown.toLowerCase().includes(wanted.trim().toLowerCase()) || String(rb?.value ?? "").toLowerCase() === wanted.trim().toLowerCase());
     return {
       ...base,
@@ -6402,7 +6514,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
           session_id,
           5000,
         );
-        if (res?.has_shadow && res.shadow_mode !== "open") return true;
+        if (!res || res.found === false || (res as { unverified?: boolean }).unverified) return true;
+        if (res.has_shadow && res.shadow_mode !== "open") return true;
         return false;
       }
       let target_sid = session_id;
@@ -6425,7 +6538,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       );
       if (ev.exceptionDetails) return true;
       const object_id = ev.result?.objectId;
-      if (!object_id) return false;
+      if (!object_id) return true;
       try {
         const desc = await h.client.send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
           "DOM.describeNode",
@@ -6433,7 +6546,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
           target_sid,
           5000,
         );
-        const roots = desc?.node?.shadowRoots ?? [];
+        if (!desc?.node) return true;
+        const roots = desc.node.shadowRoots ?? [];
         return roots.some((sr) => sr.shadowRootType !== "open");
       } finally {
         await h.client.send("Runtime.releaseObject", { objectId: object_id }, target_sid, 2000).catch(() => undefined);

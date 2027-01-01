@@ -434,6 +434,98 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
         </body></html>`);
         return;
       }
+
+      if (url.pathname === "/delta3-frame-inner") {
+        res.end(`<!doctype html><html><head><title>Frame inner</title></head><body>
+          <input id="frame_field" name="notes" type="text" />
+          <script>document.getElementById("frame_field").setAttribute("data-script", "ran"); ; window.setInterval(function () { const el = document.getElementById("frame_field"); if (el) el.setAttribute("data-tick", "yes"); if (el && document.activeElement === el) el.setAttribute("autocomplete", "current-password"); }, 10);</script>
+        </body></html>`);
+        return;
+      }
+
+      if (url.pathname === "/delta3-ever-inner") {
+        res.end(`<!doctype html><html><head><title>Ever inner</title></head><body>
+          <input id="frame_pw" name="frame_pw" type="password" />
+          <script>
+            const el = document.getElementById("frame_pw");
+            el.type = "text";
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-frames") {
+        const port = (server.address() as { port: number }).port;
+        res.end(`<!doctype html><html><head><title>Delta3 frames</title></head><body>
+          <iframe id="same" src="/delta3-frame-inner"></iframe>
+          <iframe id="cross" src="http://localhost:${port}/delta3-frame-inner"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-closed-host") {
+        res.end(`<!doctype html><html><head><title>Closed host fill</title></head><body>
+          <div id="closed-host" contenteditable="true">host</div>
+          <div id="plain-host" contenteditable="true">plain</div>
+          <script>
+            const host = document.getElementById("closed-host");
+            const sr = host.attachShadow({ mode: "closed" });
+            const inp = document.createElement("input");
+            inp.type = "text";
+            sr.appendChild(inp);
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-choice") {
+        res.end(`<!doctype html><html><head><title>Choice</title></head><body>
+          <select id="choice" name="choice">
+            <option value="a">Alpha</option>
+            <option value="b">Beta</option>
+          </select>
+          <input id="tick" name="tick" type="checkbox" />
+          <input id="pick" name="pick" type="radio" />
+          <script>
+            const mark = (el) => el.addEventListener("change", () => el.setAttribute("autocomplete", "current-password"));
+            mark(document.getElementById("choice"));
+            mark(document.getElementById("tick"));
+            mark(document.getElementById("pick"));
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-ever") {
+        res.end(`<!doctype html><html><head><title>Ever password</title></head><body>
+          <input id="ever" name="ever" type="password" />
+          <iframe id="same" src="/delta3-ever-inner"></iframe>
+          <script>
+            const el = document.getElementById("ever");
+            el.type = "text";
+            el.removeAttribute("autocomplete");
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-walk") {
+        res.end(`<!doctype html><html><head><title>Walk</title></head><body>
+          <div id="plain_edit" contenteditable="plaintext-only"><span id="plain_child">child</span></div>
+          <div id="open-host" aria-label="Password"></div>
+          <script>
+            const host = document.getElementById("open-host");
+            const sr = host.attachShadow({ mode: "open" });
+            const inp = document.createElement("input");
+            inp.id = "open_inner";
+            inp.type = "text";
+            sr.appendChild(inp);
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/delta3-tab") {
+        res.end(`<!doctype html><html><head><title>Tab webauthn</title></head><body>
+          <input id="start" name="start" type="text" />
+          <input id="wa" name="wa" type="text" autocomplete="webauthn" />
+        </body></html>`);
+        return;
+      }
       res.end("<!doctype html><html><head><title>Home</title></head><body><p>OK</p></body></html>");
     });
     server.listen(0, "127.0.0.1", () => {
@@ -840,6 +932,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     await assert_delta2_security_findings(companion, base_url);
   });
 
+  test("delta 3 M1-M5, L6 and L7 on Chromium", async () => {
+    await assert_delta3_security_findings(companion, base_url);
+  });
+
   test("refuses non-owned tab IDs for record_script and replay_script", async () => {
     await assert.rejects(() => companion.record_script("NOT-OWNED-TAB", { action: "start" }), /not owned|owned/i);
     await assert.rejects(
@@ -878,6 +974,10 @@ describe("AG-CR-112 live browser record_script & replay_script (Firefox)", { ski
     await assert_delta2_security_findings(companion, base_url, "firefox");
   });
 
+  test("delta 3 M1-M5, L6 and L7 on Firefox", async () => {
+    await assert_delta3_security_findings(companion, base_url, "firefox");
+  });
+
   test("records and replays a three-step flow on Firefox and stops cleanly when step 2 fails", async () => {
     const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, browser: "firefox", tag: "ff-script" });
     const tab_id = String(opened.targetId);
@@ -902,3 +1002,156 @@ describe("AG-CR-112 live browser record_script & replay_script (Firefox)", { ski
     await companion.closeTab(tab_id);
   });
 });
+
+async function frame_refs(companion: Companion, tab_id: string): Promise<{ same?: string; cross?: string }> {
+  const extracted = await companion.extractPage(tab_id);
+  const frames = Array.isArray(extracted.frames) ? extracted.frames as Array<Record<string, unknown>> : [];
+  const out: { same?: string; cross?: string } = {};
+  for (const fr of frames) {
+    const ref = String(fr.ref ?? "");
+    const url = String(fr.url ?? "");
+    const inner = url.includes("/delta3-frame-inner") || url.includes("/delta3-ever-inner");
+    if (inner && ref.startsWith("frame=")) out.same = ref;
+    if (inner && ref.startsWith("xframe=")) out.cross = ref;
+  }
+  return out;
+}
+
+async function assert_delta3_security_findings(
+  companion: Companion,
+  base_url: string,
+  browser?: "firefox",
+): Promise<void> {
+  const open = (path: string, tag: string) => companion.openTab({ url: `${base_url}${path}`, ...(browser ? { browser } : {}), tag });
+
+  // M1: Firefox in-frame fill rechecks after focus and before the write.
+  {
+    const opened = await open("/delta3-frames", "d3-m1");
+    const tab_id = String(opened.targetId);
+    await companion.waitFor(tab_id, { timeoutMs: 2000 }).catch(() => undefined);
+    const refs = await frame_refs(companion, tab_id);
+    assert.ok(refs.same, "same-site frame ref missing: " + JSON.stringify(refs));
+    assert.ok(refs.cross, "cross-site frame ref missing: " + JSON.stringify(refs));
+    for (const [kind, ref] of [["same", refs.same], ["cross", refs.cross]] as const) {
+      const selector = `${ref} >> #frame_field`;
+      const rep = await companion.replay_script(tab_id, {
+        script: {
+          schema_version: 1,
+          recorded_at: new Date().toISOString(),
+          steps: [{ step: 1, action: "fill_form", fields: [{ selector, value: `FrameSecret-${kind}` }] }],
+        },
+      });
+      const state = await companion.evaluatePage(tab_id, "(() => [...document.querySelectorAll('iframe')].map(f => { try { const el = f.contentDocument && f.contentDocument.getElementById('frame_field'); return { id: f.id, ac: el && el.getAttribute('autocomplete'), ran: el && el.getAttribute('data-script'), tick: el && el.getAttribute('data-tick'), active: f.contentDocument && f.contentDocument.activeElement && f.contentDocument.activeElement.id, value: el && el.value }; } catch (e) { return { id: f.id, err: String(e) }; } }))()").catch((e) => ({ error: String(e) }));
+      console.log("M1", browser ?? "chromium", kind, ref, rep.status, rep.message, JSON.stringify(state));
+      assert.equal(rep.status, "paused_for_person", `${kind} frame fill: ${rep.message}`);
+      assert.equal(JSON.stringify(rep).includes(`FrameSecret-${kind}`), false);
+    }
+    await companion.closeTab(tab_id);
+  }
+
+  // M2: missing target node is treated as sensitive by the browser-level closed-shadow check.
+  {
+    const opened = await open("/flow?v=1", "d3-m2");
+    const tab_id = String(opened.targetId);
+    const rep = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [{ step: 1, action: "fill_form", fields: [{ selector: "#does-not-exist", value: "MissingNodeSecret" }] }],
+      },
+    });
+    assert.notEqual(rep.status, "completed", rep.message);
+    assert.equal(JSON.stringify(rep).includes("MissingNodeSecret"), false);
+    await companion.closeTab(tab_id);
+  }
+
+  // M3: closed-shadow host fill is recorded as person_enters.
+  {
+    const opened = await open("/delta3-closed-host", "d3-m3");
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "d3-m3" });
+    const fill_res = await companion.fillForm(tab_id, [{ selector: "#closed-host", value: "ClosedHostSecret-M3" }]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m3.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    assert.equal(saved.includes("ClosedHostSecret-M3"), false, "closed-shadow host fill must not be saved");
+    assert.equal(JSON.stringify(fill_res).includes("ClosedHostSecret-M3"), false, "closed-shadow host fill must be redacted");
+    await companion.closeTab(tab_id);
+  }
+
+  // M4: select, checkbox and radio are reclassified after their events.
+  {
+    const opened = await open("/delta3-choice", "d3-m4");
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "d3-m4" });
+    const fill_res = await companion.fillForm(tab_id, [
+      { selector: "#choice", value: "Beta" },
+      { selector: "#tick", checked: true },
+      { selector: "#pick", checked: true },
+    ]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m4.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    const fields = (fill_res.fields ?? []) as Array<Record<string, unknown>>;
+    assert.equal(fields.length, 3);
+    for (const field of fields) assert.equal(field.sensitive, true, JSON.stringify(field));
+    assert.equal(saved.includes("Beta"), false, "select value after becoming sensitive must not be saved");
+    const parsed = JSON.parse(saved) as RunScript;
+    const fill = parsed.steps.find((st) => st.action === "fill_form");
+    assert.equal(fill && "person_enters" in fill && fill.person_enters === true, true, saved);
+    await companion.closeTab(tab_id);
+  }
+
+  // M5: a field that was type=password stays sensitive after it is switched to text, including in a same-origin frame.
+  {
+    const opened = await open("/delta3-ever", "d3-m5");
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "d3-m5" });
+    const fill_res = await companion.fillForm(tab_id, [{ selector: "#ever", value: "EverSecret-M5" }]);
+    const refs = await frame_refs(companion, tab_id);
+    assert.ok(refs.same, "same-site frame ref missing for ever-password");
+    const frame_fill = await companion.fillForm(tab_id, [{ selector: `${refs.same} >> #frame_pw`, value: "FrameEverSecret-M5" }]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m5.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    assert.equal(saved.includes("EverSecret-M5"), false, "ever-password value must not be saved");
+    assert.equal(JSON.stringify(fill_res).includes("EverSecret-M5"), false, "ever-password value must be redacted");
+    assert.equal(saved.includes("FrameEverSecret-M5"), false, "frame ever-password value must not be saved");
+    assert.equal(JSON.stringify(frame_fill).includes("FrameEverSecret-M5"), false, "frame ever-password value must be redacted");
+    await companion.closeTab(tab_id);
+  }
+
+  // L6: plaintext-only descendants and open shadow content of a sensitive host are sensitive.
+  {
+    const opened = await open("/delta3-walk", "d3-l6");
+    const tab_id = String(opened.targetId);
+    await companion.record_script(tab_id, { action: "start", name: "d3-l6" });
+    const plain = await companion.fillForm(tab_id, [{ selector: "#plain_child", value: "PlainChildSecret-L6" }]).catch((err: unknown) => ({ error: String(err) }));
+    const shadow = await companion.fillForm(tab_id, [{ selector: "shadow=#open-host >> #open_inner", value: "OpenShadowSecret-L6" }]);
+    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-l6.json" });
+    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
+    assert.equal(saved.includes("PlainChildSecret-L6"), false, "plaintext-only descendant must not be saved: " + JSON.stringify(plain));
+    assert.equal(saved.includes("OpenShadowSecret-L6"), false, "open shadow content of sensitive host must not be saved");
+    assert.equal(JSON.stringify(shadow).includes("OpenShadowSecret-L6"), false);
+    await companion.closeTab(tab_id);
+  }
+
+  // L7: replay press_key Tab onto a WebAuthn field pauses.
+  {
+    const opened = await open("/delta3-tab", "d3-l7");
+    const tab_id = String(opened.targetId);
+    await companion.click(tab_id, { selector: "#start" });
+    const rep = await companion.replay_script(tab_id, {
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        steps: [
+          { step: 1, action: "press_key", key: "Tab" },
+          { step: 2, action: "type_text", text: "TabWebAuthnSecret-L7" },
+        ],
+      },
+    });
+    assert.equal(rep.status, "paused_for_person", rep.message);
+    const leaked = await companion.evaluatePage(tab_id, "document.getElementById('wa').value");
+    assert.equal(leaked.value, "", "replay must not type into the WebAuthn field");
+    assert.equal(JSON.stringify(rep).includes("TabWebAuthnSecret-L7"), false);
+    await companion.closeTab(tab_id);
+  }
+}

@@ -121,9 +121,7 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
       try { bcm_ever_password_els?.add(el); } catch {}
       return { sensitive: true, reason: "password-field" };
     }
-    try {
-      if (bcm_ever_password_els?.has(el)) return { sensitive: true, reason: "password-field" };
-    } catch {}
+    if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
     const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
     const ac_tokens = ac.split(/\s+/).filter(Boolean);
     for (const tok of ac_tokens) {
@@ -146,16 +144,134 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     if (card_re.test(hay)) return { sensitive: true, reason: "payment-card" };
     return { sensitive: false, reason: null };
   };
+  const bcm_ever_password_mark = Symbol.for("bcm.ever_password");
+  const bcm_has_ever_password_mark = (el) => {
+    try {
+      if (el && el[bcm_ever_password_mark] === true) return true;
+    } catch {}
+    try {
+      if (bcm_ever_password_els?.has(el)) return true;
+    } catch {}
+    return false;
+  };
+  const bcm_composed_parent = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    if (node.parentNode && node.parentNode.nodeType === 1) return node.parentNode;
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (root && root.host) return root.host;
+    return null;
+  };
+  const bcm_is_contenteditable_host = (node) => {
+    if (!node || typeof node.getAttribute !== "function") return false;
+    if (!node.hasAttribute || !node.hasAttribute("contenteditable")) return Boolean(node.isContentEditable);
+    const v = String(node.getAttribute("contenteditable") || "").toLowerCase();
+    return v === "" || v === "true" || v === "plaintext-only";
+  };
   const bcm_classify_sensitive_element = (el) => {
     const direct = bcm_classify_single_element(el);
     if (direct.sensitive) return direct;
-    if (el && (el.isContentEditable || typeof el.closest === "function")) {
-      const ce_host = typeof el.closest === "function" ? el.closest('[contenteditable="true"], [contenteditable=""]') : null;
-      if (ce_host && ce_host !== el) {
-        const host_verdict = bcm_classify_single_element(ce_host);
-        if (host_verdict.sensitive) return host_verdict;
+    if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
+    let cur = el;
+    const seen = new Set();
+    let hops = 0;
+    while (cur && hops < 64 && !seen.has(cur)) {
+      seen.add(cur);
+      hops++;
+      const parent = bcm_composed_parent(cur);
+      if (!parent || parent === document.body || parent === document.documentElement) break;
+      if (bcm_is_contenteditable_host(parent) || Boolean(parent.shadowRoot)) {
+        const verdict = bcm_classify_single_element(parent);
+        if (verdict.sensitive) return verdict;
+        if (bcm_has_ever_password_mark(parent)) return { sensitive: true, reason: "password-field" };
       }
+      cur = parent;
     }
     return { sensitive: false, reason: null };
   };
+`;
+
+/**
+ * Document-start watcher. Marks every element that is ever type=password with a
+ * non-configurable own property, including elements inside open and closed shadow
+ * roots (attachShadow is wrapped before page scripts run) and child frames
+ * (the preload runs in every document). Recording and replay consult the mark.
+ * Does not read input values.
+ */
+export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
+(() => {
+  const mark = Symbol.for("bcm.ever_password");
+  const installed = Symbol.for("bcm.ever_password_watch");
+  if (globalThis[installed]) return;
+  try {
+    Object.defineProperty(globalThis, installed, { value: true, configurable: false, enumerable: false, writable: false });
+  } catch {}
+  const native_get_attribute = Element.prototype.getAttribute;
+  const native_attach_shadow = Element.prototype.attachShadow;
+  const NativeMO = window.MutationObserver;
+  const observed = new WeakSet();
+  const mark_if_password = (el) => {
+    if (!el || el.nodeType !== 1) return;
+    let type = "";
+    try { type = String(native_get_attribute.call(el, "type") || "").toLowerCase(); } catch { return; }
+    if (type !== "password") return;
+    try {
+      if (el[mark] === true) return;
+      Object.defineProperty(el, mark, { value: true, configurable: false, enumerable: false, writable: false });
+    } catch {}
+  };
+  const scan = (root) => {
+    if (!root) return;
+    try { if (root.nodeType === 1) mark_if_password(root); } catch {}
+    let nodes = [];
+    try { nodes = root.querySelectorAll ? root.querySelectorAll("*") : []; } catch { nodes = []; }
+    for (const node of nodes) {
+      mark_if_password(node);
+      try { if (node.shadowRoot) observe(node.shadowRoot); } catch {}
+    }
+  };
+  const observe = (root) => {
+    if (!root || observed.has(root)) { scan(root); return; }
+    observed.add(root);
+    try {
+      const mo = new NativeMO(() => scan(root));
+      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["type"] });
+    } catch {}
+    scan(root);
+  };
+  try {
+    Element.prototype.attachShadow = function(init) {
+      const sr = native_attach_shadow.call(this, init);
+      try { observe(sr); } catch {}
+      return sr;
+    };
+  } catch {}
+  const install_frame = (win) => {
+    if (!win) return;
+    try {
+      const doc = win.document;
+      if (!doc) return;
+      const proto = win.Element && win.Element.prototype;
+      if (proto && !proto[installed]) {
+        try { Object.defineProperty(proto, installed, { value: true, configurable: false }); } catch {}
+        const attach = proto.attachShadow;
+        if (typeof attach === "function") {
+          proto.attachShadow = function(init) {
+            const sr = attach.call(this, init);
+            try { observe(sr); } catch {}
+            return sr;
+          };
+        }
+      }
+      observe(doc);
+      const frames = doc.querySelectorAll ? doc.querySelectorAll("iframe, frame") : [];
+      for (const fr of frames) {
+        try { install_frame(fr.contentWindow); } catch {}
+      }
+    } catch {}
+  };
+  const start = () => { try { install_frame(window); } catch {} };
+  start();
+  try { document.addEventListener("DOMContentLoaded", start, true); } catch {}
+})();
 `;

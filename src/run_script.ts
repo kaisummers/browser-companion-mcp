@@ -3,12 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { sanitizeUrl } from "./observe.js";
 import {
+  EVER_PASSWORD_WATCH_SCRIPT,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   is_sensitive_field_hint,
   split_sensitive_tokens,
 } from "./sensitivity.js";
 export {
+  EVER_PASSWORD_WATCH_SCRIPT,
   SENSITIVE_ELEMENT_CLASSIFIER_JS,
   SensitiveTargetError,
   is_sensitive_field_hint,
