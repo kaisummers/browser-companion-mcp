@@ -409,8 +409,14 @@ test("a mismatch kill deletes a temp profile", linux, async (t) => {
 
 test("a mismatch kill taints a persistent profile and later launches refuse it", linux, async (t) => {
   set_opt_in(t, true);
-  const base = "/workspace";
-  const dir = temp(t, base);
+  const dir = temp(t);
+  // The files live in the system temp folder; only the profile classification treats this profile as persistent.
+  const identity_for_tests = await import("../src/browser_launch_identity.js") as Record<string, unknown>;
+  const set_persistent = identity_for_tests.set_persistent_profile_for_tests as (profile: string | undefined) => void;
+  set_persistent(path.join(dir, "profile"));
+  t.after(() => {
+    set_persistent(undefined);
+  });
   const approved = compile_c(dir, "chrome", exec_sleep_source);
   const profile = path.join(dir, "profile");
   const companion = await companion_for(t, approved, profile, true);

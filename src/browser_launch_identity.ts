@@ -219,11 +219,6 @@ export const WRITABLE_BROWSER_UNSUPPORTED =
 
 let writable_opt_in_for_tests = false;
 
-/** Test-only: lets a test exercise the writable-browser opt-in. Not connected to the CLI, environment, MCP config or tools. */
-export function enable_writable_browser_opt_in_for_tests(): void {
-  writable_opt_in_for_tests = true;
-}
-
 function writable_opt_in_available(): boolean {
   return !WRITABLE_BROWSER_OPT_IN_TEST_ONLY || writable_opt_in_for_tests;
 }
@@ -269,16 +264,8 @@ function current_user_can_write(p: string): boolean {
 
 /** Refuse a file whose realpath, or any parent directory up to /, this user can modify. */
 
-/**
- * Test-only stub for suites that launch fake browser scripts for features other than launch security.
- * It is off unless a test calls stub_launch_identity_gate_for_tests(). Nothing reads it from the CLI,
- * environment, MCP config or tool inputs.
- */
+// Test-only flag for suites that launch fake browser scripts. The shipped package has no setter.
 let launch_identity_gate_stubbed = false;
-export function stub_launch_identity_gate_for_tests(): void {
-  launch_identity_gate_stubbed = true;
-}
-
 export function check_browser_path_not_writable(p: string): void {
   if (launch_identity_gate_stubbed) return;
   // Linux only. macOS: off until tested on a Mac, because apps in /Applications are usually owned by the user.

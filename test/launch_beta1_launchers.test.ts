@@ -245,7 +245,9 @@ async function free_port(): Promise<number> {
   });
 }
 
-test("survivor check: detached descendant with the launch token removed", linux, async (t) => {
+// BCM-CR-046 limitation test, not a kill test: without a systemd user scope, a detached descendant
+// that removed the launch token can survive. Do not count this as proof that every descendant is stopped.
+test("BCM-CR-046 limitation: detached descendant without the launch token may survive", linux, async (t) => {
   const dir = temp(t);
   const identity = capture_browser_launch_identity("/bin/bash");
   const env = browser_launch_env(identity, process.env);
