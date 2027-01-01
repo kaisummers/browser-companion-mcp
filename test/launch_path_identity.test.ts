@@ -187,8 +187,10 @@ for (const direct of [true, false]) {
     const pid_file = path.join(f.dir, "spawned-pid");
     let observed: ReturnType<typeof observe_spawn> | undefined;
     const old_preload = process.env.NODE_OPTIONS;
+    let restore: (() => void) | undefined;
+    // Keep the replacement in place: a script interpreter opens the script path after exec.
     if (direct) {
-      observed = observe_spawn(t, f.approved, () => f.replace_file());
+      observed = observe_spawn(t, f.approved, () => { restore = f.replace_file(); });
     } else {
       const preload = path.join(f.dir, "swap.cjs");
       fs.writeFileSync(preload, [
@@ -198,8 +200,7 @@ for (const direct of [true, false]) {
         "cp.spawn=function(file,...rest){",
         "if(file!==approved)return original.call(this,file,...rest);",
         "fs.renameSync(approved,approved+'.backup');fs.linkSync(other,approved);",
-        "try{const child=original.call(this,file,...rest);fs.writeFileSync(" + JSON.stringify(pid_file) + ",String(child.pid));return child;}",
-        "finally{fs.unlinkSync(approved);fs.renameSync(approved+'.backup',approved);}",
+        "const child=original.call(this,file,...rest);fs.writeFileSync(" + JSON.stringify(pid_file) + ",String(child.pid));return child;",
         "};",
         "require('node:module').syncBuiltinESMExports();",
       ].join("\n"));
@@ -217,7 +218,12 @@ for (const direct of [true, false]) {
       assert.equal(f.companion.browser.readMarker(), undefined);
       assert.equal(fs.existsSync(f.executed), false);
     } finally {
+      restore?.();
       if (!direct) {
+        if (fs.existsSync(f.approved + ".backup")) {
+          fs.unlinkSync(f.approved);
+          fs.renameSync(f.approved + ".backup", f.approved);
+        }
         if (old_preload === undefined) delete process.env.NODE_OPTIONS;
         else process.env.NODE_OPTIONS = old_preload;
         if (fs.existsSync(pid_file)) kill(Number(fs.readFileSync(pid_file, "utf8")));
