@@ -4,7 +4,7 @@
   "description": "MCP server for safe, tab-owned control of a dedicated local Chromium-family browser over loopback CDP",
   "main": "dist/src/index.js",
   "scripts": {
-    "test": "npm run build && node --import ./scripts/test_writable_browser.mjs --test dist/test/*.test.js",
+    "test": "npm run build && node --test dist/test/*.test.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pack:extensions": "node scripts/pack-extensions.mjs",

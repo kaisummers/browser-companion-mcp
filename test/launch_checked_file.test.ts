@@ -1,3 +1,4 @@
+import "./enable_writable_browser_for_tests.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import cp from "node:child_process";

@@ -1,3 +1,4 @@
+import "./enable_writable_browser_for_tests.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -17,15 +18,8 @@ function fixture(t: { after: (fn: () => void | Promise<void>) => void }, kind: "
     const bin_dir = path.join(dir, name);
     fs.mkdirSync(bin_dir);
     const file = path.join(bin_dir, name);
-    fs.writeFileSync(
-      file,
-      [
-        "#!" + process.execPath,
-        "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ", 'executed');",
-        "",
-      ].join(String.fromCharCode(10)),
-      { mode: 0o755 },
-    );
+    fs.copyFileSync("/bin/sleep", file);
+    fs.chmodSync(file, 0o755);
     return file;
   };
   const chrome = binary("chrome");
@@ -82,9 +76,8 @@ test("launch_browser refuses a browser path outside the allowlist", async (t) =>
   const f = fixture(t);
   const alias = path.join(f.dir, "google-chrome");
   fs.symlinkSync(f.firefox, alias);
-  for (const browser of [f.firefox, alias]) {
-    await assert.rejects(f.companion.launch({ browser }), /Browser "firefox" is not allowed.*Allowed browsers: chrome/);
-  }
+  await assert.rejects(f.companion.launch({ browser: f.firefox }), /Browser "firefox" is not allowed.*Allowed browsers: chrome/);
+  await assert.rejects(f.companion.launch({ browser: alias }), /firefox.*not allowed|symlink this user can replace/);
   assert.deepEqual(f.calls, []);
   assert.equal(fs.existsSync(f.marker), false);
 
@@ -132,11 +125,10 @@ test("launch_browser accepts the configured custom binary and symlinks to it, th
     },
   });
 
-  for (const browser of [f.opera, alias]) {
-    const result = await f.companion.launch({ browser });
-    assert.equal(result.launched, true);
-  }
-  assert.deepEqual(spawned, [f.opera, f.opera]);
+  const result = await f.companion.launch({ browser: f.opera });
+  assert.equal(result.launched, true);
+  await assert.rejects(f.companion.launch({ browser: alias }), /symlink this user can replace|not permitted|not allowed/);
+  assert.deepEqual(spawned, [f.opera]);
 
   const other = path.join(f.dir, "vivaldi");
   fs.copyFileSync(f.opera, other);

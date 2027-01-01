@@ -1210,7 +1210,7 @@ export class BrowserManager {
     let browser_identity = opts.browser_identity;
     if (!browser_identity) {
       try {
-        browser_identity = capture_browser_launch_identity(fs.realpathSync.native(bin.path));
+        browser_identity = capture_browser_launch_identity(fs.realpathSync.native(bin.path), [bin.path]);
       } catch (err) {
         if (is_browser_identity_error(err)) throw err;
         throw new Error(BROWSER_IDENTITY_ERROR + " (" + bin.path + ").");
@@ -1552,6 +1552,7 @@ export class BrowserManager {
           `Firefox started but did not open the dedicated companion profile ${this.profileDir}. Refusing to continue so the user's personal Firefox profile is not used.`,
         );
       }
+      this.recheck_started_browser_identity(launchedPid, browser_identity);
       const h = await this.attach(marker, true);
       await record_starters(h);
       return { ...h, reused: false };
@@ -1603,11 +1604,13 @@ export class BrowserManager {
             browser: ver?.product || "Chromium",
             headless: Boolean(headless),
           };
+          this.recheck_started_browser_identity(launchedPid, browser_identity);
           this.handle = h;
           this.verified_connection = { client: pipe_client, marker };
           await record_starters(h);
           return { ...h, reused: false };
-        } catch {
+        } catch (err) {
+          if (is_post_spawn_identity_error(err) || is_browser_identity_error(err)) throw err;
           if (pipe_client?.isClosed) pipe_client = undefined;
           await sleep(150);
           continue;
@@ -1653,6 +1656,7 @@ export class BrowserManager {
           if (this.platform === "win32") await this.terminateLaunchedBrowser(launchedPid, protocol === "bidi");
           throw err;
         }
+        this.recheck_started_browser_identity(launchedPid, browser_identity);
         await record_starters(h);
         return { ...h, reused: false };
       }
@@ -1662,6 +1666,7 @@ export class BrowserManager {
     if (holder_pid && is_holder_process_alive(holder_pid, holder_start_time, this.companionId)) {
       try { process.kill(holder_pid, "SIGTERM"); } catch { /* ignore */ }
     }
+    this.recheck_started_browser_identity(launchedPid, browser_identity);
     await this.terminateLaunchedBrowser(launchedPid, protocol === "bidi");
     cleanup_stale_holder_files({
       socket_path: holder_socket_path,
@@ -1677,6 +1682,29 @@ export class BrowserManager {
       (devtools_port_error ? `. DevToolsActivePort rejected: ${devtools_port_error}` : "") +
       (logTail ? `. Browser log: ${logTail}` : ""),
     );
+  }
+
+
+  /**
+   * Repeat the Linux post-spawn identity check once the browser has had time to replace its image
+   * (when CDP or BiDi first answers, or when that wait times out). A process that already exited is left
+   * to the existing startup-exit handling. A mismatch kills the tree, taints the profile and refuses.
+   */
+  private recheck_started_browser_identity(pid: number, identity: BrowserLaunchIdentity): void {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 1) return;
+    try {
+      const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      if (state === "Z" || state === "X") return;
+    } catch {
+      return;
+    }
+    try {
+      verify_spawned_browser(pid, identity);
+    } catch (err) {
+      if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+      throw err;
+    }
   }
 
   private markerPidAlive(): boolean {

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
 import { find_on_path, is_safe_browser_path } from "./platform_parity.js";
-import { browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
+import { browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_browser_symlink_chain, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
@@ -381,7 +381,13 @@ export function authorize_browser_path(
   if (!allowed.includes(key)) {
     return refuse('Browser "' + key + '" is not allowed');
   }
-  const identity = capture_browser_launch_identity(target);
+  const source_paths: string[] = [];
+  for (const supplied of [requested, trusted_path, configured]) {
+    if (!supplied) continue;
+    try { source_paths.push(findBrowserBinary(supplied).path); } catch { /* unresolved names are not a path chain */ }
+  }
+  for (const source of source_paths) check_browser_symlink_chain(source);
+  const identity = capture_browser_launch_identity(target, source_paths.length > 0 ? source_paths : [target]);
   if (identity.path !== target || identity.dev !== String(initial_identity.dev) || identity.ino !== String(initial_identity.ino)) {
     return refuse("Browser " + label + " changed during authorization and is not permitted");
   }

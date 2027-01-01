@@ -1,3 +1,6 @@
+import "./stub_launch_identity_gate.js";
+import { fileURLToPath as stub_file_url } from "node:url";
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, "--import=" + stub_file_url(new URL("./stub_launch_identity_gate.js", import.meta.url))].filter(Boolean).join(" ");
 // AG-CR-075: find elements by description and region zoom screenshots (GIF/MP4 export deferred: PH-AG-CR-075-GIF-MP4).
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";

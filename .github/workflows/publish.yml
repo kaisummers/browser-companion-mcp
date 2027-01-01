@@ -72,7 +72,7 @@ jobs:
       # The same core suite ci.yml runs on every push (the full desktop suite runs on a Linux laptop
       # before a release, and the pre-release checks workflow covers Windows and macOS).
       - name: Core test suite
-        run: node --import ./scripts/test_writable_browser.mjs --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js dist/test/profile_slots.test.js dist/test/pipe_transport.test.js dist/test/v050_security_and_ownership.test.js dist/test/v050_review_fixes.test.js dist/test/v050_rc2_holder_and_fixes.test.js dist/test/v050_rc3_session_ownership.test.js dist/test/v050_rc4_ultrareview_fixes.test.js
+        run: node --test dist/test/unit.test.js dist/test/firefox.test.js dist/test/e2ee.test.js dist/test/transports.test.js dist/test/profile_slots.test.js dist/test/pipe_transport.test.js dist/test/v050_security_and_ownership.test.js dist/test/v050_review_fixes.test.js dist/test/v050_rc2_holder_and_fixes.test.js dist/test/v050_rc3_session_ownership.test.js dist/test/v050_rc4_ultrareview_fixes.test.js
 
       - name: Show what will be published
         run: npm pack --dry-run

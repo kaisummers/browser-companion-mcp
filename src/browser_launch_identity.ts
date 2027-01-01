@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +28,10 @@ export interface BrowserLaunchIdentity extends FileIdentity {
    * the tree kill can also find double-fork descendants that were reparented away from the launched process.
    */
   launch_token?: string;
+  /** Environment that the skipped Chrome, Brave or Chromium launcher script would have set. */
+  wrapper_env?: Record<string, string>;
+  /** Paths as supplied before realpath, so a user-controlled symlink in the chain is still visible. */
+  source_paths?: string[];
 }
 
 export const BROWSER_IDENTITY_ERROR = "Browser launch refused: executable identity changed or could not be verified";
@@ -206,15 +211,38 @@ export const LAUNCH_TOKEN_ENV = "BCM_BROWSER_LAUNCH_TOKEN";
 export const PROFILE_TAINT_FILE = "browser-companion-profile-tainted";
 const POST_SPAWN_MARK = "after the browser process started";
 
+/** Fixed for beta.1: writable browsers are not supported; the opt-in exists only for tests. */
+export const WRITABLE_BROWSER_OPT_IN_TEST_ONLY = true;
+export const WRITABLE_BROWSER_UNSUPPORTED =
+  "Writable browsers are not supported in beta.1. --allow-writable-browser and BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER are not available. " +
+  "Use a system-installed browser, or --browser with a system-owned binary.";
+
+let writable_opt_in_for_tests = false;
+
+/** Test-only: lets a test exercise the writable-browser opt-in. Not connected to the CLI, environment, MCP config or tools. */
+export function enable_writable_browser_opt_in_for_tests(): void {
+  writable_opt_in_for_tests = true;
+}
+
+function writable_opt_in_available(): boolean {
+  return !WRITABLE_BROWSER_OPT_IN_TEST_ONLY || writable_opt_in_for_tests;
+}
+
+export function reject_unsupported_writable_browser_opt_in(requested: boolean, env?: NodeJS.ProcessEnv): void {
+  if (writable_opt_in_available()) return;
+  const from_env = env?.[ALLOW_WRITABLE_BROWSER_ENV];
+  if (requested || (from_env !== undefined && from_env !== "")) throw new Error(WRITABLE_BROWSER_UNSUPPORTED);
+}
+
 let writable_warning_logged = false;
 
 function writable_browser_allowed(): boolean {
+  reject_unsupported_writable_browser_opt_in(false, process.env);
   const allowed = process.env[ALLOW_WRITABLE_BROWSER_ENV] === "1";
   if (allowed && !writable_warning_logged) {
     writable_warning_logged = true;
     process.stderr.write(
-      "Warning: --allow-writable-browser / " + ALLOW_WRITABLE_BROWSER_ENV +
-      "=1 is set; browser binaries that this user can modify, or that sit in directories this user can modify, may be launched.\n",
+      "Warning: test-only writable-browser opt-in is set; browser binaries that this user can modify, or that sit in directories this user can modify, may be launched.\n",
     );
   }
   return allowed;
@@ -240,28 +268,121 @@ function current_user_can_write(p: string): boolean {
 }
 
 /** Refuse a file whose realpath, or any parent directory up to /, this user can modify. */
+
+/**
+ * Test-only stub for suites that launch fake browser scripts for features other than launch security.
+ * It is off unless a test calls stub_launch_identity_gate_for_tests(). Nothing reads it from the CLI,
+ * environment, MCP config or tool inputs.
+ */
+let launch_identity_gate_stubbed = false;
+export function stub_launch_identity_gate_for_tests(): void {
+  launch_identity_gate_stubbed = true;
+}
+
 export function check_browser_path_not_writable(p: string): void {
+  if (launch_identity_gate_stubbed) return;
   // Linux only. macOS: off until tested on a Mac, because apps in /Applications are usually owned by the user.
   // Windows: off until tested; POSIX access checks there do not reflect Windows ACLs.
   if (process.platform !== "linux") return;
-  if (writable_browser_allowed()) return;
+  // The opt-in allows a writable real ELF binary. It does not skip the symlink-chain check below,
+  // and wrapper scripts are refused separately even when the opt-in is set.
+  const opted_in = writable_browser_allowed();
   let current: string;
   try {
     current = fs.realpathSync.native(p);
   } catch {
     throw identity_error(p);
   }
-  for (;;) {
-    if (current_user_can_write(current)) {
-      throw new Error(
-        BROWSER_IDENTITY_ERROR + " (" + p + "): " + current +
-        " can be modified by this user. Install the browser in a root-owned location, or have the operator start Browser Companion with --allow-writable-browser (env " +
-        ALLOW_WRITABLE_BROWSER_ENV + "=1)." + BROWSER_REFUSAL_HINT,
-      );
+  if (!opted_in) {
+    for (;;) {
+      if (current_user_can_write(current)) {
+        throw new Error(
+          BROWSER_IDENTITY_ERROR + " (" + p + "): " + current +
+          " can be modified by this user. Writable browsers are not supported in beta.1. Use a system-installed browser, or --browser with a system-owned binary." + BROWSER_REFUSAL_HINT,
+        );
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
-    const parent = path.dirname(current);
-    if (parent === current) return;
-    current = parent;
+  }
+  check_browser_symlink_chain(p);
+}
+
+const WRAPPER_REFUSAL =
+  " wrapper scripts are refused for this launch. Use a system-installed browser, or point --browser at the real ELF binary of a system-owned install.";
+
+/** True when this user can replace the directory entry named by `entry` inside `dir`. */
+function directory_entry_user_controlled(dir: string, entry: fs.Stats): boolean {
+  if (!current_user_can_write(dir)) return false;
+  try {
+    const dst = fs.statSync(dir);
+    const uid = process.getuid?.();
+    // Sticky directory: only the owner of the entry, the owner of the directory, or root can replace it.
+    if ((dst.mode & 0o1000) !== 0 && uid !== undefined && uid !== 0 && entry.uid !== uid && dst.uid !== uid) return false;
+  } catch {
+    return true;
+  }
+  return true;
+}
+
+/**
+ * Refuse a symlink anywhere in the path chain when this user can replace that symlink:
+ * the folder containing the link is writable by this user (L4). Root-owned links such as
+ * /usr/bin/google-chrome are left alone. Checked on the path as given, before realpath.
+ */
+export function check_browser_symlink_chain(p: string): void {
+  if (launch_identity_gate_stubbed) return;
+  if (process.platform !== "linux") return;
+  const seen = new Set<string>();
+  const walk = (input: string, depth: number): void => {
+    if (depth > 40) throw identity_error(p);
+    const abs = path.resolve(input);
+    const parts = abs.split(path.sep).filter(Boolean);
+    let prefix = "/";
+    for (const part of parts) {
+      const next = path.join(prefix, part);
+      let st: fs.Stats;
+      try { st = fs.lstatSync(next); } catch { return; }
+      if (st.isSymbolicLink() && !seen.has(next)) {
+        seen.add(next);
+        if (directory_entry_user_controlled(prefix, st)) {
+          throw new Error(
+            BROWSER_IDENTITY_ERROR + " (" + p + "): " + next +
+            " is a symlink this user can replace. Point --browser at the real ELF binary." + BROWSER_REFUSAL_HINT,
+          );
+        }
+        const target = fs.readlinkSync(next);
+        walk(path.resolve(prefix, target), depth + 1);
+      }
+      prefix = next;
+    }
+  };
+  walk(p, 0);
+}
+
+function started_file_is_elf(identity: BrowserLaunchIdentity): boolean {
+  const started = identity.direct_exec?.path ?? identity.path;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(started, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    const magic = Buffer.alloc(4);
+    const n = fs.readSync(fd, magic, 0, 4, 0);
+    return n === 4 && magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** With the opt-in, only a real ELF binary may start, and only through the checked fd. Wrappers are refused. */
+function refuse_wrapper_when_opted_in(identity: BrowserLaunchIdentity): void {
+  if (launch_identity_gate_stubbed) return;
+  if (process.platform !== "linux") return;
+  if (!writable_browser_allowed()) return;
+  if (identity.script_sha256 || !started_file_is_elf(identity)) {
+    throw new Error(BROWSER_IDENTITY_ERROR + " (" + identity.path + "):" + WRAPPER_REFUSAL);
   }
 }
 
@@ -278,7 +399,7 @@ function check_identity_paths_not_writable(identity: BrowserLaunchIdentity): voi
 /** Environment for a launch, carrying a fresh token used to find reparented descendants after a mismatch kill. */
 export function browser_launch_env(identity: BrowserLaunchIdentity, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   identity.launch_token = crypto.randomBytes(16).toString("hex");
-  return { ...base, [LAUNCH_TOKEN_ENV]: identity.launch_token };
+  return { ...base, ...(identity.wrapper_env ?? {}), [LAUNCH_TOKEN_ENV]: identity.launch_token };
 }
 
 function is_temp_profile(profile_dir: string): boolean {
@@ -324,7 +445,43 @@ export function is_post_spawn_identity_error(err: unknown): boolean {
   return is_browser_identity_error(err) && (err instanceof Error ? err.message : String(err)).includes(POST_SPAWN_MARK);
 }
 
-export function capture_browser_launch_identity(p: string): BrowserLaunchIdentity {
+/** Known launcher scripts and the browser binary they execute. The script itself is never run. */
+function known_chromium_launcher(root: { identity: FileIdentity; content: Buffer }): { target: FileIdentity; env: Record<string, string> } | undefined {
+  const wrapper = root.identity.path;
+  const dir = path.dirname(wrapper);
+  const base = path.basename(wrapper);
+  let candidates: string[] = [];
+  let version_extra = "stable";
+  const chrome = /^google-chrome(?:-(stable|beta|unstable|dev))?$/.exec(base);
+  const brave = /^brave(?:-browser)?(?:-(stable|beta|nightly))?$/.exec(base);
+  const chromium = /^(chromium|chromium-browser|chromium-launcher)$/.exec(base);
+  if (chrome) {
+    candidates = [path.join(dir, "chrome")];
+    version_extra = chrome[1] ?? (path.basename(dir) === "chrome-beta" ? "beta" : path.basename(dir) === "chrome-unstable" ? "unstable" : "stable");
+  } else if (brave) {
+    candidates = [path.join(dir, "brave"), path.join(dir, "brave-browser")];
+    version_extra = brave[1] ?? (path.basename(dir) === "brave-beta" ? "beta" : path.basename(dir) === "brave-nightly" ? "nightly" : "stable");
+  } else if (chromium) {
+    candidates = [
+      path.join(dir, "chromium"),
+      path.join(dir, "chrome"),
+      path.join(dir, "chromium-browser"),
+    ];
+    if (wrapper === "/usr/bin/chromium" || wrapper === "/usr/bin/chromium-browser") {
+      candidates.push("/usr/lib/chromium/chromium", "/usr/lib64/chromium-browser/chromium-browser", "/usr/lib/chromium-browser/chromium-browser");
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate === wrapper || !is_executable(candidate)) continue;
+    const target = read_binary(candidate);
+    if (!target.content.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) continue;
+    check_browser_symlink_chain(candidate);
+    return { target: target.identity, env: { CHROME_WRAPPER: wrapper, CHROME_VERSION_EXTRA: version_extra } };
+  }
+  return undefined;
+}
+
+export function capture_browser_launch_identity(p: string, source_paths: string[] = [p]): BrowserLaunchIdentity {
   try {
     const root = read_binary(p);
     const accepted: AcceptedProcess[] = [];
@@ -427,19 +584,25 @@ export function capture_browser_launch_identity(p: string): BrowserLaunchIdentit
     ) {
       direct_exec = read_binary(root.identity.path + "-bin").identity;
     }
+    const known_launcher = process.platform === "linux" && shebang(root.content) ? known_chromium_launcher(root) : undefined;
+    if (known_launcher) direct_exec = known_launcher.target;
     const identity_result: BrowserLaunchIdentity = {
       ...root.identity,
-      ...(process.platform === "linux" && shebang(root.content)
+      ...(known_launcher ? { wrapper_env: known_launcher.env } : {}),
+      ...(process.platform === "linux" && !known_launcher && shebang(root.content)
         ? { script_sha256: crypto.createHash("sha256").update(root.content).digest("hex") }
         : {}),
       // With direct exec the launcher never runs, so only firefox-bin itself is an accepted process image.
       accepted: direct_exec ? [{ ...direct_exec }] : accepted,
       ...(direct_exec ? { direct_exec } : {}),
     };
+    if (source_paths.length > 0) identity_result.source_paths = [...new Set(source_paths)];
     check_identity_paths_not_writable(identity_result);
+    refuse_wrapper_when_opted_in(identity_result);
+    for (const source of identity_result.source_paths ?? []) check_browser_symlink_chain(source);
     return identity_result;
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith(BROWSER_IDENTITY_ERROR)) throw err;
+    if (err instanceof Error && (err.message.startsWith(BROWSER_IDENTITY_ERROR) || err.message === WRITABLE_BROWSER_UNSUPPORTED)) throw err;
     throw identity_error(p);
   }
 }
@@ -473,6 +636,8 @@ export function check_browser_before_spawn(identity: BrowserLaunchIdentity, spaw
     throw identity_error(identity.path);
   }
   check_identity_paths_not_writable(identity);
+  refuse_wrapper_when_opted_in(identity);
+  for (const source of identity.source_paths ?? []) check_browser_symlink_chain(source);
 }
 
 function process_start_time(pid: number): string | undefined {
@@ -538,6 +703,157 @@ function token_pids(token: string): number[] {
   return found;
 }
 
+let systemd_user_available: boolean | undefined;
+
+/** True when a systemd user manager is reachable. Without one, mismatch kills use the process tree and launch token only. */
+export function browser_systemd_scope_available(): boolean {
+  if (process.platform !== "linux") return false;
+  if (systemd_user_available === undefined) {
+    const uid = process.getuid?.();
+    const bus = process.env.DBUS_SESSION_BUS_ADDRESS;
+    const runtime = process.env.XDG_RUNTIME_DIR ?? (uid !== undefined ? "/run/user/" + uid : "");
+    const has_bus = bus ? (bus.startsWith("unix:path=") ? fs.existsSync(bus.slice("unix:path=".length).split(",")[0]!) : true) : (runtime !== "" && fs.existsSync(path.join(runtime, "bus")));
+    systemd_user_available = false;
+    if (has_bus) {
+      const probe = spawnSync("systemctl", ["--user", "show", "--property=Version", "--value"], { stdio: "ignore", timeout: 2000 });
+      systemd_user_available = probe.status === 0;
+    }
+  }
+  return systemd_user_available;
+}
+
+function browser_scope_name(token: string): string | undefined {
+  return /^[0-9a-f]{32}$/.test(token) ? "bcm-browser-" + token + ".scope" : undefined;
+}
+
+const systemd_scopes = new Set<string>();
+const attached_scope_attempts = new Set<string>();
+
+/** Move the started browser into its own transient user scope, if a systemd user manager exists. */
+export function attach_browser_systemd_scope(pid: number, identity: BrowserLaunchIdentity): boolean {
+  const token = identity.launch_token;
+  const name = token ? browser_scope_name(token) : undefined;
+  if (!name || !Number.isInteger(pid) || pid <= 1 || !browser_systemd_scope_available()) return false;
+  if (systemd_scopes.has(name)) return true;
+  // Freeze the current tree briefly so fewer descendants start outside the scope.
+  const frozen = new Map<number, string | undefined>();
+  collect_process_tree(pid, frozen);
+  for (const found of token_pids(token!)) {
+    if (!frozen.has(found)) frozen.set(found, process_start_time(found));
+  }
+  const previously_stopped = new Set<number>();
+  for (const found of frozen.keys()) {
+    try {
+      const stat = fs.readFileSync("/proc/" + found + "/stat", "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      if (state === "T" || state === "t") previously_stopped.add(found);
+    } catch { /* exited */ }
+  }
+  try {
+    signal_process_tree(frozen, "SIGSTOP");
+    for (const known of [...frozen.keys()]) {
+      for (const child of child_pids(known)) {
+        if (!frozen.has(child)) {
+          collect_process_tree(child, frozen);
+          const added = new Map<number, string | undefined>();
+          collect_process_tree(child, added);
+          signal_process_tree(added, "SIGSTOP");
+        }
+      }
+    }
+    const pids = [...frozen.keys()].filter((found) => found !== process.pid && !is_ended(found));
+    if (pids.length === 0) return false;
+    const result = spawnSync("busctl", [
+    "--user", "--timeout=3", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+    "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+    name, "fail", "2",
+    "PIDs", "au", String(pids.length), ...pids.map(String),
+    "CollectMode", "s", "inactive-or-failed",
+    "0",
+  ], { stdio: "ignore", timeout: 4000 });
+    if (result.status !== 0) return false;
+    // StartTransientUnit queues a job; wait briefly for the cgroup to be created.
+    for (let i = 0; i < 40; i++) {
+      const actual = process_scope_cgroup(pid, name);
+      if (actual) {
+        scope_locations.set(name, actual);
+        systemd_scopes.add(name);
+        return true;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    if (fs.existsSync("/sys/fs/cgroup")) {
+      const fallback = scope_cgroup(token!);
+      if (fallback) {
+        systemd_scopes.add(name);
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    const resume = new Map([...frozen].filter(([found]) => !previously_stopped.has(found)));
+    signal_process_tree(resume, "SIGCONT");
+  }
+}
+
+function is_ended(pid: number): boolean {
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+    const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return true;
+  }
+}
+
+const scope_locations = new Map<string, string>();
+
+function process_scope_cgroup(pid: number, name: string): string | undefined {
+  try {
+    for (const line of fs.readFileSync("/proc/" + pid + "/cgroup", "utf8").split("\n")) {
+      if (!line.startsWith("0::")) continue;
+      const group = line.slice(3);
+      const parts = group.split("/");
+      const index = parts.indexOf(name);
+      if (index >= 0) return "/sys/fs/cgroup" + parts.slice(0, index + 1).join("/");
+    }
+  } catch { /* exited */ }
+  return undefined;
+}
+
+function scope_cgroup(token: string): { name: string; dir: string } | undefined {
+  const name = browser_scope_name(token);
+  const uid = process.getuid?.();
+  if (!name || uid === undefined) return undefined;
+  const known = scope_locations.get(name);
+  if (known && fs.existsSync(known)) return { name, dir: known };
+  const roots = [
+    "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid + ".service/app.slice/" + name,
+  ];
+  for (const dir of roots) if (fs.existsSync(dir)) return { name, dir };
+  return undefined;
+}
+
+function scope_pids(dir: string): number[] {
+  const found: number[] = [];
+  const read = (d: string, depth: number): void => {
+    try {
+      for (const line of fs.readFileSync(path.join(d, "cgroup.procs"), "utf8").trim().split(/\s+/)) {
+        const n = Number(line);
+        if (Number.isInteger(n) && n > 1 && n !== process.pid) found.push(n);
+      }
+    } catch { /* scope ended */ }
+    if (depth >= 4) return;
+    try {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        if (entry.isDirectory()) read(path.join(d, entry.name), depth + 1);
+      }
+    } catch { /* scope ended */ }
+  };
+  read(dir, 0);
+  return found;
+}
+
 export function kill_browser_process_tree(pid: number, launch_token?: string): void {
   if (!Number.isInteger(pid) || pid <= 1) return;
   if (process.platform === "linux") {
@@ -549,6 +865,12 @@ export function kill_browser_process_tree(pid: number, launch_token?: string): v
       for (const found of token_pids(launch_token)) {
         if (!tree.has(found)) tree.set(found, process_start_time(found));
       }
+      const scope = scope_cgroup(launch_token);
+      if (scope) {
+        for (const found of scope_pids(scope.dir)) {
+          if (!tree.has(found)) tree.set(found, process_start_time(found));
+        }
+      }
     };
     add_token_pids();
     for (let round = 0; round < 10; round++) {
@@ -558,7 +880,16 @@ export function kill_browser_process_tree(pid: number, launch_token?: string): v
       add_token_pids();
       if (tree.size === before) break;
     }
+    const scope = launch_token ? scope_cgroup(launch_token) : undefined;
+    if (scope) {
+      spawnSync("systemctl", ["--user", "kill", "--signal=SIGKILL", scope.name], { stdio: "ignore", timeout: 4000 });
+      try { fs.writeFileSync(path.join(scope.dir, "cgroup.kill"), "1"); } catch { /* recorded PIDs are killed below */ }
+    }
     signal_process_tree(tree, "SIGKILL");
+    if (launch_token) {
+      const name = browser_scope_name(launch_token);
+      if (name) systemd_scopes.delete(name);
+    }
   }
   try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
   try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
@@ -601,6 +932,27 @@ export function open_checked_browser(identity: BrowserLaunchIdentity, spawn_path
 
 export function verify_spawned_browser(pid: number, identity: BrowserLaunchIdentity): void {
   if (process.platform !== "linux") return;
+  if (identity.launch_token && browser_systemd_scope_available()) {
+    const name = browser_scope_name(identity.launch_token);
+    if (name && !systemd_scopes.has(name)) {
+      let alive = false;
+      try {
+        const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+        const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+        alive = state !== "Z" && state !== "X";
+      } catch { /* exited */ }
+      if (alive) {
+        const existing = scope_cgroup(identity.launch_token!);
+        if (existing) systemd_scopes.add(name);
+        else if (!attached_scope_attempts.has(name)) {
+          attached_scope_attempts.add(name);
+          if (!attach_browser_systemd_scope(pid, identity)) {
+            process.stderr.write("Warning: could not place the browser in a systemd scope; a mismatch kill will use the process tree and launch token only.\n");
+          }
+        }
+      }
+    }
+  }
   // A wrapper can replace its own image between reading exe and reading cmdline; retry a short, bounded number of times.
   for (let attempt = 0; attempt < 3; attempt++) {
     try {

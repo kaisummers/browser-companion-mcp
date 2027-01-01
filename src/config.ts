@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 import { validate_upload_dir_config } from "./upload_guard.js";
+import { reject_unsupported_writable_browser_opt_in } from "./browser_launch_identity.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -263,7 +264,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
         break;
       }
       case "--windows-pipe-holder": out.windows_pipe_holder = true; break;
-      case "--allow-writable-browser": out.allow_writable_browser = true; break;
+      case "--allow-writable-browser": reject_unsupported_writable_browser_opt_in(true); out.allow_writable_browser = true; break;
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
@@ -344,6 +345,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const groupColor = validateGroupColor(overrides.groupColor ?? env.BROWSER_COMPANION_GROUP_COLOR ?? DEFAULT_GROUP_COLOR);
   const tabGroups = overrides.tabGroups ?? (env.BROWSER_COMPANION_TAB_GROUPS !== undefined ? !falsy(env.BROWSER_COMPANION_TAB_GROUPS) : true);
   const restoreSession = overrides.restoreSession ?? truthy(env.BROWSER_COMPANION_RESTORE_SESSION);
+  reject_unsupported_writable_browser_opt_in(Boolean(overrides.allow_writable_browser), env);
   // --allow-writable-browser is carried to the pipe holder through the environment.
   if (overrides.allow_writable_browser && env === process.env) process.env.BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER = "1";
   const allowedBrowsers =

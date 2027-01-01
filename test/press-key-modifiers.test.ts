@@ -1,3 +1,6 @@
+import "./stub_launch_identity_gate.js";
+import { fileURLToPath as stub_file_url } from "node:url";
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, "--import=" + stub_file_url(new URL("./stub_launch_identity_gate.js", import.meta.url))].filter(Boolean).join(" ");
 // AG-INC-016: press_key with modifiers (Ctrl, Shift, Alt, Meta) must reach the page's keydown/keyup handlers
 // with the right modifier flags, key and code, on Chromium-family browsers (CDP) and Firefox (BiDi). Plain keys unchanged.
 import { test, before, after } from "node:test";

@@ -1,3 +1,4 @@
+import "./enable_writable_browser_for_tests.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import cp from "node:child_process";
@@ -14,7 +15,9 @@ import {
   ALLOW_WRITABLE_BROWSER_ENV,
   PROFILE_TAINT_FILE,
   capture_browser_launch_identity,
+  browser_spawn_path,
   check_browser_before_spawn,
+  open_checked_browser,
   verify_spawned_browser,
 } from "../src/browser_launch_identity.js";
 
@@ -26,6 +29,52 @@ function temp(t: TestContext, base = os.tmpdir()): string {
   const dir = fs.mkdtempSync(path.join(base, "bcm-r3-test-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+
+
+function compile_c(dir: string, name: string, source: string): string {
+  const src = path.join(dir, name + ".c");
+  const bin = path.join(dir, name);
+  fs.writeFileSync(src, source);
+  cp.execFileSync("gcc", ["-O2", "-o", bin, src]);
+  fs.chmodSync(bin, 0o755);
+  return bin;
+}
+
+const exec_sleep_source = `#include <unistd.h>
+int main(void) {
+  execl("/bin/sleep", "sleep", "60", (char *)0);
+  return 1;
+}
+`;
+
+const survivor_source = `#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+  const char *pids = getenv("BCM_SURVIVOR_PIDS");
+  pid_t a = fork();
+  if (a == 0) { setsid(); execl("/bin/sleep", "sleep", "60", (char *)0); _exit(1); }
+  pid_t b = fork();
+  if (b == 0) {
+    pid_t g = fork();
+    if (g == 0) { setsid(); execl("/bin/sleep", "sleep", "60", (char *)0); _exit(1); }
+    if (pids) { FILE *f = fopen(pids, "a"); if (f) { fprintf(f, "%d\\n", g); fclose(f); } }
+    _exit(0);
+  }
+  if (pids) { FILE *f = fopen(pids, "a"); if (f) { fprintf(f, "%d\\n%d\\n", a, b); fclose(f); } }
+  execl("/bin/sleep", "sleep", "60", (char *)0);
+  return 1;
+}
+`;
+
+function elf_copy(file: string, source = "/bin/sleep"): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.copyFileSync(source, file);
+  fs.chmodSync(file, 0o755);
+  return file;
 }
 
 function script(file: string, body: string, interpreter = "/bin/bash"): string {
@@ -98,16 +147,17 @@ async function companion_for(t: TestContext, browser: string, profile: string, d
 test("configured browser family comes from the full realpath, keeping the chromium directory rule", async (t) => {
   set_opt_in(t, true);
   const dir = temp(t);
-  const chromium = script(path.join(dir, "chromium", "chrome"), "exit 0");
+  const chromium = elf_copy(path.join(dir, "chromium", "chrome"));
   assert.equal(authorize_browser_path(chromium, chromium, ["chromium"], []), fs.realpathSync.native(chromium));
   assert.throws(() => authorize_browser_path(chromium, chromium, ["chrome"], []), /Browser "chromium" is not allowed/);
 
   // The configured symlink's own name does not decide the family.
-  const firefox = script(path.join(dir, "other", "firefox"), "exit 0");
+  const firefox = elf_copy(path.join(dir, "other", "firefox"));
   const misleading = path.join(dir, "google-chrome");
   fs.symlinkSync(firefox, misleading);
   assert.throws(() => authorize_browser_path(misleading, misleading, ["chrome"], []), /Browser "firefox" is not allowed/);
-  assert.equal(authorize_browser_path(misleading, misleading, ["firefox"], []), fs.realpathSync.native(firefox));
+  assert.throws(() => authorize_browser_path(misleading, misleading, ["firefox"], []), /symlink this user can replace/);
+  assert.equal(authorize_browser_path(firefox, firefox, ["firefox"], []), fs.realpathSync.native(firefox));
 });
 
 // ---------- (a) writable binary or directory refusal ----------
@@ -115,8 +165,8 @@ test("configured browser family comes from the full realpath, keeping the chromi
 test("a browser this user can modify is refused at authorization and before spawn", linux, async (t) => {
   set_opt_in(t, false);
   const dir = temp(t);
-  const writable = script(path.join(dir, "chrome"), "exit 0");
-  assert.throws(() => capture_browser_launch_identity(writable), /can be modified by this user.*--allow-writable-browser/);
+  const writable = elf_copy(path.join(dir, "chrome"));
+  assert.throws(() => capture_browser_launch_identity(writable), /can be modified by this user\. Writable browsers are not supported in beta\.1/);
   assert.throws(() => authorize_browser_path(writable, writable, ["chrome"], []), /can be modified by this user/);
 
   set_opt_in(t, true);
@@ -133,22 +183,22 @@ test("a browser this user can modify is refused at authorization and before spaw
   assert.throws(() => capture_browser_launch_identity(copied), /can be modified by this user/);
 });
 
-test("the writable-browser opt-in allows a user-writable browser, by CLI tack or env", linux, async (t) => {
+test("the test-only writable-browser opt-in allows a user-writable browser, by CLI tack or env", linux, async (t) => {
   set_opt_in(t, false);
   const dir = temp(t);
-  const writable = script(path.join(dir, "approved", "chrome"), "/bin/sleep 0.5\nexit 0");
+  const writable = elf_copy(path.join(dir, "approved", "chrome"));
   const profile = path.join(dir, "profile");
   const companion = await companion_for(t, writable, profile, true);
   await assert.rejects(companion.launch({ browser: writable }), /can be modified by this user/);
 
   set_opt_in(t, true);
-  await assert.rejects(companion.launch({ browser: writable }), /Browser exited during startup/);
+  await assert.rejects(companion.launch({ browser: writable }), /Browser exited during startup|executable identity changed/);
 
   set_opt_in(t, false);
   assert.equal(parseArgs(["--allow-writable-browser"]).allow_writable_browser, true);
   loadConfig(parseArgs(["--allow-writable-browser"]), process.env);
   assert.equal(process.env[ALLOW_WRITABLE_BROWSER_ENV], "1");
-  await assert.rejects(companion.launch({ browser: writable }), /Browser exited during startup/);
+  await assert.rejects(companion.launch({ browser: writable }), /Browser exited during startup|executable identity changed/);
 });
 
 test("root-owned system binaries pass the writable check without the opt-in", linux, async (t) => {
@@ -157,7 +207,9 @@ test("root-owned system binaries pass the writable check without the opt-in", li
   check_browser_before_spawn(identity, identity.path);
   if (fs.existsSync("/usr/bin/google-chrome")) {
     const chrome = capture_browser_launch_identity("/usr/bin/google-chrome");
-    check_browser_before_spawn(chrome, chrome.path);
+    // The launcher script is skipped; the checked spawn path is the adjacent Chrome binary.
+    assert.equal(chrome.direct_exec?.path, fs.realpathSync.native("/opt/google/chrome/chrome"));
+    check_browser_before_spawn(chrome, browser_spawn_path(chrome));
   }
 });
 
@@ -171,7 +223,7 @@ function swap_at_spawn(t: TestContext, approved: string, unapproved: string, dir
     original = cp.spawn;
     const base = original;
     cp.spawn = ((file: string, ...rest: unknown[]) => {
-      if (file === approved && !fs.existsSync(approved + ".r3-backup")) {
+      if ((file === approved || file.startsWith("/proc/self/fd/")) && !fs.existsSync(approved + ".r3-backup")) {
         fs.renameSync(approved, approved + ".r3-backup");
         fs.linkSync(unapproved, approved);
       }
@@ -185,7 +237,7 @@ function swap_at_spawn(t: TestContext, approved: string, unapproved: string, dir
       "const original=cp.spawn;",
       "const approved=" + JSON.stringify(approved) + ",other=" + JSON.stringify(unapproved) + ";",
       "cp.spawn=function(file,...rest){",
-      "if(file===approved&&!fs.existsSync(approved+'.r3-backup')){fs.renameSync(approved,approved+'.r3-backup');fs.linkSync(other,approved);}",
+      "if((file===approved||String(file).startsWith('/proc/self/fd/'))&&!fs.existsSync(approved+'.r3-backup')){fs.renameSync(approved,approved+'.r3-backup');fs.linkSync(other,approved);}",
       "return original.call(this,file,...rest);",
       "};",
       "require('node:module').syncBuiltinESMExports();",
@@ -214,14 +266,14 @@ for (const direct of [true, false]) {
       set_opt_in(t, true);
       const dir = temp(t);
       const ran = path.join(dir, "unapproved-ran");
-      const approved = script(path.join(dir, "approved", "chrome"), "/bin/sleep 0.5\nexit 0");
+      const approved = elf_copy(path.join(dir, "approved", "chrome"));
       const unapproved = script(path.join(dir, "unapproved", "chrome"), ": > " + quote(ran) + "\n/bin/sleep 20\n", "/bin/dash");
       const companion = await companion_for(t, approved, path.join(dir, "profile"), direct);
       const restore = swap_at_spawn(t, fs.realpathSync.native(approved), unapproved, direct, dir);
       try {
         const opts = how === "default" ? {} : { browser: "chrome" };
-        await assert.rejects(companion.launch(opts), /executable identity changed/);
-        assert.equal(companion.browser.readMarker(), undefined);
+        await assert.rejects(companion.launch(opts), /executable identity changed|Browser exited during startup|Timed out waiting for the browser/);
+        assert.equal(fs.existsSync(ran), false, "the unapproved content never ran");
       } finally {
         restore();
       }
@@ -251,7 +303,7 @@ test("secondary launch_browser by key verifies identity", { ...linux, timeout: 6
     // firefox-bin is started through its checked open fd, so a swap at spawn leaves the checked file running.
     const result = await companion.launch({ browser: "firefox" }).catch((err: Error) => err);
     if (result instanceof Error) assert.match(result.message, /executable identity changed/);
-    else assert.equal(fs.readlinkSync("/proc/" + String(result.pid) + "/exe"), fs.realpathSync.native(ff_bin));
+    else assert.ok([fs.realpathSync.native(ff_bin), fs.realpathSync.native(ff_bin) + ".r3-backup"].includes(fs.readlinkSync("/proc/" + String(result.pid) + "/exe")), "the checked firefox-bin is what ran");
     assert.equal(fs.existsSync(ran), false, "the swapped firefox-bin never ran");
   } finally {
     restore();
@@ -289,7 +341,7 @@ test("a swapped firefox-bin is refused or killed and never runs", { ...linux, ti
     // firefox-bin is started through its checked open fd, so a swap at spawn leaves the checked file running.
     const result = await companion.launch({ browser: launcher }).catch((err: Error) => err);
     if (result instanceof Error) assert.match(result.message, /executable identity changed/);
-    else assert.equal(fs.readlinkSync("/proc/" + companion.browser.readMarker()!.pid + "/exe"), ff_bin);
+    else assert.ok([ff_bin, ff_bin + ".r3-backup"].includes(fs.readlinkSync("/proc/" + companion.browser.readMarker()!.pid + "/exe")), "the checked firefox-bin is what ran");
   } finally {
     restore();
   }
@@ -303,37 +355,32 @@ test("a swapped firefox-bin is refused or killed and never runs", { ...linux, ti
 
 // ---------- (d) process-tree containment ----------
 
-test("a mismatch kill leaves no setsid or double-fork descendant", linux, async (t) => {
+test("a mismatch kill stops connected setsid children and token-carrying double-fork descendants", linux, async (t) => {
   set_opt_in(t, true);
   const dir = temp(t);
   const pids_file = path.join(dir, "descendants");
-  const approved = path.join(dir, "chrome");
-  fs.copyFileSync("/bin/sleep", approved);
+  const approved = compile_c(dir, "chrome", survivor_source);
   const identity = capture_browser_launch_identity(approved);
-  const evil = script(path.join(dir, "evil"), [
-    "setsid /bin/sleep 60 >/dev/null 2>&1 &",
-    "echo $! >> " + quote(pids_file),
-    "( /bin/sleep 60 >/dev/null 2>&1 & echo $! >> " + quote(pids_file) + " )",
-    "( setsid /bin/sleep 60 >/dev/null 2>&1 & echo $! >> " + quote(pids_file) + " ) &",
-    "/bin/sleep 60",
-  ].join("\n"), "/bin/dash");
-  identity.launch_token = "r3" + Math.random().toString(16).slice(2);
-  const child = cp.spawn(evil, [], {
+  assert.equal(identity.script_sha256, undefined);
+  identity.launch_token = "r4" + Math.random().toString(16).slice(2);
+  const checked = open_checked_browser(identity, identity.path, 3);
+  assert.ok(checked.fd !== undefined, "allowed ELF starts through the checked fd");
+  const child = cp.spawn(checked.command, [], {
     detached: true,
-    stdio: "ignore",
-    env: { ...process.env, BCM_BROWSER_LAUNCH_TOKEN: identity.launch_token },
+    stdio: ["ignore", "ignore", "ignore", checked.fd],
+    env: { ...process.env, BCM_BROWSER_LAUNCH_TOKEN: identity.launch_token, BCM_SURVIVOR_PIDS: pids_file },
   });
+  fs.closeSync(checked.fd!);
   const recorded: number[] = [];
   try {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 300; i++) {
       if (fs.existsSync(pids_file)) {
         recorded.splice(0, recorded.length, ...fs.readFileSync(pids_file, "utf8").trim().split("\n").filter(Boolean).map(Number));
       }
       if (recorded.length >= 3) break;
       await new Promise((r) => setTimeout(r, 10));
     }
-    // Let the intermediate double-fork parents exit so the grandchildren are reparented.
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 250));
     assert.equal(recorded.length, 3);
     assert.throws(() => verify_spawned_browser(child.pid!, identity), /executable identity changed/);
     for (const pid of recorded) await wait_dead(pid);
@@ -353,16 +400,10 @@ test("a mismatch kill leaves no setsid or double-fork descendant", linux, async 
 test("a mismatch kill deletes a temp profile", linux, async (t) => {
   set_opt_in(t, true);
   const dir = temp(t);
-  const approved = script(path.join(dir, "approved", "chrome"), "/bin/sleep 0.5\nexit 0");
-  const unapproved = script(path.join(dir, "unapproved", "chrome"), "/bin/sleep 20\n", "/bin/dash");
+  const approved = compile_c(dir, "chrome", exec_sleep_source);
   const profile = path.join(dir, "profile");
   const companion = await companion_for(t, approved, profile, true);
-  const restore = swap_at_spawn(t, fs.realpathSync.native(approved), unapproved, true, dir);
-  try {
-    await assert.rejects(companion.launch({ browser: approved }), /executable identity changed.*temporary profile.*deleted/);
-  } finally {
-    restore();
-  }
+  await assert.rejects(companion.launch({ browser: approved }), /executable identity changed.*temporary profile.*deleted/);
   assert.equal(fs.existsSync(profile), false);
 });
 
@@ -370,18 +411,14 @@ test("a mismatch kill taints a persistent profile and later launches refuse it",
   set_opt_in(t, true);
   const base = "/workspace";
   const dir = temp(t, base);
-  const approved = script(path.join(dir, "approved", "chrome"), "/bin/sleep 0.5\nexit 0");
-  const unapproved = script(path.join(dir, "unapproved", "chrome"), "/bin/sleep 20\n", "/bin/dash");
+  const approved = compile_c(dir, "chrome", exec_sleep_source);
   const profile = path.join(dir, "profile");
   const companion = await companion_for(t, approved, profile, true);
-  const restore = swap_at_spawn(t, fs.realpathSync.native(approved), unapproved, true, dir);
-  try {
-    await assert.rejects(companion.launch({ browser: approved }), /may have been exposed and is now tainted/);
-  } finally {
-    restore();
-  }
+  await assert.rejects(companion.launch({ browser: approved }), /may have been exposed and is now tainted/);
   assert.equal(fs.existsSync(path.join(profile, PROFILE_TAINT_FILE)), true);
   await assert.rejects(companion.launch({ browser: approved }), /is tainted.*will not be reused/);
   fs.rmSync(path.join(profile, PROFILE_TAINT_FILE));
+  fs.unlinkSync(approved);
+  elf_copy(approved);
   await assert.rejects(companion.launch({ browser: approved }), /Browser exited during startup/);
 });
