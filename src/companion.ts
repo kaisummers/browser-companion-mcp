@@ -1,3 +1,4 @@
+import { FieldHistoryStore } from "./field_history.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -1531,7 +1532,12 @@ export class Companion {
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
         const navTid = this.sessionToTarget.get(browserKey + ":" + sessionId);
-        if (navTid) this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
+        if (navTid) {
+          this.handoverTabs.delete(navTid); // AG-CR-021: the banner goes with the old document
+          const same_document = Boolean(params?.sameDocument || params?.frame?.sameDocument);
+          const loader_id = typeof params?.frame?.loaderId === "string" ? params.frame.loaderId : undefined;
+          this.field_history.on_navigation(navTid, { document_id: loader_id, same_document });
+        }
       }
       if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
         void this.release_geo_grants_for_tab(h, browserKey, params.targetId);
@@ -1541,6 +1547,7 @@ export class Companion {
         this.handoverTabs.delete(params.targetId);
         this.network_mocks.clear_tab(params.targetId);
         this.clear_nav_privacy_state(params.targetId);
+        this.field_history.delete_tab(params.targetId);
       }
       if (method === "Target.targetInfoChanged" && params?.targetInfo?.type === "page") {
         const tid = params.targetInfo.targetId as string | undefined;
@@ -4830,6 +4837,8 @@ export class Companion {
 
   private ever_password_preload_handles = new WeakSet<object>();
   private ever_password_preload_sessions = new Set<string>();
+  /** Shared per-document field history (pierced snapshots + in-page watcher), shared by !15 and !51. */
+  readonly field_history = new FieldHistoryStore();
 
   /** Install the ever-password marker at document start, including frames and shadow roots. */
   private async ensure_ever_password_preload(h: BrowserHandle, sessionId: string): Promise<void> {
@@ -4883,27 +4892,47 @@ export class Companion {
    * Does not enable Runtime and does not run page JavaScript.
    */
   private async closed_shadow_snapshot_private(h: BrowserHandle, sessionId: string): Promise<boolean> {
+    let tid: string | undefined;
+    for (const [k, v] of this.sessionToTarget) {
+      if (k.endsWith(":" + sessionId)) { tid = v; break; }
+    }
+    const doc_id = tid ? this.field_history.current_document_id(tid) : null;
     if (this.isBidi(h)) {
       const tree = await this.frameTree(h, sessionId).catch(() => []);
       const ids = tree.length ? tree.map((n) => n.frameId) : [sessionId];
       for (const frame_id of ids) {
         // AG-CR-191 delta #3: a scan error fails closed (private); a successful empty tree stays clean.
         const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame_id }, sessionId).catch(() => null);
-        if (!hit || hit.tree === undefined || hit.tree === null) return true;
+        if (!hit || hit.tree === undefined || hit.tree === null) {
+          if (doc_id) this.field_history.record_document_sensitive(doc_id, "snapshot-unavailable");
+          return true;
+        }
+        if (doc_id) this.field_history.record_pierced_snapshot(doc_id, hit.tree);
         if (snapshot_has_private_field(hit.tree)) return true;
       }
       return false;
     }
     const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
-    if (!doc || doc.root === undefined || doc.root === null) return true;
+    if (!doc || doc.root === undefined || doc.root === null) {
+      if (doc_id) this.field_history.record_document_sensitive(doc_id, "snapshot-unavailable");
+      return true;
+    }
+    if (doc_id) this.field_history.record_pierced_snapshot(doc_id, doc.root);
     if (snapshot_has_private_field(doc.root)) return true;
     const tree = await this.frameTree(h, sessionId).catch(() => []);
     for (const f of tree) {
       if (!f.oopif) continue;
       const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
-      if (!fsid) return true;
+      if (!fsid) {
+        if (doc_id) this.field_history.record_document_sensitive(doc_id, "snapshot-unavailable");
+        return true;
+      }
       const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid).catch(() => null);
-      if (!child || child.root === undefined || child.root === null) return true;
+      if (!child || child.root === undefined || child.root === null) {
+        if (doc_id) this.field_history.record_document_sensitive(doc_id, "snapshot-unavailable");
+        return true;
+      }
+      if (doc_id) this.field_history.record_pierced_snapshot(doc_id, child.root);
       if (snapshot_has_private_field(child.root)) return true;
     }
     return false;

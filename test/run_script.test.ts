@@ -109,7 +109,7 @@ describe("AG-CR-112 run_script unit tests", () => {
     assert.equal(generated.includes("ac.split(/s+/)"), false, "template literal must not drop the backslash");
 
     const classify = (attrs: Record<string, string>) => {
-      const el = {
+      const el: Record<string, unknown> = {
         tagName: "INPUT",
         getAttribute(name: string) { return attrs[name] ?? null; },
       };
@@ -119,6 +119,10 @@ describe("AG-CR-112 run_script unit tests", () => {
         activeElement: el,
         querySelector() { return el; },
       };
+      el.ownerDocument = document;
+      el.getRootNode = () => document;
+      const state_key = Symbol.for("bcm.ever_password_isolated_state");
+      (globalThis as Record<symbol, unknown>)[state_key] = { doc: document, installed_at_start: true, known_ordinary: new WeakSet([el]) };
       const bcmFind = () => ({ el });
       return new Function("document", "bcmFind", `return ${generated};`)(document, bcmFind) as { sensitive: boolean; reason: string | null };
     };
@@ -196,6 +200,9 @@ describe("AG-CR-112 run_script unit tests", () => {
       };
       el.ownerDocument = doc;
       el.getRootNode = () => doc;
+      const state_key = Symbol.for("bcm.ever_password_isolated_state");
+      const known = new WeakSet([el]);
+      (globalThis as Record<symbol, unknown>)[state_key] = { doc, installed_at_start: true, known_ordinary: known };
       const bcmFind = () => ({ el });
       return new Function("document", "bcmFind", `return ${generated};`) (doc, bcmFind) as {
         sensitive: boolean;
