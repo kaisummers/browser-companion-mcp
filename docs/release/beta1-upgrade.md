@@ -63,5 +63,5 @@ On most websites, replay stops at each box and waits for a person to type. Click
 - **Two companions:** If you run two companions, give both the same never-visit list.
 - **Very large pages:** Very large pages (over about 50,000 nodes) are locked.
 - **Password boxes that disguise themselves.** The companion locks a page when it sees a password box, including when you press "show password". If a page turns its own password box into ordinary text the moment it is made, the companion can miss it. A screenshot, a script the assistant runs on the page, or the page's own console messages could then show the assistant what is in it. Reading the page normally still hides it. If the page itself copies what you type into visible text, reading the page will show that copy. We are working on this. Until then, don't let an assistant use a page you don't trust with your passwords.
-  In Firefox, the companion doesn't yet watch the page in the background, so it may not lock straight away when a password box is shown as text after the page has loaded. Reading the page still hides the value.
+  In Firefox, the companion doesn't yet watch the page in the background, so a screenshot or a script the assistant runs may show the password just after it's shown as text, before the page locks. Reading the page still hides the value.
 - **Snap Firefox:** Not checked in this beta.
