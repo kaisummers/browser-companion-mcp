@@ -471,7 +471,7 @@ function makeSlowNavCompanion(opts: {
         if (expr.includes("document.title")) {
           if (expr.includes("Grok") || expr.includes("__bcmTitleGuard")) {
             currentTitle = "[Grok] " + (currentUrl === "about:blank" ? "" : "Loaded Page");
-            return { result: { value: currentTitle } } as T;
+            return { result: { value: expr.includes("document_id: typeof performance") ? { value: currentTitle, document_id: 1 } : currentTitle } } as T;
           }
           return { result: { value: currentTitle } } as T;
         }

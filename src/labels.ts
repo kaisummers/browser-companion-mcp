@@ -52,6 +52,26 @@ export function applyCompanionPrefix(title: string, opts: TitleLabelOptions): st
   return clean ? prefix + ' ' + clean : prefix;
 }
 
+/** In-page expression: fully clean existing companion artefacts, leaving a never-labelled page untouched. */
+function clean_existing_artefacts_js(label: string, previous_labels: readonly string[]): string {
+  const strip = JSON.stringify(prefixStripSource([label, ...previous_labels]));
+  const cleanup = privacy_cleanup_script(label, previous_labels);
+  return `(() => {
+      const w = window;
+      const remaining = () => Boolean(
+        w.__bcmTitleGuard || w.__bcmTitlePrefix !== undefined || w.__bcmTitleStrip !== undefined ||
+        w.__bcmWorking || w.__bcmPrivacy ||
+        document.getElementById('__bcm-working-icon') || document.getElementById('__bcm-privacy-icon')
+      );
+      try {
+        const visible_border = Boolean(w.__bcmBorder && w.__bcmBorder.isVisible && w.__bcmBorder.isVisible());
+        const prefixed = new RegExp(${strip}).test(document.title || '');
+        if (remaining() || prefixed || visible_border || w.__bcmCursor) ${cleanup};
+        return !remaining() && !new RegExp(${strip}).test(document.title || '');
+      } catch { return false; }
+    })()`;
+}
+
 /**
  * Idempotent in-page script that applies the companion title prefix and installs a lightweight
  * MutationObserver on <title> so animated-title / SPA pages (e.g. brand.js title tickers) keep
@@ -62,26 +82,15 @@ export function titlePrefixGuardScript(opts: TitleLabelOptions): string {
   const stripReSrc = JSON.stringify(prefixStripSource([opts.label, ...(opts.previousLabels ?? [])]));
   return `(() => {
     const title_blocked = () => { try { return Boolean(${opts.privacy_check ?? 'false'}); } catch { return true; } };
-    const remove_title_label = () => {
-      const guard = window.__bcmTitleGuard;
-      if (guard && guard.disconnect) guard.disconnect();
-      delete window.__bcmTitleGuard;
-      const re = new RegExp(${stripReSrc});
-      let clean = document.title || '';
-      while (re.test(clean)) clean = clean.replace(re, '');
-      if (document.title !== clean) document.title = clean;
-      delete window.__bcmTitlePrefix;
-      delete window.__bcmTitleStrip;
-    };
+    const full_clean = () => ${clean_existing_artefacts_js(opts.label, opts.previousLabels ?? [])};
     if (title_blocked()) {
-      if (window.__bcmTitleGuard || window.__bcmTitlePrefix !== undefined || window.__bcmTitleStrip !== undefined) remove_title_label();
-      return { privacy_skipped: true };
+      return { privacy_skipped: true, cleaned: full_clean() };
     }
     window.__bcmTitleStrip = ${stripReSrc};
     const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const apply = () => {
       if (title_blocked()) {
-        remove_title_label();
+        full_clean();
         return document.title;
       }
       const p = window.__bcmTitlePrefix;
@@ -136,7 +145,7 @@ export const PADLOCK_FAVICON_URI: string = svgDataUri(
 );
 
 /** In-page script to start the animated flipping hourglass favicon + title indicator on an owned tab. */
-export function workingIndicatorStartScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
+export function workingIndicatorStartScript(label: string, tag?: string, previousLabels: readonly string[] = [], privacy_check?: string): string {
   const frames = JSON.stringify(HOURGLASS_FAVICON_FRAMES);
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
@@ -145,6 +154,10 @@ export function workingIndicatorStartScript(label: string, tag?: string, previou
     const frames = ${frames};
     const label = ${lbl};
     const tag = ${tg};
+    const privacy_blocked = () => { try { return Boolean(${privacy_check ?? 'false'} ); } catch { return true; } };
+    if (privacy_blocked()) {
+      return { privacy_skipped: true, cleaned: ${clean_existing_artefacts_js(label, previousLabels)} };
+    }
     window.__bcmTitleStrip = ${stripReSrc};
     const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const symbols = ['\u23f3', '\u231b'];
@@ -173,6 +186,12 @@ export function workingIndicatorStartScript(label: string, tag?: string, previou
     }
     const tick = () => {
       if (!st.active) return;
+      if (privacy_blocked()) {
+        ${clean_existing_artefacts_js(label, previousLabels)};
+        st.active = false;
+        if (st.timer) { clearInterval(st.timer); st.timer = null; }
+        return;
+      }
       const idx = st.frame % frames.length;
       st.frame++;
       if (link) link.href = frames[idx];
@@ -189,7 +208,7 @@ export function workingIndicatorStartScript(label: string, tag?: string, previou
 }
 
 /** In-page script to stop the animated hourglass, restore original favicon(s), and restore idle title prefix. */
-export function workingIndicatorStopScript(label: string, tag?: string, previousLabels: readonly string[] = []): string {
+export function workingIndicatorStopScript(label: string, tag?: string, previousLabels: readonly string[] = [], privacy_check?: string): string {
   const lbl = JSON.stringify(label);
   const tg = JSON.stringify(tag ?? '');
   const stripReSrc = JSON.stringify(prefixStripSource([label, ...previousLabels]));
@@ -202,6 +221,9 @@ export function workingIndicatorStopScript(label: string, tag?: string, previous
     const had_prefix = strip(document.title) !== (document.title || '');
     // Leave a document BCM never labelled completely untouched, including window properties.
     if (!had_bcm && !had_prefix) return document.title;
+    if (${privacy_check ?? 'false'}) {
+      return { privacy_skipped: true, cleaned: ${clean_existing_artefacts_js(label, previousLabels)} };
+    }
     window.__bcmTitleStrip = ${stripReSrc};
     if (st) {
       st.active = false;
@@ -347,4 +369,34 @@ export function privacy_cleanup_script(label: string, previous_labels: readonly 
     delete w.__bcmTitleStrip;
     return document.title;
   })()`;
+}
+
+export type PageLabelResult = string | boolean | { privacy_skipped: true; cleaned: boolean } | null | undefined;
+export interface DocumentBoundResult {
+  value: PageLabelResult;
+  document_id: number | null;
+}
+
+/** Run a label script and report which document executed it, without storing anything in the page. */
+export function document_bound_script(script: string): string {
+  return `(() => {
+    const value = ${script};
+    return {
+      value: value === undefined ? null : value,
+      document_id: typeof performance !== 'undefined' && typeof performance.timeOrigin === 'number' ? performance.timeOrigin : null
+    };
+  })()`;
+}
+
+/** Clean up only the document that received the label. */
+export function document_bound_cleanup_script(label: string, previous_labels: readonly string[], document_id: number): string {
+  return `(() => {
+    if (typeof performance === 'undefined' || performance.timeOrigin !== ${JSON.stringify(document_id)}) return false;
+    ${privacy_cleanup_script(label, previous_labels)};
+    return true;
+  })()`;
+}
+
+export function privacy_skip_result(value: unknown): value is { privacy_skipped: true; cleaned: boolean } {
+  return Boolean(value && typeof value === "object" && (value as { privacy_skipped?: unknown }).privacy_skipped === true);
 }
