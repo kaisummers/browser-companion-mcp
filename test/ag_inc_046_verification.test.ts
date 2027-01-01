@@ -390,3 +390,27 @@ test("AG-INC-046: google.com reCAPTCHA host match is exact or a dot-suffix, not 
   const lookalike = run("notgoogle.com", "/recaptcha/api2/anchor");
   assert.notEqual(lookalike.reason, "captcha", "notgoogle.com must not be treated as Google reCAPTCHA");
 });
+
+test("BCM-CR-043: privacy_watch_script strips one trailing dot from reCAPTCHA hosts", () => {
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  const run = (hostname: string) => {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname: "/recaptcha/api2/anchor" },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const quiet_observer = class { observe() {} disconnect() {} };
+    const res = new Function("window", "document", "MutationObserver", "return " + script)(fake_window, { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} }, quiet_observer);
+    return {
+      reason: res?.reason ?? null,
+      patched: (fake_window.Element as any).prototype.attachShadow !== orig_attach,
+    };
+  };
+
+  for (const hostname of ["www.google.com.", "google.com.", "www.google.com"]) {
+    assert.deepEqual(run(hostname), { reason: "captcha", patched: false }, hostname);
+  }
+  for (const hostname of ["google.com.evil.test.", "evilgoogle.com.", "notgoogle.com", "www.google.com.."]) {
+    assert.notEqual(run(hostname).reason, "captcha", hostname);
+  }
+});
