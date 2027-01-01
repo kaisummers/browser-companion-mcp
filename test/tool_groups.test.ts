@@ -346,7 +346,7 @@ test("default standard and its old name all behave the same", async () => {
   const connections = await Promise.all([connect([]), connect(["--tools", "standard"]), connect(["--tools", "all"])]);
   try {
     const base = await connections[0].definitions();
-    assert.equal(base.length, 39);
+    assert.equal(base.length, 41); // standard set plus record_script and replay_script
     for (const mcp of connections) {
       assert.deepEqual(await mcp.definitions(), base);
       const names = await mcp.names();
