@@ -638,6 +638,8 @@ test("Item 5 (AG-INC-032): open_tab -> launch_browser -> read_page on fallback s
           const t = initialTargets.get(id);
           return { targetInfo: { targetId: id, url: t?.url ?? "about:blank", title: t?.title ?? "" } } as T;
         }
+        if (method === "DOM.getDocument") return { root: { nodeType: 9, localName: "#document", childNodeCount: 0, children: [] } } as T;
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f1", url: "https://ok.test/" }, childFrames: [] } } as T;
         if (method === "Target.attachToTarget") return { sessionId: `sid-${params.targetId}` } as T;
         if (method === "Page.navigate") {
           const url = String(params.url ?? "about:blank");

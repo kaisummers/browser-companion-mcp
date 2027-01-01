@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { findBrowserBinary } from "../src/discovery.js";
-import { PRIVACY_WATCH_SCRIPT, snapshot_has_private_field } from "../src/privacy.js";
+import { PRIVACY_WATCH_SCRIPT, PrivacyStandOffError, snapshot_has_private_field } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function find_firefox(): string | undefined {
@@ -954,15 +954,12 @@ async function run_delta2_closed_shadow_privacy(browser_bin: string, label: stri
     got = await texts(pre_saved.targetId);
     assert.ok(!got.some((t) => t.includes("SECRET-presaved-persistent")), `${label}: persistent closed shadow via pre-saved attachShadow must drop console secret, got ${JSON.stringify(got)}`);
 
+    // F1: a password that exists only in a closed shadow root now locks the tab, so page evaluation is refused.
+    const locked_eval = await comp.evaluatePage(pre_saved.targetId, "true").then(() => undefined, (e) => e);
+    assert.ok(locked_eval instanceof PrivacyStandOffError, `${label}: persistent closed-shadow password must lock evaluation; got ${locked_eval === undefined ? "success" : String(locked_eval)}`);
+    await comp.navigateTab(pre_saved.targetId, base_url + "/presaved");
+    await sleep(500);
     done = wait_signal("presaved-transient");
-    await comp.evaluatePage(pre_saved.targetId, `(() => {
-      const host = document.getElementById("persist");
-      while (host.firstChild) host.removeChild(host.firstChild);
-      return true;
-    })()`);
-    // The persistent field lives in a closed root; remove the host instead.
-    await comp.evaluatePage(pre_saved.targetId, 'document.getElementById("persist").remove(); true');
-    await sleep(400);
     await comp.evaluatePage(pre_saved.targetId, transient_closed("SECRET-presaved-transient", "presaved-transient", ""));
     await done;
     await settle(pre_saved.targetId);

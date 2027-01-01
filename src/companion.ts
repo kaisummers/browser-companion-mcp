@@ -78,6 +78,9 @@ import {
   snapshot_has_private_field,
   PRIVACY_WATCH_SCRIPT,
   scan_privacy_snapshot,
+  inspect_privacy_snapshot,
+  resolve_frame_snapshots,
+  type SnapshotInspection,
   dom_mutation_may_be_sensitive,
   PrivacyReason,
   human_check_message,
@@ -2290,6 +2293,14 @@ export class Companion {
       } catch { /* frame tree unavailable */ }
     }
 
+    // F1: page script cannot see a password that exists only in a closed shadow root,
+    // and the page can remove the attachShadow hook. The browser-side pierced snapshot can.
+    // A missing, failed, or timed-out snapshot locks the tab.
+    if (!domReason) {
+      const snap = await this.browser_snapshot_privacy(h, targetId, sessionId, url, doc_seq_at_start);
+      if (snap !== "clean") domReason = "password-field";
+    }
+
     if (domReason) {
       clear_nav_pending(true);
       if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
@@ -2309,6 +2320,141 @@ export class Companion {
     return { locked: false };
   }
 
+
+  private closed_shadow_lock_cache = new Map<string, { url: string; doc_seq: number; gen: number }>();
+  // Number of DOM document replacements per tab. Unlike a benign DOM mutation, this invalidates every rescan.
+  private snapshot_document_updates = new Map<string, number>();
+
+  /**
+   * F1: browser-side view of closed shadow roots before content tools run.
+   * Chromium: CDP DOM.getDocument with pierce. Firefox: BiDi serialization with includeShadowTree "all".
+   * "sensitive" and "unverified" both lock. Chromium results are reused only while DOM tracking
+   * shows no mutation and the document sequence is unchanged. Firefox does not emit DOM mutations,
+   * so its snapshot is taken on every check.
+   */
+  private async browser_snapshot_privacy(
+    h: BrowserHandle,
+    targetId: string,
+    sessionId: string,
+    url: string | undefined,
+    initial_doc_seq?: number,
+  ): Promise<"clean" | "sensitive" | "unverified"> {
+    // Companion UI (cursor badge, icon iframe) mutates a normal page during the read.
+    // Rescan a bounded number of times and cache only a stable clean snapshot.
+    const attempts = this.isBidi(h) ? 1 : 4;
+    const doc_seq = initial_doc_seq ?? (this.privacy_doc_seq.get(targetId) ?? 0);
+    const document_updates = this.snapshot_document_updates.get(targetId) ?? 0;
+    const same_document = () =>
+      (this.privacy_doc_seq.get(targetId) ?? 0) === doc_seq &&
+      (this.snapshot_document_updates.get(targetId) ?? 0) === document_updates;
+    const fail = (): "unverified" => {
+      this.closed_shadow_lock_cache.delete(targetId);
+      return "unverified";
+    };
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      let gen_at_start = 0;
+      if (!this.isBidi(h)) {
+        if (!same_document()) return fail();
+        await this.enable_dom_tracking(h, sessionId);
+        if (!same_document()) return fail();
+        if (!this.dom_baseline.has(targetId)) {
+          this.dom_baseline.set(targetId, { verified: false, dirty: true, gen: 0 });
+        }
+        const baseline = this.dom_baseline.get(targetId);
+        gen_at_start = baseline?.gen ?? 0;
+        const cached = this.closed_shadow_lock_cache.get(targetId);
+        if (
+          cached &&
+          this.dom_tracking_sessions.has(sessionId) &&
+          baseline &&
+          cached.url === (url ?? "") &&
+          cached.doc_seq === doc_seq &&
+          cached.gen === baseline.gen
+        ) {
+          return "clean";
+        }
+      }
+
+      let result: "clean" | "sensitive" | "unverified" = "unverified";
+      try {
+        result = await this.read_browser_snapshot_privacy(h, sessionId);
+      } catch {
+        result = "unverified";
+      }
+
+      if (result === "sensitive") {
+        this.closed_shadow_lock_cache.delete(targetId);
+        return "sensitive";
+      }
+      if (result !== "clean") return fail();
+      if (this.isBidi(h)) return "clean";
+      if (!same_document()) return fail();
+
+      const baseline = this.dom_baseline.get(targetId);
+      if (!baseline || !this.dom_tracking_sessions.has(sessionId)) return fail();
+      if (baseline.gen === gen_at_start) {
+        this.closed_shadow_lock_cache.set(targetId, { url: url ?? "", doc_seq, gen: baseline.gen });
+        return "clean";
+      }
+      this.closed_shadow_lock_cache.delete(targetId);
+    }
+
+    // Every attempt returned a complete clean snapshot of the same document.
+    // Do not cache this result: the next tool call must scan again.
+    if (attempts === 1 || !same_document() || !this.dom_baseline.has(targetId) || !this.dom_tracking_sessions.has(sessionId)) {
+      return fail();
+    }
+    const current_url = await this.getTargetUrl(h, targetId);
+    if (current_url !== url || !same_document() || !this.dom_baseline.has(targetId) || !this.dom_tracking_sessions.has(sessionId)) {
+      return fail();
+    }
+    this.closed_shadow_lock_cache.delete(targetId);
+    return "clean";
+  }
+
+  private async read_browser_snapshot_privacy(
+    h: BrowserHandle,
+    sessionId: string,
+  ): Promise<"clean" | "sensitive" | "unverified"> {
+    const timeout_ms = 5000;
+    const tree = await this.frameTree(h, sessionId).catch(() => null);
+    if (!tree) return "unverified";
+    const frames = tree.length ? tree : [{ frameId: sessionId, depth: 0 }];
+    const inspections = new Map<string, SnapshotInspection>();
+
+    if (this.isBidi(h)) {
+      for (const frame of frames) {
+        const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame.frameId }, sessionId, timeout_ms).catch(() => null);
+        if (!hit || hit.tree === undefined || hit.tree === null) return "unverified";
+        const inspected = inspect_privacy_snapshot(hit.tree);
+        if (inspected.status === "sensitive") return "sensitive";
+        inspections.set(frame.frameId, inspected);
+      }
+      return resolve_frame_snapshots(frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f ? f.parentId : undefined, depth: f.depth })), inspections);
+    }
+
+    if (!this.dom_tracking_sessions.has(sessionId)) return "unverified";
+    const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId, timeout_ms);
+    if (!doc || doc.root === undefined || doc.root === null) return "unverified";
+    const top = frames.find((f) => f.depth === 0) ?? frames[0];
+    const top_inspected = inspect_privacy_snapshot(doc.root);
+    if (top_inspected.status === "sensitive") return "sensitive";
+    inspections.set(top.frameId, top_inspected);
+
+    for (const f of tree) {
+      if (!f.oopif) continue;
+      const fsid = await this.oopifSession(h, f.frameId).catch(() => undefined);
+      if (!fsid) return "unverified";
+      const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid, timeout_ms).catch(() => null);
+      if (!child || child.root === undefined || child.root === null) return "unverified";
+      const inspected = inspect_privacy_snapshot(child.root);
+      if (inspected.status === "sensitive") return "sensitive";
+      inspections.set(f.frameId, inspected);
+    }
+    return resolve_frame_snapshots(frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f ? f.parentId : undefined, depth: f.depth })), inspections);
+  }
+
   private async enable_dom_tracking(h: BrowserHandle, sessionId: string): Promise<void> {
     if (this.dom_tracking_sessions.has(sessionId)) return;
     try {
@@ -2321,6 +2467,9 @@ export class Companion {
 
   /** AG-INC-048: a CDP DOM event after the clean baseline invalidates it when it could add a sensitive field. */
   private note_dom_mutation(tid: string, method: string, params: any): void {
+    if (method === "DOM.documentUpdated") {
+      this.snapshot_document_updates.set(tid, (this.snapshot_document_updates.get(tid) ?? 0) + 1);
+    }
     const baseline = this.dom_baseline.get(tid);
     if (!baseline) return;
     baseline.gen += 1;
