@@ -6545,7 +6545,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         );
         if (!desc?.node) return true;
         const roots = desc.node.shadowRoots ?? [];
-        return roots.some((sr) => sr.shadowRootType !== "open");
+        // Chromium exposes the user-agent shadow tree of ordinary inputs. That is not a closed author root.
+        return roots.some((sr) => sr.shadowRootType !== "open" && sr.shadowRootType !== "user-agent");
       } finally {
         await h.client.send("Runtime.releaseObject", { objectId: object_id }, target_sid, 2000).catch(() => undefined);
       }

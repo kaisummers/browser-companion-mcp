@@ -178,17 +178,37 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     let cur = el;
     const seen = new Set();
     let hops = 0;
+    let walked = false;
     while (cur && hops < 64 && !seen.has(cur)) {
       seen.add(cur);
       hops++;
       const parent = bcm_composed_parent(cur);
       if (!parent || parent === document.body || parent === document.documentElement) break;
-      if (bcm_is_contenteditable_host(parent) || Boolean(parent.shadowRoot)) {
+      walked = true;
+      if (bcm_is_contenteditable_host(parent)) {
+        const editable = String(parent.getAttribute("contenteditable") || "").toLowerCase();
+        if (editable === "plaintext-only") return { sensitive: true, reason: "contenteditable" };
+        const verdict = bcm_classify_single_element(parent);
+        if (verdict.sensitive) return verdict;
+        if (bcm_has_ever_password_mark(parent)) return { sensitive: true, reason: "password-field" };
+      } else if (parent.shadowRoot) {
         const verdict = bcm_classify_single_element(parent);
         if (verdict.sensitive) return verdict;
         if (bcm_has_ever_password_mark(parent)) return { sensitive: true, reason: "password-field" };
       }
       cur = parent;
+    }
+    // If the composed walk cannot reach an ancestor, a closest() contenteditable host still counts.
+    if (!walked && typeof el.closest === "function") {
+      let host = null;
+      try { host = el.closest("[contenteditable]"); } catch { host = null; }
+      if (host && host !== el) {
+        const editable = String(host.getAttribute && host.getAttribute("contenteditable") || "").toLowerCase();
+        if (editable === "plaintext-only") return { sensitive: true, reason: "contenteditable" };
+        const verdict = bcm_classify_single_element(host);
+        if (verdict.sensitive) return verdict;
+        if (bcm_has_ever_password_mark(host)) return { sensitive: true, reason: "password-field" };
+      }
     }
     return { sensitive: false, reason: null };
   };
@@ -262,7 +282,8 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
   const hook_type_changes = (win) => {
     try {
       const input_proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
-      if (input_proto && !input_proto[installed]) {
+      const type_hooked = Symbol.for("bcm.ever_password_type_hook");
+      if (input_proto && !Object.prototype.hasOwnProperty.call(input_proto, type_hooked)) {
         const desc = Object.getOwnPropertyDescriptor(input_proto, "type");
         if (desc && desc.set && desc.get) {
           Object.defineProperty(input_proto, "type", {
@@ -275,7 +296,7 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
             },
           });
         }
-        try { Object.defineProperty(input_proto, installed, { value: true, configurable: false }); } catch {}
+        try { Object.defineProperty(input_proto, type_hooked, { value: true, configurable: false }); } catch {}
       }
       const el_proto = win.Element && win.Element.prototype;
       if (el_proto && !el_proto[Symbol.for("bcm.ever_password_attr_hook")]) {

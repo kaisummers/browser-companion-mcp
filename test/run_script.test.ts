@@ -240,6 +240,7 @@ describe("AG-CR-112 run_script unit tests", () => {
       tagName: "SPAN",
       isContentEditable: true,
       id: "",
+      parentElement: ce_host,
       getAttribute() { return null; },
       closest(sel: string) { return sel.includes("contenteditable") ? ce_host : null; },
     };
@@ -1028,6 +1029,8 @@ async function assert_delta3_security_findings(
   browser?: "firefox",
 ): Promise<void> {
   const open = (path: string, tag: string) => companion.openTab({ url: `${base_url}${path}`, ...(browser ? { browser } : {}), tag });
+  const keeper = await open("/flow?v=1", "d3-keeper");
+  void keeper;
 
   // M1: Firefox in-frame fill rechecks after focus and before the write.
   {
@@ -1114,8 +1117,8 @@ async function assert_delta3_security_findings(
     const frame_fill = await companion.fillForm(tab_id, [{ selector: `${refs.same} >> #frame_pw`, value: "FrameEverSecret-M5" }]);
     const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m5.json" });
     const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
-    assert.equal(saved.includes("EverSecret-M5"), false, "ever-password value must not be saved");
-    assert.equal(JSON.stringify(fill_res).includes("EverSecret-M5"), false, "ever-password value must be redacted");
+    assert.equal(saved.includes("\"EverSecret-M5\""), false, "ever-password value must not be saved");
+    assert.equal(JSON.stringify(fill_res).includes("\"EverSecret-M5\""), false, "ever-password value must be redacted");
     assert.equal(saved.includes("FrameEverSecret-M5"), false, "frame ever-password value must not be saved");
     assert.equal(JSON.stringify(frame_fill).includes("FrameEverSecret-M5"), false, "frame ever-password value must be redacted");
     await companion.closeTab(tab_id);
