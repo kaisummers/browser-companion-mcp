@@ -328,13 +328,13 @@ export function parse_press_key(raw_key: string, explicit_modifiers: string[] = 
   );
 }
 
-/** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 interface label_document_binding {
   documents: Set<number>;
   unknown: boolean;
   navigation: number;
 }
 
+/** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
 export class Companion {
   readonly browser: BrowserManager;
   readonly companion_id: string;
