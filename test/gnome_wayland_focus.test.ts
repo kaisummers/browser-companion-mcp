@@ -309,7 +309,7 @@ test("gnome_wayland_focus: helper v6 ActivateWindow matches exact WM_CLASS for p
     const other_app = make_window({ pid: 10, title: token + " notes", wm_class: "gedit" });
     const browser_window = make_window({ pid: 20, title: "Example Domain", wm_class });
     const { ext, activated } = load_helper([other_app, browser_window]);
-    assert.equal(ext.Ping(), "6");
+    assert.equal(ext.Ping(), "7");
     assert.deepEqual(ext.ActivateWindow(0, token), [true, "token"], token + " pid 0 matches exact WM_CLASS");
     assert.equal(activated.at(-1), browser_window, token + " must not activate a non-browser window whose title mentions it");
     const before = activated.length;
@@ -396,4 +396,44 @@ test("gnome_wayland_focus: helper v6 non-zero unmatched pid with another browser
   assert.equal(activated.length, 0, "Firefox must not be activated by a title on a non-zero unmatched pid");
   assert.equal(ext.ActivateWindow(0, "brave")[0], true);
   assert.equal(activated.at(-1), brave_window, "pid 0 with brave token still activates Brave via exact WM_CLASS");
+});
+
+test("gnome_wayland_focus: helper v7 ActivateWindow(pid) prefers demanding-attention priority window over pinned-bottom background window", () => {
+  const bg_window = make_window({ pid: 20, title: "Background", wm_class: "Brave-browser", demanding: false });
+  const priority_window = make_window({ pid: 20, title: "Priority", wm_class: "Brave-browser", demanding: true });
+  const { ext, activated } = load_helper([bg_window, priority_window]);
+  assert.equal(ext.Ping(), "7");
+  // Pin the older background window at bottom of stack (as KeepBehind does).
+  assert.equal(ext.SetWindowStack(20, "Background", "bottom")[0], true);
+  assert.deepEqual(ext.ActivateWindow(20, "brave"), [true, "pid"]);
+  assert.equal(activated.at(-1), priority_window, "must activate the demanding-attention priority window, not the older background window");
+});
+
+test("gnome_wayland_focus: helper v7 ActivateWindow(pid) prefers non-pinned top-most window over pinned-bottom background window", () => {
+  const bg_window = make_window({ pid: 20, title: "Background", wm_class: "Brave-browser" });
+  const fg_window = make_window({ pid: 20, title: "Foreground", wm_class: "Brave-browser" });
+  const { ext, activated } = load_helper([bg_window, fg_window]);
+  assert.equal(ext.SetWindowStack(20, "Background", "bottom")[0], true);
+  assert.deepEqual(ext.ActivateWindow(20, "brave"), [true, "pid"]);
+  assert.equal(activated.at(-1), fg_window, "must prefer non-pinned foreground window over pinned-bottom background window");
+});
+
+test("gnome_wayland_focus: helper v7 _find_window_for_activation never reads window titles", () => {
+  const src = fs.readFileSync(path.join(process.cwd(), "gnome-extension", "browser-companion-focus@ksdm", "extension.js"), "utf8");
+  const fn_body = src.slice(src.indexOf("  _find_window_for_activation(target_pid) {"), src.indexOf("  ActivateWindow(pid, browserToken) {"));
+  assert.equal(fn_body.includes("get_title"), false, "_find_window_for_activation never reads window titles");
+});
+
+test("gnome_wayland_focus: headless foreground open_tab never calls ActivateWindow", async () => {
+  const calls: gdbus_call[] = [];
+  const { comp, dir } = make_mock_companion({ browser_key: "brave", pid: 4105, calls });
+  // Mark the mock handle headless to mirror AG-CR-203.
+  const h = await (comp as any).browser.connect();
+  h.headless = true;
+  try {
+    await comp.openTab({ url: "https://example.com/", newWindow: true, focusMode: "foreground" });
+    assert.equal(activate_calls(calls).length, 0, "headless foreground open_tab must not call ActivateWindow");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

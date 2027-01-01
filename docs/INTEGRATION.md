@@ -36,11 +36,11 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
 5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
 
-## Find by description and region zoom (AG-CR-075)
+## Find by description and region zoom
 
 - `find_element` (`targetId`, `description`, optional `maxResults`) matches a plain description such as "the Sign up button" against `extract_page` data locally and returns ranked `matches` with selectors that `click`, `type_text`, `fill_form` and `wait_for` accept. `matched: false` means nothing matched. Field values are never returned. Refused while the privacy lock is on. Works on Chromium and Firefox.
 - `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4) for a close-up. Chromium renders the clip at that scale. Firefox clips with WebDriver BiDi and the PNG is scaled inside the companion, so a scaled Firefox close-up is PNG only. Same privacy lock rules as full screenshots.
-- GIF/MP4 export of recordings is deferred to Wave 2 (`PH-AG-CR-075-GIF-MP4`).
+- GIF/MP4 export of recordings is deferred to Wave 2.
 
 ### Upgrading from 0.4.x
 
@@ -54,7 +54,7 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in earlier releases). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
-**Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+**Windows and macOS parity.** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
 
 ## 1. Quick Single-Command Setup
 
@@ -208,10 +208,10 @@ Use these patterns whenever an agent brings a browser task to the user's attenti
 ### Foreground vs. Background Windows & Tabs
 - **Background work (`focusMode: "background"`, default):** New background windows are placed at the bottom of the desktop window stack and kept there when GNOME Shell Focus Helper v3+ is active (`window_placement: "bottom_of_stack"`, `background_fallback: false`), without being minimised. When the helper is unavailable or on other platforms, they fall back to minimising (`window_placement: "minimized_fallback"`, `background_fallback: true`, `background_fallback_reason`).
 - **Explicit stack depth (`set_window_stack`):** Move an exclusively companion-owned window to `"top"` (or `0`), `"bottom"` (pinned to the bottom of the stack), or any 0-based numeric depth from the top (`1` = behind the frontmost window, etc.). Enforces the same ownership rules as `set_window_bounds` and never leaks privacy-locked tab titles to D-Bus.
-- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step. On GNOME Wayland, a foreground `open_tab` (new window, or a new tab in an existing window) also calls the GNOME Shell Focus Helper `ActivateWindow`, because GNOME refuses the browser's own activation request and only shows "Window is ready" (AG-INC-047). The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
+- **Foreground handoff (`focusMode: "foreground"`):** Use `focusMode: "foreground"` (optionally with `newWindow: true`) when the user explicitly asked to watch an interaction, review a page, or complete a sign-in step. On GNOME Wayland, a foreground `open_tab` (new window, or a new tab in an existing window) also calls the GNOME Shell Focus Helper `ActivateWindow`, because GNOME refuses the browser's own activation request and only shows "Window is ready". The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
 - **Zero stray windows:** Fresh launches automatically clean up the browser's initial empty `about:blank` starter window as soon as the first `open_tab` call runs.
 
-#### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+#### Agent icon on the cursor badge and hand-over banner
 
 The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
 
@@ -243,6 +243,9 @@ When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloud
    }
    ```
 3. `wait_for_privacy_release` polls only safe URL metadata while the user types their credentials or completes MFA. The moment the user navigates away to a non-sensitive page, the privacy lock clears automatically, `wait_for_privacy_release` resolves with `{ "released": true }`, and normal automation resumes cleanly.
+
+### Known limitation: human checks
+Cloudflare human verification and other human checks can refuse the companion browser because it is controlled by a program. This limitation came in with 0.5.0, when the private control pipe was added (commit b665c3f). This remains unresolved. The companion does not hide automation. For these checks it returns: "This check often refuses a browser that a program controls. Open this address in your own browser." followed by the page address without credentials, query string or fragment. Open that address in your own browser. If the companion is using your own browser through the extension bridge, it returns: "This check is for a person. Complete it yourself, then ask me to carry on." without an address.
 
 ## 4. Remote & Self-Hosted Transports (`--http` and `--relay`)
 
@@ -328,7 +331,7 @@ itself (`--require-auth` or a non-loopback bind without a configured token), the
 stderr, so treat that log output as sensitive. Rotate a token (revoke it at the relay/gateway and store a new one) if it
 may have been exposed.
 
-## Opt-in user-browser session mode (AG-CR-131)
+## Opt-in user-browser session mode
 
 Isolated companion profiles and owned-tabs-only remain the secure default: at rest, no tab in your personal browser is visible, listed, or controllable.
 
@@ -383,7 +386,7 @@ companion daemon or single `--relay --e2ee --e2ee-peer-pubkey <client-pubkey>` s
 4. Use `list_owned_tabs` (optionally filtered by `browser`) to inspect tabs across all running instances — every entry carries a `browser` field, and all tab-scoped tools (`extract_page`, `click`, `screenshot_tab`, `wait_for_privacy_release`, `close_tab`, etc.) automatically route to the browser instance owning that `targetId`.
 5. Call `stop_browser` when finished to cleanly close all spawned browser instances (primary and secondary) with zero orphan processes. Pass `browser` to stop only one browser. On an attached browser that holds the user's personal tabs, `stop_browser` closes only companion-owned tabs and leaves the browser and personal tabs open.
 
-### Per-Tab Network Mocking & Blocking (`AG-CR-116`)
+### Per-Tab Network Mocking & Blocking
 
 Use `add_network_mock`, `list_network_mocks`, and `clear_network_mocks` when an automated test needs deterministic API responses or blocked assets without leaving the local machine:
 
@@ -472,7 +475,7 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 
 ## 5. RippleWeave Family Target Architecture & Security Net v1.1
 
-> **Live vs Target distinction:** Section 4 above documents the **live** `mcp-relay-v1` / `e2ee_v1` wire protocol. The requirements below define the **locked RippleWeave / `a.genticly.com` family target architecture** for staging-gated suite integration (tracked in `AG-CR-169`, `AG-CR-170`, and `AG-CR-177`).
+> **Live vs Target distinction:** Section 4 above documents the **live** `mcp-relay-v1` / `e2ee_v1` wire protocol. The requirements below define the **locked RippleWeave / `a.genticly.com` family target architecture** for staging-gated suite integration.
 
 - **Option B + `rippleweave_app_base`:** Browser Companion MCP declares closed-enum `required_capabilities` (unknown values fail closed), a canonical-origin path-only `web_fallback` that full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (Rule 21 `\A`/`\z`, never a bare `$`; rejects bare `/`, `..`, `//`, query strings `?`, and fragments `#`), and a client-compiled native hand-off map — never server-supplied URI schemes or OS intents. Module icons are sanitised outlined-path SVG (32 KB cap; ban `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=`) with an `icon_sha256` digest.
 - **Shared host runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.

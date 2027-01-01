@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
+import vm from "node:vm";
 import path from "node:path";
 import { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -11,11 +12,12 @@ import { Companion } from "../src/companion.js";
 import { loadConfig } from "../src/config.js";
 import { findBrowserBinary, probeCdp } from "../src/discovery.js";
 import { privacy_cleanup_script } from "../src/labels.js";
+import { detectSensitiveUrl, privacy_watch_script } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
-// AG-INC-046: Cloudflare human verification hard-failed inside companion-launched windows because BCM
-// enabled the CDP Runtime domain eagerly and injected main-world label scripts. These tests prove the
-// fingerprint is gone while the privacy lock still blocks every AI read/input tool.
+// AG-INC-046: BCM used to enable the CDP Runtime domain eagerly and inject main-world label scripts.
+// These tests prove those changes are absent on verification pages while the privacy lock still blocks
+// every AI read/input tool. Controlled browsers can still fail human verification (BCM-INC-036).
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -110,6 +112,9 @@ const DOM_STATE = "({" + [
   "title_guard: !!window.__bcmTitleGuard",
   "title_prefix: window.__bcmTitlePrefix === undefined ? null : window.__bcmTitlePrefix",
   "privacy_state: !!window.__bcmPrivacy",
+  "priv_watch_global: '__bcmPrivWatch' in window",
+  "bcm_slots: Object.getOwnPropertyNames(window).filter((k) => /^bcm_[0-9a-f]{32}$/.test(k)).length",
+  "attach_shadow_native: /\\[native code\\]/.test(Function.prototype.toString.call(Element.prototype.attachShadow))",
   "webdriver: navigator.webdriver",
 ].join(", ") + "})";
 
@@ -188,7 +193,13 @@ async function run_chromium(): Promise<void> {
       assert.equal(opened.privacyLocked, true, route + " locks");
       await sleep(600);
       assert.equal(count(read_commands(log_path).slice(before), "Runtime.enable"), 0, route + ": no Runtime.enable");
-      assert_clean_locked_dom(await inspect_chromium(port, opened.targetId, DOM_STATE), title, route);
+      const route_dom = await inspect_chromium(port, opened.targetId, DOM_STATE);
+      assert_clean_locked_dom(route_dom, title, route);
+      if (route.startsWith("/cdn-cgi/")) {
+        assert.equal(route_dom.attach_shadow_native, true, route + ": Element.prototype.attachShadow stays native");
+        assert.equal(route_dom.priv_watch_global, false, route + ": no __bcmPrivWatch global on verification page");
+        assert.equal(route_dom.bcm_slots, 0, route + ": no bcm_* window slot on verification page");
+      }
       await assert_blocked(comp, opened.targetId, route);
       await comp.closeTab(opened.targetId);
     }
@@ -327,4 +338,255 @@ test("AG-INC-046 (Firefox BiDi): verification pages lock, stay unlabelled, and p
 test("AG-INC-046: companion launch flags never include --enable-automation", () => {
   const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "browser.ts"), "utf8");
   assert.ok(!src.includes("--enable-automation"), "src/browser.ts must not pass --enable-automation");
+});
+
+test("AG-INC-046: privacy_watch_script fails closed on verification origins without mutating window or attachShadow", () => {
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  for (const [hostname, pathname, expected_reason] of [
+    ["challenges.cloudflare.com", "/cdn-cgi/challenge-platform/h/b/turnstile", "turnstile"],
+    ["example.com", "/cdn-cgi/challenge-platform/h/b/orchestrate", "turnstile"],
+    ["team.cloudflareaccess.com", "/cdn-cgi/access/login/app", "cloudflare-access"],
+    ["hcaptcha.com", "/1/api.js", "captcha"],
+    ["www.google.com", "/recaptcha/api2/anchor", "captcha"],
+  ] as const) {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const res = new Function("window", "document", "return " + script)(fake_window, {});
+    assert.equal(res.reason, expected_reason, hostname + pathname + " fails closed with " + expected_reason);
+    assert.equal(res.seen, true);
+    assert.equal("bcm_0123456789abcdef0123456789abcdef" in fake_window, false, "no state slot defined on window");
+    assert.equal("__bcmPrivWatch" in fake_window, false, "no __bcmPrivWatch defined on window");
+    assert.equal((fake_window.Element as any).prototype.attachShadow, orig_attach, "Element.prototype.attachShadow untouched");
+  }
+});
+
+test("AG-INC-046: google.com reCAPTCHA host match is exact or a dot-suffix, not notgoogle.com", () => {
+  assert.equal(detectSensitiveUrl("https://www.google.com/recaptcha/api2/anchor"), "captcha");
+  assert.equal(detectSensitiveUrl("https://google.com/recaptcha/api2/anchor"), "captcha");
+  assert.equal(detectSensitiveUrl("https://notgoogle.com/recaptcha/api2/anchor"), undefined);
+  assert.equal(detectSensitiveUrl("https://evilgoogle.com/recaptcha/api2/anchor"), undefined);
+
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  const run = (hostname: string, pathname: string) => {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const quiet_observer = class { observe() {} disconnect() {} };
+    const res = new Function("window", "document", "MutationObserver", "return " + script)(fake_window, { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} }, quiet_observer);
+    return {
+      reason: res?.reason ?? null,
+      slot: "bcm_0123456789abcdef0123456789abcdef" in fake_window,
+      patched: (fake_window.Element as any).prototype.attachShadow !== orig_attach,
+    };
+  };
+  const real = run("www.google.com", "/recaptcha/api2/anchor");
+  assert.equal(real.reason, "captcha");
+  assert.equal(real.slot, false);
+  assert.equal(real.patched, false);
+  const lookalike = run("notgoogle.com", "/recaptcha/api2/anchor");
+  assert.notEqual(lookalike.reason, "captcha", "notgoogle.com must not be treated as Google reCAPTCHA");
+});
+
+test("BCM-CR-043: privacy_watch_script strips one trailing dot from reCAPTCHA hosts", () => {
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  const run = (hostname: string) => {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname: "/recaptcha/api2/anchor" },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const quiet_observer = class { observe() {} disconnect() {} };
+    const res = new Function("window", "document", "MutationObserver", "return " + script)(fake_window, { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} }, quiet_observer);
+    return {
+      reason: res?.reason ?? null,
+      patched: (fake_window.Element as any).prototype.attachShadow !== orig_attach,
+    };
+  };
+
+  for (const hostname of ["www.google.com.", "google.com.", "www.google.com"]) {
+    assert.deepEqual(run(hostname), { reason: "captcha", patched: false }, hostname);
+  }
+  for (const hostname of ["google.com.evil.test.", "evilgoogle.com.", "notgoogle.com", "www.google.com.."]) {
+    assert.notEqual(run(hostname).reason, "captcha", hostname);
+  }
+});
+
+test("AG-INC-046: a late title label never prefixes a locked /pw-page", async () => {
+  for (const existing_observer of [false, true]) {
+    const c: any = Object.create(Companion.prototype);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+
+    let password = !existing_observer;
+    let title = "Account Form";
+    const writes: string[] = [];
+    const observers: Array<() => void> = [];
+    class FakeObserver {
+      private callback: () => void;
+      private active = false;
+      constructor(callback: () => void) {
+        this.callback = callback;
+        observers.push(() => { if (this.active) this.callback(); });
+      }
+      observe() { this.active = true; }
+      disconnect() { this.active = false; }
+    }
+    const title_el = {};
+    const matches = (selector: string): any[] => {
+      if (selector === "title") return [title_el];
+      if (password && selector.includes('input[type="password"]')) return [password_el];
+      if (password && (selector === "*" || selector.startsWith("input"))) return [password_el];
+      return [];
+    };
+    const password_el = {
+      getAttribute(name: string) { return name === "type" ? "password" : null; },
+      shadowRoot: null,
+    };
+    const document: any = {
+      head: null,
+      get title() { return title; },
+      set title(value: string) { title = String(value); writes.push(title); },
+      querySelector(selector: string) { return matches(selector)[0] ?? null; },
+      querySelectorAll(selector: string) { return matches(selector); },
+      getElementById() { return null; },
+    };
+    const window: any = {};
+    window.window = window;
+    const url = "http://127.0.0.1/pw-page";
+    const ctx = vm.createContext({ window, document, location: { href: url }, URL, MutationObserver: FakeObserver });
+    let delay_next = !existing_observer;
+    Object.assign(c, {
+      privacyLocks: new Map(),
+      main_world_labelled: new Set(),
+      appliedTitleLabels: new Set(),
+      title_lock_epochs: new Map(),
+      workingTabs: new Set(),
+      observations: new Map(),
+      sessions: new Map([["tab", "session"]]),
+      ownership: { get() { return { url }; } },
+      previousTitleLabels() { return []; },
+      tabLabel() { return "Agent"; },
+      titleLabelFor() { return "Agent"; },
+      async getTargetUrl() { return url; },
+      redact_stored_dialog() {},
+      async disable_runtime_console() {},
+      async evaluate(_h: unknown, _s: string, expression: string) {
+        if (delay_next && expression.includes("window.__bcmTitlePrefix =")) {
+          delay_next = false;
+          entered();
+          await gate;
+        }
+        return vm.runInContext(expression, ctx);
+      },
+    });
+    const tab = { browserKey: "custom", targetId: "tab" };
+    if (existing_observer) {
+      // The page starts safe and receives a normal label and title observer.
+      await c.setTabTitle({}, "session", "inc-046", false, tab);
+      assert.equal(document.title, "[Agent · inc-046] Account Form");
+      assert.ok(window.__bcmTitleGuard, "normal page installs a title observer");
+      delay_next = true;
+    }
+
+    const pending = c.setTabTitle({}, "session", "inc-046", false, tab);
+    await started;
+    password = true;
+    writes.length = 0;
+    await c.engagePrivacyLock({}, "tab", "session", "password-field", url);
+    assert.equal(document.title, "Account Form");
+    writes.length = 0;
+
+    // The held label now reaches the page after lock cleanup.
+    release();
+    await pending;
+
+    // Fire any remaining title observer as the site changes its own title.
+    for (const fire of observers) fire();
+    assert.deepEqual(writes.filter((value) => value.includes("[Agent")), [], "locked page never receives the agent prefix");
+    assert.equal(document.title, "Account Form");
+    assert.equal(c.privacyLocks.get("tab")?.locked, true);
+    assert.equal(window.__bcmTitleGuard, undefined);
+    assert.equal(window.__bcmTitlePrefix, undefined);
+    assert.equal(c.main_world_labelled.has("tab"), false);
+  }
+});
+
+test("AG-INC-046: title observer removes its prefix and late labels are cleaned when the lock is not visible in the DOM", async () => {
+  const c: any = Object.create(Companion.prototype);
+  let title = "Safe Dashboard";
+  let sensitive = false;
+  const callbacks: Array<() => void> = [];
+  class FakeObserver {
+    active = false;
+    constructor(private callback: () => void) { callbacks.push(() => { if (this.active) this.callback(); }); }
+    observe() { this.active = true; }
+    disconnect() { this.active = false; }
+  }
+  const password_el = { getAttribute(name: string) { return name === "type" ? "password" : null; }, shadowRoot: null };
+  const find = (selector: string): any[] => {
+    if (selector === "title") return [{}];
+    if (sensitive && (selector === "*" || selector.includes("input"))) return [password_el];
+    return [];
+  };
+  const document = {
+    head: null,
+    get title() { return title; },
+    set title(value: string) { title = value; },
+    querySelector(selector: string) { return find(selector)[0] ?? null; },
+    querySelectorAll(selector: string) { return find(selector); },
+    getElementById() { return null; },
+  };
+  const window: any = {};
+  window.window = window;
+  const ctx = vm.createContext({ window, document, location: { href: "http://127.0.0.1/safe" }, URL, MutationObserver: FakeObserver });
+  let on_label: (() => Promise<void>) | undefined;
+  Object.assign(c, {
+    privacyLocks: new Map(),
+    main_world_labelled: new Set(),
+    appliedTitleLabels: new Set(),
+    title_lock_epochs: new Map(),
+    workingTabs: new Set(),
+    observations: new Map(),
+    sessions: new Map([["tab", "session"]]),
+    ownership: { get() { return { url: "http://127.0.0.1/safe" }; } },
+    previousTitleLabels() { return []; },
+    tabLabel() { return "Agent"; },
+    titleLabelFor() { return "Agent"; },
+    async getTargetUrl() { return "http://127.0.0.1/safe"; },
+    redact_stored_dialog() {},
+    async disable_runtime_console() {},
+    async evaluate(_h: unknown, _s: string, expression: string) {
+      if (on_label && expression.includes("window.__bcmTitlePrefix =")) {
+        const hook = on_label;
+        on_label = undefined;
+        await hook();
+      }
+      return vm.runInContext(expression, ctx);
+    },
+  });
+  const tab = { browserKey: "custom", targetId: "tab" };
+  await c.setTabTitle({}, "session", "inc-046", false, tab);
+  assert.equal(document.title, "[Agent · inc-046] Safe Dashboard");
+
+  // The site adds a password field before the companion notices; the existing observer must drop the prefix.
+  sensitive = true;
+  for (const fire of callbacks) fire();
+  assert.equal(document.title, "Safe Dashboard");
+  assert.equal(window.__bcmTitleGuard, undefined);
+
+  // A cross-origin frame can lock the tab without a sensitive field in the top document.
+  sensitive = false;
+  on_label = async () => { await c.engagePrivacyLock({}, "tab", "session", "password-field", "http://127.0.0.1/safe"); };
+  await c.setTabTitle({}, "session", "inc-046", false, tab);
+  assert.equal(c.privacyLocks.get("tab")?.locked, true);
+  assert.equal(document.title, "Safe Dashboard");
+  assert.equal(window.__bcmTitleGuard, undefined);
+  assert.equal(window.__bcmTitlePrefix, undefined);
 });

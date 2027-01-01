@@ -701,7 +701,7 @@ test("waitForLoad retries past transient navigation errors & placeholder newtab 
           return { result: { value: true } };
         }
         if (expr.includes("__bcmTitleGuard")) {
-          return { result: { value: "[Agent] a.genticly" } };
+          return { result: { value: { value: "[Agent] a.genticly", document_id: 1 } } };
         }
         return { result: { value: { reason: null } } };
       }
@@ -786,7 +786,7 @@ test("CDP background newWindow minimizes via Browser.setWindowBounds, focusTab r
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression ?? "");
         if (expr.includes("document.readyState")) return { result: { value: { ready: "complete", href: "https://kaisummers.com/" } } };
-        if (expr.includes("__bcmTitleGuard")) return { result: { value: "[Agent] Kai Summers" } };
+        if (expr.includes("__bcmTitleGuard")) return { result: { value: expr.includes("document_id: typeof performance") ? { value: "[Agent] Kai Summers", document_id: 1 } : "[Agent] Kai Summers" } };
         return { result: { value: { reason: null } } };
       }
       return {};
@@ -1702,7 +1702,7 @@ test("openTab background newWindow on an attached browser retries Wayland minimi
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression ?? "");
         if (expr.includes("document.readyState")) return { result: { value: { ready: "complete", href: "https://kaisummers.com/" } } };
-        if (expr.includes("__bcmTitleGuard")) return { result: { value: "[Agent] Kai Summers" } };
+        if (expr.includes("__bcmTitleGuard")) return { result: { value: expr.includes("document_id: typeof performance") ? { value: "[Agent] Kai Summers", document_id: 1 } : "[Agent] Kai Summers" } };
         return { result: { value: { reason: null } } };
       }
       return {};
