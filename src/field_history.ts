@@ -700,13 +700,20 @@ export const FIELD_HISTORY_WATCH_SCRIPT = String.raw`
     }
   };
   let can_admit = at_start;
+  // Brave adds its own script straight under <html> before the page's first tag. In text/html the parser always puts a
+  // page's script inside <head> or <body>, and no page script has run yet, so this first one can only be the browser's.
+  let before_page_content = at_start && document.contentType === "text/html";
+  const browser_scripts = new WeakSet();
   const admit_subtree = (node) => {
     if (!node || node.nodeType !== 1) return false;
     const stack = [node];
     while (stack.length > 0) {
       const cur = stack.pop();
       if (!cur || cur.nodeType !== 1) continue;
-      if (String(cur.tagName || "").toUpperCase() === "SCRIPT") return true;
+      if (String(cur.tagName || "").toUpperCase() === "SCRIPT") {
+        if (before_page_content && cur.parentNode === document.documentElement) continue;
+        return true;
+      }
       if (is_password(cur)) {
         remember(cur);
       } else if (!remembered.has(cur) && !untrusted.has(cur)) {
@@ -740,10 +747,16 @@ export const FIELD_HISTORY_WATCH_SCRIPT = String.raw`
     for (const rec of records) {
       if (rec.type !== "childList" || !rec.addedNodes) continue;
       if (rec.target && rec.target.nodeType === 1 && String(rec.target.tagName || "").toUpperCase() === "SCRIPT") {
-        can_admit = false;
+        // Brave also empties its own script once it has run.
+        if (!browser_scripts.has(rec.target)) can_admit = false;
         continue;
       }
       for (const node of rec.addedNodes) {
+        if (node.nodeType === 1 && before_page_content && node !== document.documentElement) {
+          const is_browser_script = rec.target === document.documentElement && String(node.tagName || "").toUpperCase() === "SCRIPT";
+          if (is_browser_script) { browser_scripts.add(node); continue; }
+          before_page_content = false;
+        }
         scan_passwords(node);
         if (can_admit && node.nodeType === 1) {
           if (admit_subtree(node)) can_admit = false;

@@ -13,6 +13,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 ## [Unreleased] - AG-CR-243
 
 ### Changed
+- Replay: On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves. Form filling now hides what it typed more often than before.
 - **AG-INC-051:** `replay_script` acts only on the script start address, its own `navigate_tab` addresses, and an optional `sites` list noted while recording. Anywhere else it stops, whatever `stop_on_error` says.
 - **AG-INC-052:** typed text is not saved unless recording starts with `keep_typed_text: true`. The default is false, and that is settled. Kai, 13:27 1 Jan: typed text dropped by default unless keep_typed_text. Private answers are redacted, including OTP, memorable word, backup and recovery codes, "Cod diogelwch" and "Contraseña". Secrets in `wait_for` `url_contains` are stripped the same way as `navigate_tab`.
 - **AG-CR-112 lows:** relay replay stops before the relay time limit and reports the next step; recording says so when it drops steps after 500; the `bcm.ever_password_elements` mark is no longer placed on the page global.
