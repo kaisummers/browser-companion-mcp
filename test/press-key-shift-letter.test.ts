@@ -1,3 +1,6 @@
+import "./stub_launch_identity_gate.js";
+import { fileURLToPath as stub_file_url } from "node:url";
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, "--import=" + stub_file_url(new URL("./stub_launch_identity_gate.js", import.meta.url))].filter(Boolean).join(" ");
 // v0.4.1: press_key with Shift alone types the shifted character (shift+k types K) into a text field,
 // while Ctrl, Alt or Meta held with or without Shift still type nothing, so ctrl+a keeps selecting all.
 import { test, before, after } from "node:test";

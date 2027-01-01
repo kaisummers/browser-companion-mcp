@@ -4,6 +4,7 @@ import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 import { type ToolGroupSelection, resolve_tool_groups } from "./tool_groups.js";
 import { validate_upload_dir_config } from "./upload_guard.js";
+import { reject_unsupported_writable_browser_opt_in } from "./browser_launch_identity.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -66,6 +67,7 @@ export interface CompanionConfig {
   cdpPort?: number;
   /** AG-CR-185: opt-in Windows zero-port named-pipe holder (--windows-pipe-holder / BCM_WINDOWS_PIPE_HOLDER). Default off. */
   windows_pipe_holder?: boolean;
+  allow_writable_browser?: boolean;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
   /** AG-CR-111: startup-fixed, immutable tool group selection (default "standard"; "all" is its old name). */
@@ -97,6 +99,7 @@ export interface CliOverrides {
   max_profile_slots?: number;
   cdpPort?: number;
   windows_pipe_holder?: boolean;
+  allow_writable_browser?: boolean;
   companionId?: string;
   tools?: string;
   upload_dir?: string;
@@ -265,6 +268,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
         break;
       }
       case "--windows-pipe-holder": out.windows_pipe_holder = true; break;
+      case "--allow-writable-browser": reject_unsupported_writable_browser_opt_in(true); out.allow_writable_browser = true; break;
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
@@ -346,6 +350,9 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
   const groupColor = validateGroupColor(overrides.groupColor ?? env.BROWSER_COMPANION_GROUP_COLOR ?? DEFAULT_GROUP_COLOR);
   const tabGroups = overrides.tabGroups ?? (env.BROWSER_COMPANION_TAB_GROUPS !== undefined ? !falsy(env.BROWSER_COMPANION_TAB_GROUPS) : true);
   const restoreSession = overrides.restoreSession ?? truthy(env.BROWSER_COMPANION_RESTORE_SESSION);
+  reject_unsupported_writable_browser_opt_in(Boolean(overrides.allow_writable_browser), env);
+  // --allow-writable-browser is carried to the pipe holder through the environment.
+  if (overrides.allow_writable_browser && env === process.env) process.env.BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER = "1";
   const allowedBrowsers =
     overrides.allowedBrowsers ??
     parseAllowedBrowsers(env.BCM_ALLOWED_BROWSERS ?? env.BROWSER_COMPANION_ALLOWED_BROWSERS, { allowEmpty: true });

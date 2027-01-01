@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
 import { find_on_path, is_safe_browser_path } from "./platform_parity.js";
+import { browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_browser_symlink_chain, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
@@ -318,6 +319,81 @@ export function resolveBrowserBinary(explicit?: string, opts: ResolveOptions = {
 export function findBrowserBinary(explicit?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): BrowserBinary {
   const { path: p, name } = resolveBrowserBinary(explicit, { env, platform });
   return { path: p, name };
+}
+
+/** Authorize an explicit MCP browser name or path without executing anything. */
+export function authorize_browser_path(
+  requested: string,
+  configured: string | undefined,
+  allowed: BrowserKey[],
+  detected: InstalledBrowserInfo[] = [],
+  on_authorized?: (identity: BrowserLaunchIdentity) => void,
+): string {
+  const refuse = (reason: string): never => {
+    throw new Error(
+      reason + ". Allowed browsers: " + (allowed.join(", ") || "none") +
+      (configured && allowed.includes(browserKeyFromBinary(configured)) ? "; configured browser: " + JSON.stringify(configured) : "") +
+      ". Use an allowed browser key or the path of an installed allowed browser. For a browser installed elsewhere, the operator must start Browser Companion with that binary passed to --browser <path> or BROWSER_COMPANION_BIN, and the browser family must be allowed.",
+    );
+  };
+  const canonical = (p: string): string | undefined => {
+    try {
+      return fs.realpathSync.native(findBrowserBinary(p).path);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const label = JSON.stringify(String(requested).slice(0, 200));
+  if (typeof requested !== "string" || !requested.trim() || requested.includes(String.fromCharCode(0))) {
+    return refuse("Browser " + label + " is not permitted");
+  }
+  const target = canonical(requested);
+  if (!target) return refuse("Browser " + label + " is not permitted");
+  let initial_identity: fs.BigIntStats;
+  try {
+    initial_identity = fs.statSync(target, { bigint: true });
+  } catch {
+    return refuse("Browser " + label + " is not permitted");
+  }
+
+  let trusted_path: string | undefined;
+  let key: BrowserKey | undefined;
+  if (configured && canonical(configured) === target) {
+    trusted_path = findBrowserBinary(configured).path;
+    // Classify by the full canonical path so directory rules (for example <dir>/chromium/chrome) still apply;
+    // the configured symlink's own name never decides the family.
+    key = browserKeyFromBinary(target);
+  } else {
+    const candidates: InstalledBrowserInfo[] = [
+      ...detected,
+      ...candidateBinaries().map((p): InstalledBrowserInfo => ({ browser: browserKeyFromBinary(p), installed: true, executablePath: p })),
+    ];
+    for (const candidate of candidates) {
+      if (!candidate.installed || !candidate.executablePath || candidate.browser === "custom") continue;
+      if (canonical(candidate.executablePath) !== target) continue;
+      trusted_path = findBrowserBinary(candidate.executablePath).path;
+      key = candidate.browser;
+      break;
+    }
+  }
+  if (!trusted_path || !key) return refuse("Browser " + label + " is not permitted");
+  if (!allowed.includes(key)) {
+    return refuse('Browser "' + key + '" is not allowed');
+  }
+  const source_paths: string[] = [];
+  for (const supplied of [requested, trusted_path, configured]) {
+    if (!supplied) continue;
+    try { source_paths.push(findBrowserBinary(supplied).path); } catch { /* unresolved names are not a path chain */ }
+  }
+  for (const source of source_paths) check_browser_symlink_chain(source);
+  const identity = capture_browser_launch_identity(target, source_paths.length > 0 ? source_paths : [target]);
+  if (identity.path !== target || identity.dev !== String(initial_identity.dev) || identity.ino !== String(initial_identity.ino)) {
+    return refuse("Browser " + label + " changed during authorization and is not permitted");
+  }
+  check_browser_before_spawn(identity, browser_spawn_path(identity));
+  on_authorized?.(identity);
+  return target;
 }
 
 export function browserKeyFromBinary(binPath: string): BrowserKey {

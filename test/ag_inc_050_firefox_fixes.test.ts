@@ -1,3 +1,6 @@
+import "./stub_launch_identity_gate.js";
+import { fileURLToPath as stub_file_url } from "node:url";
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, "--import=" + stub_file_url(new URL("./stub_launch_identity_gate.js", import.meta.url))].filter(Boolean).join(" ");
 /**
  * AG-INC-050: Live Firefox regression tests covering:
  * 1. set_emulation location grants geolocation permission via BiDi permissions.setPermission and resolves getCurrentPosition.

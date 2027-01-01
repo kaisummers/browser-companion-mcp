@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig, parseArgs, BROWSER_KEYS, type BrowserKey } from "./config.js";
+import { reject_unsupported_writable_browser_opt_in } from "./browser_launch_identity.js";
 import { BrowserManager } from "./browser.js";
 import { browserKeyFromBinary, familyOfBinary, findBrowserBinary } from "./discovery.js";
 import { OwnershipStore } from "./ownership.js";
@@ -27,6 +28,8 @@ Options:
   --json                 Print machine-readable JSON
   --status               Report status without launching
   --stop                 Stop the companion browser
+Writable browsers are not supported in beta.1. Use a system-installed browser, or --browser with a system-owned binary.
+
   -h, --help             Show this help
 
 Prints the CDP endpoint (always on 127.0.0.1) and exits 0 on success. The browser keeps running detached.
@@ -70,6 +73,10 @@ function check_requested_browser(requested: string, running?: Awaited<ReturnType
 }
 
 async function main() {
+  reject_unsupported_writable_browser_opt_in(
+    process.argv.slice(2).some((arg) => arg === "--allow-writable-browser" || arg.startsWith("--allow-writable-browser=")),
+    process.env,
+  );
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { process.stdout.write(HELP); return 0; }
   const config = loadConfig(args);

@@ -1,5 +1,5 @@
 import { keepNewWindowsBehindOs } from "./window-focus.js";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -27,6 +27,7 @@ import {
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, familyOfBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { BROWSER_IDENTITY_ERROR, browser_launch_env, browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_profile_not_tainted, open_checked_browser, is_browser_identity_error, is_post_spawn_identity_error, taint_profile_after_mismatch, verify_spawned_browser, type BrowserLaunchIdentity, type CheckedBrowserStart } from "./browser_launch_identity.js";
 import {
   describe_transport,
   devtools_ws_url,
@@ -593,6 +594,7 @@ export type browser_launch_options = {
   browser_key?: BrowserKey;
   restoreSession?: boolean;
   useNewSlot?: boolean;
+  browser_identity?: BrowserLaunchIdentity;
 };
 
 /** AG-INC-053: identify an explicitly requested browser before reusing or starting anything. */
@@ -1238,6 +1240,7 @@ export class BrowserManager {
         }
         return result;
       } catch (err) {
+        if (is_browser_identity_error(err)) throw err;
         // A profile lock error from the browser itself: try the next slot when fallback is allowed.
         const msg = err instanceof Error ? err.message : String(err);
         const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
@@ -1259,6 +1262,29 @@ export class BrowserManager {
       return { ...h, reused: true };
     }
     const bin = findBrowserBinary(opts.browserBin ?? this.config.browserBin);
+    // Every launch path (explicit path, browser key, default and secondary) verifies the executable identity.
+    // Launches without an identity from authorize_browser_path record the resolved binary's canonical realpath here.
+    let browser_identity = opts.browser_identity;
+    if (!browser_identity) {
+      try {
+        browser_identity = capture_browser_launch_identity(fs.realpathSync.native(bin.path), [bin.path]);
+      } catch (err) {
+        const automatic = !(opts.browserBin ?? this.config.browserBin);
+        if (is_browser_identity_error(err)) {
+          if (automatic && err instanceof Error) {
+            err.message += " The default browser file " + bin.path + " was refused. Move it later on PATH or remove it from PATH to use another installed browser.";
+          }
+          throw err;
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          BROWSER_IDENTITY_ERROR + " (" + bin.path + "): refused " + bin.path + " because it could not be read: " + reason + "." +
+          (automatic ? " This browser was selected automatically. Move it later on PATH or remove it from PATH to use another installed browser, or choose a system-owned browser with --browser <path> or BROWSER_COMPANION_BIN." : ""),
+          { cause: err },
+        );
+      }
+    }
+    const spawn_path = browser_spawn_path(browser_identity);
     const headless = opts.headless ?? this.config.headless;
     const restoreSession = opts.restoreSession ?? this.config.restoreSession;
 
@@ -1266,6 +1292,7 @@ export class BrowserManager {
       const safe = assertDedicatedProfileDir(snapSafeFirefoxProfileDir(this.profileDir, bin.path));
       if (safe !== this.profileDir) this.profileDir = safe;
     }
+    check_profile_not_tainted(this.profileDir);
     fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
 
     if (isFirefoxBinary(bin.path)) {
@@ -1448,18 +1475,23 @@ export class BrowserManager {
       const log_offset_before = this.getFileSize(logPath);
       let ready: Awaited<ReturnType<typeof spawn_pipe_holder>>;
       try {
+        check_browser_before_spawn(browser_identity, spawn_path);
         ready = await spawn_pipe_holder({
           protocol,
           browser_key,
-          browser_bin: bin.path,
+          browser_bin: spawn_path,
+          browser_identity,
           args,
           log_path: logPath,
           socket_dir: holder_paths.dir,
           companion_id: this.companionId,
-          ...(use_bidi_holder ? { bidi_port: port, env: firefoxIsolatedEnv(this.profileDir) as Record<string, string> } : {}),
+          bidi_port: use_bidi_holder ? port : undefined,
+          env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env) as Record<string, string>,
           ...(this.platform === "win32" && use_pipe ? { pipe_name: holder_paths.socket_path, helper_path: verified_win_helper_path } : {}),
         });
       } catch (err) {
+        if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+        if (is_browser_identity_error(err)) throw err;
         // AG-INC-030: inspect ONLY bytes appended by THIS launch (plus holder's reason & slot lock check).
         const new_log = this.readBrowserLogSince(logPath, log_offset_before);
         const holder_reason = err instanceof PipeHolderStartupError ? err.reason : undefined;
@@ -1508,15 +1540,34 @@ export class BrowserManager {
     } else {
       direct_log_offset = this.getFileSize(logPath);
       const logFd = fs.openSync(logPath, "a", 0o600);
-      const child = spawn(bin.path, args, {
-        detached: true,
-        stdio: ["ignore", logFd, logFd],
-        env: isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env,
-      });
+      let start: CheckedBrowserStart = { command: spawn_path };
+      try {
+        start = open_checked_browser(browser_identity, spawn_path, 3);
+      } catch (err) {
+        fs.closeSync(logFd);
+        throw err;
+      }
+      let child: ChildProcess;
+      try {
+        child = spawn(start.command, args, {
+          detached: true,
+          argv0: spawn_path,
+          stdio: start.fd === undefined ? ["ignore", logFd, logFd] : ["ignore", logFd, logFd, start.fd],
+          env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env),
+        });
+      } finally {
+        if (start.fd !== undefined) fs.closeSync(start.fd);
+      }
       fs.closeSync(logFd);
       child.unref();
       if (!child.pid) throw new Error("Failed to spawn browser");
       launchedPid = child.pid;
+      try {
+        verify_spawned_browser(launchedPid, browser_identity);
+      } catch (err) {
+        if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+        throw err;
+      }
       if (!headless) await keepNewWindowsBehindOs(launchedPid, 20_000);
       const start_time = get_process_start_time(launchedPid) ?? undefined;
       marker = {
@@ -1570,6 +1621,7 @@ export class BrowserManager {
           `Firefox started but did not open the dedicated companion profile ${this.profileDir}. Refusing to continue so the user's personal Firefox profile is not used.`,
         );
       }
+      this.recheck_started_browser_identity(launchedPid, browser_identity);
       const h = await this.attach(marker, true);
       await record_starters(h);
       return { ...h, reused: false };
@@ -1621,11 +1673,13 @@ export class BrowserManager {
             browser: ver?.product || "Chromium",
             headless: Boolean(headless),
           };
+          this.recheck_started_browser_identity(launchedPid, browser_identity);
           this.handle = h;
           this.verified_connection = { client: pipe_client, marker };
           await record_starters(h);
           return { ...h, reused: false };
-        } catch {
+        } catch (err) {
+          if (is_post_spawn_identity_error(err) || is_browser_identity_error(err)) throw err;
           if (pipe_client?.isClosed) pipe_client = undefined;
           await sleep(150);
           continue;
@@ -1671,6 +1725,7 @@ export class BrowserManager {
           if (this.platform === "win32") await this.terminateLaunchedBrowser(launchedPid, protocol === "bidi");
           throw err;
         }
+        this.recheck_started_browser_identity(launchedPid, browser_identity);
         await record_starters(h);
         return { ...h, reused: false };
       }
@@ -1680,6 +1735,7 @@ export class BrowserManager {
     if (holder_pid && is_holder_process_alive(holder_pid, holder_start_time, this.companionId)) {
       try { process.kill(holder_pid, "SIGTERM"); } catch { /* ignore */ }
     }
+    this.recheck_started_browser_identity(launchedPid, browser_identity);
     await this.terminateLaunchedBrowser(launchedPid, protocol === "bidi");
     cleanup_stale_holder_files({
       socket_path: holder_socket_path,
@@ -1695,6 +1751,29 @@ export class BrowserManager {
       (devtools_port_error ? `. DevToolsActivePort rejected: ${devtools_port_error}` : "") +
       (logTail ? `. Browser log: ${logTail}` : ""),
     );
+  }
+
+
+  /**
+   * Repeat the Linux post-spawn identity check once the browser has had time to replace its image
+   * (when CDP or BiDi first answers, or when that wait times out). A process that already exited is left
+   * to the existing startup-exit handling. A mismatch kills the tree, taints the profile and refuses.
+   */
+  private recheck_started_browser_identity(pid: number, identity: BrowserLaunchIdentity): void {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 1) return;
+    try {
+      const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      if (state === "Z" || state === "X") return;
+    } catch {
+      return;
+    }
+    try {
+      verify_spawned_browser(pid, identity);
+    } catch (err) {
+      if (is_post_spawn_identity_error(err)) taint_profile_after_mismatch(this.profileDir, err);
+      throw err;
+    }
   }
 
   private markerPidAlive(): boolean {

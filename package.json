@@ -9,7 +9,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pack:extensions": "node scripts/pack-extensions.mjs",
     "test:staging-playbook": "node scripts/staging-playbook.mjs",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "postbuild": "node scripts/wrap-launch-tests.mjs"
   },
   "keywords": [
     "mcp",

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { loadConfig, loadTransportConfig, parseArgs } from "./config.js";
+import { reject_unsupported_writable_browser_opt_in } from "./browser_launch_identity.js";
 import { startStdioServer, VERSION } from "./server.js";
 import { startHttpServer } from "./http.js";
 import { startRelayClient } from "./relay.js";
@@ -63,6 +64,10 @@ Browser & CDP Options:
   --tack                       Allow open_tab to add a tab to a window that is already open (env BCM_TACK=1, default off:
                                every open_tab that does not name an owned window opens a new window)
   --allow-unsafe-urls          Allow file:, chrome:, javascript: etc. (env BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1)
+  Writable browsers are not supported in beta.1.
+                               The --allow-writable-browser flag and BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER
+                               are rejected. Use a system-installed browser, or --browser
+                               with a system-owned binary.
   --label <name>               Owned tab/group label (env BROWSER_COMPANION_LABEL, default "Agent")
   --agent-name <name>          Cursor brand label override (env BCM_AGENT_NAME); auto-detected from the
                                MCP client name when omitted, falls back to "Agent"
@@ -136,6 +141,10 @@ Other environment variables:
 `;
 
 try {
+  reject_unsupported_writable_browser_opt_in(
+    process.argv.slice(2).some((arg) => arg === "--allow-writable-browser" || arg.startsWith("--allow-writable-browser=")),
+    process.env,
+  );
   const subcmd = process.argv[2];
   if (subcmd === "install-gnome-helper") {
     const res = await installGnomeHelper();
