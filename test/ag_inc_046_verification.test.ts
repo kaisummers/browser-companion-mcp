@@ -467,6 +467,7 @@ test("AG-INC-046: a late title label never prefixes a locked /pw-page", async ()
     let delay_next = !existing_observer;
     Object.assign(c, {
       privacyLocks: new Map(),
+      committed_doc_seq: new Map(),
       main_world_labelled: new Set(),
       appliedTitleLabels: new Set(),
       title_lock_epochs: new Map(),
@@ -552,6 +553,7 @@ test("AG-INC-046: title observer removes its prefix and late labels are cleaned 
   let on_label: (() => Promise<void>) | undefined;
   Object.assign(c, {
     privacyLocks: new Map(),
+    committed_doc_seq: new Map(),
     main_world_labelled: new Set(),
     appliedTitleLabels: new Set(),
     title_lock_epochs: new Map(),
