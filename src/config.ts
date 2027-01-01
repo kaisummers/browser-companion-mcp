@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DEFAULT_MAX_PROFILE_SLOTS, parse_max_profile_slots } from "./profile-slots.js";
 import { type ToolGroupSelection, resolve_tool_groups } from "./tool_groups.js";
+import { validate_upload_dir_config } from "./upload_guard.js";
 
 export const DEFAULT_PORT = 9222;
 export const MIN_AUTH_TOKEN_LENGTH = 32;
@@ -46,6 +47,10 @@ export interface CompanionConfig {
   control_unopened_windows: boolean;
   /** Optional calling-agent brand override for the cursor label (CLI --agent-name / env BCM_AGENT_NAME). */
   agentName?: string;
+  /** AG-CR-119: optional local PNG shown as the icon of the configured in-house agent (--agent-icon / env BCM_AGENT_ICON). */
+  agent_icon?: string;
+  /** AG-CR-119: optional expected SHA-256 of the --agent-icon file (env BCM_AGENT_ICON_SHA256); a mismatch falls back to the monogram. */
+  agent_icon_sha256?: string;
   /**
    * Opt-in (AG-REQ-004): allow open_tab to add a tab to a window that is already open (default false).
    * Off by default: every open_tab that does not name an owned window opens a new browser window.
@@ -59,10 +64,16 @@ export interface CompanionConfig {
   max_profile_slots: number;
   /** AG-INC-024 (0.5.0): explicit opt-in TCP CDP port (--cdp-port / BCM_CDP_PORT). When omitted, Chromium-family uses --remote-debugging-pipe. */
   cdpPort?: number;
+  /** AG-CR-185: opt-in Windows zero-port named-pipe holder (--windows-pipe-holder / BCM_WINDOWS_PIPE_HOLDER). Default off. */
+  windows_pipe_holder?: boolean;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
   /** AG-CR-111: startup-fixed, immutable tool group selection (default "all"). */
   readonly tool_groups?: ToolGroupSelection;
+  /** AG-CR-140: single directory upload_file may read from. */
+  upload_dir?: string;
+  /** AG-CR-140: true when upload_dir is the OS default rather than --upload-dir / BCM_UPLOAD_DIR. */
+  upload_dir_is_default?: boolean;
 }
 
 export interface CliOverrides {
@@ -79,17 +90,33 @@ export interface CliOverrides {
   processRecoveryEnabled?: boolean;
   control_unopened_windows?: boolean;
   agentName?: string;
+  agent_icon?: string;
+  agent_icon_sha256?: string;
   tack?: boolean;
   instance?: string;
   max_profile_slots?: number;
   cdpPort?: number;
+  windows_pipe_holder?: boolean;
   companionId?: string;
   tools?: string;
+  upload_dir?: string;
 }
 
-export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  const xdg = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
-  return path.join(xdg, "browser-companion-mcp", "profile");
+export function defaultProfileDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const legacy_base = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : path.join(os.homedir(), ".local", "share");
+  const legacy = path.join(legacy_base, "browser-companion-mcp", "profile");
+  // AG-CR-109: OS-native data roots on Windows (%LOCALAPPDATA%) and macOS (~/Library/Application Support).
+  // An existing legacy ~/.local/share profile keeps being used so upgrades never orphan a profile.
+  let preferred: string | undefined;
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA && path.win32.isAbsolute(env.LOCALAPPDATA) ? env.LOCALAPPDATA : path.win32.join(os.homedir(), "AppData", "Local");
+    preferred = path.win32.join(local, "browser-companion-mcp", "profile");
+  } else if (platform === "darwin") {
+    preferred = path.posix.join(os.homedir(), "Library", "Application Support", "browser-companion-mcp", "profile");
+  }
+  if (!preferred || preferred === legacy) return legacy;
+  if (platform === process.platform && !fs.existsSync(preferred) && fs.existsSync(legacy)) return legacy;
+  return preferred;
 }
 
 function truthy(v: string | undefined): boolean {
@@ -170,6 +197,7 @@ export interface TransportOverrides {
   relayToken?: string;
   e2ee?: boolean;
   e2eePeerPubKey?: string;
+  e2ee_require_v2?: boolean;
   relayTakeover?: boolean;
   httpMaxSessions?: number;
   httpSessionTtlMs?: number;
@@ -186,6 +214,8 @@ export interface TransportConfig {
   relayToken?: string;
   e2ee: boolean;
   e2eePeerPubKey?: string;
+  /** Require e2ee_v2 on --relay and reject legacy e2ee_v1 from the first frame (--e2ee-require-v2 / BCM_E2EE_REQUIRE_V2). */
+  e2ee_require_v2: boolean;
   /** Explicit, logged takeover of a relay companion slot that another companion holds (AG-CR-057). */
   relayTakeover?: boolean;
   httpMaxSessions: number;
@@ -221,6 +251,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--browser": out.browser = val(); break;
       case "--allowed-browsers": out.allowedBrowsers = parseAllowedBrowsers(val(), { allowEmpty: false }); break;
       case "--profile-dir": out.profileDir = val(); break;
+      case "--upload-dir": out.upload_dir = val(); break;
       case "--port": {
         const p = Number(val());
         if (!Number.isInteger(p) || p < 0 || p > 65535) throw new Error("--port must be an integer 0-65535 (0 = auto)");
@@ -233,11 +264,14 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
         out.cdpPort = p;
         break;
       }
+      case "--windows-pipe-holder": out.windows_pipe_holder = true; break;
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
       case "--label": out.label = validateLabel(val()); break;
       case "--agent-name": out.agentName = val(); break;
+      case "--agent-icon": out.agent_icon = val(); break;
+      case "--agent-icon-sha256": out.agent_icon_sha256 = val(); break;
       case "--group-color": out.groupColor = validateGroupColor(val()); break;
       case "--no-tab-groups": out.tabGroups = false; break;
       case "--tab-groups": out.tabGroups = true; break;
@@ -280,6 +314,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
       case "--relay": out.relay = val(); break;
       case "--relay-token": out.relayToken = val(); break;
       case "--e2ee": out.e2ee = true; break;
+      case "--e2ee-require-v2": out.e2ee_require_v2 = true; break;
       case "--relay-takeover": out.relayTakeover = true; break;
       case "--e2ee-peer-pubkey":
         out.e2ee = true;
@@ -328,12 +363,15 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
       }
       return raw;
     })(),
+    windows_pipe_holder: overrides.windows_pipe_holder ?? truthy(env.BCM_WINDOWS_PIPE_HOLDER),
     companionId: overrides.companionId,
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
     label,
     labelExplicit: (overrides.label ?? env.BROWSER_COMPANION_LABEL) !== undefined,
     agentName: (overrides.agentName ?? env.BCM_AGENT_NAME)?.trim() || undefined,
+    agent_icon: (overrides.agent_icon ?? env.BCM_AGENT_ICON)?.trim() || undefined,
+    agent_icon_sha256: (overrides.agent_icon_sha256 ?? env.BCM_AGENT_ICON_SHA256)?.trim() || undefined,
     groupColor,
     tabGroups,
     restoreSession,
@@ -347,6 +385,11 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
         : DEFAULT_MAX_PROFILE_SLOTS),
     control_unopened_windows:
       overrides.control_unopened_windows ?? truthy(env.BCM_CONTROL_UNOPENED_WINDOWS ?? env.BROWSER_COMPANION_CONTROL_UNOPENED_WINDOWS),
+    ...(() => {
+      const raw_upload = overrides.upload_dir ?? (env.BCM_UPLOAD_DIR !== undefined && env.BCM_UPLOAD_DIR !== "" ? env.BCM_UPLOAD_DIR : undefined);
+      const checked = validate_upload_dir_config(raw_upload, { env, create_default: false });
+      return { upload_dir: checked.upload_dir, upload_dir_is_default: checked.upload_dir_is_default };
+    })(),
     processRecoveryEnabled:
       overrides.processRecoveryEnabled ??
       (falsy(env.BCM_PROCESS_RECOVERY ?? env.BROWSER_COMPANION_PROCESS_RECOVERY)
@@ -364,18 +407,22 @@ export function personalProfileRoots(env: NodeJS.ProcessEnv = process.env, platf
   if (platform === "darwin") {
     const base = path.join(home, "Library", "Application Support");
     roots.push(path.join(base, "Google", "Chrome"), path.join(base, "Google", "Chrome Beta"), path.join(base, "Chromium"),
-      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"));
+      path.join(base, "BraveSoftware"), path.join(base, "Microsoft Edge"), path.join(base, "Firefox"),
+      path.join(base, "Vivaldi"), path.join(base, "com.operasoftware.Opera"));
   } else if (platform === "win32") {
     const local = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
     const roaming = env.APPDATA ?? path.join(home, "AppData", "Roaming");
     roots.push(path.join(local, "Google", "Chrome", "User Data"), path.join(local, "Chromium", "User Data"),
       path.join(local, "BraveSoftware"), path.join(local, "Microsoft", "Edge", "User Data"),
-      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"));
+      path.join(roaming, "Mozilla", "Firefox"), path.join(local, "Mozilla", "Firefox"),
+      path.join(local, "Vivaldi", "User Data"), path.join(roaming, "Opera Software"));
   } else {
     const cfg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
     roots.push(path.join(cfg, "google-chrome"), path.join(cfg, "google-chrome-beta"), path.join(cfg, "chromium"),
       path.join(cfg, "BraveSoftware"), path.join(cfg, "microsoft-edge"), path.join(home, "snap", "chromium", "common", "chromium"),
-      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"));
+      path.join(home, ".mozilla", "firefox"), path.join(home, "snap", "firefox", "common", ".mozilla", "firefox"),
+      path.join(cfg, "vivaldi"), path.join(cfg, "opera"), path.join(home, "snap", "vivaldi", "common", "vivaldi"),
+      path.join(home, "snap", "opera", "common", ".config", "opera"));
   }
   return roots;
 }
@@ -498,8 +545,20 @@ export function loadTransportConfig(
     env.BROWSER_COMPANION_RELAY_TOKEN ??
     undefined;
   const e2eePeerPubKey = overrides.e2eePeerPubKey ?? env.BCM_E2EE_PEER_PUBKEY ?? undefined;
-  const e2ee = Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
+  // AG-CR-243: relay mode always uses E2EE with a pinned client key. Local stdio/http keep the previous flag meaning.
+  if (mode === "relay" && falsy(env.BCM_E2EE)) {
+    throw new Error(
+      "Relay mode always uses end-to-end encryption with a pinned client key, and BCM_E2EE=" +
+        String(env.BCM_E2EE).trim() +
+        " tries to turn it off. Unset BCM_E2EE (or set BCM_E2EE=1) and pass --e2ee-peer-pubkey <base64url> or BCM_E2EE_PEER_PUBKEY with the MCP client's 32-byte X25519 public key, then start again.",
+    );
+  }
+  const e2ee = mode === "relay"
+    ? true
+    : Boolean(overrides.e2ee ?? (truthy(env.BCM_E2EE) || e2eePeerPubKey));
   const relayTakeover = overrides.relayTakeover ?? truthy(env.BCM_RELAY_TAKEOVER);
+  const e2ee_require_v2 =
+    overrides.e2ee_require_v2 ?? /^(1|true|yes)$/i.test((env.BCM_E2EE_REQUIRE_V2 ?? "").trim());
   const parsedHttpMaxSessions =
     overrides.httpMaxSessions ??
     (env.BCM_HTTP_MAX_SESSIONS !== undefined && env.BCM_HTTP_MAX_SESSIONS.trim() !== ""
@@ -540,6 +599,7 @@ export function loadTransportConfig(
     relayToken,
     e2ee,
     e2eePeerPubKey,
+    e2ee_require_v2,
     relayTakeover,
     httpMaxSessions,
     httpSessionTtlMs,

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Browser Companion MCP — locked logo, Variant 2 · Guided Cursor (AG-CR-151). Pure SVG + CSS, no external URLs. -->
+<svg xmlns="http://www.w3.org/2000/svg" class="rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+  <style>
+    /* Palette: light by default, dark when the viewer prefers a dark colour scheme. */
+    svg { --svg-surf: #f8fafc; --svg-c1: #0284c7; --svg-c2: #4f46e5; }
+    @media (prefers-color-scheme: dark) {
+      svg { --svg-surf: #0f172a; --svg-c1: #38bdf8; --svg-c2: #a5b4fc; }
+    }
+    .rw-c1-stroke { stroke: var(--svg-c1); }
+    .rw-c2-stroke { stroke: var(--svg-c2); }
+    .rw-surf-stroke { stroke: var(--svg-surf); }
+    .rw-c1-fill { fill: var(--svg-c1); }
+    .rw-c2-fill { fill: var(--svg-c2); }
+
+    /* Motion: verbatim from the locked Variant 2 · Guided Cursor mark. */
+    .rw-bcm-cursor { transform-box: fill-box; transform-origin: 0 0; animation: rw_bcm_cursor 3.6s ease-in-out infinite; }
+    .rw-bcm-ripple-a { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_a 3.6s ease-out infinite; }
+    .rw-bcm-ripple-b { transform-box: fill-box; transform-origin: center; animation: rw_bcm_rip_b 3.6s ease-out infinite; }
+    @keyframes rw_bcm_cursor {
+      0% { transform: translate(7px, 5px); }
+      26%, 100% { transform: translate(0, 0); }
+      32% { transform: translate(0.8px, 0.8px) scale(0.94); }
+      40% { transform: translate(0, 0) scale(1); }
+    }
+    @keyframes rw_bcm_rip_a {
+      0%, 30% { transform: scale(0.3); opacity: 0; }
+      36% { opacity: 0.8; }
+      70%, 100% { transform: scale(1.35); opacity: 0; }
+    }
+    @keyframes rw_bcm_rip_b {
+      0%, 40% { transform: scale(0.3); opacity: 0; }
+      46% { opacity: 0.6; }
+      84%, 100% { transform: scale(1.6); opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .rw-bcm-cursor, .rw-bcm-ripple-a, .rw-bcm-ripple-b { animation: none; }
+      .rw-bcm-ripple-a, .rw-bcm-ripple-b { opacity: 0; }
+    }
+  </style>
+  <title>Browser Companion MCP — Guided Cursor</title>
+  <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+  <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+  <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+  <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+  <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+  <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+  <g class="rw-bcm-cursor">
+    <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+</svg>
