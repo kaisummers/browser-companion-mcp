@@ -6,6 +6,15 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ### Fixed
 - `launch_browser` rejects unsupported browsers, such as Safari, with an error listing the supported browsers. It reuses a running browser only when it matches the requested browser. If a different browser's binary path is requested, it returns an error instead of silently using the running browser (AG-INC-053).
+## [Unreleased] - BCM-CR-043
+
+### Security
+- `browser-companion-launch` refuses to reuse a running browser that differs from `--browser`.
+- Privacy checks recognise sensitive hosts with a trailing DNS dot, and the companion and user-session bridge match Google reCAPTCHA hosts exactly or by dot suffix.
+- Both the companion and the user-session bridge extension enforce --deny-sites with or without one trailing DNS dot, for host, wildcard and URL rules.
+- Both deny-sites checks refuse hosts with empty labels, and configuration canonicalises deny rules or rejects invalid ones.
+- Upgrade note: these --deny-sites rules were accepted before and now stop the companion at startup with exit status 1: a host followed by a path (`bank.test/login`), a host followed by a port (`bank.test:443`), a wildcard scheme (`*://bank.test/*`), and rules with a user-information prefix (`user@bank.test`, `https://user@bank.test/`), as well as hosts with empty labels. Replace them with a host (`bank.test`), a subdomain wildcard (`*.bank.test`), or an HTTP(S) URL without user information; the startup error names the rule and the reason. For a URL containing user information, remove the `user:pass@` part and keep the host: for example, change `https://user:x@bank.com/` to `https://bank.com/`.
+- The previously accepted rule `*.` no longer blocks sites written with a trailing dot; use a host rule such as `bank.test`, which blocks both `bank.test` and `bank.test.`.
 
 ## [Unreleased] - AG-CR-243
 
