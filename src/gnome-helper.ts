@@ -190,7 +190,7 @@ export interface GnomeHelperVersionStatus {
   upgrade_warning?: string;
 }
 
-/** AG-CR-201: Read the bundled GNOME Focus Helper version from gnome-extension/.../metadata.json (currently v6). */
+/** AG-CR-201: Read the bundled GNOME Focus Helper version from gnome-extension/.../metadata.json (currently v7). */
 export function bundled_gnome_helper_version(): number {
   try {
     const raw = fs.readFileSync(path.join(bundledGnomeExtensionDir(), "metadata.json"), "utf8");

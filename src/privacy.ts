@@ -16,11 +16,25 @@ export interface PrivacyState {
   lockedAt?: string;
 }
 
+export function human_check_message(reason: PrivacyReason | undefined, page_url: string | undefined): string | undefined {
+  if (reason !== "turnstile" && reason !== "captcha") return undefined;
+  const message = "This check often refuses a browser that a program controls. Open this address in your own browser.";
+  if (!page_url) return message;
+  try {
+    const parsed = new URL(page_url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return message;
+    return message + " " + parsed.origin + parsed.pathname;
+  } catch {
+    return message;
+  }
+}
+
 export class PrivacyStandOffError extends Error {
-  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string) {
+  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string, page_url?: string) {
     super(
-      `Privacy stand-off active on tab ${targetId} (reason: ${reason}): refusing to ${action}. ` +
-      `Reading page content, screenshots, page evaluation, and input are blocked until the user completes sign-in/verification and navigates away from the sensitive page.`
+      "Privacy stand-off active on tab " + targetId + " (reason: " + reason + "): refusing to " + action + ". " +
+      (human_check_message(reason, page_url) ??
+        "Reading page content, screenshots, page evaluation, and input are blocked until the user completes sign-in/verification and navigates away from the sensitive page.")
     );
     this.name = "PrivacyStandOffError";
   }
@@ -60,7 +74,7 @@ export function detectSensitiveUrl(rawUrl: string | undefined): PrivacyReason | 
   if (
     host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") ||
     host === "recaptcha.net" || host.endsWith(".recaptcha.net") ||
-    (host.endsWith("google.com") && pathname.startsWith("/recaptcha"))
+    ((host === "google.com" || host.endsWith(".google.com")) && pathname.startsWith("/recaptcha"))
   ) {
     return "captcha";
   }
@@ -138,6 +152,15 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
   return { reason, crossOriginFrames };
 })()`;
 
+/** Boolean check evaluated in the page immediately before a title label changes it. */
+export const PRIVACY_TITLE_BLOCKED_SCRIPT = `(() => { try {
+  const KNOWN_IDP_HOSTS = new Set(${JSON.stringify([...KNOWN_IDP_HOSTS])});
+  const AUTH_PATH_RE = new RegExp(${JSON.stringify(AUTH_PATH_RE.source)}, 'i');
+  const detectSensitiveUrl = ${detectSensitiveUrl.toString()};
+  if (typeof location !== 'undefined' && detectSensitiveUrl(location.href)) return true;
+  return Boolean(${PRIVACY_BOOLEAN_CHECK_SCRIPT}.reason);
+} catch { return true; } })()`;
+
 /**
  * AG-CR-024/027: sticky boolean privacy watch. Records (without reading values) whether a private field
  * was present at any moment since the previous call, so entries/frames captured while a private field
@@ -163,6 +186,30 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
   // Captured when the watcher is installed (document-start preload), so a page that later replaces
   // Date.now cannot backdate the recorded private-interval end.
   const native_date_now = Date.now;
+  // AG-INC-046: on Cloudflare Turnstile/Challenge/Access and CAPTCHA origins, fail closed immediately
+  // without mutating window or monkey-patching Element.prototype.attachShadow, while privacy stand-off
+  // remains strictly enforced.
+  try {
+    const loc = w.location;
+    const parsed_host = String(loc && loc.hostname || '').toLowerCase();
+    const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
+    const pathname = String(loc && loc.pathname || '').toLowerCase();
+    let skip_reason = null;
+    if (host === 'cloudflareaccess.com' || host.endsWith('.cloudflareaccess.com') || pathname.includes('/cdn-cgi/access')) {
+      skip_reason = 'cloudflare-access';
+    } else if (host === 'challenges.cloudflare.com' || pathname.includes('/cdn-cgi/challenge-platform')) {
+      skip_reason = 'turnstile';
+    } else if (
+      host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com') ||
+      host === 'recaptcha.net' || host.endsWith('.recaptcha.net') ||
+      ((host === 'google.com' || host.endsWith('.google.com')) && pathname.startsWith('/recaptcha'))
+    ) {
+      skip_reason = 'captcha';
+    }
+    if (skip_reason) {
+      return { reason: skip_reason, crossOriginFrames: [], seen: true, private_until_ms: native_date_now() };
+    }
+  } catch { /* fall through to normal fail-closed watcher */ }
   const fail_closed = { reason: 'password-field', crossOriginFrames: [], seen: true, private_until_ms: null };
   let api = null;
   try { api = w[state_slot]; } catch { return fail_closed; }

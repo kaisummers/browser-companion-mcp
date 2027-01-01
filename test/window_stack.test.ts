@@ -63,7 +63,7 @@ function build_mock_companion(opts: {
           return { result: { value: { ready: "complete", href: "https://example.com/" } } };
         }
         if (expr.includes("__bcmTitleGuard")) {
-          return { result: { value: "[Agent] Example" } };
+          return { result: { value: expr.includes("document_id: typeof performance") ? { value: "[Agent] Example", document_id: 1 } : "[Agent] Example" } };
         }
         return { result: { value: { reason: null } } };
       }
@@ -409,8 +409,8 @@ test("bundled GNOME helper metadata and extension.js expose v4 PID-only matching
   const meta = JSON.parse(fs.readFileSync(path.join(ext_dir, "metadata.json"), "utf8"));
   const src = fs.readFileSync(path.join(ext_dir, "extension.js"), "utf8");
 
-  assert.equal(meta.version, 6);
-  assert.ok(src.includes("Ping() {\n    return '6';\n  }"));
+  assert.equal(meta.version, 7);
+  assert.ok(src.includes("Ping() {\n    return '7';\n  }"));
   assert.ok(src.includes("_on_focus_changed"), "AG-INC-021: unpins window when user focuses it");
   assert.ok(src.includes("GLib.idle_add"), "AG-INC-021: defers restack check on idle");
   assert.ok(src.includes("_consume_arm"), "AG-INC-021: disarms KeepBehind after catching companion window");

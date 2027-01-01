@@ -98,7 +98,7 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   Ping() {
-    return '6';
+    return '7';
   }
 
   /**
@@ -386,6 +386,41 @@ export default class BrowserCompanionFocusExtension extends Extension {
   }
 
   /**
+   * AG-INC-047: among normal windows owned by target_pid (or its process group), pick the priority
+   * window to activate instead of the bottom-most background window. Never reads window titles and
+   * never falls back to WM_CLASS.
+   */
+  _find_window_for_activation(target_pid) {
+    if (target_pid <= 0) return null;
+    const pid_windows = global
+      .get_window_actors()
+      .map((a) => a.meta_window)
+      .filter((w) =>
+        w &&
+        !w.is_override_redirect() &&
+        w.get_window_type() === Meta.WindowType.NORMAL &&
+        !this._is_desktop_icon_window(w) &&
+        this._matches_pid(w, target_pid)
+      );
+    if (pid_windows.length === 0) return null;
+    const stacked = global.display.sort_windows_by_stacking(pid_windows);
+    const top_down = [...stacked].reverse();
+    const is_demanding = (w) => {
+      try { return typeof w.is_demanding_attention === 'function' && w.is_demanding_attention(); } catch { return false; }
+    };
+    const is_pinned = (w) => Boolean(this._pinned_bottom?.has(w));
+    return (
+      top_down.find((w) => !is_pinned(w) && is_demanding(w)) ||
+      top_down.find((w) => is_demanding(w)) ||
+      top_down.find((w) => !is_pinned(w) && !w.minimized) ||
+      top_down.find((w) => !is_pinned(w)) ||
+      top_down.find((w) => !w.minimized) ||
+      top_down[0] ||
+      null
+    );
+  }
+
+  /**
    * AG-INC-047 (Web Security HOLD): pid > 0 matches only windows of that pid (or its process group) and
    * never falls back to WM_CLASS. pid 0 accepts only an exact allowlisted lowercase browser token.
    * The second argument is never used as a title hint, and the reply never carries a window title:
@@ -396,7 +431,7 @@ export default class BrowserCompanionFocusExtension extends Extension {
     let best = null;
     let matched_by = '';
     if (target_pid > 0) {
-      best = this._find_matching_window(target_pid, '');
+      best = this._find_window_for_activation(target_pid);
       if (best) matched_by = 'pid';
     } else if (target_pid === 0) {
       best = this._find_browser_window_by_class(browserToken);
