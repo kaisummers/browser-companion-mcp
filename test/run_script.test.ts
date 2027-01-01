@@ -334,6 +334,28 @@ describe("AG-CR-112 run_script unit tests", () => {
     assert.equal(is_sensitive_field_hint("#full_name", "Full name"), false);
     assert.equal(is_sensitive_field_hint("#search_box", "Search"), false);
   });
+
+  test("recording drops steps after the 500-step cap without a browser", async () => {
+    const profile = make_temp_dir("bcm-step-cap-");
+    dirs.push(profile);
+    const companion = new Companion(loadConfig({ profileDir: profile, headless: true }));
+    const rec = {
+      started_at: new Date().toISOString(),
+      sites: [] as string[],
+      site_checks: [] as Promise<void>[],
+      steps: [] as Array<{ step: number; action: "click"; selector: string }>,
+      replaying: false,
+      keep_typed_text: false,
+    };
+    (companion as unknown as { script_recordings: Map<string, typeof rec> }).script_recordings.set("step-cap", rec);
+    const append = (companion as unknown as { append_script_step: (id: string, build: (n: number) => unknown) => void }).append_script_step.bind(companion);
+    for (let i = 0; i < 502; i++) {
+      append("step-cap", (n) => ({ step: n, action: "click", selector: "#apply-btn" }));
+    }
+    await Promise.all(rec.site_checks);
+    assert.equal(rec.steps.length, 500);
+    assert.equal((rec as { dropped_steps?: number }).dropped_steps, 2);
+  });
 });
 
 function start_fixture_server(): Promise<{ server: http.Server; base_url: string }> {
@@ -967,6 +989,31 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     });
     assert.equal(enabled.ok, true, enabled.message);
     assert.equal(enabled.completed_steps, 1);
+    await companion.closeTab(tab_id);
+  });
+
+  test("relay time cap stops before the next step and reports it", async () => {
+    const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, tag: "time-cap" });
+    const tab_id = String(opened.targetId);
+    const res = await companion.replay_script(tab_id, {
+      max_duration_ms: 250,
+      step_delay_ms: 400,
+      script: {
+        schema_version: 1,
+        recorded_at: new Date().toISOString(),
+        start_url: `${base_url}/flow?v=1`,
+        steps: [
+          { step: 1, action: "click", selector: "#apply-btn" },
+          { step: 2, action: "click", selector: "#apply-btn" },
+          { step: 3, action: "click", selector: "#apply-btn" },
+        ],
+      },
+    });
+    assert.equal(res.ok, false, res.message);
+    assert.match(res.message, /Next step is \d+/);
+    assert.ok(typeof res.failed_step === "number" && res.failed_step >= 1);
+    assert.ok(res.completed_steps < res.total_steps, res.message);
+    assert.equal(res.failed_step, res.completed_steps + 1);
     await companion.closeTab(tab_id);
   });
 
