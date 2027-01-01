@@ -163,6 +163,29 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
   // Captured when the watcher is installed (document-start preload), so a page that later replaces
   // Date.now cannot backdate the recorded private-interval end.
   const native_date_now = Date.now;
+  // AG-INC-046: on Cloudflare Turnstile/Challenge/Access and CAPTCHA origins, fail closed immediately
+  // without mutating window or monkey-patching Element.prototype.attachShadow, so verification widgets
+  // see an unmodified main world while privacy stand-off remains strictly enforced.
+  try {
+    const loc = w.location;
+    const host = String(loc && loc.hostname || '').toLowerCase();
+    const pathname = String(loc && loc.pathname || '').toLowerCase();
+    let skip_reason = null;
+    if (host === 'cloudflareaccess.com' || host.endsWith('.cloudflareaccess.com') || pathname.includes('/cdn-cgi/access')) {
+      skip_reason = 'cloudflare-access';
+    } else if (host === 'challenges.cloudflare.com' || pathname.includes('/cdn-cgi/challenge-platform')) {
+      skip_reason = 'turnstile';
+    } else if (
+      host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com') ||
+      host === 'recaptcha.net' || host.endsWith('.recaptcha.net') ||
+      (host.endsWith('google.com') && pathname.startsWith('/recaptcha'))
+    ) {
+      skip_reason = 'captcha';
+    }
+    if (skip_reason) {
+      return { reason: skip_reason, crossOriginFrames: [], seen: true, private_until_ms: native_date_now() };
+    }
+  } catch { /* fall through to normal fail-closed watcher */ }
   const fail_closed = { reason: 'password-field', crossOriginFrames: [], seen: true, private_until_ms: null };
   let api = null;
   try { api = w[state_slot]; } catch { return fail_closed; }

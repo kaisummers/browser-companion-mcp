@@ -11,6 +11,7 @@ import { Companion } from "../src/companion.js";
 import { loadConfig } from "../src/config.js";
 import { findBrowserBinary, probeCdp } from "../src/discovery.js";
 import { privacy_cleanup_script } from "../src/labels.js";
+import { privacy_watch_script } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 // AG-INC-046: Cloudflare human verification hard-failed inside companion-launched windows because BCM
@@ -110,6 +111,9 @@ const DOM_STATE = "({" + [
   "title_guard: !!window.__bcmTitleGuard",
   "title_prefix: window.__bcmTitlePrefix === undefined ? null : window.__bcmTitlePrefix",
   "privacy_state: !!window.__bcmPrivacy",
+  "priv_watch_global: '__bcmPrivWatch' in window",
+  "bcm_slots: Object.getOwnPropertyNames(window).filter((k) => /^bcm_[0-9a-f]{32}$/.test(k)).length",
+  "attach_shadow_native: /\\[native code\\]/.test(Function.prototype.toString.call(Element.prototype.attachShadow))",
   "webdriver: navigator.webdriver",
 ].join(", ") + "})";
 
@@ -188,7 +192,13 @@ async function run_chromium(): Promise<void> {
       assert.equal(opened.privacyLocked, true, route + " locks");
       await sleep(600);
       assert.equal(count(read_commands(log_path).slice(before), "Runtime.enable"), 0, route + ": no Runtime.enable");
-      assert_clean_locked_dom(await inspect_chromium(port, opened.targetId, DOM_STATE), title, route);
+      const route_dom = await inspect_chromium(port, opened.targetId, DOM_STATE);
+      assert_clean_locked_dom(route_dom, title, route);
+      if (route.startsWith("/cdn-cgi/")) {
+        assert.equal(route_dom.attach_shadow_native, true, route + ": Element.prototype.attachShadow stays native");
+        assert.equal(route_dom.priv_watch_global, false, route + ": no __bcmPrivWatch global on verification page");
+        assert.equal(route_dom.bcm_slots, 0, route + ": no bcm_* window slot on verification page");
+      }
       await assert_blocked(comp, opened.targetId, route);
       await comp.closeTab(opened.targetId);
     }
@@ -327,4 +337,27 @@ test("AG-INC-046 (Firefox BiDi): verification pages lock, stay unlabelled, and p
 test("AG-INC-046: companion launch flags never include --enable-automation", () => {
   const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "browser.ts"), "utf8");
   assert.ok(!src.includes("--enable-automation"), "src/browser.ts must not pass --enable-automation");
+});
+
+test("AG-INC-046: privacy_watch_script fails closed on verification origins without mutating window or attachShadow", () => {
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  for (const [hostname, pathname, expected_reason] of [
+    ["challenges.cloudflare.com", "/cdn-cgi/challenge-platform/h/b/turnstile", "turnstile"],
+    ["example.com", "/cdn-cgi/challenge-platform/h/b/orchestrate", "turnstile"],
+    ["team.cloudflareaccess.com", "/cdn-cgi/access/login/app", "cloudflare-access"],
+    ["hcaptcha.com", "/1/api.js", "captcha"],
+    ["www.google.com", "/recaptcha/api2/anchor", "captcha"],
+  ] as const) {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const res = new Function("window", "document", "return " + script)(fake_window, {});
+    assert.equal(res.reason, expected_reason, hostname + pathname + " fails closed with " + expected_reason);
+    assert.equal(res.seen, true);
+    assert.equal("bcm_0123456789abcdef0123456789abcdef" in fake_window, false, "no state slot defined on window");
+    assert.equal("__bcmPrivWatch" in fake_window, false, "no __bcmPrivWatch defined on window");
+    assert.equal((fake_window.Element as any).prototype.attachShadow, orig_attach, "Element.prototype.attachShadow untouched");
+  }
 });
