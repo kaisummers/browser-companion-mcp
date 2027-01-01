@@ -221,21 +221,26 @@ function is_site_denied(raw_url) {
   } catch {
     return true;
   }
-  const host = parsed.hostname.toLowerCase();
-  const full = parsed.href.toLowerCase();
+  // A name with one dot on the end is the same site, so both sides are compared without it.
+  const without_dot = (name) => (name.endsWith(".") ? name.slice(0, -1) : name);
+  const without_url_dot = (value) =>
+    value.replace(/^(https?:\/\/(?:[^/?#]*@)?[^/?#:@]+)\.(?=$|[:/?#])/, "$1");
+  const host = without_dot(parsed.hostname.toLowerCase());
+  const full = without_url_dot(parsed.href.toLowerCase());
   for (const raw_rule of deny_sites) {
     const rule = String(raw_rule || "").trim().toLowerCase();
     if (!rule) continue;
     if (rule.startsWith("http://") || rule.startsWith("https://")) {
-      if (full.startsWith(rule)) return true;
+      if (full.startsWith(without_url_dot(rule))) return true;
       continue;
     }
     if (rule.startsWith("*.")) {
-      const suffix = rule.slice(2);
+      const suffix = without_dot(rule.slice(2));
       if (host === suffix || host.endsWith("." + suffix)) return true;
       continue;
     }
-    if (host === rule || host.endsWith("." + rule)) return true;
+    const site = without_dot(rule);
+    if (host === site || host.endsWith("." + site)) return true;
   }
   return false;
 }
