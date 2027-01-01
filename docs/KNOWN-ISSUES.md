@@ -43,6 +43,7 @@ These test failures are intermittent and have also appeared on staging. They do 
 - **Dependency:** the `zod` advisory GHSA-mrhx-c7xc-m3w5 is pre-existing and its upgrade is tracked separately.
 - **Recording export:** GIF and MP4 export of recordings is deferred to a later release.
 - **Snap Firefox:** This browser may not work until you have started Firefox once yourself in the normal way. Start Snap Firefox normally once before using it with Browser Companion MCP.
+- **Background scrolling:** Scrolling in a window that's in the background can time out. Bring the window to the front and try again.
 
 ## Writable browsers
 
