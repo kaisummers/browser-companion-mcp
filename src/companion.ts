@@ -4305,6 +4305,9 @@ export class Companion {
     if (this.is_recording_script(id)) {
       if (recorded_sensitive) {
         this.append_script_step(id, (n) => make_person_enters_press_key_step(n, recorded_reason));
+      } else if (this.script_recordings.get(id)?.keep_typed_text !== true && Array.from(String(res.key)).length === 1
+        && !(Array.isArray(res.modifiers) && res.modifiers.some((m) => m !== "Shift"))) {
+        this.append_script_step(id, (n) => make_person_enters_press_key_step(n, "typed-text-not-kept"));
       } else {
         this.append_script_step(id, (n) => ({
           step: n,

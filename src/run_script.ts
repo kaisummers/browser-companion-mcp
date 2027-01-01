@@ -129,7 +129,7 @@ export interface RunScript {
   steps: RunScriptStep[];
 }
 
-/** Settled default: typed text is dropped unless recording starts with keep_typed_text: true. Flip this one line to change the default. */
+/** Kai, 13:27 1 Jan: typed text dropped by default unless keep_typed_text. Flip this one line to change the default. */
 export const KEEP_TYPED_TEXT_DEFAULT = false;
 
 export interface ActiveScriptRecording {

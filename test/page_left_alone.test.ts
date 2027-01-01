@@ -93,6 +93,17 @@ function suite(label: string, browserPath: string, firefox: boolean) {
       assert.equal(await visit("after"), "/login?after clean");
     });
 
+    test("single letters and digits pressed while recording are not saved", { skip }, async () => {
+      const tab = String((await open(base + "/plain?keys")).targetId);
+      await comp.click(tab, { selector: "#note" });
+      const started = await comp.record_script(tab, { action: "start" });
+      assert.ok(started);
+      for (const key of ["9", "1", "5", "Tab"]) await comp.pressKey(tab, key);
+      const saved = JSON.stringify(await comp.record_script(tab, { action: "stop" }));
+      assert.ok(!/"key":"[915]"/.test(saved), saved);
+      assert.ok(/"key":"Tab"/.test(saved), "keys that only move are still saved");
+    });
+
     test("a frame box switched from password before recording stays sensitive", { skip }, async () => {
       const tab = String((await open(base + "/frame-host")).targetId);
       await comp.record_script(tab, { action: "start", keep_typed_text: true, name: "frame-ever" });
