@@ -194,7 +194,7 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
 Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee --e2ee-peer-pubkey <client-pubkey>`).
-Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`, or managed, e.g. `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
+Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`):
 
 ```bash
 # Plaintext-over-TLS 1.3 pass-through

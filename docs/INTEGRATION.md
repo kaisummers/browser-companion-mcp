@@ -270,7 +270,7 @@ Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authoriza
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
 This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>`. That pins the client's key on the companion. MCP payloads are end-to-end encrypted only when both peers verify each other's pin out of band (outer transport metadata such as timing, frame sizes, and correlation IDs remains visible to the relay). Without the client-side pin, a relay could substitute the companion key. The only supported way to use relay mode is the local stdio MCP bridge: `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey> [--instance <name>]` (run with `--print-client-pubkey` first to pass the bridge's X25519 key to the companion's `--e2ee-peer-pubkey`; rotate the companion's lasting Ed25519 identity key only with `rotate-identity --confirm` and update the bridge with `--pin <new> --replace-pin`). Clients that do not pin the companion key are unsupported and unsafe. Never use the relay status field `companionPubKey` as the pin.
-Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
+Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`):
 
 ```bash
 # Token comes from the BCM_RELAY_TOKEN environment variable (see Secret Hygiene below)
