@@ -6,6 +6,8 @@ All notable changes to `browser-companion-mcp` are documented here.
 
 ### Security
 - `launch_browser` applies `--allowed-browsers` to binary paths as well as browser keys. Custom executables are accepted only if they match the binary the operator configured with `--browser` or `BROWSER_COMPANION_BIN`, comparing canonical paths.
+- `launch_browser` path requests launch the canonical realpath and re-check the authorized device and inode before direct and pipe-holder spawns. Linux then verifies the started process before CDP or BiDi commands. Wrapper scripts are accepted only with their recorded interpreter and script path or a recorded static target; Firefox may use its recorded `firefox-bin`.
+- A configured binary is classified by its canonical basename. Browser paths outside the known install locations remain refused, and the error tells the operator to use `--browser`.
 
 ## [Unreleased] - AG-CR-243
 

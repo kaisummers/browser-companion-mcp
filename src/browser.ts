@@ -27,6 +27,7 @@ import {
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { check_browser_before_spawn, is_browser_identity_error, verify_spawned_browser, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 import {
   describe_transport,
   devtools_ws_url,
@@ -1088,7 +1089,7 @@ export class BrowserManager {
   private launchChain: Promise<unknown> = Promise.resolve();
 
   /** Launch the dedicated browser, or reuse an already-running companion instance. Concurrent calls are serialized. */
-  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean; browser_identity?: BrowserLaunchIdentity } = {}): Promise<BrowserHandle & { reused: boolean }> {
     const run = this.launchChain.then(() => this.launchExclusive(opts), () => this.launchExclusive(opts));
     this.launchChain = run.then(() => undefined, () => undefined);
     return run;
@@ -1151,7 +1152,7 @@ export class BrowserManager {
     this.profile_slot = choice.slot;
   }
 
-  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean; browser_identity?: BrowserLaunchIdentity } = {}): Promise<BrowserHandle & { reused: boolean }> {
     const running = await this.findRunning();
     if (running) {
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
@@ -1183,6 +1184,7 @@ export class BrowserManager {
         }
         return result;
       } catch (err) {
+        if (is_browser_identity_error(err)) throw err;
         // A profile lock error from the browser itself: try the next slot when fallback is allowed.
         const msg = err instanceof Error ? err.message : String(err);
         const max_slots = this.config.max_profile_slots ?? DEFAULT_MAX_PROFILE_SLOTS;
@@ -1196,7 +1198,7 @@ export class BrowserManager {
     }
   }
 
-  private async launchOnSelectedProfile(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<(BrowserHandle & { reused: boolean }) | "retry-next-slot"> {
+  private async launchOnSelectedProfile(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; browser_identity?: BrowserLaunchIdentity } = {}): Promise<(BrowserHandle & { reused: boolean }) | "retry-next-slot"> {
     const running = await this.findRunning();
     if (running) {
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
@@ -1391,10 +1393,12 @@ export class BrowserManager {
       const log_offset_before = this.getFileSize(logPath);
       let ready: Awaited<ReturnType<typeof spawn_pipe_holder>>;
       try {
+        if (opts.browser_identity) check_browser_before_spawn(opts.browser_identity, bin.path);
         ready = await spawn_pipe_holder({
           protocol,
           browser_key,
           browser_bin: bin.path,
+          ...(opts.browser_identity ? { browser_identity: opts.browser_identity } : {}),
           args,
           log_path: logPath,
           socket_dir: holder_paths.dir,
@@ -1403,6 +1407,7 @@ export class BrowserManager {
           ...(this.platform === "win32" && use_pipe ? { pipe_name: holder_paths.socket_path, helper_path: verified_win_helper_path } : {}),
         });
       } catch (err) {
+        if (is_browser_identity_error(err)) throw err;
         // AG-INC-030: inspect ONLY bytes appended by THIS launch (plus holder's reason & slot lock check).
         const new_log = this.readBrowserLogSince(logPath, log_offset_before);
         const holder_reason = err instanceof PipeHolderStartupError ? err.reason : undefined;
@@ -1451,6 +1456,14 @@ export class BrowserManager {
     } else {
       direct_log_offset = this.getFileSize(logPath);
       const logFd = fs.openSync(logPath, "a", 0o600);
+      if (opts.browser_identity) {
+        try {
+          check_browser_before_spawn(opts.browser_identity, bin.path);
+        } catch (err) {
+          fs.closeSync(logFd);
+          throw err;
+        }
+      }
       const child = spawn(bin.path, args, {
         detached: true,
         stdio: ["ignore", logFd, logFd],
@@ -1460,6 +1473,7 @@ export class BrowserManager {
       child.unref();
       if (!child.pid) throw new Error("Failed to spawn browser");
       launchedPid = child.pid;
+      if (opts.browser_identity) verify_spawned_browser(launchedPid, opts.browser_identity);
       if (!headless) await keepNewWindowsBehindOs(launchedPid, 20_000);
       const start_time = get_process_start_time(launchedPid) ?? undefined;
       marker = {

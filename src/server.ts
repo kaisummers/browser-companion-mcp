@@ -97,7 +97,7 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
 
   server.registerTool("launch_browser", {
     title: "Launch companion browser",
-    description: "Launch (or reuse) the dedicated companion browser (Chromium-family over loopback CDP or Firefox over loopback WebDriver BiDi) with an isolated profile directory bound to 127.0.0.1 only.",
+    description: "Launch (or reuse) the dedicated companion browser (Chromium-family over loopback CDP or Firefox over loopback WebDriver BiDi) with an isolated profile directory bound to 127.0.0.1 only. A browser path must be a detected allowed browser or the binary the operator configured; for a browser outside the known install locations, the operator must configure --browser <path> or BROWSER_COMPANION_BIN. On Linux, the launched process, including approved wrapper scripts and their recorded targets, is verified before CDP or BiDi commands are sent.",
     inputSchema: {
       headless: z.boolean().optional().describe("Launch headless (default: configured value / headed)."),
       browser: z.string().optional().describe("Path or name of the browser binary to use (overrides auto-detection)."),

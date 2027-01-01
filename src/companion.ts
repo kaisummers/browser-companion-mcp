@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { BrowserLaunchIdentity } from "./browser_launch_identity.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -988,7 +989,7 @@ export class Companion {
    * (ownership + owned-browsers), used by EVERY path that launches the primary browser.
    */
   private async launchPrimaryBrowser(
-    opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {},
+    opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean; browser_identity?: BrowserLaunchIdentity } = {},
   ): Promise<{ handle: BrowserHandle & { reused: boolean }; browserKey: BrowserKey }> {
     const h = await this.browser.launch(opts);
     // AG-INC-022 + AG-INC-032: keep tab-ownership and owned-browsers state inside the chosen profile slot,
@@ -1052,12 +1053,14 @@ export class Companion {
         profileDir: manager.profileDir,
       };
     }
+    let browser_identity: BrowserLaunchIdentity | undefined;
     const authorized_path = !knownKey && opts.browser !== undefined
-      ? authorize_browser_path(opts.browser, this.config.browserBin, this.getAllowedBrowsers(), this.detectBrowsersFn())
+      ? authorize_browser_path(opts.browser, this.config.browserBin, this.getAllowedBrowsers(), this.detectBrowsersFn(), (identity) => { browser_identity = identity; })
       : undefined;
     const { handle: h, browserKey: primaryKey } = await this.launchPrimaryBrowser({
       headless: opts.headless,
       browserBin: authorized_path,
+      ...(browser_identity ? { browser_identity } : {}),
       restoreSession: opts.restoreSession,
       useNewSlot: opts.useNewSlot,
     });

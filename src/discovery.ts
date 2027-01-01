@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
 import { find_on_path, is_safe_browser_path } from "./platform_parity.js";
+import { capture_browser_launch_identity, check_browser_before_spawn, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
@@ -326,12 +327,13 @@ export function authorize_browser_path(
   configured: string | undefined,
   allowed: BrowserKey[],
   detected: InstalledBrowserInfo[] = [],
+  on_authorized?: (identity: BrowserLaunchIdentity) => void,
 ): string {
   const refuse = (reason: string): never => {
     throw new Error(
       reason + ". Allowed browsers: " + (allowed.join(", ") || "none") +
       (configured && allowed.includes(browserKeyFromBinary(configured)) ? "; configured browser: " + JSON.stringify(configured) : "") +
-      ". Use an allowed browser key or the path of an installed allowed browser. Only the custom binary configured by the operator with --browser or BROWSER_COMPANION_BIN is accepted.",
+      ". Use an allowed browser key or the path of an installed allowed browser. For a browser installed elsewhere, the operator must start Browser Companion with that binary passed to --browser <path> or BROWSER_COMPANION_BIN, and the browser family must be allowed.",
     );
   };
   const canonical = (p: string): string | undefined => {
@@ -348,12 +350,18 @@ export function authorize_browser_path(
   }
   const target = canonical(requested);
   if (!target) return refuse("Browser " + label + " is not permitted");
+  let initial_identity: fs.BigIntStats;
+  try {
+    initial_identity = fs.statSync(target, { bigint: true });
+  } catch {
+    return refuse("Browser " + label + " is not permitted");
+  }
 
   let trusted_path: string | undefined;
   let key: BrowserKey | undefined;
   if (configured && canonical(configured) === target) {
     trusted_path = findBrowserBinary(configured).path;
-    key = browserKeyFromBinary(trusted_path);
+    key = browserKeyFromBinary(path.basename(target));
   } else {
     const candidates: InstalledBrowserInfo[] = [
       ...detected,
@@ -371,7 +379,13 @@ export function authorize_browser_path(
   if (!allowed.includes(key)) {
     return refuse('Browser "' + key + '" is not allowed');
   }
-  return trusted_path;
+  const identity = capture_browser_launch_identity(target);
+  if (identity.path !== target || identity.dev !== String(initial_identity.dev) || identity.ino !== String(initial_identity.ino)) {
+    return refuse("Browser " + label + " changed during authorization and is not permitted");
+  }
+  check_browser_before_spawn(identity, target);
+  on_authorized?.(identity);
+  return target;
 }
 
 export function browserKeyFromBinary(binPath: string): BrowserKey {

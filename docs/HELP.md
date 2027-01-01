@@ -71,7 +71,8 @@ To let an assistant open tabs in additional browsers (Chromium-family or Firefox
 start the server with `--allowed-browsers brave,chrome,firefox` or `--allowed-browsers all` (or set `BCM_ALLOWED_BROWSERS`).
 
 - Call `list_browsers` to see which browsers are installed, allowed, and currently running.
-- Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, `"firefox"`, or `"custom"`) to `open_tab`. `launch_browser` also accepts a browser key such as `"firefox"`.
+- Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, `"firefox"`, or `"custom"`) to `open_tab`. `launch_browser` also accepts a browser key such as `"firefox"`, or the path of an installed browser allowed by `--allowed-browsers`. To use a browser outside the detected or known install locations, the operator must start Browser Companion with `--browser <path>` or set `BROWSER_COMPANION_BIN`.
+  - On Linux, the started process is verified before any CDP or BiDi command. For a wrapper script, the process must be the recorded interpreter running the authorized script, or an executable that the approved wrapper statically invokes. Firefox's recorded `firefox-bin` is also accepted. If a local process replaces the authorized wrapper itself at launch time, another script using the same interpreter cannot be distinguished after startup.
 - Firefox is driven over native WebDriver BiDi (no `geckodriver`). Chromium Tab Groups are Chromium-only, so Firefox tabs are marked by the title prefix instead.
 - Each secondary browser launches on demand with its own isolated companion profile directory (`<profileDir>/browsers/<name>`,
   never touching your personal browser profiles) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).

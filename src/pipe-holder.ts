@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { check_browser_before_spawn, verify_spawned_browser, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -82,6 +83,7 @@ export interface PipeHolderLaunchSpec {
   protocol?: HolderProtocol;
   browser_key: string;
   browser_bin: string;
+  browser_identity?: BrowserLaunchIdentity;
   args: string[];
   log_path: string;
   socket_dir: string;
@@ -1081,6 +1083,7 @@ async function run_holder_daemon(): Promise<void> {
     fs.mkdirSync(path.dirname(spec.log_path), { recursive: true, mode: 0o700 });
     try { log_offset_before = fs.statSync(spec.log_path).size; } catch { log_offset_before = 0; }
     log_fd = fs.openSync(spec.log_path, "a", 0o600);
+    if (spec.browser_identity) check_browser_before_spawn(spec.browser_identity, spec.browser_bin);
     browser_proc = spawn(spec.browser_bin, spec.args, {
       detached: true,
       stdio: protocol === "cdp" ? ["ignore", log_fd, log_fd, "pipe", "pipe"] : ["ignore", log_fd, log_fd],
@@ -1107,6 +1110,16 @@ async function run_holder_daemon(): Promise<void> {
   }
 
   const spawned_pid = browser_proc.pid;
+  if (spec.browser_identity) {
+    try {
+      verify_spawned_browser(spawned_pid, spec.browser_identity);
+    } catch (err) {
+      try { server.close(); } catch { /* ignore */ }
+      cleanup_files();
+      fail_startup(err);
+      return;
+    }
+  }
   const spawned_start_time = get_process_start_time(spawned_pid) ?? undefined;
   const holder_start_time = get_process_start_time(process.pid) ?? undefined;
 
