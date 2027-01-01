@@ -131,6 +131,15 @@ export function npm_dist_tag(version, env = process.env, publish_config = pkg.pu
   return /-/.test(version) ? "beta" : "latest";
 }
 
+function path_override(name, fallback) {
+  const prefix = "--" + name + "=";
+  const arg = process.argv.slice(2).find((a) => a.startsWith(prefix));
+  if (arg === undefined) return fallback;
+  const value = arg.slice(prefix.length);
+  if (!value) throw new Error("--" + name + " requires a path");
+  return path.resolve(value);
+}
+
 function child_server_env(home) {
   // Minimal env for the stdio tools/list probe: do not pass tokens or the rest of process.env.
   const env = {
@@ -147,15 +156,16 @@ function child_server_env(home) {
   return env;
 }
 
-function list_tools_over_stdio() {
+function list_tools_over_stdio(server_entry) {
   return new Promise((resolve, reject) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-"));
-    const child = spawn(process.execPath, [path.join(root, "dist", "src", "index.js")], {
+    const child = spawn(process.execPath, [server_entry], {
       cwd: root,
       env: child_server_env(home),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let buf = "";
+    let done = false;
     const timer = setTimeout(() => { child.kill(); reject(new Error("tools/list timed out")); }, 20000);
     child.stdout.on("data", (chunk) => {
       buf += chunk.toString("utf8");
@@ -167,6 +177,7 @@ function list_tools_over_stdio() {
         let msg;
         try { msg = JSON.parse(line); } catch { continue; }
         if (msg.id === 2) {
+          done = true;
           clearTimeout(timer);
           child.stdin.end();
           child.kill();
@@ -177,6 +188,14 @@ function list_tools_over_stdio() {
       }
     });
     child.on("error", reject);
+    child.stdin.on("error", () => { /* closed child is handled below */ });
+    child.on("close", (code, signal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fs.rmSync(home, { recursive: true, force: true });
+      reject(new Error("server " + server_entry + " exited before tools/list (" + (code ?? signal) + ")"));
+    });
     const send = (m) => child.stdin.write(JSON.stringify(m) + "\n");
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bcm-release-manifest", version: "0" } } });
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -230,9 +249,11 @@ function gnome_helper_version() {
 }
 
 async function main() {
+  const server_entry = path_override("server-entry", path.join(root, "dist", "src", "index.js"));
+  const output = path_override("output", path.join(root, "dist", "release-manifest.json"));
   const config = await import(pathToFileURL(path.join(root, "dist", "src", "config.js")).href);
   const discovery = await import(pathToFileURL(path.join(root, "dist", "src", "discovery.js")).href);
-  const tool_names = await list_tools_over_stdio();
+  const tool_names = await list_tools_over_stdio(server_entry);
   const families = [...config.BROWSER_FAMILIES];
   const auto_detected = families.filter((f) => f !== "firefox");
   // Firefox is in the fallback candidate list, but an OS-default Firefox is ignored (systemDefaultChromiumBinary).
@@ -264,8 +285,8 @@ async function main() {
     support_table: build_support_table(discovery),
   };
   await validate_manifest(manifest);
-  fs.mkdirSync(path.join(root, "dist"), { recursive: true });
-  fs.writeFileSync(path.join(root, "dist", "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  fs.writeFileSync(output, JSON.stringify(manifest, null, 2) + "\n");
   console.log("release manifest: " + manifest.version + " (" + manifest.npm_dist_tag + "), " + manifest.tools.count + " tools");
 }
 

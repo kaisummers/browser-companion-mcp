@@ -130,14 +130,42 @@ test("docs lint catches a version at the end of a sentence and wordy tool counts
 });
 
 test("manifest build exits non-zero when the server cannot be listed", () => {
-  const entry = path.join(root, "dist", "src", "index.js");
-  const backup = entry + ".bak-test";
-  fs.renameSync(entry, backup);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-missing-"));
   try {
-    const run = spawnSync(process.execPath, ["scripts/build_release_manifest.mjs"], { cwd: root, encoding: "utf8" });
-    assert.notEqual(run.status, 0);
+    const output = path.join(dir, "release-manifest.json");
+    const run = spawnSync(process.execPath, [
+      "scripts/build_release_manifest.mjs",
+      "--server-entry=" + path.join(dir, "missing.js"),
+      "--output=" + output,
+    ], { cwd: root, encoding: "utf8", timeout: 25000 });
+    assert.ok(run.status !== null && run.status !== 0, String(run.error ?? run.stderr));
+    assert.match(run.stderr, /exited before tools\/list/);
+    assert.equal(fs.existsSync(output), false);
   } finally {
-    fs.renameSync(backup, entry);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("manifest build exits non-zero and writes nothing when the manifest fails schema validation", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-invalid-"));
+  try {
+    const stub = path.join(dir, "stub.mjs");
+    fs.writeFileSync(stub, `import readline from "node:readline";
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === 2) console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { tools: [] } }));
+});`);
+    const output = path.join(dir, "release-manifest.json");
+    const run = spawnSync(process.execPath, [
+      "scripts/build_release_manifest.mjs",
+      "--server-entry=" + stub,
+      "--output=" + output,
+    ], { cwd: root, encoding: "utf8", timeout: 25000 });
+    assert.ok(run.status !== null && run.status !== 0, String(run.error ?? run.stderr));
+    assert.match(run.stderr, /release manifest failed schema validation/);
+    assert.equal(fs.existsSync(output), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
