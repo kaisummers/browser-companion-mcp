@@ -145,6 +145,26 @@ async function run(browser: string, label: string, parent: TestContext) {
       await assert_hidden(main_tab, label + " text content");
     });
 
+    await parent.test("editable content cut off by output limits is hidden", async () => {
+      await c.navigateTab(main_tab, url("/ordinary"), { force: true });
+      const code = '(() => { const value = ' + JSON.stringify(canary) + ';' +
+        'const editable = (text, parent) => { const d=document.createElement("div"); d.setAttribute("contenteditable","true"); d.textContent=text; parent.appendChild(d); return d; };' +
+        'editable(value, document.body);' +
+        'const gap=document.createElement("p"); gap.textContent="x".repeat(150); document.body.appendChild(gap);' +
+        'editable(value, document.body).setAttribute("role","status");' +
+        'const h=document.createElement("div"); document.body.appendChild(h); const r=h.attachShadow({mode:"open"});' +
+        'const g=document.createElement("p"); g.textContent="y".repeat(190) + " "; r.appendChild(g); editable(value, r); return true; })()';
+      await exec(main_tab, code);
+      const boundary = await exec(main_tab, 'document.body.innerText.trim().slice(0, 200)');
+      assert.equal(boundary.includes(canary), true);
+      assert.equal(boundary.lastIndexOf("SYNC-") > boundary.indexOf(canary), true, "fixture must cut through the second occurrence");
+      const data = await c.extractPage(main_tab, { maxTextChars: 200 });
+      const shadow = (data.shadowHosts as any[])[0];
+      assert.equal(JSON.stringify(data).includes(canary.slice(0, 5)), false, "truncated extraction exposed part of a field value");
+      assert.ok(String(data.text).includes("[hidden]"), "truncated page text must contain [hidden]");
+      assert.ok(String(shadow.text).includes("[hidden]"), "truncated shadow text must contain [hidden]");
+    });
+
     for (const mode of ["open", "closed"] as const) {
       for (const variant of ["initial", "existing root", "document.open"] as const) {
         await parent.test(mode + " human-time show-password toggle locks (" + variant + ")", async () => {

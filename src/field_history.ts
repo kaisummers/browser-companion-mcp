@@ -808,7 +808,7 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
     try { return get_field_verdict(el).state !== "ordinary"; }
     catch { return true; }
   };
-  const bcm_redact_extracted = (data) => {
+  const bcm_create_redactor = () => {
     const hidden = new Set();
     const add = (v) => {
       if (v === undefined || v === null) return;
@@ -880,6 +880,10 @@ export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + St
       }
       return v;
     };
-    return walk(data, "");
+    return { replace_text, walk: (data) => walk(data, "") };
   };
+  let bcm_redactor = null;
+  const bcm_get_redactor = () => bcm_redactor || (bcm_redactor = bcm_create_redactor());
+  const bcm_redact_extracted = (data) => bcm_get_redactor().walk(data);
+  const bcm_redact_limit = (text, limit) => bcm_get_redactor().replace_text(String(text ?? "")).slice(0, limit);
 `;

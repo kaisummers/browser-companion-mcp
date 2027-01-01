@@ -5654,7 +5654,7 @@ export class Companion {
   for (const el of all) { fields++; const v = el.type === "checkbox" || el.type === "radio" ? String(el.checked) : String(el.value ?? ""); for (let i = 0; i < v.length; i++) fv = ((fv << 5) + fv + v.charCodeAt(i)) | 0; }
   const vis = (el) => bcmVisible(el);
   const msgs = [];
-  const push = (kind, el) => { const t = (el.innerText || "").trim().replace(/\\s+/g, " "); if (t && vis(el) && msgs.length < 8) msgs.push({ kind, text: t.slice(0, 200) }); };
+  const push = (kind, el) => { const t = (el.innerText || "").trim().replace(/\\s+/g, " "); if (t && vis(el) && msgs.length < 8) msgs.push({ kind, text: bcm_redact_limit(t, 200) }); };
   for (const el of document.querySelectorAll('[role="alert"], [aria-invalid="true"], .error, .errors, .alert-danger, .invalid-feedback, [data-error]')) push("error", el);
   for (const el of document.querySelectorAll('[role="status"], .success, .alert-success, .notice-success')) push("success", el);
   let unsaved = false;
@@ -7837,7 +7837,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
   const label = (el) => {
     const own = el.tagName === "LABEL" ? bcm_safe_label_text(el) : (el.innerText || "").trim();
-    return (el.getAttribute("aria-label") || own || (el.type !== "password" && !bcm_hide_field(el) && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+    return bcm_redact_limit((el.getAttribute("aria-label") || own || (el.type !== "password" && !bcm_hide_field(el) && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " "), 160);
   };
   // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
   // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
@@ -7848,19 +7848,19 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
     const editable_host = !!el.isContentEditable;
     if (!editable_field && !editable_host) return label(el);
     const associated_label = el.labels && el.labels[0] ? bcm_safe_label_text(el.labels[0]) : "";
-    return (el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+    return bcm_redact_limit((el.getAttribute("aria-label") || associated_label || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").toString().trim().replace(/\\s+/g, " "), 160);
   };
   const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter(visible).slice(0, MAX_ELS)
-    .map((h) => ({ level: Number(h.tagName[1]), text: (h.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 200) }));
+    .map((h) => ({ level: Number(h.tagName[1]), text: bcm_redact_limit((h.innerText || "").trim().replace(/\\s+/g, " "), 200) }));
   const links = Array.from(document.querySelectorAll("a[href]")).filter(visible).slice(0, MAX_ELS)
     .map((a) => ({ text: label(a), href: a.href, selector: selectorFor(a), box: box(a) }));
   const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
     .map((e) => {
       const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
-      const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
+      const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: bcm_redact_limit(lab, 120),
         placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
       if (bcm_hide_field(e)) o.value = bcm_hidden_value;
-      else if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
+      else if (e.type !== "password") o.value = bcm_redact_limit(String(e.value ?? ""), 200); else o.value = e.value ? "[password set]" : "";
       if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
       if (e.type === "checkbox" || e.type === "radio") o.checked = !!e.checked;
       return o;
@@ -7873,7 +7873,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
   return {
     url: location.href, title: document.title, lang: document.documentElement.lang || undefined,
     viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY, pageHeight: document.documentElement.scrollHeight },
-    text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
+    text: bcm_redact_limit(rawText, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
     headings, links, formFields: fields, interactive,
   };
   };
@@ -7972,10 +7972,10 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
   const ref = (p, el) => (p ? p + " >> " : "") + bcmSelectorFor(el);
   const fieldOf = (e, p) => {
     const lab = bcmLabelText(e);
-    const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, label: String(lab).slice(0, 120), disabled: !!e.disabled, ref: ref(p, e) };
+    const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, label: bcm_redact_limit(lab, 120), disabled: !!e.disabled, ref: ref(p, e) };
     const t = (e.type || "").toLowerCase();
     if (e.tagName !== "BUTTON" && bcm_hide_field(e)) o.value = bcm_hidden_value;
-    else if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
+    else if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = bcm_redact_limit(String(e.value ?? ""), 200);
     if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
     if (t === "checkbox" || t === "radio") o.checked = !!e.checked;
     return o;
@@ -7992,7 +7992,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
     } else {
       text = e.getAttribute("aria-label") || (tag === "LABEL" ? bcm_safe_label_text(e) : e.innerText) || e.getAttribute("title") || (button_like ? e.value : "") || "";
     }
-    return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: text.toString().trim().replace(/\\s+/g, " ").slice(0, 160), ref: ref(p, e) };
+    return { tag: tag.toLowerCase(), role: e.getAttribute("role") || undefined, text: bcm_redact_limit(text.toString().trim().replace(/\\s+/g, " "), 160), ref: ref(p, e) };
   };
   const shadowHosts = [];
   const scanShadow = (root, p) => {
@@ -8002,7 +8002,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
       const sr = el.shadowRoot;
       shadowHosts.push({
         host: el.tagName.toLowerCase(), ref: sp,
-        text: (sr.textContent || "").trim().replace(/\\s+/g, " ").slice(0, MAX_TEXT),
+        text: bcm_redact_limit((sr.textContent || "").trim().replace(/\\s+/g, " "), MAX_TEXT),
         formFields: Array.from(sr.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, sp)),
         interactive: Array.from(sr.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, sp)),
       });
@@ -8016,7 +8016,7 @@ ${FIELD_HISTORY_REDACT_EXTRACT_JS}
   const P = PREFIX;
   return {
     title: document.title,
-    text: rawText.slice(0, MAX_TEXT),
+    text: bcm_redact_limit(rawText, MAX_TEXT),
     frames: PREFIX ? undefined : frames,
     shadowHosts,
     formFields: Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, P)),
