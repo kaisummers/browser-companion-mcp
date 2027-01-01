@@ -49,6 +49,10 @@ npx -y browser-companion-mcp@beta
 
 The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
 
+### Upgrading to 0.6.0-beta.1
+
+- Upgrade note: --deny-sites rules are canonicalised at startup; an invalid rule, such as `.bank.com`, `bank.com/login` or a URL containing user information, stops the companion with exit status 1, so correct or remove that rule before upgrading.
+
 ### Upgrading from 0.4.x
 
 - A browser record or marker written by 0.4.x has no `companionId`, so 0.5.0 treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
