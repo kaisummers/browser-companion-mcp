@@ -63,7 +63,7 @@ function build_mock_companion(opts: {
           return { result: { value: { ready: "complete", href: "https://example.com/" } } };
         }
         if (expr.includes("__bcmTitleGuard")) {
-          return { result: { value: "[Agent] Example" } };
+          return { result: { value: expr.includes("document_id: typeof performance") ? { value: "[Agent] Example", document_id: 1 } : "[Agent] Example" } };
         }
         return { result: { value: { reason: null } } };
       }
