@@ -216,3 +216,17 @@ test("manifest build refuses server-entry and output overrides in CI", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("release manifest includes restricted tools and records which are hidden by default", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist", "release-manifest.json"), "utf8"));
+  const groups = loadConfig({}, {});
+  assert.equal(manifest.tool_groups.available, true);
+  assert.deepEqual(manifest.tool_groups.hidden_by_default.filter((name: string) => !manifest.tools.names.includes(name)), []);
+  for (const name of ["add_network_mock", "list_network_mocks", "clear_network_mocks", "request_user_browser_session", "user_browser_tab_action"]) {
+    assert.ok(manifest.tools.names.includes(name), name);
+    assert.ok(manifest.tool_groups.hidden_by_default.includes(name), name);
+  }
+  assert.ok(!manifest.tool_groups.hidden_by_default.includes("end_user_browser_session"));
+  assert.equal(manifest.tool_groups.standard.count + manifest.tool_groups.hidden_by_default.length, manifest.tools.count);
+  assert.deepEqual([...groups.tool_groups!.groups], ["core", "forms", "debug", "display"]);
+});

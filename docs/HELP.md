@@ -98,6 +98,7 @@ start the server with `--allowed-browsers brave,chrome,firefox` or `--allowed-br
 
 - Call `list_browsers` to see which browsers are installed, allowed, and currently running.
 - Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, `"firefox"`, or `"custom"`) to `open_tab`. `launch_browser` also accepts a browser key such as `"firefox"`.
+- `launch_browser` reuses a running browser only if it is the same browser you requested, or if you omit `browser`. It rejects unsupported browsers, such as Safari, and lists the supported ones: `brave`, `chrome`, `chromium`, `edge`, `firefox` and `custom`. Paths to existing custom Chromium-family browsers are also accepted. To open a different allowed browser alongside the current one, use its browser name; a binary path for a different browser returns an error and leaves the running browser open.
 - Firefox is driven over native WebDriver BiDi (no `geckodriver`). Chromium Tab Groups are Chromium-only, so Firefox tabs are marked by the title prefix instead.
 - Each secondary browser launches on demand with its own isolated companion profile directory (`<profileDir>/browsers/<name>`,
   never touching your personal browser profiles) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).
@@ -307,6 +308,10 @@ Resolution order (first non-empty wins):
 5. `Agent`.
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
+
+### Tool groups (`--tools`)
+
+`--tools core,forms` (or `BCM_TOOLS` / `BROWSER_COMPANION_TOOLS`) loads only those tool groups. Groups: `core` (<!-- bcm:generated:tool-group-core-count -->22<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-core-tokens -->5042<!-- /bcm:generated --> tokens), `forms` (<!-- bcm:generated:tool-group-forms-count -->4<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-forms-tokens -->801<!-- /bcm:generated --> tokens), `debug` (<!-- bcm:generated:tool-group-debug-count -->3<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-debug-tokens -->618<!-- /bcm:generated --> tokens), `display` (<!-- bcm:generated:tool-group-display-count -->9<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-display-tokens -->2083<!-- /bcm:generated --> tokens). The default `standard` loads the standard groups plus `end_user_browser_session` (<!-- bcm:generated:tool-group-standard-count -->39<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-standard-tokens -->8655<!-- /bcm:generated --> tokens). `all` is the old name for `standard` and behaves exactly the same. Restricted groups `network_mock` (<!-- bcm:generated:tool-group-network-mock-count -->3<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-network-mock-tokens -->850<!-- /bcm:generated --> tokens) and `user_browser` (<!-- bcm:generated:tool-group-user-browser-count -->3<!-- /bcm:generated --> tools, about <!-- bcm:generated:tool-group-user-browser-tokens -->630<!-- /bcm:generated --> tokens) load only when named. `--tools` saves context; it is not a privacy control, because `core` can still click, type, extract and take screenshots. `--tools` overrides the environment. Unknown or empty group lists stop startup. The choice is fixed at startup; tools outside the loaded groups are hidden from `tools/list` and refused with `tool '<name>' is disabled by --tools configuration`. `browser_status` shows the active groups under `tool_groups`.
 
 ### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
 

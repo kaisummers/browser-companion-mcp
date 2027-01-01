@@ -15,7 +15,7 @@ import {
   secondaryProfileDir,
 } from "./config.js";
 import { active_upload_dir_path, validate_upload_dir_config, validate_upload_file_paths } from "./upload_guard.js";
-import { BrowserManager, BrowserHandle, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
+import { BrowserManager, BrowserHandle, type browser_launch_options, bundledExtensionDir, clearStaleFirefoxProfileLock, readFirefoxLockPid } from "./browser.js";
 import {
   BrowserConnectionError,
   OwnedBrowserStore,
@@ -987,7 +987,7 @@ export class Companion {
    * (ownership + owned-browsers), used by EVERY path that launches the primary browser.
    */
   private async launchPrimaryBrowser(
-    opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {},
+    opts: browser_launch_options = {},
   ): Promise<{ handle: BrowserHandle & { reused: boolean }; browserKey: BrowserKey }> {
     const h = await this.browser.launch(opts);
     // AG-INC-022 + AG-INC-032: keep tab-ownership and owned-browsers state inside the chosen profile slot,
@@ -1054,6 +1054,7 @@ export class Companion {
     const { handle: h, browserKey: primaryKey } = await this.launchPrimaryBrowser({
       headless: opts.headless,
       browserBin: knownKey ? undefined : opts.browser,
+      ...(knownKey ? { browser_key: knownKey } : {}),
       restoreSession: opts.restoreSession,
       useNewSlot: opts.useNewSlot,
     });
@@ -2691,7 +2692,7 @@ export class Companion {
     const task = (async (): Promise<{ manager: BrowserManager; handle: BrowserHandle; browserKey: BrowserKey }> => {
       const primaryKey = this.tryPrimaryBrowserKey();
       if (key === primaryKey) {
-        const { handle, browserKey } = await this.launchPrimaryBrowser({ useNewSlot: opts.useNewSlot });
+        const { handle, browserKey } = await this.launchPrimaryBrowser({ useNewSlot: opts.useNewSlot, browser_key: key });
         return { manager: this.browser, handle, browserKey };
       }
       const info = this.detectBrowsersFn().find((b) => b.browser === key);
@@ -2699,7 +2700,7 @@ export class Companion {
         throw new Error('Browser "' + key + '" is not installed on this machine. Run list_browsers to see installed browsers.');
       }
       const mgr = this.getOrCreateSecondaryManager(key, info.executablePath);
-      const h = await mgr.launch({ useNewSlot: opts.useNewSlot });
+      const h = await mgr.launch({ useNewSlot: opts.useNewSlot, browser_key: key });
       this.ensureClientEventHooks(h, key);
       return { manager: mgr, handle: h, browserKey: key };
     })();
@@ -5883,12 +5884,6 @@ export class Companion {
    * to "prompt" on reconnect, unless this process has since taken the same origin over again.
    */
   private async reconcile_stale_geo_grants(h: BrowserHandle, browser_key: string): Promise<void> {
-    if (this.isBidi(h)) {
-      for (const key of Array.from(this.stale_geo_grants)) {
-        if (key.startsWith(browser_key + "\n")) this.stale_geo_grants.delete(key);
-      }
-      return;
-    }
     const stale_origins = new Set<string>();
     for (const key of this.stale_geo_grants) {
       const [scope, origin] = key.split("\n");
@@ -5945,12 +5940,6 @@ export class Companion {
         if (!mgr) return;
         const h = await this.with_geo_timeout(mgr.connect());
         if (!h) return;
-        if (this.isBidi(h)) {
-          for (const tid of this.geo_grants.tabs_in_scope(scope)) {
-            for (const origin of this.geo_grants.origins_of_tab(scope, tid)) this.geo_grants.drop(scope, tid, origin);
-          }
-          return;
-        }
         const origins = new Set<string>();
         for (const tid of this.geo_grants.tabs_in_scope(scope)) {
           for (const origin of this.geo_grants.origins_of_tab(scope, tid)) origins.add(origin);

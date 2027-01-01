@@ -1,4 +1,4 @@
-import { after, before, describe, test } from "node:test";
+import { after, before, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -553,6 +553,12 @@ describe("AG-CR-115 live Firefox BiDi emulation", { skip: !firefox_binary }, () 
       BCM_TRANSPORT: "port",
     });
     companion = new Companion(cfg);
+    await companion.launch();
+  });
+
+  // Closing the last Firefox tab stops the empty browser (AG-INC-050). Relaunch on the same
+  // profile before each later subtest; an already running browser is reused.
+  beforeEach(async () => {
     await companion.launch();
   });
 
