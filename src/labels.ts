@@ -5,6 +5,8 @@ export interface TitleLabelOptions {
   privacyLocked?: boolean;
   /** Other companion labels previously applied to this tab (e.g. an earlier agent brand); stripped too so prefixes never stack. */
   previousLabels?: readonly string[];
+  /** In-page boolean expression; when true, the title is left unlabelled. */
+  privacy_check?: string;
 }
 
 function escapeRegExp(s: string): string {
@@ -59,9 +61,29 @@ export function titlePrefixGuardScript(opts: TitleLabelOptions): string {
   const prefix = JSON.stringify(formatTitlePrefix(opts));
   const stripReSrc = JSON.stringify(prefixStripSource([opts.label, ...(opts.previousLabels ?? [])]));
   return `(() => {
+    const title_blocked = () => { try { return Boolean(${opts.privacy_check ?? 'false'}); } catch { return true; } };
+    const remove_title_label = () => {
+      const guard = window.__bcmTitleGuard;
+      if (guard && guard.disconnect) guard.disconnect();
+      delete window.__bcmTitleGuard;
+      const re = new RegExp(${stripReSrc});
+      let clean = document.title || '';
+      while (re.test(clean)) clean = clean.replace(re, '');
+      if (document.title !== clean) document.title = clean;
+      delete window.__bcmTitlePrefix;
+      delete window.__bcmTitleStrip;
+    };
+    if (title_blocked()) {
+      if (window.__bcmTitleGuard || window.__bcmTitlePrefix !== undefined || window.__bcmTitleStrip !== undefined) remove_title_label();
+      return { privacy_skipped: true };
+    }
     window.__bcmTitleStrip = ${stripReSrc};
     const strip = (t) => { const stripRe = new RegExp(window.__bcmTitleStrip || ${stripReSrc}); let s = t || ''; while (stripRe.test(s)) s = s.replace(stripRe, ''); return s; };
     const apply = () => {
+      if (title_blocked()) {
+        remove_title_label();
+        return document.title;
+      }
       const p = window.__bcmTitlePrefix;
       if (!p) return document.title;
       const clean = strip(document.title);

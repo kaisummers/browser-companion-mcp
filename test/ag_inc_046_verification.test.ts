@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
+import vm from "node:vm";
 import path from "node:path";
 import { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -413,4 +414,179 @@ test("BCM-CR-043: privacy_watch_script strips one trailing dot from reCAPTCHA ho
   for (const hostname of ["google.com.evil.test.", "evilgoogle.com.", "notgoogle.com", "www.google.com.."]) {
     assert.notEqual(run(hostname).reason, "captcha", hostname);
   }
+});
+
+test("AG-INC-046: a late title label never prefixes a locked /pw-page", async () => {
+  for (const existing_observer of [false, true]) {
+    const c: any = Object.create(Companion.prototype);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+
+    let password = !existing_observer;
+    let title = "Account Form";
+    const writes: string[] = [];
+    const observers: Array<() => void> = [];
+    class FakeObserver {
+      private callback: () => void;
+      private active = false;
+      constructor(callback: () => void) {
+        this.callback = callback;
+        observers.push(() => { if (this.active) this.callback(); });
+      }
+      observe() { this.active = true; }
+      disconnect() { this.active = false; }
+    }
+    const title_el = {};
+    const matches = (selector: string): any[] => {
+      if (selector === "title") return [title_el];
+      if (password && selector.includes('input[type="password"]')) return [password_el];
+      if (password && (selector === "*" || selector.startsWith("input"))) return [password_el];
+      return [];
+    };
+    const password_el = {
+      getAttribute(name: string) { return name === "type" ? "password" : null; },
+      shadowRoot: null,
+    };
+    const document: any = {
+      head: null,
+      get title() { return title; },
+      set title(value: string) { title = String(value); writes.push(title); },
+      querySelector(selector: string) { return matches(selector)[0] ?? null; },
+      querySelectorAll(selector: string) { return matches(selector); },
+      getElementById() { return null; },
+    };
+    const window: any = {};
+    window.window = window;
+    const url = "http://127.0.0.1/pw-page";
+    const ctx = vm.createContext({ window, document, location: { href: url }, URL, MutationObserver: FakeObserver });
+    let delay_next = !existing_observer;
+    Object.assign(c, {
+      privacyLocks: new Map(),
+      main_world_labelled: new Set(),
+      appliedTitleLabels: new Set(),
+      title_lock_epochs: new Map(),
+      workingTabs: new Set(),
+      observations: new Map(),
+      sessions: new Map([["tab", "session"]]),
+      ownership: { get() { return { url }; } },
+      previousTitleLabels() { return []; },
+      tabLabel() { return "Agent"; },
+      titleLabelFor() { return "Agent"; },
+      async getTargetUrl() { return url; },
+      redact_stored_dialog() {},
+      async disable_runtime_console() {},
+      async evaluate(_h: unknown, _s: string, expression: string) {
+        if (delay_next && expression.includes("window.__bcmTitlePrefix =")) {
+          delay_next = false;
+          entered();
+          await gate;
+        }
+        return vm.runInContext(expression, ctx);
+      },
+    });
+    const tab = { browserKey: "custom", targetId: "tab" };
+    if (existing_observer) {
+      // The page starts safe and receives a normal label and title observer.
+      await c.setTabTitle({}, "session", "inc-046", false, tab);
+      assert.equal(document.title, "[Agent · inc-046] Account Form");
+      assert.ok(window.__bcmTitleGuard, "normal page installs a title observer");
+      delay_next = true;
+    }
+
+    const pending = c.setTabTitle({}, "session", "inc-046", false, tab);
+    await started;
+    password = true;
+    writes.length = 0;
+    await c.engagePrivacyLock({}, "tab", "session", "password-field", url);
+    assert.equal(document.title, "Account Form");
+    writes.length = 0;
+
+    // The held label now reaches the page after lock cleanup.
+    release();
+    await pending;
+
+    // Fire any remaining title observer as the site changes its own title.
+    for (const fire of observers) fire();
+    assert.deepEqual(writes.filter((value) => value.includes("[Agent")), [], "locked page never receives the agent prefix");
+    assert.equal(document.title, "Account Form");
+    assert.equal(c.privacyLocks.get("tab")?.locked, true);
+    assert.equal(window.__bcmTitleGuard, undefined);
+    assert.equal(window.__bcmTitlePrefix, undefined);
+    assert.equal(c.main_world_labelled.has("tab"), false);
+  }
+});
+
+test("AG-INC-046: title observer removes its prefix and late labels are cleaned when the lock is not visible in the DOM", async () => {
+  const c: any = Object.create(Companion.prototype);
+  let title = "Safe Dashboard";
+  let sensitive = false;
+  const callbacks: Array<() => void> = [];
+  class FakeObserver {
+    active = false;
+    constructor(private callback: () => void) { callbacks.push(() => { if (this.active) this.callback(); }); }
+    observe() { this.active = true; }
+    disconnect() { this.active = false; }
+  }
+  const password_el = { getAttribute(name: string) { return name === "type" ? "password" : null; }, shadowRoot: null };
+  const find = (selector: string): any[] => {
+    if (selector === "title") return [{}];
+    if (sensitive && (selector === "*" || selector.includes("input"))) return [password_el];
+    return [];
+  };
+  const document = {
+    head: null,
+    get title() { return title; },
+    set title(value: string) { title = value; },
+    querySelector(selector: string) { return find(selector)[0] ?? null; },
+    querySelectorAll(selector: string) { return find(selector); },
+    getElementById() { return null; },
+  };
+  const window: any = {};
+  window.window = window;
+  const ctx = vm.createContext({ window, document, location: { href: "http://127.0.0.1/safe" }, URL, MutationObserver: FakeObserver });
+  let on_label: (() => Promise<void>) | undefined;
+  Object.assign(c, {
+    privacyLocks: new Map(),
+    main_world_labelled: new Set(),
+    appliedTitleLabels: new Set(),
+    title_lock_epochs: new Map(),
+    workingTabs: new Set(),
+    observations: new Map(),
+    sessions: new Map([["tab", "session"]]),
+    ownership: { get() { return { url: "http://127.0.0.1/safe" }; } },
+    previousTitleLabels() { return []; },
+    tabLabel() { return "Agent"; },
+    titleLabelFor() { return "Agent"; },
+    async getTargetUrl() { return "http://127.0.0.1/safe"; },
+    redact_stored_dialog() {},
+    async disable_runtime_console() {},
+    async evaluate(_h: unknown, _s: string, expression: string) {
+      if (on_label && expression.includes("window.__bcmTitlePrefix =")) {
+        const hook = on_label;
+        on_label = undefined;
+        await hook();
+      }
+      return vm.runInContext(expression, ctx);
+    },
+  });
+  const tab = { browserKey: "custom", targetId: "tab" };
+  await c.setTabTitle({}, "session", "inc-046", false, tab);
+  assert.equal(document.title, "[Agent · inc-046] Safe Dashboard");
+
+  // The site adds a password field before the companion notices; the existing observer must drop the prefix.
+  sensitive = true;
+  for (const fire of callbacks) fire();
+  assert.equal(document.title, "Safe Dashboard");
+  assert.equal(window.__bcmTitleGuard, undefined);
+
+  // A cross-origin frame can lock the tab without a sensitive field in the top document.
+  sensitive = false;
+  on_label = async () => { await c.engagePrivacyLock({}, "tab", "session", "password-field", "http://127.0.0.1/safe"); };
+  await c.setTabTitle({}, "session", "inc-046", false, tab);
+  assert.equal(c.privacyLocks.get("tab")?.locked, true);
+  assert.equal(document.title, "Safe Dashboard");
+  assert.equal(window.__bcmTitleGuard, undefined);
+  assert.equal(window.__bcmTitlePrefix, undefined);
 });
