@@ -4,7 +4,8 @@
  * The selection comes from --tools (or BCM_TOOLS / BROWSER_COMPANION_TOOLS), is validated once at
  * startup, and is frozen. No MCP tool can change it afterwards.
  *
- * "all" (the default) loads the standard groups: core, forms, debug and display.
+ * "standard" (the default) loads the standard groups: core, forms, debug and display.
+ * "all" is the old name for "standard" and behaves the same.
  * The restricted groups network_mock and user_browser load only when they are named explicitly.
  * end_user_browser_session is always loaded, so a granted personal-browser session can always be ended.
  *
@@ -89,7 +90,7 @@ export const TOOL_GROUP_BY_TOOL: Readonly<Record<string, ToolGroup>> = Object.fr
 });
 
 export interface ToolGroupSelection {
-  /** True when --tools is "all" or omitted: the standard groups, not the restricted groups. */
+  /** True when --tools is "standard" (or its old name "all") or omitted: the standard groups, not the restricted groups. */
   readonly all: boolean;
   /** Active groups, in canonical order. */
   readonly groups: readonly ToolGroup[];
@@ -97,7 +98,7 @@ export interface ToolGroupSelection {
   readonly source: "default" | "cli" | "env";
 }
 
-const VALID_GROUPS_TEXT = [...TOOL_GROUPS, "all"].join(", ");
+const VALID_GROUPS_TEXT = [...TOOL_GROUPS, "standard"].join(", ") + " (all is the old name for standard)";
 
 function freeze_selection(all: boolean, groups: readonly ToolGroup[], source: ToolGroupSelection["source"]): ToolGroupSelection {
   return Object.freeze({ all, groups: Object.freeze([...groups]), source });
@@ -115,16 +116,16 @@ export function parse_tool_groups(raw: string, label: string, source: ToolGroupS
   if (parts.length === 0) {
     throw new Error(`${label} is empty: name at least one tool group. Valid groups: ${VALID_GROUPS_TEXT}`);
   }
-  const unknown = parts.filter((part) => part !== "all" && !is_group(part));
+  const unknown = parts.filter((part) => part !== "standard" && part !== "all" && !is_group(part));
   if (unknown.length > 0) {
     throw new Error(`${label} names unknown tool group${unknown.length > 1 ? "s" : ""} ${unknown.map((u) => `'${u}'`).join(", ")}. Valid groups: ${VALID_GROUPS_TEXT}`);
   }
-  const all = parts.includes("all");
+  const all = parts.includes("standard") || parts.includes("all");
   const chosen = TOOL_GROUPS.filter((group) => parts.includes(group) || (all && (STANDARD_TOOL_GROUPS as readonly string[]).includes(group)));
   return freeze_selection(all, chosen, source);
 }
 
-/** Resolve the startup selection: CLI --tools overrides BCM_TOOLS, which overrides BROWSER_COMPANION_TOOLS; default "all". */
+/** Resolve the startup selection: CLI --tools overrides BCM_TOOLS, which overrides BROWSER_COMPANION_TOOLS; default "standard". */
 export function resolve_tool_groups(cli_value: string | undefined, env: NodeJS.ProcessEnv = process.env): ToolGroupSelection {
   if (cli_value !== undefined) return parse_tool_groups(cli_value, "--tools", "cli");
   if (env.BCM_TOOLS !== undefined) return parse_tool_groups(env.BCM_TOOLS, "BCM_TOOLS", "env");
@@ -179,7 +180,8 @@ export function format_tool_groups_status(selection: ToolGroupSelection, registe
   const per_group: Record<string, number> = {};
   for (const group of TOOL_GROUPS) per_group[group] = registered_tools.filter((name) => TOOL_GROUP_BY_TOOL[name] === group).length;
   return {
-    all: selection.all,
+    standard: selection.all,
+    all: selection.all, // old name, kept for compatibility
     active: [...selection.groups],
     restricted_groups: [...RESTRICTED_TOOL_GROUPS],
     always_loaded: [...ALWAYS_LOADED_TOOLS],
