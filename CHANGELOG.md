@@ -30,6 +30,14 @@ All notable changes to `browser-companion-mcp` are documented here.
 - A symlink is also refused when this user can replace it, that is when the folder containing the symlink can be modified by this user. The post-spawn identity check is repeated once when CDP or BiDi first answers, or when that wait times out, so a checked ELF that later replaces its own image is killed and the profile is tainted. Known Low: the checked fd stays open in the browser because exec through /proc/self/fd/N needs that fd to remain open; setting FD_CLOEXEC on it makes that exec fail with ENOENT. The post-spawn identity check is Linux-only; it is a no-op on Windows and macOS.
 - With `--remote-debugging-pipe`, Chromium inherits the CDP pipe fds 3 and 4 at spawn, before the post-spawn identity check. A swapped process could see those fds before it is killed; it is killed before any CDP command is sent.
 
+## [Unreleased] - BCM-CR-042
+
+### Security & Known Behaviour
+- **Closed-shadow privacy lock (BCM-CR-042):** `reconcilePrivacy` consults the browser-side pierced DOM snapshot (including closed shadow roots) before content tools run, ties privacy locks to the committed document (so same-document `location.hash`, `pushState`, and `replaceState` changes never release a lock), and retries incomplete/loading snapshots within a bounded 4-attempt / 2 s limit while requiring a stable final read.
+- **Known behaviour (fail-closed privacy snapshot limits):**
+  - Pages with more than 50,000 DOM nodes always lock.
+  - An `<object>` with a `data:` URL, no `type` attribute, and a missing/unloaded page stays locked.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed

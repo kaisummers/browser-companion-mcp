@@ -425,6 +425,22 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
         </body></html>`);
         return;
       }
+      if (url.pathname === "/shown-named") {
+        res.end(`<!doctype html><html><head><title>Named Secret</title></head><body>
+          <input id="named" name="userPassword" type="text" />
+          <input id="nick" name="nickname" type="text" />
+        </body></html>`);
+        return;
+      }
+      if (url.pathname === "/otp-and-tab-plain") {
+        res.end(`<!doctype html><html><head><title>OTP and Tab Plain</title></head><body>
+          <input id="box1" name="box1" type="text" maxlength="1" oninput="if(this.value.length>=1) document.getElementById('otp2').focus();" />
+          <input id="otp2" name="secret_pin" aria-label="Secret Code" type="text" />
+          <input id="user" name="username_plain" type="text" />
+          <input id="secret_after_tab" type="text" name="userPassword" />
+        </body></html>`);
+        return;
+      }
       if (url.pathname === "/otp-and-tab") {
         res.end(`<!doctype html><html><head><title>OTP and Tab</title></head><body>
           <input id="box1" name="box1" type="text" maxlength="1" oninput="if(this.value.length>=1) document.getElementById('otp2').focus();" />
@@ -441,6 +457,13 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
         </body></html>`);
         return;
       }
+      if (url.pathname === "/classifier-m4-locked") {
+        res.end(`<!doctype html><html><head><title>Classifier M4 Locked</title></head><body>
+          <input id="wa_field" type="text" autocomplete="username webauthn" />
+          <input id="cc_field" type="text" autocomplete="cc-name " />
+        </body></html>`);
+        return;
+      }
       if (url.pathname === "/classifier-m4") {
         res.end(`<!doctype html><html><head><title>Classifier M4</title></head><body>
           <label for="lbl_for">Password</label>
@@ -448,8 +471,8 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
           <label>Passcode <input id="lbl_wrap" type="text" /></label>
           <span id="aria_ref">Security Code</span>
           <input id="lbl_aria" type="text" aria-labelledby="aria_ref" />
-          <input id="wa_field" type="text" autocomplete="username webauthn" />
-          <input id="cc_field" type="text" autocomplete="cc-name " />
+          <input id="wa_field" type="text" aria-label="Passkey Token" />
+          <input id="cc_field" type="text" aria-label="Credit Card Number" />
           <input id="camel_field" name="userPassword" type="text" />
         </body></html>`);
         return;
@@ -576,23 +599,36 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
   base_url: string,
   browser?: "firefox",
 ): Promise<void> {
-  const opened = await companion.openTab({ url: `${base_url}/shown`, ...(browser ? { browser } : {}), tag: "secret-fields" });
+  // Password fixture (/shown) locks the whole tab under !51 + shared field_history.
+  {
+    const locked_tab = await companion.openTab({ url: `${base_url}/shown`, ...(browser ? { browser } : {}), tag: "secret-fields-locked" });
+    const locked_id = String(locked_tab.targetId);
+    await assert.rejects(
+      () => companion.record_script(locked_id, { action: "start", keep_typed_text: true, name: "secret-fields-locked" }),
+      PrivacyStandOffError,
+      "/shown password fixture must lock under privacy stand-off",
+    );
+    await assert.rejects(() => companion.extractPage(locked_id), PrivacyStandOffError);
+    await companion.closeTab(locked_id);
+  }
+
+  // Ordinary fixture (/shown-named) exercises !15's password-named text field redaction and replay pause.
+  const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, ...(browser ? { browser } : {}), tag: "secret-fields" });
   const tab_id = String(opened.targetId);
-  const secrets = ["ShownSecret-AAA", "NamedSecret-BBB", "PressSecretQ", "FillShown-CCC", "FillNamed-DDD"];
+  await companion.navigateTab(tab_id, `${base_url}/shown-named`, { force: true });
+  const secrets = ["NamedSecret-BBB", "PressSecretQ", "FillNamed-DDD"];
 
   await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "secret-fields" });
-  const typed_shown = await companion.typeText(tab_id, { selector: "#shown", text: "ShownSecret-AAA", clear: true });
   const typed_named = await companion.typeText(tab_id, { selector: "#named", text: "NamedSecret-BBB", clear: true });
-  await companion.click(tab_id, { selector: "#shown" });
+  await companion.click(tab_id, { selector: "#named" });
   const pressed = await companion.pressKey(tab_id, "Q");
   const filled = await companion.fillForm(tab_id, [
-    { selector: "#shown", value: "FillShown-CCC" },
     { selector: "#named", value: "FillNamed-DDD" },
     { selector: "#nick", value: "plain-nick" },
   ]);
   const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "secret-fields.json" });
   const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
-  const responses = JSON.stringify({ typed_shown, typed_named, pressed, filled, stopped });
+  const responses = JSON.stringify({ typed_named, pressed, filled, stopped });
   for (const secret of secrets) {
     assert.equal(saved.includes(secret), false, `saved script leaked ${secret}`);
     assert.equal(responses.includes(secret), false, `MCP response leaked ${secret}`);
@@ -609,7 +645,7 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
         const nick = fields.find((f) => f.selector === "#nick");
         if (nick) assert.equal(nick.value, "plain-nick");
         for (const field of fields) {
-          if (field.selector === "#shown" || field.selector === "#named") {
+          if (field.selector === "#named") {
             assert.equal(field.person_enters, true);
             assert.equal(field.value, undefined);
           }
@@ -621,16 +657,6 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
       }
     }
   }
-
-  const replay_type = await companion.replay_script(tab_id, {
-    script: {
-      schema_version: 1,
-      recorded_at: new Date().toISOString(),
-      steps: [{ step: 1, action: "type_text", selector: "#shown", text: "ReplayShown-EEE" }],
-    },
-  });
-  assert.equal(replay_type.status, "paused_for_person", replay_type.message);
-  assert.notEqual(replay_type.status, "completed");
 
   const replay_named = await companion.replay_script(tab_id, {
     script: {
@@ -659,14 +685,13 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
         step: 1,
         action: "fill_form",
         fields: [
-          { selector: "#shown", value: "ReplayFillShown-GGG" },
           { selector: "#named", value: "ReplayFillNamed-HHH" },
         ],
       }],
     },
   });
   assert.equal(replay_fill.status, "paused_for_person", replay_fill.message);
-  assert.equal(JSON.stringify(replay_fill).includes("ReplayFillShown-GGG"), false);
+  assert.equal(JSON.stringify(replay_fill).includes("ReplayFillNamed-HHH"), false);
 
   await companion.closeTab(tab_id);
 }
@@ -717,7 +742,16 @@ async function assert_delta2_security_findings(
 
   // M2 + M3: auto-advancing split OTP and Tab inside type_text (recording + replay abort)
   {
-    const opened = await companion.openTab({ url: `${base_url}/otp-and-tab`, ...(browser ? { browser } : {}), tag: "m2-otp-tab" });
+    // Password fixture (/otp-and-tab with autocomplete="current-password") locks under !51.
+    const locked_otp = await companion.openTab({ url: `${base_url}/otp-and-tab`, ...(browser ? { browser } : {}), tag: "m2-otp-tab-locked" });
+    await assert.rejects(
+      () => companion.record_script(String(locked_otp.targetId), { action: "start", keep_typed_text: true, name: "m2-locked" }),
+      PrivacyStandOffError,
+      "/otp-and-tab password fixture must lock under privacy stand-off",
+    );
+    await companion.closeTab(String(locked_otp.targetId));
+
+    const opened = await companion.openTab({ url: `${base_url}/otp-and-tab-plain`, ...(browser ? { browser } : {}), tag: "m2-otp-tab" });
     const tab_id = String(opened.targetId);
     await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "m2-flow" });
     await companion.typeText(tab_id, { selector: "#box1", text: "1234" });
@@ -739,7 +773,7 @@ async function assert_delta2_security_findings(
     assert.equal("person_enters" in press_steps[0] && press_steps[0].person_enters === true, true);
 
     // M3 replay: Tab inside type_text must abort before typing secret into #secret_after_tab
-    await companion.navigateTab(tab_id, `${base_url}/otp-and-tab`, { force: true });
+    await companion.navigateTab(tab_id, `${base_url}/otp-and-tab-plain`, { force: true });
     const rep_tab = await companion.replay_script(tab_id, {
       script: {
         schema_version: 1,
@@ -771,13 +805,24 @@ async function assert_delta2_security_findings(
         }],
       },
     });
-    assert.equal(rep_race.status, "paused_for_person", rep_race.message);
-    const step2_val = await companion.evaluatePage(tab_id, "document.getElementById('step2').value");
-    assert.equal(step2_val.value, "", "mutated sensitive field #step2 must not receive replayed secret");
+    assert.ok(rep_race.status === "paused_for_person" || rep_race.status === "privacy_locked", `expected pause or privacy lock, got ${rep_race.status}: ${rep_race.message}`);
+    if (rep_race.status !== "privacy_locked") {
+      const step2_val = await companion.evaluatePage(tab_id, "document.getElementById('step2').value");
+      assert.equal(step2_val.value, "", "mutated sensitive field #step2 must not receive replayed secret");
+    }
     await companion.closeTab(tab_id);
   }
 
   // M4: live DOM accessible names, webauthn, cc-name, camelCase
+  {
+    const locked_m4 = await companion.openTab({ url: `${base_url}/classifier-m4-locked`, ...(browser ? { browser } : {}), tag: "m4-locked" });
+    await assert.rejects(
+      () => companion.record_script(String(locked_m4.targetId), { action: "start", keep_typed_text: true, name: "m4-locked" }),
+      PrivacyStandOffError,
+      "/classifier-m4-locked webauthn/cc-* fixture must lock under privacy stand-off",
+    );
+    await companion.closeTab(String(locked_m4.targetId));
+  }
   {
     const opened = await companion.openTab({ url: `${base_url}/classifier-m4`, ...(browser ? { browser } : {}), tag: "m4-live" });
     const tab_id = String(opened.targetId);
@@ -1189,20 +1234,17 @@ async function assert_delta3_security_findings(
   }
 
   // M5: a field that was type=password stays sensitive after it is switched to text, including in a same-origin frame.
+  // Under !51 + shared field_history, this locks the whole tab for recording, extraction, and screenshots.
   {
     const opened = await open("/delta3-ever", "d3-m5");
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-m5" });
-    const fill_res = await companion.fillForm(tab_id, [{ selector: "#ever", value: "EverSecret-M5" }]);
-    const refs = await frame_refs(companion, tab_id);
-    assert.ok(refs.same, "same-site frame ref missing for ever-password");
-    const frame_fill = await companion.fillForm(tab_id, [{ selector: `${refs.same} >> #frame_pw`, value: "FrameEverSecret-M5" }]);
-    const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m5.json" });
-    const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
-    assert.equal(saved.includes("\"EverSecret-M5\""), false, "ever-password value must not be saved");
-    assert.equal(JSON.stringify(fill_res).includes("\"EverSecret-M5\""), false, "ever-password value must be redacted");
-    assert.equal(saved.includes("FrameEverSecret-M5"), false, "frame ever-password value must not be saved");
-    assert.equal(JSON.stringify(frame_fill).includes("FrameEverSecret-M5"), false, "frame ever-password value must be redacted");
+    await assert.rejects(
+      () => companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-m5" }),
+      PrivacyStandOffError,
+      "/delta3-ever switched-password fixture must lock under privacy stand-off",
+    );
+    await assert.rejects(() => companion.extractPage(tab_id), PrivacyStandOffError);
+    await assert.rejects(() => companion.screenshot(tab_id, {}), PrivacyStandOffError);
     await companion.closeTab(tab_id);
   }
 
@@ -1221,25 +1263,35 @@ async function assert_delta3_security_findings(
     await companion.closeTab(tab_id);
   }
 
-  // L7: replay press_key Tab onto a WebAuthn field pauses.
+  // L7: replay press_key Tab onto a WebAuthn field pauses or locks under !51 + field_history.
   {
     const opened = await open("/delta3-tab", "d3-l7");
     const tab_id = String(opened.targetId);
-    await companion.click(tab_id, { selector: "#start" });
-    const rep = await companion.replay_script(tab_id, {
-      script: {
-        schema_version: 1,
-        recorded_at: new Date().toISOString(),
-        steps: [
-          { step: 1, action: "press_key", key: "Tab" },
-          { step: 2, action: "type_text", text: "TabWebAuthnSecret-L7" },
-        ],
-      },
-    });
-    assert.equal(rep.status, "paused_for_person", rep.message);
-    const leaked = await companion.evaluatePage(tab_id, "document.getElementById('wa').value");
-    assert.equal(leaked.value, "", "replay must not type into the WebAuthn field");
-    assert.equal(JSON.stringify(rep).includes("TabWebAuthnSecret-L7"), false);
+    let locked = false;
+    try {
+      await companion.click(tab_id, { selector: "#start" });
+    } catch (err) {
+      if (err instanceof PrivacyStandOffError) locked = true;
+      else throw err;
+    }
+    if (!locked) {
+      const rep = await companion.replay_script(tab_id, {
+        script: {
+          schema_version: 1,
+          recorded_at: new Date().toISOString(),
+          steps: [
+            { step: 1, action: "press_key", key: "Tab" },
+            { step: 2, action: "type_text", text: "TabWebAuthnSecret-L7" },
+          ],
+        },
+      });
+      assert.ok(rep.status === "paused_for_person" || rep.status === "privacy_locked", rep.message);
+      if (rep.status !== "privacy_locked") {
+        const leaked = await companion.evaluatePage(tab_id, "document.getElementById('wa').value");
+        assert.equal(leaked.value, "", "replay must not type into the WebAuthn field");
+      }
+      assert.equal(JSON.stringify(rep).includes("TabWebAuthnSecret-L7"), false);
+    }
     await companion.closeTab(tab_id);
   }
 }

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Companion } from "../src/companion.js";
+import { PrivacyStandOffError } from "../src/privacy.js";
 import { loadConfig } from "../src/config.js";
 
 // AG-CR-112 with AG-INC-046: recording must not change pages when nothing is being recorded,
@@ -404,26 +405,14 @@ fetch("/shadow-event?proto-override-ready");
       const tab = String((await open(base + "/client-tries")).targetId);
       for (let n = 0; n < 50 && !shadow_events.includes("client-tries-ready"); n++) await new Promise((r) => setTimeout(r, 100));
       assert.ok(shadow_events.includes("client-tries-ready"), "client-tries page did not signal ready");
-      await comp.record_script(tab, { action: "start", keep_typed_text: true, name: "client-tries" });
-
-      // 1. Box that starts as ordinary text, becomes password later, then toggles back to text
-      const late_pw = await comp.fillForm(tab, [{ selector: "#turns_pw", value: "TurnsPwSecret" }]);
-      assert.equal(JSON.stringify(late_pw).includes("TurnsPwSecret"), false, JSON.stringify(late_pw));
-      assert.equal((late_pw.fields as Array<Record<string, unknown>>)[0]?.sensitive, true, JSON.stringify(late_pw));
-
-      // 2. Shadow root inside an iframe
-      const extracted = await comp.extractPage(tab);
-      const frames = Array.isArray(extracted.frames) ? extracted.frames as Array<Record<string, unknown>> : [];
-      const ref = frames.map((f) => String(f.ref ?? "")).find((r) => r.startsWith("frame="));
-      assert.ok(ref, "iframe ref missing: " + JSON.stringify(frames));
-      const frame_shadow = await comp.fillForm(tab, [{ selector: `${ref} >> shadow=#fs_host >> #fs_pw`, value: "FrameShadowSecret" }]);
-      assert.equal(JSON.stringify(frame_shadow).includes("FrameShadowSecret"), false, JSON.stringify(frame_shadow));
-      assert.equal((frame_shadow.fields as Array<Record<string, unknown>>)[0]?.sensitive, true, JSON.stringify(frame_shadow));
-
-      const stopped = await comp.record_script(tab, { action: "stop", save_path: "client-tries.json" });
-      const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
-      assert.equal(saved.includes("TurnsPwSecret"), false, saved);
-      assert.equal(saved.includes("FrameShadowSecret"), false, saved);
+      // Under !51 + shared field_history, a box that becomes password locks the whole tab.
+      await assert.rejects(
+        () => comp.record_script(tab, { action: "start", keep_typed_text: true, name: "client-tries" }),
+        PrivacyStandOffError,
+        "/client-tries password fixture must lock under privacy stand-off",
+      );
+      await assert.rejects(() => comp.extractPage(tab), PrivacyStandOffError);
+      await assert.rejects(() => comp.screenshot(tab, {}), PrivacyStandOffError);
       await comp.closeTab(tab);
     });
 
@@ -432,13 +421,14 @@ fetch("/shadow-event?proto-override-ready");
       const tab = String((await open(base + "/proto-override")).targetId);
       for (let n = 0; n < 50 && !shadow_events.includes("proto-override-ready"); n++) await new Promise((r) => setTimeout(r, 100));
       assert.ok(shadow_events.includes("proto-override-ready"), "proto-override page did not signal ready");
-      await comp.record_script(tab, { action: "start", keep_typed_text: true, name: "proto-override" });
-      const res = await comp.fillForm(tab, [{ selector: "#spoof_pw", value: "ProtoOverrideSecret" }]);
-      assert.equal(JSON.stringify(res).includes("ProtoOverrideSecret"), false, JSON.stringify(res));
-      assert.equal((res.fields as Array<Record<string, unknown>>)[0]?.sensitive, true, JSON.stringify(res));
-      const stopped = await comp.record_script(tab, { action: "stop", save_path: "proto-override.json" });
-      const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
-      assert.equal(saved.includes("ProtoOverrideSecret"), false, saved);
+      // Under !51 + shared field_history, browser-side snapshot locks the lying password page.
+      await assert.rejects(
+        () => comp.record_script(tab, { action: "start", keep_typed_text: true, name: "proto-override" }),
+        PrivacyStandOffError,
+        "/proto-override password fixture must lock under privacy stand-off",
+      );
+      await assert.rejects(() => comp.extractPage(tab), PrivacyStandOffError);
+      await assert.rejects(() => comp.screenshot(tab, {}), PrivacyStandOffError);
       await comp.closeTab(tab);
     });
 

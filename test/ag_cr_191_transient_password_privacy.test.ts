@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { findBrowserBinary } from "../src/discovery.js";
-import { PRIVACY_WATCH_SCRIPT, snapshot_has_private_field } from "../src/privacy.js";
+import { PRIVACY_WATCH_SCRIPT, PrivacyStandOffError, snapshot_has_private_field } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function find_firefox(): string | undefined {
@@ -144,6 +144,9 @@ async function run_transient_password_e2e(browser_bin: string, label: string): P
 
     // 3. End-to-end log capture: console + network emitted while a transient password field exists
     //    must be discarded even when the field is removed before scheduleLogFlush (150ms) runs.
+    // M1: step 2 created a password field on this document, so start step 3 on a fresh document.
+    await comp.navigateTab(tid, base_url + "?step=logs");
+    await sleep(200);
     const logs_done = wait_signal("logs");
     await comp.evaluatePage(
       tid,
@@ -181,6 +184,9 @@ async function run_transient_password_e2e(browser_bin: string, label: string): P
     );
 
     // 4. Attribute-toggle transient password field (type="text" -> "password" -> "text").
+    // M1: start the independent type-toggle scenario on a fresh document.
+    await comp.navigateTab(tid, base_url + "?step=toggle");
+    await sleep(200);
     const toggle_done = wait_signal("toggle");
     await comp.evaluatePage(
       tid,
@@ -209,7 +215,9 @@ async function run_transient_password_e2e(browser_bin: string, label: string): P
       `${label}: console log during type=password attribute toggle must be dropped, got ${JSON.stringify(after_toggle_texts)}`,
     );
 
-    // 5. Subsequent clean log after the transient field is gone MUST be captured normally.
+    // 5. Subsequent clean log on a fresh document after the transient field MUST be captured normally.
+    await comp.navigateTab(tid, base_url + "?step=clean");
+    await sleep(200);
     await comp.evaluatePage(tid, 'console.log("after-transient-clean-191"); true');
     await sleep(300);
     const clean_logs = (await comp.getConsoleLogs(tid, { limit: 100 })) as { entries?: Array<{ text?: string }> };
@@ -587,6 +595,9 @@ async function run_tampered_clock_privacy(browser_bin: string, label: string): P
     );
 
     // The page deletes the main-world watcher state after a transient light-DOM password field.
+    // M1: start the independent wipe scenario on a fresh document.
+    await comp.navigateTab(tid, base_url + "?step=wipe");
+    await sleep(200);
     const wipe_done = wait_signal("wipe");
     await comp.evaluatePage(
       tid,
@@ -616,7 +627,8 @@ async function run_tampered_clock_privacy(browser_bin: string, label: string): P
       `${label}: secret logged during transient password field must stay dropped when the page deletes the watcher state, got ${JSON.stringify(wiped)}`,
     );
 
-    // A benign log after the private interval and a clean probe must still be captured.
+    // A benign log on a fresh document after the private interval must still be captured.
+    await comp.navigateTab(tid, base_url + "?step=clean");
     await sleep(300);
     await comp.evaluatePage(tid, 'console.log("after-tamper-clean-191"); true');
     await sleep(300);
@@ -740,6 +752,10 @@ async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: 
       ["closed", "closed-shadow", "SECRET-closed_shadow", ""],
     ];
     for (const [mode, tag, secret, tamper] of cases) {
+      // M1: once a password field appears on a document, that document stays locked until navigation;
+      // start each independent shadow-tamper scenario on a fresh document.
+      await comp.navigateTab(tid, base_url + "?case=" + tag);
+      await sleep(200);
       const done = wait_signal(tag);
       await comp.evaluatePage(tid, shadow_case(mode, tag, secret, tamper));
       await done;
@@ -748,6 +764,7 @@ async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: 
       assert.ok(!got.some((t) => t.includes(secret)), `${label}: ${secret} logged while a transient ${mode} shadow password field was present must be dropped, got ${JSON.stringify(got)}`);
     }
 
+    await comp.navigateTab(tid, base_url + "?after-shadow=1");
     await sleep(300);
     await comp.evaluatePage(tid, 'console.log("after-shadow-clean-191"); true');
     await sleep(300);
@@ -756,6 +773,7 @@ async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: 
 
     // Uncapped future page timestamp: transient light-DOM password field, then Date.now and cleared_at set to MAX_SAFE_INTEGER.
     const future_done = wait_signal("future");
+    const future_after_done = wait_signal("future-after");
     await comp.evaluatePage(
       tid,
       `(() => {
@@ -769,6 +787,10 @@ async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: 
             try { Date.now = () => Number.MAX_SAFE_INTEGER; } catch {}
             try { if (window.__bcmPrivWatch) window.__bcmPrivWatch.cleared_at = Number.MAX_SAFE_INTEGER; } catch {}
             fetch("/done/future").catch(() => {});
+            setTimeout(() => {
+              console.log("after-future-clock-191");
+              fetch("/done/future-after").catch(() => {});
+            }, 1600);
           }, 30);
         }, 50);
         return true;
@@ -776,12 +798,13 @@ async function run_shadow_tamper_and_clock_blinding(browser_bin: string, label: 
     );
     await future_done;
     await settle_and_flush();
-    await sleep(1500);
-    await comp.evaluatePage(tid, 'console.log("after-future-clock-191"); true');
+    await future_after_done;
     await sleep(400);
     const after_future = await texts();
     assert.ok(!after_future.some((t) => t.includes("SECRET-future-clock")), `${label}: secret logged during transient password field must stay dropped, got ${JSON.stringify(after_future)}`);
-    assert.ok(after_future.some((t) => t.includes("after-future-clock-191")), `${label}: benign log after a huge page timestamp must be captured, got ${JSON.stringify(after_future)}`);
+    // M1: once a password field appeared on this document, the tab stays locked (with console capture off)
+    // until a real cross-document navigation; the fresh-document check below proves the huge timestamp
+    // does not carry over or blind console capture after navigation.
 
     // A fresh document on the same tab must not stay blinded by the previous document's cutoff.
     await comp.navigateTab(tid, base_url + "?fresh=1");
@@ -957,15 +980,12 @@ async function run_delta2_closed_shadow_privacy(browser_bin: string, label: stri
     got = await texts(pre_saved.targetId);
     assert.ok(!got.some((t) => t.includes("SECRET-presaved-persistent")), `${label}: persistent closed shadow via pre-saved attachShadow must drop console secret, got ${JSON.stringify(got)}`);
 
+    // F1: a password that exists only in a closed shadow root now locks the tab, so page evaluation is refused.
+    const locked_eval = await comp.evaluatePage(pre_saved.targetId, "true").then(() => undefined, (e) => e);
+    assert.ok(locked_eval instanceof PrivacyStandOffError, `${label}: persistent closed-shadow password must lock evaluation; got ${locked_eval === undefined ? "success" : String(locked_eval)}`);
+    await comp.navigateTab(pre_saved.targetId, base_url + "/presaved");
+    await sleep(500);
     done = wait_signal("presaved-transient");
-    await comp.evaluatePage(pre_saved.targetId, `(() => {
-      const host = document.getElementById("persist");
-      while (host.firstChild) host.removeChild(host.firstChild);
-      return true;
-    })()`);
-    // The persistent field lives in a closed root; remove the host instead.
-    await comp.evaluatePage(pre_saved.targetId, 'document.getElementById("persist").remove(); true');
-    await sleep(400);
     await comp.evaluatePage(pre_saved.targetId, transient_closed("SECRET-presaved-transient", "presaved-transient", ""));
     await done;
     await settle(pre_saved.targetId);
