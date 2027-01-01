@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Upgrading to 0.6.0-beta.1 — Browser Companion MCP (by rippleweave.com)</title>
+  <link rel="icon" href="../brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="../index.html" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Upgrading to 0.6.0-beta.1 — Browser Companion MCP (by rippleweave.com)</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+        <span class="badge">v0.6.0-beta.1</span>
+      </a>
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
+      <nav id="doc-nav" aria-label="Documentation pages">
+        <ul>
+          <li><a href="../index.html">Getting Started</a></li>
+          <li><a href="../api.html">API Reference</a></li>
+          <li><a href="../security.html">Security</a></li>
+          <li><a href="../brand.html">Brand</a></li>
+          <li><a href="../known-issues.html">Known Issues</a></li>
+          <li><a href="../SECURITY.md">SECURITY.md</a></li>
+          <li><a href="../LLM_TLDR.md">LLM TL;DR</a></li>
+        </ul>
+      </nav>
+      <div class="controls">
+        <button class="btn" id="text-size-btn" type="button" aria-label="Cycle text size">A+</button>
+        <button class="btn" id="theme-btn" type="button" aria-label="Switch to dark theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+<section class="page-hero"><span class="eyebrow">0.6.0-beta.1</span><h1>Browser Companion MCP upgrade guide</h1>
+<p>This guide explains what to check when you upgrade Browser Companion MCP by rippleweave.com to 0.6.0-beta.1.</p>
+</section><section id="upgrading-to-0-6-0-beta-1"><h2>Upgrading to 0.6.0-beta.1</h2>
+<p>This upgrade changes which tools Browser Companion MCP offers when it starts, and what it saves when it records a script. If you are happy with the safer defaults, start the companion as usual without <code>--tools</code> and record your scripts as usual.</p>
+<p>Both changes are still waiting for their merge requests, MR !12 and MR !15, to be merged.</p>
+<h3 id="tool-groups">Tool groups</h3>
+<p>A tool group is a set of related tools that the AI assistant can use. The default group is now named <code>standard</code>, and <code>all</code> still works as an old name for <code>standard</code>. Neither one turns on the two hidden groups below, so <code>all</code> does not mean every tool.</p>
+<p>Five tools are hidden by default. Hidden tools don't appear in the assistant's tool list, and the companion refuses to run them.</p>
+<ul><li><strong><code>network_mock</code></strong> lets the assistant pretend a website returned a different response, or block the website's requests, which is useful for testing. It hides three tools: <code>add_network_mock</code>, <code>list_network_mocks</code> and <code>clear_network_mocks</code>. It is hidden because fake or blocked responses change how a page behaves, and you could mistake those changes for what the real website does.</li><li><strong><code>user_browser</code></strong> lets the assistant ask to use tabs in the operator's personal browser and, once the operator agrees, act on those tabs. It hides two tools: <code>request_user_browser_session</code> and <code>user_browser_tab_action</code>. It is hidden because a personal browser can contain signed-in accounts and private pages, so the operator should choose when to offer this access.</li></ul>
+<p><code>end_user_browser_session</code> is always available, whatever groups you choose, so the assistant can always end a session in a personal browser.</p>
+<h4 id="turn-on-a-hidden-group">Turn on a hidden group</h4>
+<p>The operator chooses the groups when starting Browser Companion MCP. Add the <code>--tools</code> command-line option, followed by the groups, separated by commas. Include <code>standard</code> to keep the usual tools.</p>
+<p>To keep the usual tools and add simulated network responses:</p>
+<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<p>To keep the usual tools and add access to the operator's personal browser:</p>
+<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<p>To turn on both hidden groups:</p>
+<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<p>If your assistant starts the companion itself, add two items to its argument list: <code>"--tools"</code> and, for example, <code>"standard,network_mock"</code>. If you use only <code>--tools network_mock</code> or <code>--tools user_browser</code>, the standard tools are not loaded.</p>
+<p>The choice is fixed when the companion starts. Restart it to change the groups, and remove the option to return to the default. You can also set the <code>BCM_TOOLS</code> environment variable to the same comma-separated list. <code>--tools</code> takes priority over that variable.</p>
+<h3 id="replay-recording">Replay recording</h3>
+<p>A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with <code>record_script</code> and set <code>keep_typed_text: true</code>. Before sharing a recording that keeps typed text, check what it contains.</p>
+<p>Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when <code>keep_typed_text: true</code> is set.</p>
+</section>
+</main>
+
+  <footer>
+    <span>Browser Companion MCP v0.6.0-beta.1 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <ul class="footer-links">
+      <li><a href="../index.html">Getting Started</a></li>
+      <li><a href="../api.html">API Reference</a></li>
+      <li><a href="0.6.0-beta.1-upgrade.md">0.6.0-beta.1-upgrade.md (AI)</a></li>
+      <li><a href="../LLM_TLDR.md">LLM TL;DR</a></li>
+    </ul>
+  </footer>
+
+  <script src="../docs.js" defer></script>
+</body>
+</html>
