@@ -191,8 +191,30 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     const type = String(el.getAttribute && el.getAttribute("type") || "text").toLowerCase();
     return !["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden", "range", "color"].includes(type);
   };
+  const bcm_shadow_history_unknown = (el) => {
+    try {
+      if (!el || typeof el.getRootNode !== "function") return false;
+      let root = el.getRootNode();
+      for (let hops = 0; root && hops < 64; hops++) {
+        const is_shadow = root.nodeType === 11 && !!root.host && (root.mode === "open" || root.mode === "closed");
+        if (!is_shadow) return false;
+        const known = globalThis[Symbol.for("bcm.ever_password_shadow_roots")];
+        if (root.mode === "closed" || !known || typeof known.has !== "function" || !known.has(root)) return true;
+        root = typeof root.host.getRootNode === "function" ? root.host.getRootNode() : null;
+      }
+      // More nesting than the walk allows: history cannot be confirmed.
+      return !!root;
+    } catch { return true; }
+  };
   const bcm_classify_sensitive_element = (el) => {
     if (bcm_frame_history_unknown() && bcm_is_text_box(el)) return { sensitive: true, reason: "frame-history-unknown" };
+    if (el && (bcm_is_text_box(el) || ["INPUT", "TEXTAREA", "SELECT"].includes(String(el.tagName || "").toUpperCase())) && bcm_shadow_history_unknown(el)) {
+      try {
+        const scan_now = globalThis[Symbol.for("bcm.ever_password_scan")];
+        if (typeof scan_now === "function") scan_now();
+      } catch {}
+      return { sensitive: true, reason: "shadow-history-unknown" };
+    }
     const direct = bcm_classify_single_element(el);
     if (direct.sensitive) return direct;
     if (bcm_has_ever_password_mark(el)) return { sensitive: true, reason: "password-field" };
@@ -235,13 +257,6 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
   };
 `;
 
-/**
- * Document-start watcher. Marks every element that is ever type=password with a
- * non-configurable own property, including elements inside open and closed shadow
- * roots (attachShadow is wrapped before page scripts run) and child frames
- * (the preload runs in every document). Recording and replay consult the mark.
- * Does not read input values.
- */
 export const EVER_PASSWORD_WORLD = "bcm";
 
 /**
@@ -251,10 +266,11 @@ export const EVER_PASSWORD_WORLD = "bcm";
  */
 export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
 (() => {
-  const host = String(location.hostname || "").toLowerCase();
+  const parsed_host = String(location.hostname || "").toLowerCase();
+  const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
   const where = String(location.pathname || "").toLowerCase();
   if (host === "challenges.cloudflare.com" || host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || where.includes("/cdn-cgi/")
-    || host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") || host === "recaptcha.net" || host.endsWith(".recaptcha.net") || (/(^|\\.)google\\.com$/.test(host) && where.startsWith("/recaptcha"))) return;
+    || host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") || host === "recaptcha.net" || host.endsWith(".recaptcha.net") || ((host === "google.com" || host.endsWith(".google.com")) && where.startsWith("/recaptcha"))) return;
   const key = Symbol.for("bcm.ever_password_isolated");
   const state_key = Symbol.for("bcm.ever_password_isolated_state");
   let state = globalThis[state_key];
@@ -295,6 +311,12 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
     }
   };
   const observed = new WeakSet();
+  const shadow_key = Symbol.for("bcm.ever_password_shadow_roots");
+  let shadow_roots = globalThis[shadow_key];
+  if (!shadow_roots || typeof shadow_roots.has !== "function") {
+    shadow_roots = new WeakSet();
+    Object.defineProperty(globalThis, shadow_key, { value: shadow_roots, configurable: false, enumerable: false, writable: false });
+  }
   const observe = (root) => {
     if (!root || observed.has(root)) { scan(root); return; }
     observed.add(root);
@@ -313,11 +335,18 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
         scan(root);
       });
       mo.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
+      // Roots first found after loading may already have changed a password box to text.
+      // Watch them from now on, but do not treat their history as known.
+      if (root !== document && at_start && document.readyState === "loading" && root.mode === "open") shadow_roots.add(root);
     } catch {}
     scan(root);
   };
   const start = () => { try { if (state.doc === document) observe(document); } catch {} };
   start();
+  Object.defineProperty(globalThis, Symbol.for("bcm.ever_password_scan"), {
+    value: () => { if (state.doc === document) scan(document); },
+    configurable: true, enumerable: false, writable: true,
+  });
   try { document.addEventListener("DOMContentLoaded", start, true); } catch {}
 })();
 `;
