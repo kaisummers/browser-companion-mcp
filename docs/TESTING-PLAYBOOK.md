@@ -34,7 +34,7 @@ npm run pack:extensions
 - `test/ag_inc_050_firefox_fixes.test.ts` — Live Firefox geolocation emulation (`permissions.setPermission`), same-millisecond early `console.log`/`console.warn`/`console.error` capture, `iphone-se` viewport preset, and empty-browser shutdown on closing the last owned tab.
 - `test/ag_cr_201_203_204_helpers_and_extensions.test.ts` — GNOME Focus Helper version-check warnings, headless `focus_tab` OS-raise guard (`windowRaised: false`), extension version-match reporting, and `scripts/pack-extensions.mjs` verification.
 
-## 3. Clean Upgrade & Removal Path (0.5.0 → 0.6.0 RC Beta)
+## 3. Clean Upgrade & Removal Path (earlier release to the next beta)
 
 - **Upgrade unpacked User Session Bridge:** Extract `user-session-bridge-v<version>.zip` (or point at `extension/user-session-bridge`) and reload in `chrome://extensions` / `brave://extensions`. Because the manifest `"key"` is pinned, the extension keeps ID `phphcmpmnkimbbbcagdljajjfmmhanfp`.
 - **Re-sync native host manifests:** Run `browser-companion-mcp install-native-host --browser all`.

@@ -23,3 +23,20 @@ build_windows_pipe_helper:
       - native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe
       - native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe.sha256
       - native/windows-pipe-helper/bin/helper-sha256.json
+
+# AG-CR-259: build the release manifest on staging and main only. Artifacts stay private;
+# a.genticly fetches the branch artifact URL with a read-only token.
+release_manifest:
+  stage: build
+  image: node:22-bookworm
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging" || $CI_COMMIT_BRANCH == "main"'
+  script:
+    - npm ci
+    - npm run build
+    - node scripts/lint_docs_facts.mjs
+  artifacts:
+    expire_in: 30 days
+    paths:
+      - dist/release-manifest.json
+      - server.json

@@ -1,13 +1,13 @@
 # Browser Companion MCP — Security & Key-Exchange Specification (AI-Optimised)
 
-> **Human HTML edition:** `docs/security.html`  
-> **Truthfulness notice:** Clearly distinguishes the **live `v0.5.0` runtime (`e2ee_v1`)** from the **locked RippleWeave family target key-exchange & hardening specification** (staging-gated, tracked in `AG-CR-169`).
+> **Human HTML edition:** `docs/security.html`
+> **Truthfulness notice:** Clearly distinguishes the **live runtime (`e2ee_v1`)** from the **locked RippleWeave family target key-exchange & hardening specification** (staging-gated, tracked in `AG-CR-169`).
 
 ---
 
-## 1. Live Runtime Security & `e2ee_v1` Relay (`v0.5.0`)
+## 1. Live Runtime Security & `e2ee_v1` Relay
 
-What the `v0.5.0` local companion enforces today:
+What the <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> local companion enforces today:
 
 - **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.

@@ -29,7 +29,7 @@
           </span>
           <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
         </span>
-        <span class="badge">v0.5.0</span>
+        <span class="badge"><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></span>
       </a>
       <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
       <nav id="doc-nav" aria-label="Documentation pages">
@@ -54,7 +54,7 @@
       <span class="eyebrow">Security Hardening &amp; Key-Exchange Protocol</span>
       <h1>Browser Companion MCP Security Model</h1>
       <p>
-        Documents the <strong>live <code>v0.5.0</code> isolation and <code>e2ee_v1</code> relay transport</strong>
+        Documents the <strong>live <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code> isolation and <code>e2ee_v1</code> relay transport</strong>
         alongside the <strong>locked RippleWeave family target key-exchange protocol</strong> (RFC 9180 HPKE Base
         P-256, opaque 128-bit <code>wake_id</code>, hash-chained transparency log) and
         <strong>Security Net v1.1</strong> pre-review gates.
@@ -73,9 +73,9 @@
     </section>
 
     <section id="live-e2ee">
-      <h2>1. Live Runtime Security &amp; <code>e2ee_v1</code> Relay (v0.5.0)</h2>
+      <h2>1. Live Runtime Security &amp; <code>e2ee_v1</code> Relay (<!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->)</h2>
       <p>
-        What the <code>v0.5.0</code> binary enforces today on the local machine and over the outbound relay:
+        What the <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code> binary enforces today on the local machine and over the outbound relay:
       </p>
       <ul>
         <li><strong>Loopback-only browser control:</strong> Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port <code>--remote-debugging-pipe</code> (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in <code>--cdp-port</code> bind strictly to <code>127.0.0.1</code>.</li>
@@ -93,7 +93,7 @@
         <strong>Target architecture status:</strong> The protocol below is the locked RippleWeave /
         <code>a.genticly.com</code> family specification for suite-level notifications, key distribution, and
         <code>e2ee_v2</code> hardening (tracked in <code>AG-CR-169</code>). It is pre-release gated for staging
-        integration and is not yet active in the standalone <code>v0.5.0</code> binary.
+        integration and is not yet active in the standalone <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code> binary.
       </div>
       <div class="card-grid">
         <div class="card">
@@ -194,7 +194,7 @@ Auth Binding : Per-module DPoP token (RFC 8693 app_id + audience aud) + mandator
   </main>
 
   <footer>
-    <span>Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <span>Browser Companion MCP <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
     <ul class="footer-links">
       <li><a href="index.html">Getting Started</a></li>
       <li><a href="api.html">API Reference</a></li>

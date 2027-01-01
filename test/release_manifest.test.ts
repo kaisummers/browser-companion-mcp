@@ -1,0 +1,108 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { loadConfig } from "../src/config.js";
+import { build_server_instructions } from "../src/server_instructions.js";
+
+const root = process.cwd();
+
+test("release manifest matches its schema and the tools the server lists", async () => {
+  const ajv_mod = await import("ajv/dist/2020.js") as unknown as { default: new (opts: object) => { compile: (schema: object) => ((data: unknown) => boolean) & { errors: unknown } } };
+  const Ajv2020 = ajv_mod.default;
+  const schema = JSON.parse(fs.readFileSync(path.join(root, "schemas", "release-manifest.schema.json"), "utf8"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist", "release-manifest.json"), "utf8"));
+  const ajv = new Ajv2020({ strict: true, allErrors: true });
+  const validate = ajv.compile(schema);
+  assert.equal(validate(manifest), true, JSON.stringify(validate.errors));
+  assert.equal(manifest.tools.count, manifest.tools.names.length);
+  assert.equal(manifest.flags.http_bearer_required_on_loopback, true);
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(manifest.version, pkg.version);
+  assert.equal(manifest.npm_dist_tag, "beta");
+});
+
+test("docs facts lint passes, and fails when a version is hard-coded outside a generated region", () => {
+  const ok = spawnSync(process.execPath, ["scripts/lint_docs_facts.mjs"], { cwd: root, encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const readme = path.join(root, "README.md");
+  const before = fs.readFileSync(readme, "utf8");
+  try {
+    fs.writeFileSync(readme, before + "\nHard-coded version 9.9.9 and 12 MCP tools.\n");
+    const bad = spawnSync(process.execPath, ["scripts/lint_docs_facts.mjs"], { cwd: root, encoding: "utf8" });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /9\.9\.9/);
+    assert.match(bad.stderr, /12 MCP tools/);
+  } finally {
+    fs.writeFileSync(readme, before);
+  }
+});
+
+test("rendered docs stay in sync with the release manifest", () => {
+  const before = fs.readFileSync(path.join(root, "README.md"), "utf8");
+  const run = spawnSync(process.execPath, ["scripts/render_docs.mjs"], { cwd: root, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const after = fs.readFileSync(path.join(root, "README.md"), "utf8");
+  assert.equal(after, before);
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist", "release-manifest.json"), "utf8"));
+  assert.ok(after.includes("npx -y " + manifest.npm_install_spec));
+  assert.match(after, /--browser", "firefox"/);
+});
+
+test("server.json is generated from the manifest and uses the rippleweave registry name", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist", "release-manifest.json"), "utf8"));
+  const server = JSON.parse(fs.readFileSync(path.join(root, "server.json"), "utf8"));
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(pkg.mcpName, "com.rippleweave/browser-companion-mcp");
+  assert.equal(server.name, pkg.mcpName);
+  assert.equal(server.version, manifest.version);
+  assert.equal(server.packages[0].version, manifest.version);
+});
+
+function initialize_instructions(extra_args: string[] = []): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-instr-"));
+    const child = spawn(process.execPath, [path.join(root, "dist", "src", "index.js"), ...extra_args], {
+      cwd: root,
+      env: { ...process.env, HOME: home, BROWSER_COMPANION_PROFILE_DIR: path.join(home, "profile") },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let buf = "";
+    const timer = setTimeout(() => { child.kill(); reject(new Error("initialize timed out")); }, 15000);
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (const line of buf.split("\n")) {
+        if (!line.trim()) continue;
+        let msg: { id?: number; result?: { instructions?: string } };
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 1) {
+          clearTimeout(timer);
+          child.kill();
+          fs.rmSync(home, { recursive: true, force: true });
+          resolve(msg.result?.instructions ?? "");
+        }
+      }
+    });
+    child.on("error", reject);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } }) + "\n");
+  });
+}
+
+test("initialize returns short instructions naming enabled browsers and how to enable others", async () => {
+  const text = await initialize_instructions();
+  const lines = text.split("\n");
+  assert.ok(lines.length >= 2 && lines.length <= 4, text);
+  assert.match(text, /primary browser only/);
+  assert.match(text, /--allowed-browsers/);
+  assert.match(text, /Firefox/);
+  assert.match(text, /Safari is not supported/);
+  assert.doesNotMatch(text, /\/home\/|\/tmp\/|token|secret/i);
+
+  const all = await initialize_instructions(["--allowed-browsers", "all"]);
+  assert.match(all, /all installed supported browsers/);
+
+  const firefox = build_server_instructions(loadConfig({}, { BCM_ALLOWED_BROWSERS: "firefox" }));
+  assert.match(firefox, /Enabled browsers: firefox/);
+});

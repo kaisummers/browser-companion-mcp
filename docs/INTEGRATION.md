@@ -6,6 +6,26 @@ Brand: the locked Browser Companion MCP logo is Variant 2 · Guided Cursor, sign
 
 This guide covers connecting `browser-companion-mcp` to an MCP host (for example Cursor, Claude Desktop, or Grok Bot), installing and launching it in a single approval step, and driving browser tasks gracefully on behalf of a user.
 
+
+## Install
+
+<!-- bcm:generated:install -->
+Install from npm with `npx`. This release is published under the `beta` tag:
+
+```bash
+npx -y browser-companion-mcp@beta
+```
+
+Optional, later: build from source.
+
+```bash
+git clone <repository-url> browser-companion-mcp
+cd browser-companion-mcp
+npm install
+npm run build
+```
+<!-- /bcm:generated -->
+
 ## Multi-tab workflow (Chromium)
 
 To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
@@ -22,19 +42,9 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 - `screenshot_tab` accepts an optional `region` (`x`, `y`, `width`, `height` in CSS pixels) and `scale` (default 2, up to 4) for a close-up. Chromium renders the clip at that scale. Firefox clips with WebDriver BiDi and the PNG is scaled inside the companion, so a scaled Firefox close-up is PNG only. Same privacy lock rules as full screenshots.
 - GIF/MP4 export of recordings is deferred to Wave 2 (`PH-AG-CR-075-GIF-MP4`).
 
-## 0.5.0-rc.2 (release candidate)
-
-`0.5.0-rc.2` is a **release candidate**. Install it from npm with the **`beta`** tag:
-
-```bash
-npx -y browser-companion-mcp@beta
-```
-
-The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
-
 ### Upgrading from 0.4.x
 
-- A browser record or marker written by 0.4.x has no `companionId`, so 0.5.0 treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
+- A browser record or marker written by 0.4.x has no `companionId`, so this release treats it as **not mine**. It is never adopted or attached to. This strict rule is what keeps one companion from controlling another companion's browser.
 - If a browser started by 0.4.x is still open on the profile after the upgrade, `browser_status` reports it as `legacyBrowser`, and `launch_browser` and `open_tab` stop with a clear message instead of opening a second browser. The message names both choices:
   - `stop_browser({ legacy: true })` closes only that old browser, and only when it is verified: the process is alive, its command line has the exact profile argument, and its start time matches the record's `startedAt` within a small tolerance. If anything cannot be read or is unclear, the stop is refused. It never attaches to the old browser.
   - `useNewSlot: true` on `launch_browser` or `open_tab` leaves the old browser alone and opens a fresh browser on the next free profile slot.
@@ -42,7 +52,7 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 
 ### Windows: local debugging port (known gap)
 
-On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
+On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in earlier releases). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
 **Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
 
@@ -165,14 +175,14 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required on `--relay`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off | Take over a relay companion slot another companion holds (logged) |
 
-## Profile slots: automatic fallback when a profile is in use (0.5.0)
+## Profile slots: automatic fallback when a profile is in use
 
 If the dedicated companion profile a browser would open is **already held by a running browser or another live companion**, the companion now starts in the next free numbered profile slot beside it instead of failing: `<profile>-001`, `<profile>-002`, and so on, up to `--max-profile-slots` (default **5**). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
 
 - **Idle folders are reused.** A profile folder left behind by a closed session is not "in use", so the companion keeps using it and your saved companion profile is not abandoned just because the folder exists.
 - **What counts as held:** another live companion server lock, another live companion's slot claim, a Chromium `SingletonLock` or Firefox `lock` whose PID is alive, a live process whose command line names exactly that profile, or a live companion browser marker. Locks left by processes that have exited are stale and ignored.
 - **No racing:** the companion writes its own small claim file (`browser-companion-slot-claim.json`) in the slot before the browser creates its own lock, so two companions starting at the same moment do not pick the same slot.
-- **Firefox (including Snap Firefox):** the shared `~/browser-companion-mcp/firefox-profile` falls back to `~/browser-companion-mcp/firefox-profile-001`, `-002`, and so on. A relay companion and a local companion can therefore each run Firefox side by side. This replaces the 0.4.2 random `firefox-sessions` folder.
+- **Firefox (including Snap Firefox):** the shared `~/browser-companion-mcp/firefox-profile` falls back to `~/browser-companion-mcp/firefox-profile-001`, `-002`, and so on. A relay companion and a local companion can therefore each run Firefox side by side. This replaces the earlier random `firefox-sessions` folder.
 - **Second companion server on the same profile:** it moves to the next free numbered slot instead of being refused. Use `--max-profile-slots 0` to keep the strict single-profile refusal.
 - **Launch still fails on a lock:** if the browser itself reports the profile is locked, the next slot is tried.
 - **All slots held:** the launch fails with a clear error listing the slots in use and how to raise `--max-profile-slots`.
@@ -339,8 +349,8 @@ When you explicitly want an AI to join a tab in your running Chromium-family bro
 The same local protections apply in every transport, because they run inside the companion process on your machine before any data is returned.
 
 **Always (every mode)**
-- **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. Since 0.4.3, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
-- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in `0.5.0-rc.2`.
+- **Dedicated companion profiles only.** The companion launches its own isolated profile (`--user-data-dir`, or `-profile` for Firefox). It never attaches to, reads, or drives your personal browser, cookies, history, saved logins or personal profile; personal profile paths are refused. In earlier releases, when that dedicated profile is held by another running browser or companion, it moves to a numbered slot (`-001` ...), which is also a dedicated companion profile.
+- **Windows local debugging port (known gap).** On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on `127.0.0.1`. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows.
 - **Attach only to its own browser.** A marker in the companion profile, the live PID and the process command line are checked before attaching, so a personal browser with debugging enabled is never attached to.
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
@@ -351,7 +361,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Local mode (`stdio` and `--http`)**
 - `stdio` is only reachable by the local MCP client that started the companion.
-- Both Chromium-family browsers (`--remote-debugging-pipe`, zero TCP ports) and Firefox (exclusive single-session WebDriver BiDi) launch via a detached per-browser holder at `$XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock` (`0700`/`0600` Unix socket + 32-byte token) on Linux and macOS so browsers stay open across companion restarts (Windows named-pipe holder is not in 0.5.0).
+- Both Chromium-family browsers (`--remote-debugging-pipe`, zero TCP ports) and Firefox (exclusive single-session WebDriver BiDi) launch via a detached per-browser holder at `$XDG_RUNTIME_DIR/browser-companion-mcp/<companionId>/<browserKey>/{cdp|bidi}.sock` (`0700`/`0600` Unix socket + 32-byte token) on Linux and macOS so browsers stay open across companion restarts (Windows named-pipe holder is not in this release).
 - `--http` always requires `Authorization: Bearer <token>` (even on loopback), caps sessions (`--http-max-sessions`), and expires idle sessions (`--http-session-ttl-ms`).
 - Each profile folder persists a unique `companionId` (while the server instance lock and profile-slot claim PIDs keep two companions started on the same folder apart) + OS process start time for strict ownership, and confines `screenshot_tab` `savePath` to `<profile>/screenshots` (or `BCM_SCREENSHOT_DIR`). Browser requests from other `Origin` values get `403`.
 - `--instance <name>` gives each bot its own profile folder and port, and numbered profile slots keep companions apart when a profile is held.
@@ -461,7 +471,7 @@ Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to o
 
 ## 5. RippleWeave Family Target Architecture & Security Net v1.1
 
-> **Live vs Target distinction:** Section 4 above documents the **live `v0.5.0`** `mcp-relay-v1` / `e2ee_v1` wire protocol. The requirements below define the **locked RippleWeave / `a.genticly.com` family target architecture** for staging-gated suite integration (tracked in `AG-CR-169`, `AG-CR-170`, and `AG-CR-177`).
+> **Live vs Target distinction:** Section 4 above documents the **live** `mcp-relay-v1` / `e2ee_v1` wire protocol. The requirements below define the **locked RippleWeave / `a.genticly.com` family target architecture** for staging-gated suite integration (tracked in `AG-CR-169`, `AG-CR-170`, and `AG-CR-177`).
 
 - **Option B + `rippleweave_app_base`:** Browser Companion MCP declares closed-enum `required_capabilities` (unknown values fail closed), a canonical-origin path-only `web_fallback` that full-matches `\A/(?!/)(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\z` (Rule 21 `\A`/`\z`, never a bare `$`; rejects bare `/`, `..`, `//`, query strings `?`, and fragments `#`), and a client-compiled native hand-off map — never server-supplied URI schemes or OS intents. Module icons are sanitised outlined-path SVG (32 KB cap; ban `<text>`, `<script>`, `<foreignObject>`, `<image>`, external `href`, `@import`, and inline `on*=`) with an `icon_sha256` digest.
 - **Shared host runtime:** Any shared host runtime loads **first-party modules only**. CI enforces a **dependency and import allowlist**. Untrusted parsers run in a **capped isolate or process** with memory, CPU, and time caps.

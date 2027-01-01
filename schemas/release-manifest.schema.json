@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rippleweave.com/schemas/browser-companion-mcp/release-manifest.schema.json",
+  "title": "Browser Companion MCP release manifest",
+  "description": "Facts generated from the built server by scripts/build_release_manifest.mjs. Docs, server.json and MCP instructions are rendered from this file.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "version", "npm_dist_tag", "npm_install_spec", "tools", "tool_groups", "browsers", "flags", "gnome_helper_version", "support_table"],
+  "properties": {
+    "schema": { "const": "bcm-release-manifest/1" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$" },
+    "npm_dist_tag": { "type": "string", "pattern": "^[a-z][a-z0-9._-]*$" },
+    "npm_install_spec": { "type": "string", "minLength": 1 },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "names"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 },
+        "names": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true }
+      }
+    },
+    "tool_groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["available", "groups", "hidden_by_default"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "hidden_by_default": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "tools", "hidden_by_default"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "tools": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+              "hidden_by_default": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "browsers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["known_keys", "auto_detected", "default_allowed", "firefox", "custom_browser_flag"],
+      "properties": {
+        "known_keys": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "auto_detected": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "default_allowed": { "type": "string" },
+        "custom_browser_flag": { "type": "string" },
+        "firefox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["protocol", "os_default_ignored", "selection"],
+          "properties": {
+            "protocol": { "const": "bidi" },
+            "os_default_ignored": { "type": "boolean" },
+            "selection": { "type": "string" }
+          }
+        }
+      }
+    },
+    "flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["http_bearer_required_on_loopback", "http_bearer_min_length", "allowed_browsers_flag"],
+      "properties": {
+        "http_bearer_required_on_loopback": { "type": "boolean" },
+        "http_bearer_min_length": { "type": "integer", "minimum": 1 },
+        "allowed_browsers_flag": { "type": "string" }
+      }
+    },
+    "gnome_helper_version": { "type": ["integer", "null"], "minimum": 1 },
+    "support_table": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["browser", "engine", "linux", "macos", "windows"],
+        "properties": {
+          "browser": { "type": "string" },
+          "engine": { "type": "string" },
+          "linux": { "type": "string" },
+          "macos": { "type": "string" },
+          "windows": { "type": "string" }
+        }
+      }
+    }
+  }
+}

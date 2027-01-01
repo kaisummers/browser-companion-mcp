@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Browser Companion MCP — Documentation (v0.5.0)</title>
+  <title>Browser Companion MCP — Documentation</title>
   <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -417,7 +417,7 @@
           </span>
           <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
         </span>
-        <span class="badge">v0.5.0</span>
+        <span class="badge"><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></span>
       </a>
       <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span class="nav-burger-arrow" aria-hidden="true">▾</span></button>
       <nav id="doc-nav" aria-label="Documentation sections">
@@ -467,16 +467,16 @@
         tab ownership, automatic privacy stand-off on logins, and true bottom-of-stack background windows.
       </p>
       <div class="code-wrap">
-        <pre><code>npx -y browser-companion-mcp</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp" aria-label="Copy quick start command">Copy</button>
+        <pre><code>npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --></code></pre>
+        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta" aria-label="Copy quick start command">Copy</button>
       </div>
       <p style="margin-bottom:0">
         On Linux GNOME Wayland, install the scoped GNOME Shell Focus Helper v4 once to enable bottom-of-stack
         background windows, arbitrary window stack depth, and priority window raising:
       </p>
       <div class="code-wrap" style="margin-bottom:0">
-        <pre><code>npx browser-companion-mcp install-gnome-helper</code></pre>
-        <button class="copy-btn" type="button" data-copy="npx browser-companion-mcp install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
+        <pre><code>npx -y browser-companion-mcp@beta install-gnome-helper</code></pre>
+        <button class="copy-btn" type="button" data-copy="npx -y browser-companion-mcp@beta install-gnome-helper" aria-label="Copy GNOME helper install command">Copy</button>
       </div>
     </section>
 
@@ -498,7 +498,7 @@
     <section id="background-stack">
       <h2>Background Windows: Bottom of the Window Stack</h2>
       <p>
-        Starting in <strong>v0.5.0</strong>, opening a tab with <code>focusMode: "background"</code> (the default)
+        Starting in an earlier release, opening a tab with <code>focusMode: "background"</code> (the default)
         places the new companion window at the <strong>bottom of the desktop window stack</strong> — the last window
         in stacking order — and keeps it at the bottom as other windows open, focus, or restack. Each new background
         window also goes to the bottom, and background windows are <strong>not minimised</strong> on this path.
@@ -585,9 +585,9 @@
     </section>
 
     <section id="gnome-helper">
-      <h2>GNOME Shell Focus Helper v4 (Linux Wayland)</h2>
+      <h2>GNOME Shell Focus Helper <!-- bcm:generated:gnome-helper-version -->v6<!-- /bcm:generated --> (Linux Wayland)</h2>
       <p>
-        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version 4) exports a small,
+        The bundled GNOME Shell extension (<code>browser-companion-focus@ksdm</code>, version <!-- bcm:generated:gnome-helper-version -->v6<!-- /bcm:generated -->) exports a small,
         scoped session D-Bus interface at <code>/org/gnome/Shell/Extensions/BrowserCompanionFocus</code> with no
         <code>Shell.Eval</code>:
       </p>
@@ -618,30 +618,60 @@
         </tbody>
       </table>
       <p>
-        Upgrading from helper v1 or v2 requires running <code>npx browser-companion-mcp install-gnome-helper</code>
+        Upgrading from helper v1 or v2 requires running <code>npx -y browser-companion-mcp@beta install-gnome-helper</code>
         followed by a one-time desktop log out and log back in (no reboot needed), because GNOME Shell on Wayland
         loads extension updates when the Wayland session starts.
       </p>
     </section>
 
     <section id="getting-started">
-      <h2>Getting Started &amp; How to Install (v0.5.0)</h2>
-      <p>Each box is one copy-paste command chain.</p>
-      <h3>Install from source</h3>
-      <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
+<!-- bcm:generated:getting-started -->
+      <h2>Getting Started &amp; How to Install</h2>
+      <p>Each box is one copy-paste command chain. Browser Companion MCP by rippleweave.com, version 0.5.0.</p>
+      <h3>Install from npm</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta</code></pre></div>
       <h3>Local mode over stdio</h3>
-      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp</code>.</p>
-      <h3>Local mode over HTTP (loopback, bearer token)</h3>
-      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp --http --http-port 3847</code></pre></div>
+      <p>Desktop clients such as Cursor and Claude Desktop start the companion themselves. Point the client's MCP config at <code>npx -y browser-companion-mcp@beta</code>.</p>
+      <h3>Firefox (WebDriver BiDi, explicit selection)</h3>
+      <p>Firefox is not picked automatically when it is the operating system's default browser. Select it explicitly:</p>
+      <div class="code-wrap"><pre><code>{
+  "mcpServers": {
+    "browser-companion": {
+      "command": "npx",
+      "args": ["-y", "browser-companion-mcp@beta", "--browser", "firefox", "--allowed-browsers", "firefox"]
+    }
+  }
+}</code></pre></div>
+      <h3>Local mode over HTTP (loopback, bearer token required, including on 127.0.0.1)</h3>
+      <div class="code-wrap"><pre><code>export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" &amp;&amp; npx -y browser-companion-mcp@beta --http --http-port 3847</code></pre></div>
       <p>The client calls <code>http://127.0.0.1:3847/mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
       <h3>Relay mode with end-to-end encryption</h3>
-      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
-      <h3>GNOME Shell helper v4 on GNOME Wayland</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp install-gnome-helper</code></pre></div>
+      <div class="code-wrap"><pre><code>export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" &amp;&amp; npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey &lt;client-pubkey&gt;</code></pre></div>
+      <h3>GNOME Shell helper v6 on GNOME Wayland</h3>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta install-gnome-helper</code></pre></div>
       <p>Then log out of the desktop and log back in once (no reboot), because GNOME Shell on Wayland loads new extensions when the session starts.</p>
       <h3>See every option</h3>
-      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp --help</code></pre></div>
-      <div>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta --help</code></pre></div>
+      <h3>Optional: install from source</h3>
+      <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm test</code></pre></div>
+<!-- /bcm:generated -->
+      <h3>Browser support</h3>
+<!-- bcm:generated:support-table -->
+      <table>
+        <thead><tr><th>Browser</th><th>Engine</th><th>Linux</th><th>macOS</th><th>Windows</th></tr></thead>
+        <tbody>
+          <tr><td>Google Chrome</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
+          <tr><td>Brave</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
+          <tr><td>Microsoft Edge</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
+          <tr><td>Chromium</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
+          <tr><td>Firefox (standard, ESR, Developer Edition, Nightly)</td><td>WebDriver BiDi</td><td>Explicit selection</td><td>Explicit selection</td><td>Explicit selection</td></tr>
+          <tr><td>Vivaldi</td><td>Chromium (CDP)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td></tr>
+          <tr><td>Opera</td><td>Chromium (CDP)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td></tr>
+          <tr><td>Safari</td><td>WebKit</td><td>Not supported</td><td>Not supported</td><td>Not supported</td></tr>
+        </tbody>
+      </table>
+<!-- /bcm:generated -->
+<div>
       <table>
         <thead><tr><th>Option</th><th>Environment variable</th><th>Default</th></tr></thead>
         <tbody>
@@ -651,7 +681,7 @@
           <tr><td><code>--max-profile-slots &lt;n&gt;</code></td><td><code>BCM_MAX_PROFILE_SLOTS</code></td><td><code>5</code> (<code>0</code> disables, range <code>0</code>-<code>99</code>)</td></tr>
           <tr><td><code>--instance &lt;name&gt;</code></td><td><code>BCM_INSTANCE</code></td><td>none</td></tr>
           <tr><td><code>--port &lt;n&gt;</code></td><td><code>BROWSER_COMPANION_PORT</code></td><td><code>9222</code> (Firefox BiDi; <code>0</code> = auto)</td></tr>
-          <tr><td><code>--cdp-port &lt;n&gt;</code></td><td><code>BCM_CDP_PORT</code></td><td>unset — default on Linux/macOS is the detached per-browser Unix-socket holder (<code>&lt;companionId&gt;/&lt;browserKey&gt;/{cdp|bidi}.sock</code>, <code>0700</code>/<code>0600</code> + 32-byte token) for both Chromium (<code>--remote-debugging-pipe</code>, zero TCP ports) and Firefox (exclusive BiDi session holder); Windows named-pipe holder is not in 0.5.0. <strong>Warning:</strong> setting <code>--cdp-port</code> opens a local control port other local programs can reach.</td></tr>
+          <tr><td><code>--cdp-port &lt;n&gt;</code></td><td><code>BCM_CDP_PORT</code></td><td>unset — default on Linux/macOS is the detached per-browser Unix-socket holder (<code>&lt;companionId&gt;/&lt;browserKey&gt;/{cdp|bidi}.sock</code>, <code>0700</code>/<code>0600</code> + 32-byte token) for both Chromium (<code>--remote-debugging-pipe</code>, zero TCP ports) and Firefox (exclusive BiDi session holder); Windows named-pipe holder is not in this release. <strong>Warning:</strong> setting <code>--cdp-port</code> opens a local control port other local programs can reach.</td></tr>
           <tr><td><code>--headless</code> / <code>--headed</code></td><td><code>BROWSER_COMPANION_HEADLESS=1</code></td><td>headed</td></tr>
           <tr><td><code>--tack</code></td><td><code>BCM_TACK=1</code></td><td>off</td></tr>
           <tr><td><code>--allow-unsafe-urls</code></td><td><code>BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1</code></td><td>off</td></tr>
@@ -688,7 +718,7 @@
     <section id="profile-slots">
       <h2>Profile Slots: Automatic Fallback When a Profile Is in Use</h2>
       <p>
-        Starting in <strong>v0.5.0</strong>, if the dedicated companion profile a browser would open is already held by a
+        Starting in an earlier release, if the dedicated companion profile a browser would open is already held by a
         running browser or another live companion, the companion starts in the next free numbered profile slot beside it
         instead of failing: <code>&lt;profile&gt;-001</code>, <code>&lt;profile&gt;-002</code>, and so on, up to
         <code>--max-profile-slots</code> (default <strong>5</strong>). This works the same for Brave, Chrome, Chromium, Edge and Firefox.
@@ -728,7 +758,7 @@
         <li><strong>Strict tab ownership.</strong> Only tabs opened through <code>open_tab</code> can be read, driven or closed; <code>set_window_stack</code> acts only on exclusively companion-owned windows.</li>
         <li><strong>Privacy stand-off.</strong> On password, MFA/OTP, CAPTCHA, Cloudflare Access and sign-in screens, reads, screenshots and input are refused until you finish.</li>
         <li><strong>Loopback-only browser control</strong> on <code>127.0.0.1</code>.</li>
-        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows in <code>0.5.0</code>.</li>
+        <li><strong>Windows local debugging port (known gap).</strong> On Windows the Unix-socket holder is not available, so Chromium-family browsers use port mode on <code>127.0.0.1</code>. Other programs running as the same user can reach that local debugging port. This remains a known gap on Windows.</li>
         <li><strong>Firefox BiDi holder.</strong> Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.</li>
         <li><strong>Scoped uploads.</strong> <code>upload_file</code> only reads regular files inside one allowed upload directory (<code>--upload-dir</code> / <code>BCM_UPLOAD_DIR</code>, or the OS default). The active directory is named in the startup log, the tool description, and every rejection.</li>
         <li><strong>Browser allowlist</strong> through <code>--allowed-browsers</code> / <code>BCM_ALLOWED_BROWSERS</code>; only the primary browser is allowed by default.</li>
@@ -737,7 +767,7 @@
       <h3>Local mode (<code>stdio</code> and <code>--http</code>)</h3>
       <ul>
         <li><code>stdio</code> is reachable only by the local MCP client that started the companion.</li>
-        <li><code>--http</code> binds to <code>127.0.0.1</code> by default. <code>--require-auth</code> requires a bearer token, and a non-loopback bind always enforces bearer auth. Other browser origins get <code>403</code>.</li>
+        <li><code>--http</code> binds to <code>127.0.0.1</code> by default. A bearer token is <!-- bcm:generated:http-bearer -->required, including on 127.0.0.1<!-- /bcm:generated -->. Other browser origins get <code>403</code>.</li>
         <li><code>--instance &lt;name&gt;</code> gives each bot its own profile folder and port, and profile slots keep companions apart when a profile is held.</li>
       </ul>
       <h3>Relay mode (<code>--relay</code>)</h3>
@@ -752,20 +782,20 @@
       <h2>AI-Optimised Markdown Documentation</h2>
       <p>For agent and LLM consumption, the companion Markdown documentation lives alongside this page:</p>
       <ul>
-        <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live v0.5.0 + locked RippleWeave family target)</li>
-        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (39 MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
+        <li><a href="./LLM_TLDR.md">docs/LLM_TLDR.md</a> — concise AI-optimised TL;DR (live runtime + locked RippleWeave family target)</li>
+        <li><a href="./API.md">docs/API.md</a> &amp; <a href="./api.html">docs/api.html</a> — separate API Reference (<!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP tools + Option B module &amp; DPoP/<code>X-Org-Id</code> contract)</li>
         <li><a href="./SECURITY.md">docs/SECURITY.md</a> &amp; <a href="./security.html">docs/security.html</a> — Security &amp; Key Exchange (live <code>e2ee_v1</code>, target HPKE Base P-256, <code>wake_id</code>, transparency log, Security Net v1.1)</li>
         <li><a href="../README.md">README.md</a> — full overview, flags, transport modes, and tool table</li>
         <li><a href="./INTEGRATION.md">docs/INTEGRATION.md</a> — MCP integration, background stacking contract, and recovery rules</li>
         <li><a href="./HELP.md">docs/HELP.md</a> — user FAQ, visual indicators, and GNOME Wayland helper setup</li>
         <li><a href="./BRAND.md">docs/BRAND.md</a> &amp; <a href="./brand.html">docs/brand.html</a> — locked Guided Cursor v20 logo specification &amp; guide</li>
-        <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history including v0.5.0</li>
+        <li><a href="../CHANGELOG.md">CHANGELOG.md</a> — release history</li>
       </ul>
     </section>
   </main>
 
   <footer>
-    Browser Companion MCP v0.5.0 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
+    Browser Companion MCP <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a>
   </footer>
 
   <script>
