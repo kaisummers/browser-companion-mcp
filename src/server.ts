@@ -557,6 +557,31 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
   }, async ({ grant_id }) =>
     run(companion, async () => json(await companion.end_user_browser_session(grant_id))));
+  server.registerTool("record_script", {
+    title: "Record owned-tab actions as a replayable JSON script",
+    description: "Start, stop, save, check status, or list plain JSON run scripts of actions taken in an owned tab. Password fields and any field on a privacy-locked page are never saved and are kept as 'person enters this'. Scripts are confined to <profile>/scripts (or BCM_SCRIPT_DIR).",
+    inputSchema: {
+      targetId,
+      action: z.enum(["start", "stop", "status", "save", "list"]),
+      name: z.string().min(1).max(120).optional().describe("Optional readable name for the recorded run script."),
+      save_path: z.string().min(1).optional().describe("Relative filename (e.g. 'flow.json') or path inside <profile>/scripts."),
+      keep_typed_text: z.boolean().optional().describe("Keep typed text in the recording. Default false: typed text is dropped and the step is kept as person enters this."),
+    },
+  }, async ({ targetId, action, name, save_path, keep_typed_text }) =>
+    run(companion, async () => json(await companion.record_script(targetId, { action, name, save_path, keep_typed_text })), { targetId }));
+
+  server.registerTool("replay_script", {
+    title: "Replay a saved JSON run script without the AI",
+    description: "Run a saved JSON run script from <profile>/scripts (or an inline script object) on an owned tab without AI involvement. Stops cleanly at the first step that no longer matches, hits a 'person enters this' step, or hits a privacy-locked page, reporting the exact step.",
+    inputSchema: {
+      targetId,
+      script_path: z.string().min(1).optional().describe("Relative filename or path inside <profile>/scripts."),
+      script: z.record(z.unknown()).optional().describe("Optional inline run script JSON object."),
+      stop_on_error: z.boolean().optional().describe("Stop at the first failing step (default true)."),
+      step_delay_ms: z.number().int().min(0).max(5000).optional().describe("Optional pause between steps in milliseconds."),
+    },
+  }, async ({ targetId, script_path, script, stop_on_error, step_delay_ms }) =>
+    run(companion, async () => json(await companion.replay_script(targetId, { script_path, script, stop_on_error, step_delay_ms, ...(serverOptions.max_tool_wait_ms !== undefined ? { max_duration_ms: serverOptions.max_tool_wait_ms } : {}) })), { targetId }));
   // AG-CR-111: freeze the loaded tool set for this server (tools/list and tools/call).
   apply_tool_group_filter(server, config.tool_groups ?? DEFAULT_TOOL_GROUPS);
 

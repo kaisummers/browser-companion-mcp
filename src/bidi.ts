@@ -953,6 +953,28 @@ export class BidiProtocolAdapter implements ProtocolClient {
         return { result: { value: deserializeRemoteValue(res.result) } } as T;
       }
 
+      case "BCM.inspectElementShadow": {
+        const context = String(params.frameId ?? sessionId ?? "");
+        const expression = String(params.expression ?? "null");
+        const res = await this.raw.send<any>("script.evaluate", {
+          expression,
+          target: { context },
+          awaitPromise: false,
+          resultOwnership: "none",
+          serializationOptions: { maxDomDepth: 2, includeShadowTree: "all" },
+        }, timeoutMs);
+        if (res?.exceptionDetails || res?.type === "exception" || !res?.result || res.result.type !== "node") {
+          return { found: false, has_shadow: true, shadow_mode: "closed", unverified: true } as T;
+        }
+        const node_val = res.result.value;
+        const shadow_root = node_val && typeof node_val === "object" ? node_val.shadowRoot ?? null : null;
+        return {
+          found: true,
+          has_shadow: Boolean(shadow_root && shadow_root.type === "node"),
+          shadow_mode: shadow_root?.value?.mode ?? null,
+        } as T;
+      }
+
       case "BCM.closedShadowPrivate": {
         // AG-INC-048: browser-side serialization of the document including closed shadow roots.
         const context = String(params.frameId ?? sessionId ?? "");
@@ -1244,6 +1266,7 @@ export class BidiProtocolAdapter implements ProtocolClient {
       case "Page.addScriptToEvaluateOnNewDocument": {
         await this.raw.send("script.addPreloadScript", {
           functionDeclaration: "() => { " + String(params.source ?? "") + "; }",
+          ...(typeof params.worldName === "string" && params.worldName ? { sandbox: params.worldName } : {}),
         }, timeoutMs);
         return {} as T;
       }
