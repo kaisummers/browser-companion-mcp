@@ -49,7 +49,7 @@ npx -y browser-companion-mcp@beta
 
 The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `latest`, which stays on `0.2.0`. **Ubuntu, macOS, and Windows** all pass 6/6 in GitHub Actions CI. The pre-release checks passed 110/110 on Windows and macOS, and Linux desktop verification covers Brave, Chrome, and Firefox.
 
-### Upgrading to 0.6.0-beta.1
+### Upgrading: deny-sites rules
 
 - Upgrade note: these --deny-sites rules were accepted before and now stop the companion at startup with exit status 1: a host followed by a path (`bank.test/login`), a host followed by a port (`bank.test:443`), a wildcard scheme (`*://bank.test/*`), and rules with a user-information prefix (`user@bank.test`, `https://user@bank.test/`), as well as hosts with empty labels. Replace them with a host (`bank.test`), a subdomain wildcard (`*.bank.test`), or an HTTP(S) URL without user information; the startup error names the rule and the reason. For a URL containing user information, remove the `user:pass@` part and keep the host: for example, change `https://user:x@bank.com/` to `https://bank.com/`.
 - The previously accepted rule `*.` no longer blocks sites written with a trailing dot; use a host rule such as `bank.test`, which blocks both `bank.test` and `bank.test.`.
