@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultExecFile, type ExecFileFn } from "./window-focus.js";
+import { defaultExecFile, get_gnome_helper_version_os, isLinuxWayland, type ExecFileFn } from "./window-focus.js";
 
 export const GNOME_HELPER_UUID = "browser-companion-focus@ksdm";
 export const GNOME_HELPER_OBJECT_PATH = "/org/gnome/Shell/Extensions/BrowserCompanionFocus";
@@ -179,5 +179,73 @@ export async function uninstallGnomeHelper(opts: {
     uninstalled: true,
     targetDir,
     message: `Uninstalled GNOME Wayland Focus Helper (${GNOME_HELPER_UUID}) from ${targetDir}.\n`,
+  };
+}
+
+export interface GnomeHelperVersionStatus {
+  applicable: boolean;
+  bundled_version: number;
+  installed_version: number;
+  up_to_date: boolean;
+  upgrade_warning?: string;
+}
+
+/** AG-CR-201: Read the bundled GNOME Focus Helper version from gnome-extension/.../metadata.json (currently v6). */
+export function bundled_gnome_helper_version(): number {
+  try {
+    const raw = fs.readFileSync(path.join(bundledGnomeExtensionDir(), "metadata.json"), "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === "number" && Number.isInteger(parsed.version) && parsed.version > 0) {
+      return parsed.version;
+    }
+  } catch { /* fallback below */ }
+  return 6;
+}
+
+/**
+ * AG-CR-201: Probe the running GNOME Shell Focus Helper via Ping() and compare against bundled metadata.json version.
+ * Returns a clear upgrade warning with install-gnome-helper + Wayland logout/login note when outdated or missing.
+ */
+export async function check_gnome_helper_status(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  get_version?: (o: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv }) => Promise<number>;
+} = {}): Promise<GnomeHelperVersionStatus> {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const bundled_version = bundled_gnome_helper_version();
+
+  if (!isLinuxWayland(platform, env)) {
+    return {
+      applicable: false,
+      bundled_version,
+      installed_version: 0,
+      up_to_date: true,
+    };
+  }
+
+  const probe = opts.get_version ?? get_gnome_helper_version_os;
+  const installed_version = await probe({ platform, env }).catch(() => 0);
+
+  if (installed_version >= bundled_version) {
+    return {
+      applicable: true,
+      bundled_version,
+      installed_version,
+      up_to_date: true,
+    };
+  }
+
+  const upgrade_warning =
+    installed_version > 0
+      ? "GNOME Shell Focus Helper v" + installed_version + " is outdated (bundled: v" + bundled_version + "); background browser windows may steal focus. Upgrade with `browser-companion-mcp install-gnome-helper`, then log out and back in to GNOME Wayland."
+      : "GNOME Shell Focus Helper v" + bundled_version + " is not active in this Wayland session. Install it with `browser-companion-mcp install-gnome-helper`, then log out and back in to GNOME Wayland.";
+
+  return {
+    applicable: true,
+    bundled_version,
+    installed_version,
+    up_to_date: false,
+    upgrade_warning,
   };
 }

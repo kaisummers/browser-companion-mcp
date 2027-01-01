@@ -1,5 +1,7 @@
 # browser-companion-mcp
 
+Browser Companion MCP — locked logo: Variant 2 · Guided Cursor, signed `by rippleweave.com`. See [docs/BRAND.md](docs/BRAND.md) (AI-optimised) and [docs/brand.html](docs/brand.html) (human-readable).
+
 A small, standalone [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants
 (local desktop clients such as Cursor and Claude Desktop, and remote agents such as Grok Bot)
 safe, structured control over a **dedicated local browser window**: Chromium-family browsers (Brave, Google Chrome,
@@ -35,7 +37,7 @@ npm install
 npm run build
 ```
 
-Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`).
+Or from npm: `npm install -g browser-companion-mcp` (or run it with `npx -y browser-companion-mcp`). That installs npm `latest` (`0.2.0`). For the `0.5.0-rc.2` release candidate, use `browser-companion-mcp@beta` instead (see below).
 
 ## 0.5.0-rc.2 (release candidate)
 
@@ -59,6 +61,10 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
+**Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+When the optional Windows named-pipe holder is enabled, cdp.token is stored so only the current user and SYSTEM can read it. Other programs running as the same user can still read that token.
+
+
 ## Getting started (0.5.0)
 
 Each block below is one copy-paste command chain.
@@ -74,7 +80,7 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
   "mcpServers": {
     "browser-companion": {
       "command": "npx",
-      "args": ["-y", "browser-companion-mcp"]
+      "args": ["-y", "browser-companion-mcp@beta"]
     }
   }
 }
@@ -82,25 +88,35 @@ git clone <repository-url> browser-companion-mcp && cd browser-companion-mcp && 
 
 **Local mode over HTTP (loopback, bearer token required)**
 ```bash
-export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp --http --http-port 3847
+export BCM_AUTH_TOKEN="$(openssl rand -base64 32)" && npx -y browser-companion-mcp@beta --http --http-port 3847
 ```
 The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`.
 
 **Relay mode with end-to-end encryption (remote clients)** — store the relay token in your keyring once, then:
 ```bash
-export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
+export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
 **GNOME Shell helper v4 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
-npx -y browser-companion-mcp install-gnome-helper
+npx -y browser-companion-mcp@beta install-gnome-helper
 ```
 Then log out of the desktop and log back in once (no reboot). GNOME Shell on Wayland loads new extensions when the session starts.
 
 **See every option**
 ```bash
-npx -y browser-companion-mcp --help
+npx -y browser-companion-mcp@beta --help
 ```
+
+## Multi-tab workflow (Chromium)
+
+To put several tabs in **one** bot-owned window on a Chromium-family browser (Brave, Chrome, Chromium, Edge):
+
+1. Launch with the Tab Groups helper enabled. It is on by default; pass `--tab-groups` to override `BROWSER_COMPANION_TAB_GROUPS=0`. Do not use `--no-tab-groups` if you need multiple tabs in one window and want them shown in the same tab group.
+2. Open the first tab with `open_tab` and keep its returned `targetId`.
+3. Open each later tab with `open_tab` using `newWindow: false`, `windowTargetId: "<first tab's targetId>"`, and the same `tag` as the first tab.
+4. Check each later result: `windowCreated` is `false`, `confirmedWindowId` matches the first tab's `confirmedWindowId`, and `tabGroup.groupId` matches the first tab's `tabGroup.groupId` (`tabGroup.grouped` is `true`).
+5. **Using the same `tag` alone does not mean the tabs share a window.** A `tag` only labels the tab group and selects tabs for `close_tabs_by_tag`. Without `windowTargetId`, `open_tab` opens a new window, and `newWindow: false` on its own is treated the same way (unless `--tack` is set). `windowTargetId` must name a tab in a window that the calling agent opened.
 
 ## MCP client configuration
 
@@ -156,7 +172,7 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 - Uses subprotocol `mcp-relay-v1` and `Authorization: Bearer <token>`.
 - Refuses cleartext `ws://` on non-loopback hosts.
 - Reconnects with exponential backoff and stops cleanly on permanent auth/revocation close codes (`4001`, `4003`, `4004`, `1008`).
-- With `--e2ee`, all MCP payloads are encrypted with `e2ee_v1` (X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and plaintext `mcp_request` frames are refused. `--e2ee` on `--relay` also requires `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) holding the MCP client's public key; without it the companion stops at startup. The pin matters because the key exchange passes through the relay: only a pinned client key lets the companion be sure it is talking to that client. Without a pin, encryption alone cannot rule out a relay that answers the key exchange itself.
+- Relay mode always encrypts MCP payloads (`e2ee_v1` / `e2ee_v2`: X25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic 96-bit nonces and replay protection) and refuses plaintext `mcp_request` frames. `--e2ee` is optional because `--relay` implies encryption. `--relay` requires `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) holding the MCP client's public key; without it the companion stops at startup. `BCM_E2EE=0` is refused. There is no off switch. The pin matters because the key exchange passes through the relay: only a pinned client key lets the companion be sure it is talking to that client. Without a pin, encryption alone cannot rule out a relay that answers the key exchange itself. That companion-side pin does not pin the companion's key on the client. Relay confidentiality for the client's requests also needs the client to pin the companion's public key, obtained out of band. Without that client-side pin, a relay could substitute the companion key and read those requests. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` to connect with a pinned companion identity key (rotate the companion's lasting identity key only with `browser-companion-mcp rotate-identity --confirm`). Clients that do not pin the companion key are unsupported and unsafe. Never use the relay status field `companionPubKey` as the pin.
 - The companion keeps its record of used messages across repeated key exchanges, so re-sending the client's key does not make an earlier encrypted message acceptable again. The record holds the last 10,000 messages of the running process.
 
 ## Configuration
@@ -176,6 +192,8 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--allow-unsafe-urls` | `BROWSER_COMPANION_ALLOW_UNSAFE_URLS=1` | off (only `http://`/`https://`) |
 | `--label <name>` | `BROWSER_COMPANION_LABEL` | `Agent` (shown in owned tab titles and Tab Groups) |
 | `--agent-name <name>` | `BCM_AGENT_NAME` | auto-detected calling-agent brand (cursor badge; tab titles/groups unless `--label` is explicit) |
+| `--agent-icon <png>` | `BCM_AGENT_ICON` | none (monogram) | Local PNG icon for the configured agent on the cursor badge and hand-over banner (max 256 KiB, max 512 x 512) |
+| `--agent-icon-sha256 <hex>` | `BCM_AGENT_ICON_SHA256` | none | Require the `--agent-icon` file to match this SHA-256 |
 | `--group-color <color>` | `BROWSER_COMPANION_GROUP_COLOR` | `blue` (`grey`, `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`) |
 | `--no-tab-groups` | `BROWSER_COMPANION_TAB_GROUPS=0` | enabled (loads the minimal bundled MV3 Tab Groups helper extension; Chromium-family only, skipped on Firefox) |
 | `--tab-groups` | – | enabled (explicitly enables the Tab Groups helper, overriding `BROWSER_COMPANION_TAB_GROUPS=0`) |
@@ -194,12 +212,13 @@ browser-companion-mcp --relay wss://your-relay.example/connect --e2ee --e2ee-pee
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only |
 | `--relay <wss-url>` | `BCM_RELAY_URL` | none (outbound `wss://` relay; `ws://` loopback-only) |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` | none (falls back to `--token`) |
-| `--e2ee` | `BCM_E2EE=1` | off (enables `e2ee_v1` X25519 + HKDF-SHA256 + AES-256-GCM; on `--relay` needs `--e2ee-peer-pubkey`) |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required with `--e2ee` on `--relay`; implies `--e2ee`) |
+| `--e2ee` | `BCM_E2EE=1` | optional on `--relay`, where encryption is always on; local mode keeps the previous meaning. `BCM_E2EE=0` is refused in relay mode |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (pins the client's 32-byte X25519 pubkey; required on `--relay`) |
+| `--e2ee-require-v2` | `BCM_E2EE_REQUIRE_V2=1` (`true`/`yes`) | off (P): require `e2ee_v2` on `--relay` and reject legacy `e2ee_v1` from the first frame. Even when off, a session that authenticates `e2ee_v2` is pinned to `e2ee_v2` and refuses later `e2ee_v1` frames, including after re-key |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off (a companion waits while another companion holds the relay slot) |
 | `--control-unopened-windows` | `BCM_CONTROL_UNOPENED_WINDOWS=1` | off (stop and stale recovery do not act on a Firefox on a companion profile this companion did not launch) |
 | `--tack` | `BCM_TACK=1` (`BROWSER_COMPANION_TACK`) | off (`open_tab` opens a new window unless it names an owned window) |
-| – | `BCM_UPLOAD_DIRS` | none (extra folders `upload_file` may read from, besides `<profile>/companion-uploads`) |
+| `--upload-dir <path>` | `BCM_UPLOAD_DIR` | OS default upload directory (see below). `upload_file` reads only from this one directory. |
 | `-h`, `--help` | – | show every option |
 
 ## Secret hygiene (relay & HTTP tokens)
@@ -263,7 +282,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes 34 MCP tools:
+The server exposes 43 MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -290,19 +309,24 @@ The server exposes 34 MCP tools:
 | `press_key` | Press a key with optional `modifiers` |
 | `evaluate_page` | Evaluate a JS expression inside an owned tab and return its JSON result (refuses unowned tabs) |
 | `extract_page` | Structured DOM extraction: url, title, text, headings, links, form fields, interactive elements with short refs (`e1`, `e2`, ...), selectors, and boxes |
-| `screenshot_tab` | PNG/WebP screenshot (viewport, `fullPage`, or single element by `ref`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`) |
+| `screenshot_tab` | PNG/WebP screenshot (viewport, `fullPage`, or single element by `ref`), returned as MCP image content; optional `savePath` (confined to `<profile>/screenshots` or `BCM_SCREENSHOT_DIR`); optional `region` and `scale` for a close-up |
 
 | `wait_for` | Wait for a `selector` state (`visible`, `enabled`, `hidden`, `gone`), `text`, `urlContains`, `urlChanged` or `settled`, with `timeoutMs`; reports met/unmet conditions |
 | `set_handover` | Advisory on-page banner: `working`, `your_turn` (+ `message`) or `clear` |
 | `wait_for_user` | Wait until the URL changes (or contains `urlContains`) after handing over |
 | `fill_form` | Fill fields (`selector`/ref or `label`; `value`/`checked`) without submitting; per-field `set` / `rejected` / `not found` with read-back |
 | `get_console_logs` | Console messages and page errors of an owned tab (`level`, `contains`, `limit`, `clear`) |
+| `add_network_mock` | Answer matching `http(s)` requests on an owned tab with local test data (`url_pattern`, `method`, `action` `"fulfill"`/`"block"`, `status`, `headers`, `content_type`, `body`, `body_base64`, `delay_ms`, `error_reason`). Scoped to the owned tab, honours the privacy lock, and clears on tab close |
+| `list_network_mocks` | List active network mock/block rules and hit counts for an owned tab |
+| `clear_network_mocks` | Remove one network mock rule by `rule_id`, or clear all rules for an owned tab and disable interception |
 | `get_network_logs` | Network requests of an owned tab: method, URL, status, duration (`urlContains`, `method`, status range, `failedOnly`, `limit`, `clear`) |
 | `handle_dialog` | Report the open JavaScript dialog, or `accept` / `dismiss` it (optional `promptText`) |
-| `upload_file` | Set files on a file input; only from `<profile>/companion-uploads` or `BCM_UPLOAD_DIRS` |
+| `upload_file` | Set files on a file input; only regular files inside the allowed upload directory (`--upload-dir` / `BCM_UPLOAD_DIR`, or the OS default) |
 | `get_downloads` | Downloads of an owned tab in `<profile>/companion-downloads` with state and path |
 | `set_viewport` | Phone-size viewport emulation (`preset` or `width`/`height`, `deviceScaleFactor`, `mobile`, `touch`, `orientation`, `reset`) |
+| `set_emulation` | Per-tab emulation overrides: `location`, `timezone`, `language`, `color_scheme`, `reduced_motion`, `offline`, or `reset: true` (Firefox reports unsupported media settings cleanly) |
 | `recording` | Optional local recording of an owned tab as PNG frames (`start`, `stop`, `status`) |
+| `find_element` | Find elements in an owned tab by a plain description; ranked selectors, says when nothing matches, never returns field values |
 
 Element references (`AG-CR-108`): `extract_page` assigns every visible interactive element, link, and form field a short ref (`e1`, `e2`, ...) tied to the page's current generation and DOM version. `click`, `move_mouse`, `type_text`, `fill_form`, `drag` (`from_ref`/`to_ref`), `scroll`, `wait_for`, and `screenshot_tab` all accept `ref` alongside `selector` and `x`/`y`. If the page navigates or mutates, a stale ref fails closed with `"page changed, read it again"` instead of clicking the wrong element. Actions also accept `read_after: "full" | "diff" | "off"` (or startup `--read-after` / `BCM_READ_AFTER`) to return a size-capped compact read-out (roles, names, states, fresh refs — never password/card values) or only what changed. `extract_page` also returns `frames` and `shadowHosts` (`shadow=`, `frame=`, `xframe=` selectors).
 
@@ -370,16 +394,17 @@ Calling agents follow a 1-retry-then-stand-down protocol: when `canStopOwnedBrow
 On Ubuntu / GNOME Wayland (GNOME Shell 45–51), Wayland's `xdg-activation` security model blocks background native-Wayland browsers from raising their windows above another app without compositor cooperation. `browser-companion-mcp` ships with two complementary mechanisms:
 
 1. **Option A — Scoped GNOME Shell Focus Helper (true cross-browser OS window raising):**
-   Install the bundled minimal GNOME Shell extension (v3 — exports only `Ping()`, `ActivateWindow(pid, titleHint)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
+   Install the bundled minimal GNOME Shell extension (v6 — exports only `Ping()`, `ActivateWindow(pid, browserToken)`, `KeepBehind(pid, milliseconds)`, and `SetWindowStack(pid, titleHint, depth)` on the session bus — **no `Shell.Eval`**):
    ```bash
-   npx browser-companion-mcp install-gnome-helper
+   npx browser-companion-mcp@beta install-gnome-helper
    ```
    - **One-time desktop log out & log back in required:** GNOME Shell on Wayland only scans newly installed local extensions when a Wayland session starts.
    - **No reboot or computer restart is required.**
    - Remove anytime with:
      ```bash
-     npx browser-companion-mcp uninstall-gnome-helper
+     npx browser-companion-mcp@beta uninstall-gnome-helper
      ```
+   - **Foreground opens (AG-INC-047):** on GNOME Wayland, `open_tab` with `focusMode: "foreground"` (or `focus: true`) calls `ActivateWindow` after the tab loads, for a new window and for a new tab in an existing window, and reports `window_raised`. Background opens never activate a window. If the browser PID is unknown, the companion sends PID 0 with only the exact lowercase browser token (never a page title), and helper v6 matches that browser by exact WM_CLASS, refusing if matching windows belong to more than one process. A known PID that matches no window is never retried with PID 0. The helper never returns window titles. After installing helper v6, log out and back in so GNOME Shell loads it.
 2. **Option B — Native Desktop Notifications (immediate fallback, zero logoff):**
    If the GNOME helper is not installed or not yet loaded, `focus_tab` automatically sends an urgent `org.freedesktop.Notifications` desktop notification ("Priority task ready in Brave/Chrome/Firefox") immediately with zero logoff. Privacy-locked tabs never leak their titles into D-Bus or notification bodies.
 
@@ -408,6 +433,23 @@ browser-companion-mcp --max-profile-slots 10
 BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
 ```
 
+## Opt-in user-browser session mode (AG-CR-131)
+
+Isolated companion profiles and owned-tabs-only remain the secure default: at rest, no tab in your personal browser is visible, listed, or controllable.
+
+When you explicitly want an AI to join a tab in your running Chromium-family browser (Chrome, Brave, Edge, Chromium) **without restarting** `browser-companion-mcp`:
+
+1. Load the opt-in MV3 extension from `extension/user-session-bridge/` and register the local Native Messaging host (zero open TCP ports, OS-verified extension ID):
+   `browser-companion-mcp install-native-host --extension-id <32-char-extension-id>`
+2. Ask the AI to join your session. It calls `request_user_browser_session`, which issues a single-use challenge and a **6-digit visual confirmation code** (90s TTL, 3-failure lockout).
+3. In the extension popup, check the requested site origin (shown in punycode-safe ASCII form), **type the 6-digit code the AI showed you** into the code field (the popup never fills it in for you), keep **"This tab only"** (default, 15m TTL) or select specific tab(s), and click **Accept AI into browser session** (or **Deny**). The request is bound to the tab and origin that were active when it arrived, and an expired request (90s) is refused.
+4. **Hard guardrails:** Every granted tab is **origin-locked** (navigating to another origin or internal scheme like `chrome://` or `file://` immediately auto-revokes and detaches `chrome.debugger`), restricted to a static deny-by-default CDP allowlist (no cookies/storage/Target/Browser/WebAuthn/Fetch/file-input/Runtime.enable), protected by the **privacy lock** on login/MFA/payment/CAPTCHA pages, and instantly revocable via `end_user_browser_session`, the popup **Revoke / Disconnect** button, closing the tab, or dismissing Chrome's debugger infobar.
+   - **No raw JavaScript on your tabs:** arbitrary `Runtime.evaluate` is hard-denied on granted user tabs. The AI can only use named, fixed read operations through `user_browser_tab_action`: `read_page_summary`, `read_visible_text`, and `read_safe_elements`. These run fixed extension-side scripts that never read cookies, `localStorage`, `sessionStorage`, or form-field values, and they reject any expression or execution-context argument.
+   - **Checked inside the extension before every command:** the extension service worker enforces the privacy lock and `--deny-sites` itself, and fails closed (it refuses commands until the native host has sent the configured deny list). It checks both the current URL and any pending navigation (`pendingUrl`), re-checks the origin right after each command and discards the result and revokes the grant if the origin changed, refuses all `DOM.*` commands (which could expose hidden input values), and refuses screenshots and frame-tree reads while the page contains a cross-origin subframe.
+   - **Survives extension sleep:** grants are reloaded from `chrome.storage.session` whenever an alarm, tab/debugger event, or message arrives; expired grants and grants whose debugger is gone are detached and the cleaned state is saved.
+   - **Local link:** the MCP server reaches the extension through the Native Messaging host over an authenticated `0600` local socket with a per-session 256-bit token; IPC lines are capped at 1 MiB, and group- or world-writable host binaries are refused.
+5. **Firefox:** returns `"not supported yet"` — Firefox does not allow an extension to attach a debugger to an existing personal tab without restarting Firefox; use the isolated companion Firefox window instead.
+
 ## Security model
 
 - **Profile isolation.** The browser always runs with a dedicated profile (`--user-data-dir`, or `-profile` for Firefox). Paths that are, contain,
@@ -435,8 +477,8 @@ BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
   `innerHTML`, or screenshots) — the MCP server locks the tab (`privacyLocked: true`). While locked, all
   content-reading and input tools (`extract_page`, `screenshot_tab`, `evaluate_page`, `click`, `drag`,
   `move_mouse`, `scroll`, `type_text`, `press_key`) are hard-refused at the server layer. The active viewport
-  border fades out, the bot cursor hides, and the hourglass is replaced by a padlock (`🔒` title prefix +
-  SVG padlock favicon) so the user can type safely. Use `wait_for_privacy_release` (metadata-only polling) to
+  border fades out and the bot cursor hides. The locked or verification page is left as the site rendered it:
+  BCM does not add a padlock title prefix or favicon, and any earlier BCM title/favicon label is removed. Use `wait_for_privacy_release` (metadata-only polling) to
   resume automatically once the user navigates away.
 - **Active-action fading viewport border.** Whenever the assistant is actively interacting with an owned tab
   (mouse move, click, drag, typing, key press, or `set_tab_working`), a non-blocking (`pointer-events: none`)
@@ -460,7 +502,7 @@ The same local protections apply in every transport, because they run inside the
 - **Strict tab ownership.** Only tabs the companion opened through `open_tab` can be read, driven or closed. Window tools such as `set_window_stack` act only on exclusively companion-owned windows.
 - **Privacy stand-off.** On password, MFA/OTP, CAPTCHA/Turnstile, Cloudflare Access and sign-in screens the tab is locked and content reads, screenshots and input are refused until you finish.
 - **Loopback-only browser control.** CDP and WebDriver BiDi listen on `127.0.0.1` only.
-- **Uploads are scoped.** `upload_file` only reads from `<profile>/companion-uploads` or folders you list in `BCM_UPLOAD_DIRS`.
+- **Uploads are scoped.** `upload_file` only reads regular files inside one allowed upload directory, set with `--upload-dir` or `BCM_UPLOAD_DIR`. When neither is set, the default is `$XDG_DATA_HOME/browser-companion-mcp/uploads` on Linux (`~/.local/share/browser-companion-mcp/uploads` when `XDG_DATA_HOME` is unset), `~/Library/Application Support/browser-companion-mcp/uploads` on macOS, and `%LOCALAPPDATA%\browser-companion-mcp\uploads` on Windows. The default directory is created with mode `0700` if it is missing. Paths are canonicalised with `realpath`; traversal, symlinks that escape the directory, and non-regular files are refused. Every rejection, the startup log, and the `upload_file` tool description name the active upload directory.
 - **Browser allowlist.** By default only the primary browser is allowed; `--allowed-browsers` / `BCM_ALLOWED_BROWSERS` opts in more.
 - **No secrets in logs.** Tokens are read from environment variables, never logged.
 
@@ -473,13 +515,15 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). The pinned client public key stops a relay from answering the key exchange itself. A missing pin is refused. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (which verifies the companion's `e2ee_kx_v2` Ed25519 identity signature and saves the pin in an owner-only `0600` file per instance). Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and decrypt the client's requests. With both pins verified out of band, MCP payloads stay end-to-end encrypted; outer transport metadata (connection timing, frame sizes, correlation IDs) remains visible to the relay. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Documentation
 
 - [Integration Guide](docs/INTEGRATION.md) — single-approval setup, MCP client configs (Cursor, Claude Desktop, Grok Bot, stdio), and graceful task focus / privacy handoff patterns.
 - [User Help & FAQ](docs/HELP.md) — visual indicators (border, hourglass, padlock, Tab Groups), privacy stand-off explained, port `9222` troubleshooting, and profile reset.
+- [Brand & Logo](docs/BRAND.md) — locked Guided Cursor logo specification ([human-readable guide](docs/brand.html)).
+- [Documentation home](docs/index.html) — human-readable docs with the locked logo lockup.
 
 ## Development
 
@@ -511,4 +555,30 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
+### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+
+The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
+
+- By default the icon is a **monogram**: the agent's initials in a circle, in a colour derived from its name. `Grok` shows `G`, `My Bot` shows `MB`.
+- Provider logos are **not** bundled yet. Which marks may be used depends on each provider's brand guidelines, and that decision is still open.
+- For an in-house agent you can supply your own icon: `--agent-icon /path/to/icon.png` (or `BCM_AGENT_ICON`). It must be a local PNG file, at most 256 KiB and at most 512 x 512 pixels. Optionally, `--agent-icon-sha256 <hex>` (or `BCM_AGENT_ICON_SHA256`) requires the file to match that SHA-256.
+- The custom icon is used only for the agent named by `--agent-name` / `BCM_AGENT_NAME`, or for the fallback label (`Agent`, or your `--label`) when no agent name is configured. Other agents keep their own monograms.
+- If the file is missing, not a PNG, too large, damaged, a URL, or does not match the hash, the companion ignores it, writes one line to stderr, and uses the monogram.
+- The icon is painted on a canvas inside a closed shadow root of the companion's own overlay. It is never loaded from a URL or placed in the page as an image, so the page makes no request for it. Nothing is fetched over the network.
+- Tab titles and Tab Group names are unchanged. The optional agent icon on the tab favicon is not included yet, because a favicon link sits in the page and the page could read it.
+- `browser_status` reports `agent_icon` (`default`, `custom_icon`: `none`, `loaded` or `rejected`, and the SHA-256 of a loaded icon). It never reports the file path.
+
+
 Firefox's BiDi WebSocket port still listens on 127.0.0.1, but it is useless to other local programs because the holder immediately claims and keeps Firefox's single allowed BiDi session, blocks session.end and session.new from clients, and terminates Firefox if that session ever ends.
+
+## Documentation & RippleWeave Family Architecture
+
+Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave.com`), with **a.genticly.com** as the technical relay and apps hub.
+
+- **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
+- **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live `v0.5.0` runtime vs locked Option B + `rippleweave_app_base` target architecture
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — 39 live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
+- **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
+- **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
+- **Brand & Locked Final v20 Logo:** [`docs/BRAND.md`](docs/BRAND.md) · [`docs/brand.html`](docs/brand.html)

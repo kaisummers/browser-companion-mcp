@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { windows_system_binary } from "./platform_parity.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -133,9 +134,9 @@ export function get_process_start_time(
     }
     if (platform === "win32") {
       const out = run_sync(
-        "powershell.exe",
+        windows_system_binary("powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_START_TIME_PS_EXPR(pid)],
-        { encoding: "utf8", timeout: 3000, windowsHide: true },
+        { encoding: "utf8", timeout: 8000, windowsHide: true },
       ).trim();
       return /^\d+$/.test(out) ? out : null;
     }
@@ -174,9 +175,9 @@ export async function get_process_start_time_async(
     }
     if (platform === "win32") {
       const { stdout } = await run_async(
-        "powershell.exe",
+        windows_system_binary("powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_START_TIME_PS_EXPR(pid)],
-        { encoding: "utf8", timeout: 3000, windowsHide: true },
+        { encoding: "utf8", timeout: 8000, windowsHide: true },
       );
       const out = stdout.trim();
       return /^\d+$/.test(out) ? out : null;

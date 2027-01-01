@@ -1,0 +1,25 @@
+# AG-CR-185: Free, lean Linux cross-compile job for the Windows zero-port named-pipe helper.
+stages:
+  - build
+
+build_windows_pipe_helper:
+  stage: build
+  image: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - changes:
+        - native/windows-pipe-helper/**/*
+        - .gitlab-ci.yml
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64=12.2.0-14+25.2 coreutils
+    - chmod +x native/windows-pipe-helper/build.sh
+    - ./native/windows-pipe-helper/build.sh
+    - cat native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe.sha256
+  artifacts:
+    name: "bcm-win-pipe-helper-$CI_COMMIT_SHORT_SHA"
+    expire_in: 30 days
+    paths:
+      - native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe
+      - native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe.sha256
+      - native/windows-pipe-helper/bin/helper-sha256.json

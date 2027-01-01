@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import type { Socket } from "node:net";
 import { loadConfig } from "../src/config.js";
 import { startRelayClient, RELAY_SUBPROTOCOL } from "../src/relay.js";
+import { E2eeSession } from "../src/e2ee.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let profileDir: string;
@@ -85,12 +86,12 @@ test("4003 replaced: displaced companion waits while another companion is connec
   const relay = await createRelay();
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
   let permanent = 0;
-  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
+  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
   try {
     await a.waitForOpen();
     assert.equal(relay.conns.length, 1);
     // A second companion-role connection takes the slot and displaces A.
-    const b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", takeover: true, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
+    const b = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", takeover: true, e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: () => { permanent++; } });
     try {
       await b.waitForOpen();
       await sleep(500);
@@ -123,7 +124,7 @@ test("4003 without a replaced reason stays permanent and does not reconnect", as
   const relay = await createRelay();
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
   let permanentCode: number | undefined;
-  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: (code) => { permanentCode = code; } });
+  const a = await startRelayClient(cfg, { relayUrl: relay.url, token: "test-key", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {}, onPermanentClose: (code) => { permanentCode = code; } });
   try {
     await a.waitForOpen();
     relay.conns[0].close(4003, "Forbidden");
@@ -140,7 +141,7 @@ test("4003 without a replaced reason stays permanent and does not reconnect", as
 test("two companions with the fix do not keep displacing each other", async () => {
   const relay = await createRelay();
   const cfg = loadConfig({ profileDir, port: 0, headless: true }, {});
-  const opts = { relayUrl: relay.url, token: "test-key", pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {} };
+  const opts = { relayUrl: relay.url, token: "test-key", e2eePeerPubKey: new E2eeSession().publicKeyBase64Url, pingIntervalMs: 0, initialBackoffMs: 50, maxBackoffMs: 200, log: () => {} };
   const a = await startRelayClient(cfg, opts);
   let b: Awaited<ReturnType<typeof startRelayClient>> | undefined;
   try {
