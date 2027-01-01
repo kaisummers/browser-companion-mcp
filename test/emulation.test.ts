@@ -235,8 +235,8 @@ describe("AG-CR-115 live Chromium emulation", () => {
     base_url = started.base_url;
     profile_dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-emu-cr-"));
     const cfg = loadConfig({}, {
-      BCM_PROFILE_DIR: profile_dir,
-      BCM_HEADLESS: "true",
+      BROWSER_COMPANION_PROFILE_DIR: profile_dir,
+      BROWSER_COMPANION_HEADLESS: "true",
       BCM_TRANSPORT: "port",
     });
     companion = new Companion(cfg);
@@ -432,8 +432,8 @@ describe("AG-CR-115 live Chromium emulation", () => {
     await companion.disconnectAll();
 
     const cfg = loadConfig({}, {
-      BCM_PROFILE_DIR: profile_dir,
-      BCM_HEADLESS: "true",
+      BROWSER_COMPANION_PROFILE_DIR: profile_dir,
+      BROWSER_COMPANION_HEADLESS: "true",
       BCM_TRANSPORT: "port",
     });
     const reconnected = new Companion(cfg);
@@ -452,7 +452,7 @@ describe("AG-CR-115 live Chromium emulation", () => {
     const child_src = `
       import { loadConfig } from ${JSON.stringify(pathToFileURL(path.resolve("dist/src/config.js")).href)};
       import { Companion } from ${JSON.stringify(pathToFileURL(path.resolve("dist/src/companion.js")).href)};
-      const cfg = loadConfig({}, { BCM_PROFILE_DIR: process.env.BCM_PROFILE_DIR, BCM_HEADLESS: "true", BCM_TRANSPORT: "port" });
+      const cfg = loadConfig({}, { BROWSER_COMPANION_PROFILE_DIR: process.env.BROWSER_COMPANION_PROFILE_DIR, BROWSER_COMPANION_HEADLESS: "true", BCM_TRANSPORT: "port" });
       const companion = new Companion(cfg);
       await companion.launch();
       const tab = await companion.openTab({ url: process.env.BCM_TEST_URL });
@@ -461,7 +461,7 @@ describe("AG-CR-115 live Chromium emulation", () => {
       setInterval(() => {}, 1000);
     `;
     const child = spawn(process.execPath, ["--input-type=module", "-e", child_src], {
-      env: { ...process.env, BCM_PROFILE_DIR: profile_dir, BCM_TEST_URL: base_url },
+      env: { ...process.env, BROWSER_COMPANION_PROFILE_DIR: profile_dir, BCM_TEST_URL: base_url },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const id = await new Promise<string>((resolve, reject) => {
@@ -483,8 +483,8 @@ describe("AG-CR-115 live Chromium emulation", () => {
     await new Promise((resolve) => child.on("exit", resolve));
 
     const cfg = loadConfig({}, {
-      BCM_PROFILE_DIR: profile_dir,
-      BCM_HEADLESS: "true",
+      BROWSER_COMPANION_PROFILE_DIR: profile_dir,
+      BROWSER_COMPANION_HEADLESS: "true",
       BCM_TRANSPORT: "port",
     });
     const reconnected = new Companion(cfg);
