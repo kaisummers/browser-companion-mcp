@@ -105,7 +105,47 @@
               },
               "hidden_by_default": {
                 "type": "boolean"
+              },
+              "approximate_tokens": {
+                "type": "integer",
+                "minimum": 0
               }
+            }
+          }
+        },
+        "standard": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "count",
+            "approximate_tokens"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "approximate_tokens": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "every_group": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "count",
+            "approximate_tokens"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "approximate_tokens": {
+              "type": "integer",
+              "minimum": 0
             }
           }
         }

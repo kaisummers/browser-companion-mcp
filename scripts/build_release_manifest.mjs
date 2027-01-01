@@ -159,12 +159,12 @@ function child_server_env(home) {
   return env;
 }
 
-function list_tools_over_stdio(server_entry) {
+function list_tools_over_stdio(server_entry, selected_groups) {
   return new Promise((resolve, reject) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-"));
     const child = spawn(process.execPath, [server_entry], {
       cwd: root,
-      env: child_server_env(home),
+      env: { ...child_server_env(home), ...(selected_groups ? { BCM_TOOLS: selected_groups } : {}) },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let buf = "";
@@ -186,7 +186,7 @@ function list_tools_over_stdio(server_entry) {
           child.kill();
           fs.rmSync(home, { recursive: true, force: true });
           if (msg.error) reject(new Error("tools/list failed: " + JSON.stringify(msg.error)));
-          else resolve(msg.result.tools.map((t) => t.name));
+          else resolve(msg.result.tools);
         }
       }
     });
@@ -224,17 +224,42 @@ async function http_bearer_required_on_loopback() {
   }
 }
 
-async function tool_groups(tool_names) {
-  // Tool groups (AG-CR-111) are optional: if the built server has no groups module, every listed tool is in one default group.
+function tool_summary(definitions, mod) {
+  return { count: definitions.length, approximate_tokens: mod.approximate_tokens(definitions) };
+}
+
+async function load_tool_groups_module() {
   for (const candidate of ["tool-groups.js", "tool_groups.js"]) {
     const file = path.join(root, "dist", "src", candidate);
-    if (!fs.existsSync(file)) continue;
-    const mod = await import(pathToFileURL(file).href);
-    const describe = mod.describe_tool_groups ?? mod.tool_groups_manifest ?? mod.describeToolGroups;
-    if (typeof describe === "function") {
-      const got = await describe(tool_names);
-      return { available: true, ...got };
+    if (fs.existsSync(file)) return import(pathToFileURL(file).href);
+  }
+  return null;
+}
+
+function tool_groups(definitions, mod) {
+  const tool_names = definitions.map((t) => t.name);
+  if (mod?.TOOL_GROUPS) {
+    const is_default = (name) => mod.is_tool_loaded(name, mod.DEFAULT_TOOL_GROUPS);
+    const groups = mod.TOOL_GROUPS.map((name) => {
+      const members = definitions.filter((t) => Object.hasOwn(mod.TOOL_GROUP_BY_TOOL, t.name) && mod.TOOL_GROUP_BY_TOOL[t.name] === name);
+      return {
+        name,
+        tools: members.map((t) => t.name),
+        hidden_by_default: mod.RESTRICTED_TOOL_GROUPS.includes(name),
+        approximate_tokens: mod.approximate_tokens(members),
+      };
+    });
+    const unmapped = definitions.filter((t) => !Object.hasOwn(mod.TOOL_GROUP_BY_TOOL, t.name));
+    if (unmapped.length) {
+      groups.push({ name: "unmapped", tools: unmapped.map((t) => t.name), hidden_by_default: true, approximate_tokens: mod.approximate_tokens(unmapped) });
     }
+    return {
+      available: true,
+      groups,
+      hidden_by_default: tool_names.filter((name) => !is_default(name)),
+      standard: tool_summary(definitions.filter((t) => is_default(t.name)), mod),
+      every_group: tool_summary(definitions, mod),
+    };
   }
   return { available: false, groups: [{ name: "default", tools: tool_names, hidden_by_default: false }], hidden_by_default: [] };
 }
@@ -256,7 +281,11 @@ async function main() {
   const output = path_override("output", path.join(root, "dist", "release-manifest.json"));
   const config = await import(pathToFileURL(path.join(root, "dist", "src", "config.js")).href);
   const discovery = await import(pathToFileURL(path.join(root, "dist", "src", "discovery.js")).href);
-  const tool_names = await list_tools_over_stdio(server_entry);
+  const groups_module = await load_tool_groups_module();
+  // Describe every tool in this release. This read-only probe does not change the default selection for users.
+  const selected_groups = groups_module?.TOOL_GROUPS?.join(",");
+  const tool_definitions = await list_tools_over_stdio(server_entry, selected_groups);
+  const tool_names = tool_definitions.map((t) => t.name);
   const families = [...config.BROWSER_FAMILIES];
   const auto_detected = families.filter((f) => f !== "firefox");
   // Firefox is in the fallback candidate list, but an OS-default Firefox is ignored (systemDefaultChromiumBinary).
@@ -271,7 +300,7 @@ async function main() {
     npm_dist_tag: npm_dist_tag(version),
     npm_install_spec: pkg.name + "@" + npm_dist_tag(version),
     tools: { count: tool_names.length, names: tool_names },
-    tool_groups: await tool_groups(tool_names),
+    tool_groups: tool_groups(tool_definitions, groups_module),
     browsers: {
       known_keys: [...config.BROWSER_KEYS],
       auto_detected,

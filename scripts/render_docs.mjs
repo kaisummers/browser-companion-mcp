@@ -195,6 +195,21 @@ const blocks = {
   "getting-started": (html) => (html ? getting_started_html() : getting_started_md()),
 };
 
+// Tool-group counts and token estimates come from the release manifest (BCM-CR-043).
+const group_summaries = [
+  ...manifest.tool_groups.groups.map((g) => [g.name, { count: g.tools.length, approximate_tokens: g.approximate_tokens }]),
+  ["standard", manifest.tool_groups.standard],
+  ["every", manifest.tool_groups.every_group],
+];
+for (const [name, summary] of group_summaries) {
+  if (!summary) continue;
+  const key = "tool-group-" + name.replaceAll("_", "-");
+  Object.defineProperty(blocks, key + "-count", { value: () => String(summary.count), enumerable: true });
+  if (summary.approximate_tokens !== undefined) {
+    Object.defineProperty(blocks, key + "-tokens", { value: () => String(summary.approximate_tokens), enumerable: true });
+  }
+}
+
 export function render_text(text, html, file) {
   let out = "";
   let i = 0;

@@ -325,7 +325,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP tools:
+The server exposes <!-- bcm:generated:tool-count -->46<!-- /bcm:generated --> MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -394,16 +394,16 @@ BCM_TOOLS=core,debug browser-companion-mcp
 
 | Group | Tools | Tools loaded | Approx. tokens |
 | --- | --- | --- | --- |
-| `core` | `browser_status`, `list_browsers`, `launch_browser`, `stop_browser`, `open_tab`, `list_owned_tabs`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`, `wait_for_privacy_release`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `extract_page`, `find_element`, `screenshot_tab`, `wait_for` | 22 | 5042 |
-| `forms` | `fill_form`, `upload_file`, `get_downloads`, `handle_dialog` (plus `save_pdf` when that change is merged) | 4 | 799 |
-| `debug` | `evaluate_page`, `get_console_logs`, `get_network_logs` (plus `performance_trace`, `audit_page`, `set_throttling`, `record_script` and `replay_script` when those changes are merged) | 3 | 618 |
-| `display` | `set_window_bounds`, `set_window_stack`, `hide_cursor`, `set_tab_working`, `set_handover`, `wait_for_user`, `set_viewport`, `set_emulation`, `recording` | 9 | 2083 |
-| `network_mock` (restricted) | `add_network_mock`, `list_network_mocks`, `clear_network_mocks` | 3 | 850 |
-| `user_browser` (restricted) | `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session` | 3 | 630 |
-| `standard` (default; old name `all`) | standard groups, plus `end_user_browser_session` | 39 | 8653 |
-| every group | all registered tools, `--tools standard,network_mock,user_browser` | 44 | 10020 |
+| `core` | `browser_status`, `list_browsers`, `launch_browser`, `stop_browser`, `open_tab`, `list_owned_tabs`, `focus_tab`, `navigate_tab`, `close_tab`, `close_tabs_by_tag`, `close_all_owned_tabs`, `wait_for_privacy_release`, `click`, `drag`, `move_mouse`, `scroll`, `type_text`, `press_key`, `extract_page`, `find_element`, `screenshot_tab`, `wait_for` | <!-- bcm:generated:tool-group-core-count -->22<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-core-tokens -->5131<!-- /bcm:generated --> |
+| `forms` | `fill_form`, `upload_file`, `get_downloads`, `handle_dialog` (plus `save_pdf` when that change is merged) | <!-- bcm:generated:tool-group-forms-count -->4<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-forms-tokens -->801<!-- /bcm:generated --> |
+| `debug` | `evaluate_page`, `get_console_logs`, `get_network_logs` (plus `performance_trace`, `audit_page`, `set_throttling`, `record_script` and `replay_script` when those changes are merged) | <!-- bcm:generated:tool-group-debug-count -->5<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-debug-tokens -->1210<!-- /bcm:generated --> |
+| `display` | `set_window_bounds`, `set_window_stack`, `hide_cursor`, `set_tab_working`, `set_handover`, `wait_for_user`, `set_viewport`, `set_emulation`, `recording` | <!-- bcm:generated:tool-group-display-count -->9<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-display-tokens -->2083<!-- /bcm:generated --> |
+| `network_mock` (restricted) | `add_network_mock`, `list_network_mocks`, `clear_network_mocks` | <!-- bcm:generated:tool-group-network-mock-count -->3<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-network-mock-tokens -->850<!-- /bcm:generated --> |
+| `user_browser` (restricted) | `request_user_browser_session`, `user_browser_tab_action`, `end_user_browser_session` | <!-- bcm:generated:tool-group-user-browser-count -->3<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-user-browser-tokens -->630<!-- /bcm:generated --> |
+| `standard` (default; old name `all`) | standard groups, plus `end_user_browser_session` | <!-- bcm:generated:tool-group-standard-count -->41<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-standard-tokens -->9335<!-- /bcm:generated --> |
+| every group | all registered tools, `--tools standard,network_mock,user_browser` | <!-- bcm:generated:tool-group-every-count -->46<!-- /bcm:generated --> | <!-- bcm:generated:tool-group-every-tokens -->10702<!-- /bcm:generated --> |
 
-Token counts are approximate: `Math.ceil(JSON.stringify(tools).length / 4)` over the real `tools/list` definitions of each group, measured on this branch. Groups can be combined with commas, for example `--tools core,forms,debug`.
+Token counts are approximate: `Math.ceil(JSON.stringify(tools).length / 4)` over the real `tools/list` definitions of each group, generated from the release manifest. Groups can be combined with commas, for example `--tools core,forms,debug`.
 
 - `--tools` overrides `BCM_TOOLS`, which overrides `BROWSER_COMPANION_TOOLS`.
 - An unknown group name or an empty list stops startup with an error that lists the valid groups: `core`, `forms`, `debug`, `display`, `network_mock`, `user_browser`, `standard` (or its old name `all`).
@@ -655,7 +655,7 @@ Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave
 
 - **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
 - **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live runtime vs locked Option B + `rippleweave_app_base` target architecture
-- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->46<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
 - **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
 - **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
 - **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)

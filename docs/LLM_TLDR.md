@@ -25,7 +25,7 @@
 Each cell is the support status, then where that status comes from: `build` means it was derived from the detection code, `human_tested` means a person tested it on the given date, and `not_tested` means it was not derived and has not been tested.
 <!-- /bcm:generated -->
 
-- **<!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
+- **<!-- bcm:generated:tool-count -->46<!-- /bcm:generated --> MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
 - **Isolation:** Dedicated profile dir, strict tab ownership (`open_tab` only), tab-scoped virtual input, allowlisted single upload directory (`AG-CR-140`), automatic privacy lock on login/2FA/payment surfaces (privacy stand-off; `AG-INC-006` is relay key substitution, not this lock).
 - **Relay E2EE (`e2ee_v1`):** always on in relay mode. `--relay` requires `--e2ee-peer-pubkey <key>`; `--e2ee` is optional. Missing pin or `BCM_E2EE=0` is refused. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (local stdio MCP bridge; verifies `e2ee_kx_v2` Ed25519 identity signature over the companion's ephemeral X25519 key; stores pin in `0600` file per instance; ignores relay `companionPubKey`). Companion lasting Ed25519 identity key lives in OS keyring or `0600` file and rotates only via `rotate-identity --confirm`. Clients without the pin are unsupported and unsafe. X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM (12-byte random nonce, replay window `10,000`).
 
