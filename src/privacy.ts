@@ -60,7 +60,7 @@ export function detectSensitiveUrl(rawUrl: string | undefined): PrivacyReason | 
   if (
     host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") ||
     host === "recaptcha.net" || host.endsWith(".recaptcha.net") ||
-    (host.endsWith("google.com") && pathname.startsWith("/recaptcha"))
+    ((host === "google.com" || host.endsWith(".google.com")) && pathname.startsWith("/recaptcha"))
   ) {
     return "captcha";
   }
@@ -178,7 +178,7 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
     } else if (
       host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com') ||
       host === 'recaptcha.net' || host.endsWith('.recaptcha.net') ||
-      (host.endsWith('google.com') && pathname.startsWith('/recaptcha'))
+      ((host === 'google.com' || host.endsWith('.google.com')) && pathname.startsWith('/recaptcha'))
     ) {
       skip_reason = 'captcha';
     }

@@ -11,7 +11,7 @@ import { Companion } from "../src/companion.js";
 import { loadConfig } from "../src/config.js";
 import { findBrowserBinary, probeCdp } from "../src/discovery.js";
 import { privacy_cleanup_script } from "../src/labels.js";
-import { privacy_watch_script } from "../src/privacy.js";
+import { detectSensitiveUrl, privacy_watch_script } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 // AG-INC-046: Cloudflare human verification hard-failed inside companion-launched windows because BCM
@@ -360,4 +360,33 @@ test("AG-INC-046: privacy_watch_script fails closed on verification origins with
     assert.equal("__bcmPrivWatch" in fake_window, false, "no __bcmPrivWatch defined on window");
     assert.equal((fake_window.Element as any).prototype.attachShadow, orig_attach, "Element.prototype.attachShadow untouched");
   }
+});
+
+test("AG-INC-046: google.com reCAPTCHA host match is exact or a dot-suffix, not notgoogle.com", () => {
+  assert.equal(detectSensitiveUrl("https://www.google.com/recaptcha/api2/anchor"), "captcha");
+  assert.equal(detectSensitiveUrl("https://google.com/recaptcha/api2/anchor"), "captcha");
+  assert.equal(detectSensitiveUrl("https://notgoogle.com/recaptcha/api2/anchor"), undefined);
+  assert.equal(detectSensitiveUrl("https://evilgoogle.com/recaptcha/api2/anchor"), undefined);
+
+  const script = privacy_watch_script("bcm_0123456789abcdef0123456789abcdef", "bcm_brand", false, "tok");
+  const run = (hostname: string, pathname: string) => {
+    const orig_attach = function attachShadow() { return null; };
+    const fake_window: Record<string, unknown> = {
+      location: { hostname, pathname },
+      Element: { prototype: { attachShadow: orig_attach } },
+    };
+    const quiet_observer = class { observe() {} disconnect() {} };
+    const res = new Function("window", "document", "MutationObserver", "return " + script)(fake_window, { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} }, quiet_observer);
+    return {
+      reason: res?.reason ?? null,
+      slot: "bcm_0123456789abcdef0123456789abcdef" in fake_window,
+      patched: (fake_window.Element as any).prototype.attachShadow !== orig_attach,
+    };
+  };
+  const real = run("www.google.com", "/recaptcha/api2/anchor");
+  assert.equal(real.reason, "captcha");
+  assert.equal(real.slot, false);
+  assert.equal(real.patched, false);
+  const lookalike = run("notgoogle.com", "/recaptcha/api2/anchor");
+  assert.notEqual(lookalike.reason, "captcha", "notgoogle.com must not be treated as Google reCAPTCHA");
 });
