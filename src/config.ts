@@ -63,6 +63,8 @@ export interface CompanionConfig {
   max_profile_slots: number;
   /** AG-INC-024 (0.5.0): explicit opt-in TCP CDP port (--cdp-port / BCM_CDP_PORT). When omitted, Chromium-family uses --remote-debugging-pipe. */
   cdpPort?: number;
+  /** AG-CR-185: opt-in Windows zero-port named-pipe holder (--windows-pipe-holder / BCM_WINDOWS_PIPE_HOLDER). Default off. */
+  windows_pipe_holder?: boolean;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
   /** AG-CR-140: single directory upload_file may read from. */
@@ -91,6 +93,7 @@ export interface CliOverrides {
   instance?: string;
   max_profile_slots?: number;
   cdpPort?: number;
+  windows_pipe_holder?: boolean;
   companionId?: string;
   upload_dir?: string;
 }
@@ -257,6 +260,7 @@ export function parseArgs(argv: string[]): CliOverrides & TransportOverrides & {
         out.cdpPort = p;
         break;
       }
+      case "--windows-pipe-holder": out.windows_pipe_holder = true; break;
       case "--headless": out.headless = true; break;
       case "--headed": out.headless = false; break;
       case "--allow-unsafe-urls": out.allowUnsafeUrls = true; break;
@@ -352,6 +356,7 @@ export function loadConfig(overrides: CliOverrides = {}, env: NodeJS.ProcessEnv 
       }
       return raw;
     })(),
+    windows_pipe_holder: overrides.windows_pipe_holder ?? truthy(env.BCM_WINDOWS_PIPE_HOLDER),
     companionId: overrides.companionId,
     headless: overrides.headless ?? truthy(env.BROWSER_COMPANION_HEADLESS),
     allowUnsafeUrls: overrides.allowUnsafeUrls ?? truthy(env.BROWSER_COMPANION_ALLOW_UNSAFE_URLS),
