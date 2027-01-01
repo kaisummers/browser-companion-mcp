@@ -1,14 +1,14 @@
 # Browser Companion MCP — API Reference (AI-Optimised)
 
-> **Human HTML edition:** `docs/api.html` (kept separate from Getting Started `docs/index.html`).  
-> **Family identity:** Browser Companion MCP (`by rippleweave.com`; technical relay & apps hub at `a.genticly.com`).  
-> **Truthfulness & pre-release notice:** This reference clearly separates the **live `v0.5.0` MCP runtime** from the **locked RippleWeave family target API specification** (Option B + `rippleweave_app_base`), which is pre-release gated for staging integration.
+> **Human HTML edition:** `docs/api.html` (kept separate from Getting Started `docs/index.html`).
+> **Family identity:** Browser Companion MCP (`by rippleweave.com`; technical relay & apps hub at `a.genticly.com`).
+> **Truthfulness & pre-release notice:** This reference clearly separates the **live MCP runtime** from the **locked RippleWeave family target API specification** (Option B + `rippleweave_app_base`), which is pre-release gated for staging integration.
 
 ---
 
 ## 1. Live Runtime vs Locked Target Summary
 
-| Surface | Live Today (`v0.5.0`) | Locked Family Target (Staging-Gated) |
+| Surface | Live Today | Locked Family Target (Staging-Gated) |
 | --- | --- | --- |
 | Transports | `stdio`, loopback HTTP/SSE (`127.0.0.1`), outbound `wss://` relay | Same local companion transports + Option B client-compiled native hand-off |
 | Auth & scoping | `BCM_RELAY_TOKEN` env var on outbound relay; loopback-only local CDP/BiDi | Server-enforced per-module DPoP (RFC 9449 + RFC 8693 `app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` + `min_client_version` |
@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Live MCP Tool Surface (`v0.5.0`, 44 Tools)
+## 2. Live MCP Tool Surface (<!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 

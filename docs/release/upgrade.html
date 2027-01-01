@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser Companion MCP upgrade notes</title>
+  <link rel="stylesheet" href="../docs.css">
+</head>
+<body>
+  <main>
+    <h1>Browser Companion MCP upgrade notes</h1>
+    <p>Browser Companion MCP by rippleweave.com. Current version: <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->. npm tag: <!-- bcm:generated:npm-tag -->beta<!-- /bcm:generated -->.</p>
+    <h2>Install</h2>
+<!-- bcm:generated:install -->
+      <p>Install from npm with <code>npx</code>. This release is published under the <code>beta</code> tag:</p>
+      <div class="code-wrap"><pre><code>npx -y browser-companion-mcp@beta</code></pre></div>
+      <p>Optional, later: build from source.</p>
+      <div class="code-wrap"><pre><code>git clone &lt;repository-url&gt; browser-companion-mcp &amp;&amp; cd browser-companion-mcp &amp;&amp; npm install &amp;&amp; npm run build</code></pre></div>
+<!-- /bcm:generated -->
+    <h2>Browser support</h2>
+<!-- bcm:generated:support-table -->
+      <table>
+        <thead><tr><th>Browser</th><th>Engine</th><th>Linux</th><th>macOS</th><th>Windows</th></tr></thead>
+        <tbody>
+          <tr><td>Google Chrome</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Brave</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Microsoft Edge</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Chromium</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Firefox (standard, ESR, Developer Edition, Nightly)</td><td>WebDriver BiDi</td><td>Explicit selection; source: build</td><td>Explicit selection; source: build</td><td>Explicit selection; source: build</td></tr>
+          <tr><td>Vivaldi</td><td>Chromium (CDP)</td><td>Untested (custom --browser path); source: not_tested</td><td>Listed as a custom candidate, untested; source: build</td><td>Listed as a custom candidate, untested; source: build</td></tr>
+          <tr><td>Opera</td><td>Chromium (CDP)</td><td>Untested (custom --browser path); source: not_tested</td><td>Listed as a custom candidate, untested; source: build</td><td>Listed as a custom candidate, untested; source: build</td></tr>
+          <tr><td>Safari</td><td>WebKit</td><td>Not supported; source: build</td><td>Not supported; source: build</td><td>Not supported; source: build</td></tr>
+        </tbody>
+      </table>
+      <p>Each cell is the support status, then where that status comes from: build means it was derived from the detection code, human_tested means a person tested it on the given date, and not_tested means it was not derived and has not been tested.</p>
+<!-- /bcm:generated -->
+    <h2>HTTP</h2>
+    <p>The HTTP bearer token is <!-- bcm:generated:http-bearer -->required, including on 127.0.0.1<!-- /bcm:generated -->.</p>
+  </main>
+  <script src="../docs.js"></script>
+</body>
+</html>

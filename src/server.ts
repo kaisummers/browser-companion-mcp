@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { CompanionConfig } from "./config.js";
+import { build_server_instructions } from "./server_instructions.js";
 import { Companion } from "./companion.js";
 import { VALID_BLOCK_REASONS } from "./network_mock.js";
 import { upload_file_tool_description } from "./upload_guard.js";
@@ -46,7 +47,7 @@ function effective_wait_ms(requested_ms: number | undefined, default_ms: number,
 
 export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
   const companion = existingCompanion ?? new Companion(config);
-  const server = new McpServer({ name: "browser-companion-mcp", version: VERSION });
+  const server = new McpServer({ name: "browser-companion-mcp", version: VERSION }, { instructions: build_server_instructions(config) });
   // AG-CR-111: record tool names before the first registration (before the agent-brand wrapper below).
   track_registered_tools(server);
 
