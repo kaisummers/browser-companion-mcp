@@ -1,15 +1,31 @@
 # Browser Companion MCP — LLM TL;DR
 
-**Product:** Browser Companion MCP (`browser-companion-mcp`, `by rippleweave.com`, technical relay & apps hub at `a.genticly.com`).  
-**Current Version:** `v0.5.0` (staging).  
+**Product:** Browser Companion MCP (`browser-companion-mcp`, `by rippleweave.com`, technical relay & apps hub at `a.genticly.com`).
+**Current Version:** <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->.
 **Purpose:** Gives AI assistants safe, isolated control over a dedicated local browser window (Brave, Chrome, Chromium, Edge via zero-port CDP pipe by default; Firefox via loopback WebDriver BiDi) with strict tab ownership, automatic privacy stand-off on auth/payment pages, and background window stacking.
 
 ---
 
-## Live Runtime (`v0.5.0`) vs Locked Family Target
+## Live Runtime vs Locked Family Target
 
-### Live Today (`v0.5.0`)
-- **39 MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
+### Live Today
+
+<!-- bcm:generated:support-table -->
+| Browser | Engine | Linux | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| Google Chrome | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Brave | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Microsoft Edge | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Chromium | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Firefox (standard, ESR, Developer Edition, Nightly) | WebDriver BiDi | Explicit selection; source: build | Explicit selection; source: build | Explicit selection; source: build |
+| Vivaldi | Chromium (CDP) | Untested (custom --browser path); source: not_tested | Listed as a custom candidate, untested; source: build | Listed as a custom candidate, untested; source: build |
+| Opera | Chromium (CDP) | Untested (custom --browser path); source: not_tested | Listed as a custom candidate, untested; source: build | Listed as a custom candidate, untested; source: build |
+| Safari | WebKit | Not supported; source: build | Not supported; source: build | Not supported; source: build |
+
+Each cell is the support status, then where that status comes from: `build` means it was derived from the detection code, `human_tested` means a person tested it on the given date, and `not_tested` means it was not derived and has not been tested.
+<!-- /bcm:generated -->
+
+- **<!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
 - **Isolation:** Dedicated profile dir, strict tab ownership (`open_tab` only), tab-scoped virtual input, allowlisted single upload directory (`AG-CR-140`), automatic privacy lock on login/2FA/payment surfaces (privacy stand-off; `AG-INC-006` is relay key substitution, not this lock).
 - **Relay E2EE (`e2ee_v1`):** always on in relay mode. `--relay` requires `--e2ee-peer-pubkey <key>`; `--e2ee` is optional. Missing pin or `BCM_E2EE=0` is refused. Use `browser-companion-mcp bridge --relay <wss-url> --pin <fingerprint-or-pubkey>` (local stdio MCP bridge; verifies `e2ee_kx_v2` Ed25519 identity signature over the companion's ephemeral X25519 key; stores pin in `0600` file per instance; ignores relay `companionPubKey`). Companion lasting Ed25519 identity key lives in OS keyring or `0600` file and rotates only via `rotate-identity --confirm`. Clients without the pin are unsupported and unsafe. X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM (12-byte random nonce, replay window `10,000`).
 
