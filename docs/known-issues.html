@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Known Issues — Browser Companion MCP (by rippleweave.com)</title>
+  <link rel="icon" href="brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="docs.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header>
+    <div class="header-inner">
+      <a class="brand" href="index.html" aria-label="Browser Companion MCP, by rippleweave.com">
+        <span class="rw-bcm-lockup rw-bcm-lockup--header">
+          <span class="rw-bcm-mark-box">
+            <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
+              <title>Known Issues — Browser Companion MCP (by rippleweave.com)</title>
+              <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
+              <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
+              <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
+              <circle class="rw-c1-fill" cx="19.5" cy="13.6" r="2"/>
+              <circle class="rw-bcm-ripple-a rw-c1-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <circle class="rw-bcm-ripple-b rw-c2-stroke" cx="27" cy="31" r="9" fill="none" stroke-width="2.2"/>
+              <g class="rw-bcm-cursor">
+                <path class="rw-c2-fill rw-surf-stroke" d="M27 31 27 48.5 31.4 44.3 34.6 51.2 38.2 49.5 35 42.8 41 42.2Z" stroke-width="2" stroke-linejoin="round"/>
+              </g>
+            </svg>
+          </span>
+          <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
+        </span>
+        <span class="badge">v0.6.0-beta.1</span>
+      </a>
+      <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
+      <nav id="doc-nav" aria-label="Documentation pages">
+        <ul>
+          <li><a href="index.html">Getting Started</a></li>
+          <li><a href="api.html">API Reference</a></li>
+          <li><a href="security.html">Security</a></li>
+          <li><a href="brand.html">Brand</a></li>
+          <li><a href="known-issues.html" aria-current="page">Known Issues</a></li>
+          <li><a href="SECURITY.md">SECURITY.md</a></li>
+          <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+        </ul>
+      </nav>
+      <div class="controls">
+        <button class="btn" id="text-size-btn" type="button" aria-label="Cycle text size">A+</button>
+        <button class="btn" id="theme-btn" type="button" aria-label="Switch to dark theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+<section class="page-hero"><span class="eyebrow">0.6.0-beta.1</span><h1>Known issues in 0.6.0-beta.1</h1><p>Browser Companion MCP by rippleweave.com is a beta release. If you use Windows or macOS, read this page before installing, and check the table below for your system.</p><p>The issues below are from the project's issue tracker for the 0.5.0 release candidates. Fixes have been committed for most of them, but every ticket from AG-INC-035 to AG-INC-044 was still marked New on 1 January 2027. Those fixes have not all been confirmed in a fresh Windows and macOS test run for this beta. Lane L2 may fix or close more of them before release.</p></section>
+<section id="windows-and-macos"><h2>Windows and macOS</h2>
+<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Platform</th><th>What happened</th><th>Current state and workaround</th></tr></thead><tbody><tr><td>AG-INC-035</td><td>Windows</td><td>By default, Chrome and Edge failed to start because the companion tried to use a control method that only Linux and macOS support.</td><td>Fixed: Windows now uses a local debugging port. <strong>Security gap remains:</strong> other programs running as the same Windows user can reach that port. See <a href="#windows-pipe-holder">Windows pipe holder</a>.</td></tr><tr><td>AG-INC-036</td><td>Windows and macOS</td><td>Changing the time zone or language could make the companion stop recognising its own browser, open a second one, and forget the first.</td><td>Fixed: start times no longer depend on time zone or language. If a start time cannot be read, the companion does not stop that process. Later macOS problems are tracked in AG-INC-039.</td></tr><tr><td>AG-INC-037</td><td>Windows and macOS</td><td>Every tool call waited for a process check, which could freeze the companion. A slow or failed check could drop a live browser.</td><td>Fixed: the check runs once per connection and is repeated before a process is stopped. macOS follow-up: AG-INC-039.</td></tr><tr><td>AG-INC-038</td><td>Linux (development)</td><td>During a cleanup, an automated agent deleted the live Firefox profile of another companion, mistaking it for test leftovers.</td><td>Not a Windows or macOS product bug. The folder <code>~/browser-companion-mcp</code> can contain live browser profiles. Before deleting anything there, check <code>browser_status</code> and whether a running browser uses the folder.</td></tr><tr><td>AG-INC-039</td><td>macOS</td><td>The process start-time check failed, so the companion did not recognise a browser left by 0.4.x and could treat a live browser as stopped.</td><td>A fix was committed in <code>cab83b3</code>; not yet confirmed closed. If an old browser is still open, close it yourself and start a new one.</td></tr><tr><td>AG-INC-040</td><td>macOS</td><td>A screenshot could be refused as outside the screenshots folder when the profile was under <code>/var</code>, which macOS links to <code>/private/var</code>.</td><td>A fix was committed in <code>cab83b3</code>; not yet confirmed closed. Use a profile outside <code>/var</code> if the problem returns.</td></tr><tr><td>AG-INC-041</td><td>Windows</td><td>18 core tests failed on Windows, including a test path with a doubled drive letter and a test browser without <code>.exe</code>.</td><td>A fix was committed in <code>cab83b3</code>, with further path work in <code>dcd6061</code>; not yet confirmed closed.</td></tr><tr><td>AG-INC-042</td><td>Windows and macOS</td><td>The cross-platform live test script reported false failures: it saved screenshots to a disallowed folder, and the hosted Windows runner had no desktop session for the foreground check.</td><td>Test setup only. A fix was committed in <code>cab83b3</code> and <code>de7b8b2</code>; not yet confirmed closed. The 26 functional checks themselves passed.</td></tr><tr><td>AG-INC-043</td><td>Linux (CI)</td><td>Live Firefox tests timed out on a slow hosted Linux runner, and failed tests could leave their browser session behind.</td><td>Test and CI issue. A fix was committed in <code>cab83b3</code>; not yet confirmed closed.</td></tr><tr><td>AG-INC-044</td><td>Linux (tests)</td><td>Live Firefox tests left their test profiles in <code>~/browser-companion-mcp/firefox-profiles/</code>.</td><td>Test cleanup only. A fix was committed in <code>cab83b3</code>; not yet confirmed closed and listed for L2. Remove only folders you know a test created; live profiles are stored beside them.</td></tr></tbody></table></div>
+</section>
+<section id="windows-pipe-holder"><h2>Windows pipe holder</h2>
+<p>The Windows pipe holder (AG-CR-185, MR !38) avoids opening a local debugging port. It is <strong>opt-in and off by default</strong>. Turn it on with <code>--windows-pipe-holder</code> or <code>BCM_WINDOWS_PIPE_HOLDER=1</code>.</p>
+<p class="callout callout--warn"><strong>The helper program it needs does not ship in the npm package.</strong> <code>npm pack --dry-run</code> shows no <code>native/</code> files: neither <code>bcm-win-pipe-helper.exe</code> nor its published checksum file. The companion looks for the helper at <code>native/windows-pipe-helper/bin/bcm-win-pipe-helper.exe</code> (or the path in <code>BCM_WINDOWS_PIPE_HELPER_PATH</code>) and refuses to use it unless it matches the published checksum. The helper is built in CI. Leave this option off unless you have a separate, matching helper and checksum.</p>
+</section>
+<section id="firefox-test-flakes"><h2>Firefox test flakes</h2>
+<ul><li><strong>AG-INC-048:</strong> the privacy-lock fix for dialogs and viewport changes is merged. One Firefox test for it sometimes fails with "dialog never opened".</li><li><strong>AG-CR-115:</strong> two Firefox <code>set_emulation</code> subtests sometimes fail with "companion browser is not running".</li><li><strong>AG-CR-191:</strong> a Chromium console-replay test has also failed intermittently.</li></ul>
+<p>These test failures are intermittent and have also appeared on staging. They do not weaken the privacy lock, but a failing run does not prove the feature works in that run.</p>
+</section>
+<section id="other-open-issues"><h2>Other open issues</h2>
+<ul><li><strong>GNOME Wayland priority windows (AG-INC-047):</strong> a window that should come to the front may only show a "Window is ready" notification. An initial fix is merged; further work is planned in L3. Install the current helper with <code>browser-companion-mcp install-gnome-helper</code>, then log out and back in.</li><li><strong>Cloudflare verification (AG-INC-046):</strong> an initial fix is merged; further work is planned in L3. If a check still appears, complete it yourself in the browser.</li><li><strong>Relay reconnect (BCM-CR-009):</strong> if the companion cannot tell whether another companion is already connected to the relay, it connects anyway, which can disconnect the other one.</li><li><strong>Relay encryption:</strong> keys are pinned, but the relay can still see connection timing, message sizes and correlation identifiers. Tickets AG-INC-004 and AG-INC-006 remain open.</li><li><strong>Personal-browser access:</strong> access granted to tabs in your own browser is lost to the companion if it restarts. The grant remains until it expires or you revoke it from the extension popup.</li><li><strong>Dependency:</strong> the <code>zod</code> advisory GHSA-mrhx-c7xc-m3w5 is pre-existing and its upgrade is tracked separately.</li><li><strong>Recording export:</strong> GIF and MP4 export of recordings is deferred to a later release.</li></ul>
+</section>
+
+</main>
+
+  <footer>
+    <span>Browser Companion MCP v0.6.0-beta.1 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <ul class="footer-links">
+      <li><a href="index.html">Getting Started</a></li>
+      <li><a href="api.html">API Reference</a></li>
+      <li><a href="KNOWN-ISSUES.md">KNOWN-ISSUES.md (AI)</a></li>
+      <li><a href="LLM_TLDR.md">LLM TL;DR</a></li>
+    </ul>
+  </footer>
+
+  <script src="docs.js" defer></script>
+</body>
+</html>
