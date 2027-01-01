@@ -161,8 +161,8 @@ Grok Bot is a first-class supported client. Because it runs remotely, it reaches
 | `--allowed-origins <csv>` | `BCM_ALLOWED_ORIGINS` | loopback origins only | Extra browser `Origin` values allowed to call `/mcp`; requests with any other `Origin` get `403` (requests without `Origin`, i.e. non-browser clients, are allowed) |
 | `--relay <wss-url>` | `BCM_RELAY_URL` (alias `BROWSER_COMPANION_RELAY_URL`) | none | Connect outbound to a vendor-neutral `mcp-relay-v1` WebSocket relay (`ws://` only on loopback); cannot be combined with `--http` |
 | `--relay-token <tok>` | `BCM_RELAY_TOKEN` (alias `BROWSER_COMPANION_RELAY_TOKEN`) | none | Sent as `Authorization: Bearer <token>` on the relay upgrade. Prefer the env var (see [Secret Hygiene](#secret-hygiene)) |
-| `--e2ee` | `BCM_E2EE=1` | off | Enable `e2ee_v1` end-to-end encryption (X25519 + HKDF-SHA256 + AES-256-GCM) on `--relay`; requires `--e2ee-peer-pubkey`, otherwise the companion stops at startup |
-| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required with `--e2ee`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
+| `--e2ee` | `BCM_E2EE=1` | optional on `--relay` | Encryption is always on in relay mode. `BCM_E2EE=0` is refused |
+| `--e2ee-peer-pubkey <b64url>` | `BCM_E2EE_PEER_PUBKEY` | none (required on `--relay`) | Pin the client's 32-byte X25519 public key (base64url); implies `--e2ee`, and any `key_exchange` carrying a different key is rejected. Required because the key exchange passes through the relay |
 | `--relay-takeover` | `BCM_RELAY_TAKEOVER=1` | off | Take over a relay companion slot another companion holds (logged) |
 
 ## Profile slots: automatic fallback when a profile is in use (0.5.0)
@@ -259,7 +259,7 @@ Then expose `http://127.0.0.1:3847` privately through your own tunnel:
 Point your remote MCP client at `https://<your-tunnel-host>/mcp` with `Authorization: Bearer $BCM_AUTH_TOKEN`. Health checks are available at `GET /healthz`.
 
 ### Option B: Outbound WebSocket Relay (`--relay <url>`)
-This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>` so the relay only forwards ciphertext.
+This is the recommended path for remote agents such as **Grok Bot**, which can drive the companion with `--e2ee --e2ee-peer-pubkey <client-pubkey>`. That pins the client's key on the companion. The relay cannot read the client's requests only if the client also pins the companion's public key, obtained out of band. Without that client-side pin, a relay could substitute the companion key. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. That bridge is coming and is not built yet. Clients that do not pin the companion key are unsupported and unsafe. Never use the relay status field `companionPubKey` as the pin.
 Connect outbound to any compatible `mcp-relay-v1` WebSocket relay (self-hosted, such as `wss://relay.example.com/connect`, or managed, such as `wss://a.genticly.com/api/v1/ksdm/browser-companion-mcp`):
 
 ```bash
@@ -358,7 +358,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). `--e2ee` is optional. A missing pin is refused. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. That bridge is coming and is not built yet. Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and read the client's requests. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 
 ## Cross-Browser QA Workflow (Multi-Browser Mode)

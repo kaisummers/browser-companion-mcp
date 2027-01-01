@@ -11,6 +11,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig } from "../src/config.js";
 import { startHttpServer } from "../src/http.js";
 import { startRelayClient, RELAY_SUBPROTOCOL } from "../src/relay.js";
+import { E2eeSession } from "../src/e2ee.js";
 
 const TEST_TOKEN = "ag-cr-192-test-token-0123456789abcdef";
 
@@ -150,6 +151,8 @@ async function create_mock_relay(): Promise<{
   };
 }
 
+const bcm03_agent = new E2eeSession();
+
 function send_relay_rpc(conn: MockWsConn, corr_id: string, rpc: Record<string, unknown>): Promise<any> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("No relay response for " + corr_id)), 5000);
@@ -158,10 +161,10 @@ function send_relay_rpc(conn: MockWsConn, corr_id: string, rpc: Record<string, u
       try { frame = JSON.parse(raw); } catch { return; }
       if (frame?.type === "mcp_response" && frame.id === corr_id) {
         clearTimeout(timer);
-        resolve(frame.payload);
+        resolve(JSON.parse(bcm03_agent.decrypt(frame.e2ee, corr_id)));
       }
     });
-    conn.send_text(JSON.stringify({ type: "mcp_request", id: corr_id, payload: rpc }));
+    conn.send_text(JSON.stringify({ type: "mcp_request", id: corr_id, e2ee: bcm03_agent.encrypt(rpc, corr_id) }));
   });
 }
 
@@ -174,11 +177,23 @@ test("BCM-03: relay mode caps long tool waits safely below the 60 s relay dispat
     client = await startRelayClient(cfg, {
       relayUrl: relay.url,
       token: TEST_TOKEN,
+      e2eePeerPubKey: bcm03_agent.publicKeyBase64Url,
       pingIntervalMs: 60_000,
       log: () => {},
     });
     const conn = await relay.wait_for_conn();
+    const kx_wait = new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no key_exchange")), 5000);
+      conn.on_text((raw) => {
+        let frame: any;
+        try { frame = JSON.parse(raw); } catch { return; }
+        if (frame?.type === "key_exchange") { clearTimeout(timer); resolve(frame); }
+      });
+    });
     conn.send_text(JSON.stringify({ type: "ready", sessionId: "s-bcm-03" }));
+    const kx = await kx_wait;
+    bcm03_agent.setPeerPublicKey(kx.pubKey);
+    conn.send_text(JSON.stringify({ type: "key_exchange", pubKey: bcm03_agent.publicKeyBase64Url }));
     await client.waitForOpen(5000);
 
     const seen: Record<string, number | undefined> = {};

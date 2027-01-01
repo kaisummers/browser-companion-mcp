@@ -143,19 +143,23 @@ relay, so no inbound port needs to be opened. Authenticate with `BCM_RELAY_TOKEN
 loopback; remote relays must use `wss://`.
 
 ### End-to-end encryption (`--e2ee`, `--e2ee-peer-pubkey`)
-Without `--e2ee`, relay traffic is protected by TLS between the companion and the relay, and the relay can read MCP
-payloads. With `--e2ee`, payloads are encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM) and plaintext requests
-are refused. The key exchange itself passes through the relay, so `--e2ee` on `--relay` also requires
-`--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) with the MCP client's public key; without it the companion
-stops at startup. With the client's key pinned, the companion only accepts that client, and the relay only forwards
-ciphertext. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
+Relay mode always uses end-to-end encryption (`e2ee_v1` / `e2ee_v2`: X25519 + HKDF-SHA256 + AES-256-GCM). `--e2ee` is
+optional because `--relay` implies it. `--relay` with `--e2ee-peer-pubkey <base64url>` (or `BCM_E2EE_PEER_PUBKEY`) and
+without `--e2ee` works. Without that pin the companion stops at startup. There is no off switch: `--no-e2ee` is not a
+flag, and `BCM_E2EE=0` (or `false`, `no`, `off`) is refused at startup. Plaintext relay requests are refused. With the client's key pinned, the companion only accepts that client. That pin does not make the
+relay unable to read the client's requests: the client must also pin the companion's public key,
+obtained out of band. Without that client-side pin, a relay could substitute the companion key and
+read those requests. Client-side pinning is not implemented in this repository. Obtain the client key through a channel you trust, not from the relay. The companion also keeps its record
 of used messages when the key exchange is repeated, so an earlier encrypted message is not accepted a second time.
+
+At relay startup the companion prints its own public key and SHA-256 fingerprint on local stderr. Give that fingerprint to the client out of band. Do not take it from the relay. The companion key is generated for each process.
+
+The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. That bridge is coming and is not built yet. Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and read the client's requests. Never use the relay status field `companionPubKey` as the pin.
 
 The companion prefers `e2ee_v2` (separate keys per direction and an encrypted agent name). During the transition it
 still accepts legacy `e2ee_v1` until the session has authenticated an `e2ee_v2` message; after that the session is
 pinned to `e2ee_v2` and refuses `e2ee_v1`, including after the key exchange is repeated. Pass `--e2ee-require-v2`
-(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P); the
-`e2ee_v1` fallback sunset is aligned with the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month).
+(or set `BCM_E2EE_REQUIRE_V2=1`) to refuse `e2ee_v1` from the first message. It is off by default for now (P).
 
 ### Relay disconnects and close codes
 After an ordinary disconnect the companion reconnects automatically with exponential backoff (1 s doubling up to 30 s).
@@ -262,7 +266,7 @@ The same local protections apply in every transport, because they run inside the
 
 **Relay mode (`--relay`)**
 - The companion connects outbound over `wss://`; cleartext `ws://` is refused off loopback.
-- With `--e2ee --e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`), MCP payloads are end-to-end encrypted (`e2ee_v1`: X25519 + HKDF-SHA256 + AES-256-GCM with replay protection), so the relay only forwards ciphertext. The pinned client public key stops a relay from answering the key exchange itself, and `--e2ee` without a pin is refused.
+- Relay mode always encrypts MCP payloads and requires `--e2ee-peer-pubkey <client-pubkey>` (`BCM_E2EE_PEER_PUBKEY`). `--e2ee` is optional. A missing pin, or `BCM_E2EE=0`, stops startup. The pinned client public key stops a relay from impersonating that client to the companion. The only supported way to use relay mode is a pinned client bridge that pins the companion's public key from a local pairing code, fingerprint or QR, or from explicit trust on first use with a confirm. That bridge is coming and is not built yet. Clients that do not pin the companion key are unsupported and unsafe: a relay could substitute the companion key and read the client's requests. Never use the relay status field `companionPubKey` as the pin.
 - Relay tokens come from `BCM_RELAY_TOKEN`, not the command line.
 ## Calling-agent brand labels
 

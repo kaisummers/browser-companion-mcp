@@ -10,8 +10,8 @@
 
 ### Live Today (`v0.5.0`)
 - **39 MCP tools** over `stdio`, loopback HTTP/SSE (`127.0.0.1`), or outbound `wss://` relay (`ws://` refused off loopback; token via `BCM_RELAY_TOKEN`).
-- **Isolation:** Dedicated profile dir, strict tab ownership (`open_tab` only), tab-scoped virtual input, allowlisted single upload directory (`AG-CR-140`), automatic privacy lock on login/2FA/payment surfaces (`AG-INC-006`).
-- **Relay E2EE (`e2ee_v1`):** `--e2ee --e2ee-peer-pubkey <key>` (refused without pin). X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM (12-byte random nonce, replay window `10,000`).
+- **Isolation:** Dedicated profile dir, strict tab ownership (`open_tab` only), tab-scoped virtual input, allowlisted single upload directory (`AG-CR-140`), automatic privacy lock on login/2FA/payment surfaces (privacy stand-off; `AG-INC-006` is relay key substitution, not this lock).
+- **Relay E2EE (`e2ee_v1`):** always on in relay mode. `--relay` requires `--e2ee-peer-pubkey <key>`; `--e2ee` is optional. Missing pin or `BCM_E2EE=0` is refused. The pinned client bridge that pins the companion key is coming and is not built yet; clients without that pin are unsupported and unsafe. X25519 ECDH + HKDF-SHA256 (`info = "mcp-relay-e2ee-v1"`, 32-byte zero salt) + AES-256-GCM (12-byte random nonce, replay window `10,000`).
 
 ### Locked RippleWeave Family Target (Pre-Release / Staging-Gated)
 - **Family & Module Model (Option B + `rippleweave_app_base`):**

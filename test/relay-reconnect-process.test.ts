@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Socket } from "node:net";
+import { E2eeSession } from "../src/e2ee.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -80,7 +81,7 @@ function startCompanion(relayUrl: string) {
   const profileDir = fs.mkdtempSync(path.join(tmpRoot, "profile-"));
   const env: NodeJS.ProcessEnv = { ...process.env, XDG_DATA_HOME: profileDir };
   for (const k of Object.keys(env)) if (/^(BCM_|BROWSER_COMPANION)/.test(k)) delete env[k];
-  const child = spawn(process.execPath, [cli, "--relay", relayUrl, "--relay-token", "test-only-key", "--profile-dir", profileDir, "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(process.execPath, [cli, "--relay", relayUrl, "--relay-token", "test-only-key", "--e2ee-peer-pubkey", new E2eeSession().publicKeyBase64Url, "--profile-dir", profileDir, "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
   children.push(child);
   const state = { log: "", exited: undefined as undefined | { code: number | null; signal: string | null }, at: 0 };
   child.stderr?.on("data", (d: Buffer) => { state.log += d.toString(); });
