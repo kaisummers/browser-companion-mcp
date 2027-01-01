@@ -48,7 +48,9 @@
     "CHANGELOG.md",
     "LICENSE",
     "extension",
-    "gnome-extension"
+    "gnome-extension",
+    "!docs/design",
+    "!docs/TESTING-PLAYBOOK.md"
   ],
   "repository": {
     "type": "git",
