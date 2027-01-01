@@ -106,3 +106,53 @@ test("initialize returns short instructions naming enabled browsers and how to e
   const firefox = build_server_instructions(loadConfig({}, { BCM_ALLOWED_BROWSERS: "firefox" }));
   assert.match(firefox, /Enabled browsers: firefox/);
 });
+
+test("docs lint catches a version at the end of a sentence and wordy tool counts", () => {
+  const readme = path.join(root, "README.md");
+  const before = fs.readFileSync(readme, "utf8");
+  const cases = [
+    "Now on 0.6.0.",
+    "Ships 39 browser tools.",
+    "Ships 39 MCP browser tools.",
+  ];
+  try {
+    for (const line of cases) {
+      fs.writeFileSync(readme, before + "\n" + line + "\n");
+      const bad = spawnSync(process.execPath, ["scripts/lint_docs_facts.mjs"], { cwd: root, encoding: "utf8" });
+      assert.notEqual(bad.status, 0, line);
+    }
+    fs.writeFileSync(readme, before + "\nSee 127.0.0.1 and the generated facts.\n");
+    const ok = spawnSync(process.execPath, ["scripts/lint_docs_facts.mjs"], { cwd: root, encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr);
+  } finally {
+    fs.writeFileSync(readme, before);
+  }
+});
+
+test("manifest build exits non-zero when the server cannot be listed", () => {
+  const entry = path.join(root, "dist", "src", "index.js");
+  const backup = entry + ".bak-test";
+  fs.renameSync(entry, backup);
+  try {
+    const run = spawnSync(process.execPath, ["scripts/build_release_manifest.mjs"], { cwd: root, encoding: "utf8" });
+    assert.notEqual(run.status, 0);
+  } finally {
+    fs.renameSync(backup, entry);
+  }
+});
+
+test("manifest records generated_at and commit, and support cells carry provenance", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist", "release-manifest.json"), "utf8"));
+  assert.match(manifest.generated_at, /^\d{4}-\d{2}-\d{2}T.*Z$/);
+  assert.match(manifest.commit, /^([0-9a-f]{7,40}|unknown)$/);
+  assert.equal(manifest.browsers.firefox.os_default_ignored, true);
+  for (const row of manifest.support_table) {
+    for (const os_name of ["linux", "macos", "windows"]) {
+      assert.equal(typeof row[os_name].status, "string");
+      assert.ok(["build", "human_tested", "not_tested"].includes(row[os_name].source));
+    }
+  }
+  const vivaldi = manifest.support_table.find((r: { browser: string }) => r.browser === "Vivaldi");
+  assert.equal(vivaldi.linux.source, "not_tested");
+  assert.equal(vivaldi.macos.source, "build");
+});

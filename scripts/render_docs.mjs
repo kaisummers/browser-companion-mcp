@@ -24,14 +24,25 @@ function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function cell_text(cell) {
+  if (cell && typeof cell === "object") {
+    const bits = [cell.status, "source: " + cell.source];
+    if (cell.tested_on) bits.push("tested " + cell.tested_on);
+    return bits.join("; ");
+  }
+  return String(cell ?? "");
+}
+
+const table_legend = "Each cell is the support status, then where that status comes from: `build` means it was derived from the detection code, `human_tested` means a person tested it on the given date, and `not_tested` means it was not derived and has not been tested.";
+
 function md_table() {
-  const rows = manifest.support_table.map((r) => "| " + [r.browser, r.engine, r.linux, r.macos, r.windows].join(" | ") + " |");
-  return ["| Browser | Engine | Linux | macOS | Windows |", "| --- | --- | --- | --- | --- |", ...rows].join("\n");
+  const rows = manifest.support_table.map((r) => "| " + [r.browser, r.engine, cell_text(r.linux), cell_text(r.macos), cell_text(r.windows)].join(" | ") + " |");
+  return ["| Browser | Engine | Linux | macOS | Windows |", "| --- | --- | --- | --- | --- |", ...rows, "", table_legend].join("\n");
 }
 
 function html_table() {
-  const rows = manifest.support_table.map((r) => "          <tr><td>" + esc(r.browser) + "</td><td>" + esc(r.engine) + "</td><td>" + esc(r.linux) + "</td><td>" + esc(r.macos) + "</td><td>" + esc(r.windows) + "</td></tr>");
-  return ["      <table>", "        <thead><tr><th>Browser</th><th>Engine</th><th>Linux</th><th>macOS</th><th>Windows</th></tr></thead>", "        <tbody>", ...rows, "        </tbody>", "      </table>"].join("\n");
+  const rows = manifest.support_table.map((r) => "          <tr><td>" + esc(r.browser) + "</td><td>" + esc(r.engine) + "</td><td>" + esc(cell_text(r.linux)) + "</td><td>" + esc(cell_text(r.macos)) + "</td><td>" + esc(cell_text(r.windows)) + "</td></tr>");
+  return ["      <table>", "        <thead><tr><th>Browser</th><th>Engine</th><th>Linux</th><th>macOS</th><th>Windows</th></tr></thead>", "        <tbody>", ...rows, "        </tbody>", "      </table>", "      <p>" + esc(table_legend.replace(/`/g, "")) + "</p>"].join("\n");
 }
 
 function firefox_json() {

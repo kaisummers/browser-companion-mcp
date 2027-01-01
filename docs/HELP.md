@@ -78,14 +78,16 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 <!-- bcm:generated:support-table -->
 | Browser | Engine | Linux | macOS | Windows |
 | --- | --- | --- | --- | --- |
-| Google Chrome | Chromium (CDP) | Auto-detected | Auto-detected | Auto-detected |
-| Brave | Chromium (CDP) | Auto-detected | Auto-detected | Auto-detected |
-| Microsoft Edge | Chromium (CDP) | Auto-detected | Auto-detected | Auto-detected |
-| Chromium | Chromium (CDP) | Auto-detected | Auto-detected | Auto-detected |
-| Firefox (standard, ESR, Developer Edition, Nightly) | WebDriver BiDi | Explicit selection | Explicit selection | Explicit selection |
-| Vivaldi | Chromium (CDP) | Untested (custom --browser path) | Untested (custom --browser path) | Untested (custom --browser path) |
-| Opera | Chromium (CDP) | Untested (custom --browser path) | Untested (custom --browser path) | Untested (custom --browser path) |
-| Safari | WebKit | Not supported | Not supported | Not supported |
+| Google Chrome | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Brave | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Microsoft Edge | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Chromium | Chromium (CDP) | Auto-detected; source: build | Auto-detected; source: build | Auto-detected; source: build |
+| Firefox (standard, ESR, Developer Edition, Nightly) | WebDriver BiDi | Explicit selection; source: build | Explicit selection; source: build | Explicit selection; source: build |
+| Vivaldi | Chromium (CDP) | Untested (custom --browser path); source: not_tested | Listed as a custom candidate, untested; source: build | Listed as a custom candidate, untested; source: build |
+| Opera | Chromium (CDP) | Untested (custom --browser path); source: not_tested | Listed as a custom candidate, untested; source: build | Listed as a custom candidate, untested; source: build |
+| Safari | WebKit | Not supported; source: build | Not supported; source: build | Not supported; source: build |
+
+Each cell is the support status, then where that status comes from: `build` means it was derived from the detection code, `human_tested` means a person tested it on the given date, and `not_tested` means it was not derived and has not been tested.
 <!-- /bcm:generated -->
 
 ## Using multiple browsers (Chrome, Brave, Edge, Chromium, Firefox)

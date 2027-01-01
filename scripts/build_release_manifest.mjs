@@ -1,11 +1,124 @@
 #!/usr/bin/env node
 // Release manifest (AG-CR-259): facts for docs, metadata and MCP instructions, read from the built server.
 // Runs after tsc in "npm run build". Starts dist/src/index.js over stdio and calls tools/list.
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+
+
+function manifest_commit(env = process.env) {
+  const from_ci = (env.CI_COMMIT_SHA ?? "").trim();
+  if (/^[0-9a-f]{7,40}$/i.test(from_ci)) return from_ci.toLowerCase();
+  try {
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha.toLowerCase();
+  } catch { /* not a git checkout */ }
+  return "unknown";
+}
+
+function probe_env() {
+  return {
+    PATH: "",
+    PROGRAMFILES: "C:\\Program Files",
+    "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+    LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local",
+  };
+}
+
+function candidate_names(discovery, platform) {
+  return discovery.candidateBinaries(probe_env(), platform).map((p) => p.split(/[\\/]/).pop() ?? "");
+}
+
+function has_family(discovery, platform, family) {
+  return discovery.candidateBinaries(probe_env(), platform).some((p) => discovery.familyOfBinary(p) === family);
+}
+
+function has_custom_name(discovery, platform, name_re) {
+  return discovery.candidateBinaries(probe_env(), platform).some((p) => {
+    const base = p.split(/[\\/]/).pop() ?? "";
+    return !discovery.familyOfBinary(p) && name_re.test(base);
+  });
+}
+
+function firefox_os_default_ignored(discovery) {
+  const ids = {
+    linux: "firefox.desktop",
+    darwin: "org.mozilla.firefox",
+    win32: "FirefoxURL",
+  };
+  return Object.entries(ids).every(([platform, id]) => {
+    const chosen = discovery.systemDefaultChromiumBinary({
+      platform,
+      env: probe_env(),
+      detectDefault: () => id,
+      isExecutable: () => true,
+    });
+    return chosen === undefined;
+  });
+}
+
+function cell(status, source, tested_on) {
+  const out = { status, source };
+  if (tested_on) out.tested_on = tested_on;
+  return out;
+}
+
+function chromium_cell(discovery, platform, family) {
+  if (has_family(discovery, platform, family)) return cell("Auto-detected", "build");
+  return cell("Not in the detection candidates", "build");
+}
+
+function firefox_cell(discovery, platform, ignored) {
+  if (!has_family(discovery, platform, "firefox")) return cell("Not in the detection candidates", "build");
+  if (ignored) return cell("Explicit selection", "build");
+  return cell("Detected", "build");
+}
+
+function custom_cell(discovery, platform, name_re) {
+  if (has_custom_name(discovery, platform, name_re)) {
+    return cell("Listed as a custom candidate, untested", "build");
+  }
+  return cell("Untested (custom --browser path)", "not_tested");
+}
+
+function safari_cell(discovery, platform) {
+  const listed = discovery.candidateBinaries(probe_env(), platform).some((p) => /safari/i.test(p));
+  if (listed) return cell("Listed in detection candidates", "build");
+  return cell("Not supported", "build");
+}
+
+function build_support_table(discovery) {
+  const ignored = firefox_os_default_ignored(discovery);
+  const platforms = [["linux", "linux"], ["macos", "darwin"], ["windows", "win32"]];
+  const row = (browser, engine, make) => {
+    const out = { browser, engine };
+    for (const [key, platform] of platforms) out[key] = make(platform);
+    return out;
+  };
+  return [
+    row("Google Chrome", "Chromium (CDP)", (platform) => chromium_cell(discovery, platform, "chrome")),
+    row("Brave", "Chromium (CDP)", (platform) => chromium_cell(discovery, platform, "brave")),
+    row("Microsoft Edge", "Chromium (CDP)", (platform) => chromium_cell(discovery, platform, "edge")),
+    row("Chromium", "Chromium (CDP)", (platform) => chromium_cell(discovery, platform, "chromium")),
+    row("Firefox (standard, ESR, Developer Edition, Nightly)", "WebDriver BiDi", (platform) => firefox_cell(discovery, platform, ignored)),
+    row("Vivaldi", "Chromium (CDP)", (platform) => custom_cell(discovery, platform, /^vivaldi(\.exe)?$/i)),
+    row("Opera", "Chromium (CDP)", (platform) => custom_cell(discovery, platform, /^opera(\.exe)?$/i)),
+    row("Safari", "WebKit", (platform) => safari_cell(discovery, platform)),
+  ];
+}
+
+async function validate_manifest(manifest) {
+  const Ajv2020 = (await import("ajv/dist/2020.js")).default;
+  const schema = JSON.parse(fs.readFileSync(path.join(root, "schemas", "release-manifest.schema.json"), "utf8"));
+  const ajv = new Ajv2020({ strict: true, allErrors: true });
+  const validate = ajv.compile(schema);
+  if (!validate(manifest)) {
+    throw new Error("release manifest failed schema validation: " + JSON.stringify(validate.errors));
+  }
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -110,15 +223,17 @@ function gnome_helper_version() {
 
 async function main() {
   const config = await import(pathToFileURL(path.join(root, "dist", "src", "config.js")).href);
-  const discovery_src = fs.readFileSync(path.join(root, "src", "discovery.ts"), "utf8");
+  const discovery = await import(pathToFileURL(path.join(root, "dist", "src", "discovery.js")).href);
   const tool_names = await list_tools_over_stdio();
   const families = [...config.BROWSER_FAMILIES];
   const auto_detected = families.filter((f) => f !== "firefox");
   // Firefox is in the fallback candidate list, but an OS-default Firefox is ignored (systemDefaultChromiumBinary).
-  const firefox_default_ignored = /if \(family === "firefox"\) return undefined;/.test(discovery_src);
+  const firefox_default_ignored = firefox_os_default_ignored(discovery);
   const version = pkg.version;
   const manifest = {
     schema: "bcm-release-manifest/1",
+    generated_at: new Date().toISOString(),
+    commit: manifest_commit(),
     name: pkg.name,
     version,
     npm_dist_tag: npm_dist_tag(version),
@@ -138,17 +253,9 @@ async function main() {
       allowed_browsers_flag: "--allowed-browsers",
     },
     gnome_helper_version: gnome_helper_version(),
-    support_table: [
-      { browser: "Google Chrome", engine: "Chromium (CDP)", linux: "Auto-detected", macos: "Auto-detected", windows: "Auto-detected" },
-      { browser: "Brave", engine: "Chromium (CDP)", linux: "Auto-detected", macos: "Auto-detected", windows: "Auto-detected" },
-      { browser: "Microsoft Edge", engine: "Chromium (CDP)", linux: "Auto-detected", macos: "Auto-detected", windows: "Auto-detected" },
-      { browser: "Chromium", engine: "Chromium (CDP)", linux: "Auto-detected", macos: "Auto-detected", windows: "Auto-detected" },
-      { browser: "Firefox (standard, ESR, Developer Edition, Nightly)", engine: "WebDriver BiDi", linux: "Explicit selection", macos: "Explicit selection", windows: "Explicit selection" },
-      { browser: "Vivaldi", engine: "Chromium (CDP)", linux: "Untested (custom --browser path)", macos: "Untested (custom --browser path)", windows: "Untested (custom --browser path)" },
-      { browser: "Opera", engine: "Chromium (CDP)", linux: "Untested (custom --browser path)", macos: "Untested (custom --browser path)", windows: "Untested (custom --browser path)" },
-      { browser: "Safari", engine: "WebKit", linux: "Not supported", macos: "Not supported", windows: "Not supported" },
-    ],
+    support_table: build_support_table(discovery),
   };
+  await validate_manifest(manifest);
   fs.mkdirSync(path.join(root, "dist"), { recursive: true });
   fs.writeFileSync(path.join(root, "dist", "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
   console.log("release manifest: " + manifest.version + " (" + manifest.npm_dist_tag + "), " + manifest.tools.count + " tools");

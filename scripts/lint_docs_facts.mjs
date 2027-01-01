@@ -46,8 +46,8 @@ function walk(dir, acc = []) {
   return acc;
 }
 
-const version_re = /(?<![\d.])v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?![\d.])/g;
-const tools_re = /\b\d+\s+(?:MCP\s+)?[Tt]ools\b/g;
+const version_re = /(?<![\d.])v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?!\.?\d)/g;
+const tools_re = /\b\d+\s+(?:[A-Za-z][A-Za-z-]*\s+){0,3}[Tt]ools\b/g;
 const ip_re = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 const files = [path.join(root, "README.md"), ...walk(path.join(root, "docs"))];

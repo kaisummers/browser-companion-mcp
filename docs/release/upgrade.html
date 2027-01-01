@@ -22,16 +22,17 @@
       <table>
         <thead><tr><th>Browser</th><th>Engine</th><th>Linux</th><th>macOS</th><th>Windows</th></tr></thead>
         <tbody>
-          <tr><td>Google Chrome</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
-          <tr><td>Brave</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
-          <tr><td>Microsoft Edge</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
-          <tr><td>Chromium</td><td>Chromium (CDP)</td><td>Auto-detected</td><td>Auto-detected</td><td>Auto-detected</td></tr>
-          <tr><td>Firefox (standard, ESR, Developer Edition, Nightly)</td><td>WebDriver BiDi</td><td>Explicit selection</td><td>Explicit selection</td><td>Explicit selection</td></tr>
-          <tr><td>Vivaldi</td><td>Chromium (CDP)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td></tr>
-          <tr><td>Opera</td><td>Chromium (CDP)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td><td>Untested (custom --browser path)</td></tr>
-          <tr><td>Safari</td><td>WebKit</td><td>Not supported</td><td>Not supported</td><td>Not supported</td></tr>
+          <tr><td>Google Chrome</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Brave</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Microsoft Edge</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Chromium</td><td>Chromium (CDP)</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td><td>Auto-detected; source: build</td></tr>
+          <tr><td>Firefox (standard, ESR, Developer Edition, Nightly)</td><td>WebDriver BiDi</td><td>Explicit selection; source: build</td><td>Explicit selection; source: build</td><td>Explicit selection; source: build</td></tr>
+          <tr><td>Vivaldi</td><td>Chromium (CDP)</td><td>Untested (custom --browser path); source: not_tested</td><td>Listed as a custom candidate, untested; source: build</td><td>Listed as a custom candidate, untested; source: build</td></tr>
+          <tr><td>Opera</td><td>Chromium (CDP)</td><td>Untested (custom --browser path); source: not_tested</td><td>Listed as a custom candidate, untested; source: build</td><td>Listed as a custom candidate, untested; source: build</td></tr>
+          <tr><td>Safari</td><td>WebKit</td><td>Not supported; source: build</td><td>Not supported; source: build</td><td>Not supported; source: build</td></tr>
         </tbody>
       </table>
+      <p>Each cell is the support status, then where that status comes from: build means it was derived from the detection code, human_tested means a person tested it on the given date, and not_tested means it was not derived and has not been tested.</p>
 <!-- /bcm:generated -->
     <h2>HTTP</h2>
     <p>The HTTP bearer token is <!-- bcm:generated:http-bearer -->required, including on 127.0.0.1<!-- /bcm:generated -->.</p>
