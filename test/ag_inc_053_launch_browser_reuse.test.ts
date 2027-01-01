@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { Companion } from "../src/companion.js";
 import { BrowserManager, type BrowserHandle, type InstanceMarker } from "../src/browser.js";
-import { loadConfig, BROWSER_KEYS, type BrowserKey } from "../src/config.js";
+import { loadConfig, type BrowserKey } from "../src/config.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 const chrome = "/usr/bin/google-chrome";
@@ -151,8 +151,10 @@ test("AG-INC-053: safari and other unsupported browsers are rejected while Chrom
     await assert.rejects(
       restricted.companion.launch({ browser: name }),
       (err: Error) => {
-        assert.match(err.message, /Supported browsers:/);
-        for (const key of BROWSER_KEYS) assert.ok(err.message.includes(key), err.message);
+        assert.ok(
+          err.message.startsWith("Browser " + JSON.stringify(name) + " is not permitted. Allowed browsers: chrome; configured browser: " + JSON.stringify(chrome) + "."),
+          err.message,
+        );
         return true;
       },
     );
@@ -164,7 +166,7 @@ test("AG-INC-053: safari is rejected when no browser is running", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-launch-fresh-"));
   const companion = new Companion(loadConfig({ browser: chrome, profileDir: dir, headless: true, port: 0 }));
   try {
-    await assert.rejects(companion.launch({ browser: "safari" }), /Supported browsers:/);
+    await assert.rejects(companion.launch({ browser: "safari" }), /^Error: Browser "safari" is not permitted\. Allowed browsers: chrome; configured browser: "\/usr\/bin\/google-chrome"\./);
     assert.equal(await companion.browser.findRunning(), undefined);
   } finally {
     await companion.stop().catch(() => {});
@@ -182,7 +184,13 @@ test("AG-INC-053: firefox requests while Chrome is running do not return Chrome 
 
   await assert.rejects(restricted.companion.launch({ browser: "firefox" }), /not allowed/);
   await assert.rejects(restricted.companion.browser.launch({ browserBin: firefox }), /Cannot reuse.*"chrome".*"firefox"/);
-  await assert.rejects(restricted.companion.launch({ browser: firefox }), /Cannot reuse.*"chrome".*"firefox"/);
+  await assert.rejects(restricted.companion.launch({ browser: firefox }), (err: Error) => {
+    assert.ok(
+      err.message.startsWith("Browser " + JSON.stringify(firefox) + " is not permitted. Allowed browsers: chrome; configured browser: " + JSON.stringify(chrome) + "."),
+      err.message,
+    );
+    return true;
+  });
   await assert_chrome_unchanged(restricted);
 
   const absent = await start_chrome(true, null);
@@ -214,7 +222,7 @@ test("AG-INC-053: firefox requests while Chrome is running do not return Chrome 
   assert.equal(same.pid, f.initial.pid);
 
   await assert.rejects(simulated.manager.launch({ browser_key: "chrome" }), /Cannot reuse.*"firefox".*"chrome"/);
-  await assert.rejects(f.companion.launch({ browser: "safari" }), /Supported browsers:/);
+  await assert.rejects(f.companion.launch({ browser: "safari" }), /^Error: Browser "safari" is not permitted\. Allowed browsers: chrome, firefox; configured browser: "\/usr\/bin\/google-chrome"\./);
   assert.equal(simulated.launches(), 1);
   await assert_chrome_unchanged(f);
 });
@@ -226,7 +234,7 @@ test(
     const firefox = real_firefox!;
     await assert.rejects(restricted.companion.launch({ browser: "firefox" }), /not allowed/);
     await assert.rejects(restricted.companion.browser.launch({ browserBin: firefox }), /Cannot reuse.*"chrome".*"firefox"/);
-    await assert.rejects(restricted.companion.launch({ browser: firefox }), /Cannot reuse.*"chrome".*"firefox"/);
+    await assert.rejects(restricted.companion.launch({ browser: firefox }), /^Error: Browser "firefox" is not allowed\. Allowed browsers: chrome; configured browser: "\/usr\/bin\/google-chrome"\./);
     await assert_chrome_unchanged(restricted);
 
     const f = await start_chrome(true, firefox);
