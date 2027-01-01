@@ -551,7 +551,7 @@ async function assert_secret_fields_are_not_recorded_or_replayed(
   const tab_id = String(opened.targetId);
   const secrets = ["ShownSecret-AAA", "NamedSecret-BBB", "PressSecretQ", "FillShown-CCC", "FillNamed-DDD"];
 
-  await companion.record_script(tab_id, { action: "start", name: "secret-fields" });
+  await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "secret-fields" });
   const typed_shown = await companion.typeText(tab_id, { selector: "#shown", text: "ShownSecret-AAA", clear: true });
   const typed_named = await companion.typeText(tab_id, { selector: "#named", text: "NamedSecret-BBB", clear: true });
   await companion.click(tab_id, { selector: "#shown" });
@@ -652,7 +652,7 @@ async function assert_delta2_security_findings(
     const opened = await companion.openTab({ url: `${base_url}/closed-shadow`, ...(browser ? { browser } : {}), tag: "m1-closed-shadow" });
     const tab_id = String(opened.targetId);
     await companion.click(tab_id, { selector: "#focus-closed" });
-    await companion.record_script(tab_id, { action: "start", name: "m1-closed" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "m1-closed" });
     await companion.typeText(tab_id, { text: "ClosedShadowSecret-M1" });
     await companion.pressKey(tab_id, "X");
     const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "m1-closed.json" });
@@ -690,7 +690,7 @@ async function assert_delta2_security_findings(
   {
     const opened = await companion.openTab({ url: `${base_url}/otp-and-tab`, ...(browser ? { browser } : {}), tag: "m2-otp-tab" });
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "m2-flow" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "m2-flow" });
     await companion.typeText(tab_id, { selector: "#box1", text: "1234" });
     await companion.typeText(tab_id, { selector: "#user", text: "alice\tTabSecret99" });
     await companion.click(tab_id, { selector: "#user" });
@@ -753,7 +753,7 @@ async function assert_delta2_security_findings(
     const opened = await companion.openTab({ url: `${base_url}/classifier-m4`, ...(browser ? { browser } : {}), tag: "m4-live" });
     const tab_id = String(opened.targetId);
     const m4_secrets = ["SecFor-1", "SecWrap-2", "SecAria-3", "SecWA-4", "SecCC-5", "SecCamel-6"];
-    await companion.record_script(tab_id, { action: "start", name: "m4-live" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "m4-live" });
     const fill_res = await companion.fillForm(tab_id, [
       { selector: "#lbl_for", value: m4_secrets[0] },
       { selector: "#lbl_wrap", value: m4_secrets[1] },
@@ -776,7 +776,7 @@ async function assert_delta2_security_findings(
   {
     const opened = await companion.openTab({ url: `${base_url}/l5-fill`, ...(browser ? { browser } : {}), tag: "l5-fill" });
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "l5-fill" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "l5-fill" });
     const fill_res = await companion.fillForm(tab_id, [
       { selector: "#sec_picker", value: "AlphaSecret" },
       { selector: "#flip_field", value: "4111-MidFill-Secret" },
@@ -821,7 +821,7 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, tag: "script-test" });
     const tab_id = String(opened.targetId);
 
-    const started = await companion.record_script(tab_id, { action: "start", name: "three-step" });
+    const started = await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "three-step" });
     assert.equal(started.recording, true);
 
     // Step 1: type name
@@ -875,7 +875,7 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
     const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, tag: "privacy-script-test" });
     const tab_id = String(opened.targetId);
 
-    await companion.record_script(tab_id, { action: "start", name: "sensitive-flow" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "sensitive-flow" });
 
     // Sensitive-named text input on non-locked page must still never save its value
     await companion.typeText(tab_id, { selector: "#api_secret", text: "top-secret-token-xyz" });
@@ -915,7 +915,7 @@ describe("AG-CR-112 live browser record_script & replay_script (Chromium)", () =
 
     // Starting a new recording while privacy-locked must also be refused
     await assert.rejects(
-      () => companion.record_script(tab_id, { action: "start" }),
+      () => companion.record_script(tab_id, { action: "start", keep_typed_text: true }),
       (err: unknown) => err instanceof PrivacyStandOffError,
     );
 
@@ -988,7 +988,7 @@ describe("AG-CR-112 live browser record_script & replay_script (Firefox)", { ski
     const opened = await companion.openTab({ url: `${base_url}/flow?v=1`, browser: "firefox", tag: "ff-script" });
     const tab_id = String(opened.targetId);
 
-    await companion.record_script(tab_id, { action: "start", name: "ff-three-step" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "ff-three-step" });
     await companion.typeText(tab_id, { selector: "#name", text: "Grace Hopper", clear: true });
     await companion.click(tab_id, { selector: "#apply-btn" });
     await companion.waitFor(tab_id, { selector: "#result", text: "Applied: Grace Hopper", timeoutMs: 3000 });
@@ -1075,7 +1075,7 @@ async function assert_delta3_security_findings(
   {
     const opened = await open("/delta3-closed-host", "d3-m3");
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "d3-m3" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-m3" });
     const fill_res = await companion.fillForm(tab_id, [{ selector: "#closed-host", value: "ClosedHostSecret-M3" }]);
     const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-m3.json" });
     const saved = fs.readFileSync(String(stopped.saved_to), "utf8");
@@ -1088,7 +1088,7 @@ async function assert_delta3_security_findings(
   {
     const opened = await open("/delta3-choice", "d3-m4");
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "d3-m4" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-m4" });
     const fill_res = await companion.fillForm(tab_id, [
       { selector: "#choice", value: "Beta" },
       { selector: "#tick", checked: true },
@@ -1110,7 +1110,7 @@ async function assert_delta3_security_findings(
   {
     const opened = await open("/delta3-ever", "d3-m5");
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "d3-m5" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-m5" });
     const fill_res = await companion.fillForm(tab_id, [{ selector: "#ever", value: "EverSecret-M5" }]);
     const refs = await frame_refs(companion, tab_id);
     assert.ok(refs.same, "same-site frame ref missing for ever-password");
@@ -1128,7 +1128,7 @@ async function assert_delta3_security_findings(
   {
     const opened = await open("/delta3-walk", "d3-l6");
     const tab_id = String(opened.targetId);
-    await companion.record_script(tab_id, { action: "start", name: "d3-l6" });
+    await companion.record_script(tab_id, { action: "start", keep_typed_text: true, name: "d3-l6" });
     const plain = await companion.fillForm(tab_id, [{ selector: "#plain_child", value: "PlainChildSecret-L6" }]).catch((err: unknown) => ({ error: String(err) }));
     const shadow = await companion.fillForm(tab_id, [{ selector: "shadow=#open-host >> #open_inner", value: "OpenShadowSecret-L6" }]);
     const stopped = await companion.record_script(tab_id, { action: "stop", save_path: "d3-l6.json" });

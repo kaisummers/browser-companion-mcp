@@ -81,7 +81,7 @@ test("a script still works on its own site, and without a start address on the p
 
 test("a recording that really moved to a second site can be replayed there", { skip }, async () => {
   const tab = String((await comp.openTab({ url: shop + "/" })).targetId);
-  await comp.record_script(tab, { action: "start", name: "two sites" });
+  await comp.record_script(tab, { action: "start", keep_typed_text: true, name: "two sites" });
   await comp.click(tab, { selector: "#next" });
   await comp.waitFor(tab, { urlContains: other });
   await comp.click(tab, { selector: "#go" });

@@ -558,9 +558,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
       action: z.enum(["start", "stop", "status", "save", "list"]),
       name: z.string().min(1).max(120).optional().describe("Optional readable name for the recorded run script."),
       save_path: z.string().min(1).optional().describe("Relative filename (e.g. 'flow.json') or path inside <profile>/scripts."),
+      keep_typed_text: z.boolean().optional().describe("Keep typed text in the recording. Default false: typed text is dropped and the step is kept as person enters this."),
     },
-  }, async ({ targetId, action, name, save_path }) =>
-    run(companion, async () => json(await companion.record_script(targetId, { action, name, save_path })), { targetId }));
+  }, async ({ targetId, action, name, save_path, keep_typed_text }) =>
+    run(companion, async () => json(await companion.record_script(targetId, { action, name, save_path, keep_typed_text })), { targetId }));
 
   server.registerTool("replay_script", {
     title: "Replay a saved JSON run script without the AI",

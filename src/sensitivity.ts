@@ -21,13 +21,15 @@ export function split_sensitive_tokens(raw: string): string {
   return String(raw || "")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
     .replace(/[^a-zA-Z0-9]+/g, " ")
     .trim()
     .toLowerCase();
 }
 
 export const SENSITIVE_HINT_RE =
-  /(?:^|\s)(pass(?:word|wd|code|phrase)?|pwd|otp|totp|mfa|2fa|two factor|verification code|security code|auth code|one time code|cvv|cvc|csc|card number|card num|card no|card code|cardnumber|credit card|cc number|cc csc|cc cvv|cc cvc|cc exp|secret|api key|access token|refresh token|private key|pin|token)(?:$|\s)/;
+  /(?:^|\s)(pass(?:word|wd|code|phrase)?|pwd|otp|totp|mfa|2fa|two factor|verification code|security code|auth code|one time code|memorable word|backup codes?|recovery codes?|recovery key|digit code|cod diogelwch|contrasena|codigo de seguridad|cvv|cvc|csc|card number|card num|card no|card code|cardnumber|credit card|cc number|cc csc|cc cvv|cc cvc|cc exp|secret|api key|access token|refresh token|private key|pin|token)(?:$|\s)/;
 
 /**
  * Pure heuristic check on a selector or visible label for sensitive input fields.
@@ -69,6 +71,8 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     String(raw || "")
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
       .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .normalize("NFD")
+      .replace(/\p{M}/gu, "")
       .replace(/[^a-zA-Z0-9]+/g, " ")
       .trim()
       .toLowerCase();
@@ -137,7 +141,7 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
     const acc = bcm_accessible_name_for_sensitivity(el);
     const hay = bcm_split_sensitive_tokens([name, id, aria, ph, acc].join(" "));
     const pw_re = /(?:^|\s)(password|passwd|passphrase|passcode|pwd|secret|token|pin|api key|access token|refresh token|private key)(?:$|\s)/;
-    const otp_re = /(?:^|\s)(otp|totp|mfa|2fa|two factor|verification code|security code|auth code|one time code)(?:$|\s)/;
+    const otp_re = /(?:^|\s)(otp|totp|mfa|2fa|two factor|verification code|security code|auth code|one time code|memorable word|backup codes?|recovery codes?|recovery key|digit code|cod diogelwch|contrasena|codigo de seguridad)(?:$|\s)/;
     const card_re = /(?:^|\s)(cardnumber|credit card|card number|card num|card no|card code|cc number|cc csc|cc cvv|cc cvc|cc exp|cvv|cvc|csc)(?:$|\s)/;
     if (pw_re.test(hay)) return { sensitive: true, reason: "password-field" };
     if (otp_re.test(hay)) return { sensitive: true, reason: "mfa-otp" };

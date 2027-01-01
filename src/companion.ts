@@ -55,6 +55,8 @@ import {
   make_person_enters_press_key_step,
   make_person_enters_type_step,
   sanitize_script_url,
+  sanitize_url_contains,
+  KEEP_TYPED_TEXT_DEFAULT,
   save_run_script,
   validate_run_script,
   allowed_script_origins,
@@ -4206,6 +4208,8 @@ export class Companion {
     if (this.is_recording_script(id)) {
       if (recorded_sensitive) {
         this.append_script_step(id, (n) => make_person_enters_type_step(n, p.selector, recorded_reason));
+      } else if (this.script_recordings.get(id)?.keep_typed_text !== true) {
+        this.append_script_step(id, (n) => make_person_enters_type_step(n, p.selector, "typed-text-not-kept"));
       } else {
         this.append_script_step(id, (n) => ({
           step: n,
@@ -5258,7 +5262,7 @@ export class Companion {
             action: "wait_for",
             ...(p.selector ? { selector: p.selector } : {}),
             ...(p.text ? { text: p.text } : {}),
-            ...(p.urlContains ? { url_contains: p.urlContains } : {}),
+            ...(p.urlContains ? { url_contains: sanitize_url_contains(p.urlContains) } : {}),
             ...(p.timeoutMs !== undefined ? { timeout_ms: p.timeoutMs } : {}),
           }));
         }
@@ -5403,6 +5407,17 @@ export class Companion {
               person_enters: true as const,
               note: PERSON_ENTERS_NOTE,
               reason,
+            };
+          }
+          if (typeof f.value === "string" && this.script_recordings.get(id)?.keep_typed_text !== true) {
+            any_person_enters = true;
+            first_reason ??= "typed-text-not-kept";
+            return {
+              ...(f.selector ? { selector: f.selector } : {}),
+              ...(f.label ? { label: f.label } : {}),
+              person_enters: true as const,
+              note: PERSON_ENTERS_NOTE,
+              reason: "typed-text-not-kept",
             };
           }
           return {
@@ -6629,7 +6644,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
 
   async record_script(
     target_id: string | undefined,
-    p: { action: "start" | "stop" | "status" | "save" | "list"; name?: string; save_path?: string },
+    p: { action: "start" | "stop" | "status" | "save" | "list"; name?: string; save_path?: string; keep_typed_text?: boolean },
   ): Promise<Record<string, unknown>> {
     const dir = this.script_dir();
     if (p.action === "list") {
@@ -6675,6 +6690,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         site_checks: [],
         steps: [],
         replaying: false,
+        keep_typed_text: p.keep_typed_text ?? KEEP_TYPED_TEXT_DEFAULT,
       };
       this.script_recordings.set(id, active);
       return {

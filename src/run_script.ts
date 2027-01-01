@@ -127,6 +127,9 @@ export interface RunScript {
   steps: RunScriptStep[];
 }
 
+/** Settled default: typed text is dropped unless recording starts with keep_typed_text: true. Flip this one line to change the default. */
+export const KEEP_TYPED_TEXT_DEFAULT = false;
+
 export interface ActiveScriptRecording {
   name?: string;
   started_at: string;
@@ -136,6 +139,7 @@ export interface ActiveScriptRecording {
   site_checks: Promise<void>[];
   steps: RunScriptStep[];
   replaying: boolean;
+  keep_typed_text: boolean;
 }
 
 export interface ScriptFileSummary {
@@ -312,6 +316,17 @@ export function allowed_script_origins(script: RunScript, current_url: string | 
     if (url.protocol === "http:" && url.port === "") allowed.add(`https://${url.hostname}`);
   }
   return allowed;
+}
+
+/** Strip secrets from a wait_for url_contains fragment the same way navigate_tab strips them from a URL. */
+export function sanitize_url_contains(raw: string): string {
+  if (/^https?:\/\//i.test(raw)) return sanitize_script_url(raw) ?? raw;
+  return raw.replace(/(^|[?&#])([^=&#\s]+)=([^&#\s]*)/g, (match, prefix: string, key: string, _value: string) => {
+    if (/(token|secret|passw|pwd|auth|session|sid|api[-_]?key|apikey|key|code|otp|jwt|signature|sig|credential|access)/i.test(key)) {
+      return `${prefix}${key}=[redacted]`;
+    }
+    return match;
+  });
 }
 
 export function sanitize_script_url(raw_url: string | undefined): string | undefined {
@@ -671,7 +686,7 @@ function validate_step(raw: unknown, idx: number): RunScriptStep {
         action: "wait_for",
         ...(selector ? { selector } : {}),
         ...(text ? { text } : {}),
-        ...(url_contains ? { url_contains } : {}),
+        ...(url_contains ? { url_contains: sanitize_url_contains(url_contains) } : {}),
         ...(timeout_ms !== undefined ? { timeout_ms } : {}),
       };
     }
