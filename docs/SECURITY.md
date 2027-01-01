@@ -59,7 +59,7 @@ Pre-release / staging-gated target architecture for suite-level notifications, k
 
 - **Mandatory 24-Point Pre-Review Self-Check (`security-standard` Section 9 / Security Net v1.1):** Run by the authoring SME before every `Web Security SME Bot` pre-staging review (covering auth/DPoP/CSRF, RBAC/IDOR & RFC 9457 errors, WS/SSE/push hygiene, E2EE key authenticity & AAD, fail-closed environment/lifecycle gates, strict schemas & path-only deep-link regexes, strict CSP & safe DOM, and native secure storage where applicable).
 - **Pre-Release Visibility Gates:** Unreleased features remain hidden across REST routes, OpenAPI enums, WS/SSE fan-out, push wakes, and CI release bundles.
-- **Staging-Only Target:** Feature branches target `staging` only. Merges to `main`, git tags, and `npm publish` require explicit owner approval.
+- **Staging-Only Target:** Feature branches target `staging` only. Merges to `main`, git tags, and `npm publish` require explicit operator approval.
 - **Strict CSP & Safe DOM:** Served HTML docs use external same-origin CSS/JS (`style-src 'self'; script-src 'self'`), zero inline styles/scripts/event handlers, and safe DOM APIs (`textContent`, `replaceChildren`, `setAttribute`; no dynamic `innerHTML`).
 
 ---

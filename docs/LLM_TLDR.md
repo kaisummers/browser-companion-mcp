@@ -37,7 +37,7 @@
 
 ## Engineering & Security Process Guardrails
 - **Security Net v1.1:** Run the mandatory **24-point Pre-Review Self-Check** (`security-standard` Section 9) before every `Web Security SME Bot` pre-staging review.
-- **Branching & Releases:** Target `staging` ONLY. Never merge to `main`, tag, or `npm publish` without explicit owner approval.
+- **Branching & Releases:** Target `staging` ONLY. Never merge to `main`, tag, or `npm publish` without explicit operator approval.
 - **CSP & Docs:** Separate Getting Started (`docs/index.html`) from API Reference (`docs/api.html` / `docs/API.md`) and Security (`docs/security.html` / `docs/SECURITY.md`). New HTML docs use external same-origin `docs/docs.css` and `docs/docs.js` (`style-src 'self'; script-src 'self'`).
 
 ---

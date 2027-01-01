@@ -8,11 +8,9 @@ Beta release for npm's `beta` tag. Testers: `npx -y browser-companion-mcp@beta`.
 
 ### Upgrading to 0.6.0-beta.1
 
-The same notes are in the [upgrade guide](docs/release/0.6.0-beta.1-upgrade.md) ([HTML version](docs/release/0.6.0-beta.1-upgrade.html)).
+The same notes are in the [upgrade guide](docs/release/beta1-upgrade.md) ([HTML version](docs/release/beta1-upgrade.html)).
 
 This upgrade changes which tools Browser Companion MCP offers when it starts, and what it saves when it records a script. If you are happy with the safer defaults, start the companion as usual without `--tools` and record your scripts as usual.
-
-Both changes are still waiting for their merge requests, MR !12 and MR !15, to be merged.
 
 #### Tool groups
 
@@ -56,6 +54,7 @@ The choice is fixed when the companion starts. Restart it to change the groups, 
 A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with `record_script` and set `keep_typed_text: true`. Before sharing a recording that keeps typed text, check what it contains.
 
 Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when `keep_typed_text: true` is set.
+
 ### Included (from staging `c9323950`)
 
 **Relay and encryption**
@@ -81,26 +80,28 @@ Private answers, such as codes and memorable words, are always redacted (removed
 - Windows uses a randomly chosen loopback debugging port by default, and Windows and macOS process and path handling were improved (AG-CR-109, MR !22).
 - Firefox WebDriver BiDi fixes for geolocation, console capture, viewport and empty browsers (AG-INC-050, MR !34).
 - Foreground windows on GNOME Wayland are raised through GNOME Focus Helper v6, and an outdated helper is reported (AG-INC-047, AG-CR-201, MR !24 and !34).
-- Cloudflare human verification no longer fails because of the companion's own automation settings (AG-INC-046, MR !21).
+- Console capture in companion-launched windows is lazy: it turns on only when console logs are requested on an unlocked tab (AG-INC-046, MR !21).
 - The bundled extensions and their version checks are packaged together (AG-CR-204, MR !34). The bundled browser extensions remain at version `0.5.0` (P).
 - Documentation and branding updates (MR !26 and !27).
 
-### Pending, may land before release
+### Planned release changes
 
-These are placeholders. None of them is in this release yet.
+These changes are planned for this beta and require approval before merging.
 
-<!-- PENDING: !15 replayable scripts -->
-- **PLACEHOLDER MR !15 (AG-CR-112):** replayable scripts with `record_script` and `replay_script`.
-<!-- PENDING: !12 tool groups -->
-- **PLACEHOLDER MR !12 (AG-CR-111):** `--tools` chooses which tool groups load at startup.
-<!-- PENDING: !11 site rules -->
-- **PLACEHOLDER MR !11 (AG-CR-110):** per-site allow and deny lists.
-<!-- PENDING: !10 element refs -->
-- **PLACEHOLDER MR !10 (AG-CR-108):** short element references and page read-outs after actions.
-<!-- PENDING: L2 bug fixes -->
-- **PLACEHOLDER L2 bug fixes:** fixes from the AG-INC-019 to AG-INC-044 triage.
-<!-- PENDING: L3 AG-INC-046 and AG-INC-047 -->
-- **PLACEHOLDER L3 (AG-INC-046, AG-INC-047):** remaining fixes for Cloudflare verification in companion windows and priority windows on GNOME Wayland.
+- **Browser reuse (AG-INC-053, MR !47):** `launch_browser` reuses a running browser only when it matches the requested browser, and rejects unsupported browsers such as Safari.
+- **Tool groups (AG-CR-111, MR !12 and !46):** `--tools` chooses which tool groups load at startup. The default group is `standard`. Restricted `network_mock` and `user_browser` groups load only when named. Legacy tool registration is disallowed.
+- **Firefox tests (AG-CR-115, AG-INC-048, MR !44):** fixes Firefox geolocation revocation and the dialog privacy test.
+- **Generated documentation (AG-CR-259, MR !48):** a release manifest built from the server supplies versions, tool counts and installation details in the documentation and registry metadata.
+- **Verification pages and GNOME focus (AG-INC-046, AG-INC-047, MR !45):** verification pages get no labels, and GNOME Focus Helper improves priority windows on GNOME Wayland.
+- **Browser and host checks (BCM-CR-043, MR !50):** the launcher refuses to reuse a different browser, privacy checks handle trailing DNS dots, and invalid `--deny-sites` rules stop startup with an error naming the rule.
+- **Closed shadow roots (BCM-CR-042, MR !51, second release review):** the privacy lock reads a browser-side snapshot, including closed shadow roots, before content tools run.
+- **Launch path allowlist (BCM-CR-041, MR !49, second release review):** `launch_browser` accepts only allowed installed browsers or the binary configured by the operator. Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
+- **Replayable scripts (AG-CR-112, MR !15, second release review):** `record_script` and `replay_script` save and repeat browser actions as JSON scripts. Sensitive input is not saved, and replay pauses or stops where the person must act.
+
+### Known limitations
+
+- **Human checks (BCM-INC-036):** unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
+- Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
 
 ## [Unreleased] - AG-CR-243
 
@@ -154,7 +155,7 @@ These are placeholders. None of them is in this release yet.
 - **GNOME Wayland foreground opens (AG-INC-047):** `open_tab` with `focusMode: "foreground"` or `focus: true` now asks the GNOME Shell Focus Helper to activate the window on GNOME Wayland, both for a new window and for a new tab in an existing window. Before, only `focus_tab` did this, so a foreground open relied on the browser's own activation request, which GNOME refuses with the "Window is ready" notification and a shaking dock icon. The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
 - **PID unknown (AG-INC-047):** GNOME Shell Focus Helper v6 lets `ActivateWindow` fall back to WM_CLASS only when the PID is 0 and the second argument is exactly one lowercase allowlisted browser token (`brave`, `chrome`, `chromium`, `edge`, `vivaldi`, `opera`, `firefox`), matched against an exact set of that browser's WM_CLASS values. Any other string, including a page title or a display name, is rejected without scanning windows. A non-zero PID matches only windows of that PID (or its process group) and never falls back to WM_CLASS; the companion no longer retries a missed PID with PID 0, so an unowned window is not raised. With PID 0, if the matching windows belong to more than one process, the helper refuses. The companion sends only the exact browser token (never a page title) to `ActivateWindow`, and sends no title to `SetWindowStack`. `ActivateWindow` returns `(activated, matched_by)` (`pid`, `token`, or empty) and `SetWindowStack` returns an empty matched-title field, so no window title is returned to session-bus callers. Title-only matching stays removed, and `SetWindowStack` stays PID-only. The companion retries a missed activation briefly while a new window maps. Re-run `install-gnome-helper` and log out and back in to load helper v6.
 - GNOME helper calls now run `/usr/bin/gdbus` by absolute path.
-- **AG-INC-046:** Cloudflare human verification no longer hard-fails in companion-launched windows because of BCM's own automation fingerprint. CDP `Runtime.enable` is no longer sent when a tab is attached; console capture turns it on only for an explicit `get_console_logs` on an unlocked tab and turns it off again afterwards (earlier messages are replayed by Chromium and de-duplicated). Privacy-locked and verification pages never get `Runtime.enable`, and they get no main-world label injection: no title prefix, title observer, padlock or hourglass favicon. If a tab was labelled before the lock engaged, those BCM artefacts are removed. The privacy lock still blocks all AI read, screenshot and input tools on those pages. Launch flags were checked and contain no `--enable-automation`.
+- **AG-INC-046:** Companion-launched windows no longer use eager console capture or add labels on verification pages. CDP `Runtime.enable` is no longer sent when a tab is attached; console capture turns it on only for an explicit `get_console_logs` on an unlocked tab and turns it off again afterwards (earlier messages are replayed by Chromium and de-duplicated). Privacy-locked and verification pages never get `Runtime.enable`, and they get no main-world label injection: no title prefix, title observer, padlock or hourglass favicon. If a tab was labelled before the lock engaged, those BCM artefacts are removed. The privacy lock still blocks all AI read, screenshot and input tools on those pages. Launch flags were checked and contain no `--enable-automation`.
 
 ### Security
 - **AG-CR-131 HOLD fixes (MR !20):** The `--native-host` process tracks `policy_loaded` and, on `host_hello`, only sends `configure` with `policy_loaded: true` when the published deny-sites file loaded cleanly; otherwise it sends `policy_loaded: false`. The extension marks deny-sites configured only when `msg.policy_loaded === true`, and resets to unconfigured (user-tab commands blocked) otherwise, so a missing or unreadable deny-sites file can no longer fail open. The extension now uses the host-approved `expires_at` from `approve_session_result` instead of the popup `ttl_seconds`, and detaches and refuses if it is missing, invalid, or already past. `end_user_browser_session` falls back to the local manager only when the native host is unavailable; an `ok: false` reply, timeout, or unexpected close returns `ok: false`.

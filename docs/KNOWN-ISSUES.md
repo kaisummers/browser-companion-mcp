@@ -1,8 +1,8 @@
-# Known issues in 0.6.0-beta.1
+# Known issues in <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->
 
 Browser Companion MCP by rippleweave.com is a beta release. If you use Windows or macOS, read this page before installing, and check the table below for your system.
 
-The issues below are from the project's issue tracker for the 0.5.0 release candidates. Fixes have been committed for most of them, but every ticket from AG-INC-035 to AG-INC-044 was still marked New on 1 January 2027. Those fixes have not all been confirmed in a fresh Windows and macOS test run for this beta. Lane L2 may fix or close more of them before release.
+The issues below are from the project's issue tracker for the previous release candidates. Fixes have been committed for most of them, but every ticket from AG-INC-035 to AG-INC-044 was still marked New on 1 January 2027. Those fixes have not all been confirmed in a fresh Windows and macOS test run for this beta. Lane L2 may fix or close more of them before release.
 
 ## Windows and macOS
 
@@ -12,7 +12,7 @@ The issues below are from the project's issue tracker for the 0.5.0 release cand
 | AG-INC-036 | Windows and macOS | Changing the time zone or language could make the companion stop recognising its own browser, open a second one, and forget the first. | Fixed: start times no longer depend on time zone or language. If a start time cannot be read, the companion does not stop that process. Later macOS problems are tracked in AG-INC-039. |
 | AG-INC-037 | Windows and macOS | Every tool call waited for a process check, which could freeze the companion. A slow or failed check could drop a live browser. | Fixed: the check runs once per connection and is repeated before a process is stopped. macOS follow-up: AG-INC-039. |
 | AG-INC-038 | Linux (development) | During a cleanup, an automated agent deleted the live Firefox profile of another companion, mistaking it for test leftovers. | Not a Windows or macOS product bug. The folder `~/browser-companion-mcp` can contain live browser profiles. Before deleting anything there, check `browser_status` and whether a running browser uses the folder. |
-| AG-INC-039 | macOS | The process start-time check failed, so the companion did not recognise a browser left by 0.4.x and could treat a live browser as stopped. | A fix was committed in `cab83b3`; not yet confirmed closed. If an old browser is still open, close it yourself and start a new one. |
+| AG-INC-039 | macOS | The process start-time check failed, so the companion did not recognise a browser left by an older release and could treat a live browser as stopped. | A fix was committed in `cab83b3`; not yet confirmed closed. If an old browser is still open, close it yourself and start a new one. |
 | AG-INC-040 | macOS | A screenshot could be refused as outside the screenshots folder when the profile was under `/var`, which macOS links to `/private/var`. | A fix was committed in `cab83b3`; not yet confirmed closed. Use a profile outside `/var` if the problem returns. |
 | AG-INC-041 | Windows | 18 core tests failed on Windows, including a test path with a doubled drive letter and a test browser without `.exe`. | A fix was committed in `cab83b3`, with further path work in `dcd6061`; not yet confirmed closed. |
 | AG-INC-042 | Windows and macOS | The cross-platform live test script reported false failures: it saved screenshots to a disallowed folder, and the hosted Windows runner had no desktop session for the foreground check. | Test setup only. A fix was committed in `cab83b3` and `de7b8b2`; not yet confirmed closed. The 26 functional checks themselves passed. |
@@ -35,8 +35,8 @@ These test failures are intermittent and have also appeared on staging. They do 
 
 ## Other open issues
 
-- **GNOME Wayland priority windows (AG-INC-047):** a window that should come to the front may only show a "Window is ready" notification. An initial fix is merged; further work is planned in L3. Install the current helper with `browser-companion-mcp install-gnome-helper`, then log out and back in.
-- **Cloudflare verification (AG-INC-046):** an initial fix is merged; further work is planned in L3. If a check still appears, complete it yourself in the browser.
+- **GNOME Wayland priority windows (AG-INC-047):** a window that should come to the front may only show a "Window is ready" notification. Install the current helper with `browser-companion-mcp install-gnome-helper`, then log out and back in.
+- **Human checks (BCM-INC-036):** unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
 - **Relay reconnect (BCM-CR-009):** if the companion cannot tell whether another companion is already connected to the relay, it connects anyway, which can disconnect the other one.
 - **Relay encryption:** keys are pinned, but the relay can still see connection timing, message sizes and correlation identifiers. Tickets AG-INC-004 and AG-INC-006 remain open.
 - **Personal-browser access:** access granted to tabs in your own browser is lost to the companion if it restarts. The grant remains until it expires or you revoke it from the extension popup.
@@ -46,9 +46,13 @@ These test failures are intermittent and have also appeared on staging. They do 
 - **Replay scripts (!15):** replay steps can follow a redirect to an origin other than the one the script started on. Only replay scripts on pages you trust.
 <!-- /known-issue: replay-redirect-origin -->
 
+## Writable browsers
+
+Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
+
 ## Automation summary
 
-- Release: `0.6.0-beta.1`, based on staging `c9323950`.
+- Release: `<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->`, based on staging `c9323950`.
 - Tickets `AG-INC-035` to `AG-INC-044`: all New as of 2027-01-01.
 - Fix commits present on staging: `AG-INC-035`, `036`, `037`; `cab83b3` for `AG-INC-039` to `044`.
 - Known pre-existing test failures: Firefox `AG-INC-048` (1), Firefox `AG-CR-115` (2); intermittent Chromium `AG-CR-191`.

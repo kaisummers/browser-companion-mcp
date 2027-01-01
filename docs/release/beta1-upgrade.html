@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Upgrading to 0.6.0-beta.1 — Browser Companion MCP (by rippleweave.com)</title>
+  <title>Upgrade guide — Browser Companion MCP (by rippleweave.com)</title>
   <link rel="icon" href="../brand/browser-companion-mcp-favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../docs.css">
 </head>
@@ -15,7 +15,7 @@
         <span class="rw-bcm-lockup rw-bcm-lockup--header">
           <span class="rw-bcm-mark-box">
             <svg class="rw-bcm-svg rw-bcm-v2" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Browser Companion MCP — Guided Cursor logo">
-              <title>Upgrading to 0.6.0-beta.1 — Browser Companion MCP (by rippleweave.com)</title>
+              <title>Upgrade guide — Browser Companion MCP (by rippleweave.com)</title>
               <rect class="rw-c1-stroke" x="6" y="8" width="52" height="48" rx="7" fill="none" stroke-width="3.4"/>
               <line class="rw-c1-stroke" x1="7.5" y1="19" x2="56.5" y2="19" stroke-width="2.4"/>
               <circle class="rw-c1-fill" cx="13" cy="13.6" r="2"/>
@@ -29,7 +29,7 @@
           </span>
           <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
         </span>
-        <span class="badge">v0.6.0-beta.1</span>
+        <span class="badge">v<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></span>
       </a>
       <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
       <nav id="doc-nav" aria-label="Documentation pages">
@@ -51,11 +51,10 @@
   </header>
 
   <main id="main-content">
-<section class="page-hero"><span class="eyebrow">0.6.0-beta.1</span><h1>Browser Companion MCP upgrade guide</h1>
-<p>This guide explains what to check when you upgrade Browser Companion MCP by rippleweave.com to 0.6.0-beta.1.</p>
-</section><section id="upgrading-to-0-6-0-beta-1"><h2>Upgrading to 0.6.0-beta.1</h2>
+<section class="page-hero"><span class="eyebrow"><!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></span><h1>Browser Companion MCP upgrade guide</h1>
+<p>This guide explains what to check when you upgrade Browser Companion MCP by rippleweave.com to <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->.</p>
+</section><section id="upgrading-to-this-release"><h2>Upgrading to <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></h2>
 <p>This upgrade changes which tools Browser Companion MCP offers when it starts, and what it saves when it records a script. If you are happy with the safer defaults, start the companion as usual without <code>--tools</code> and record your scripts as usual.</p>
-<p>Both changes are still waiting for their merge requests, MR !12 and MR !15, to be merged.</p>
 <h3 id="tool-groups">Tool groups</h3>
 <p>A tool group is a set of related tools that the AI assistant can use. The default group is now named <code>standard</code>, and <code>all</code> still works as an old name for <code>standard</code>. Neither one turns on the two hidden groups below, so <code>all</code> does not mean every tool.</p>
 <p>Five tools are hidden by default. Hidden tools don't appear in the assistant's tool list, and the companion refuses to run them.</p>
@@ -64,25 +63,28 @@
 <h4 id="turn-on-a-hidden-group">Turn on a hidden group</h4>
 <p>The operator chooses the groups when starting Browser Companion MCP. Add the <code>--tools</code> command-line option, followed by the groups, separated by commas. Include <code>standard</code> to keep the usual tools.</p>
 <p>To keep the usual tools and add simulated network responses:</p>
-<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<div class="code-wrap"><pre><code>npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,network_mock</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
 <p>To keep the usual tools and add access to the operator's personal browser:</p>
-<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<div class="code-wrap"><pre><code>npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
 <p>To turn on both hidden groups:</p>
-<div class="code-wrap"><pre><code>npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
+<div class="code-wrap"><pre><code>npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,network_mock,user_browser</code></pre><button class="btn copy-btn" type="button" aria-label="Copy command">Copy</button></div>
 <p>If your assistant starts the companion itself, add two items to its argument list: <code>"--tools"</code> and, for example, <code>"standard,network_mock"</code>. If you use only <code>--tools network_mock</code> or <code>--tools user_browser</code>, the standard tools are not loaded.</p>
 <p>The choice is fixed when the companion starts. Restart it to change the groups, and remove the option to return to the default. You can also set the <code>BCM_TOOLS</code> environment variable to the same comma-separated list. <code>--tools</code> takes priority over that variable.</p>
+<h3 id="deny-sites-rules">Deny-sites rules</h3>
+<p>Invalid <code>--deny-sites</code> rules stop the companion at startup with exit status 1, and the error names the rule. Use a host, a subdomain wildcard, or an HTTP(S) URL without user information. If a URL contains user information, remove the <code>user:pass</code> part and keep the host.</p>
 <h3 id="replay-recording">Replay recording</h3>
 <p>A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with <code>record_script</code> and set <code>keep_typed_text: true</code>. Before sharing a recording that keeps typed text, check what it contains.</p>
 <p>Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when <code>keep_typed_text: true</code> is set.</p>
 </section>
+<section id="known-limitations"><h2>Known limitations</h2><ul><li><strong>Human checks (BCM-INC-036):</strong> unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."</li><li>Writable browsers are not supported in beta.1. The <code>--allow-writable-browser</code> flag and the <code>BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER</code> environment variable are rejected with an error. Use a system-installed browser, or <code>--browser</code> with a system-owned binary.</li></ul></section>
 </main>
 
   <footer>
-    <span>Browser Companion MCP v0.6.0-beta.1 &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <span>Browser Companion MCP v<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
     <ul class="footer-links">
       <li><a href="../index.html">Getting Started</a></li>
       <li><a href="../api.html">API Reference</a></li>
-      <li><a href="0.6.0-beta.1-upgrade.md">0.6.0-beta.1-upgrade.md (AI)</a></li>
+      <li><a href="beta1-upgrade.md">beta1-upgrade.md (AI)</a></li>
       <li><a href="../LLM_TLDR.md">LLM TL;DR</a></li>
     </ul>
   </footer>

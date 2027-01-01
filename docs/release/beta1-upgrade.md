@@ -1,12 +1,10 @@
 # Browser Companion MCP upgrade guide
 
-This guide explains what to check when you upgrade Browser Companion MCP by rippleweave.com to 0.6.0-beta.1.
+This guide explains what to check when you upgrade Browser Companion MCP by rippleweave.com to <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->.
 
-## Upgrading to 0.6.0-beta.1
+## Upgrading to <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->
 
 This upgrade changes which tools Browser Companion MCP offers when it starts, and what it saves when it records a script. If you are happy with the safer defaults, start the companion as usual without `--tools` and record your scripts as usual.
-
-Both changes are still waiting for their merge requests, MR !12 and MR !15, to be merged.
 
 ### Tool groups
 
@@ -26,27 +24,36 @@ The operator chooses the groups when starting Browser Companion MCP. Add the `--
 To keep the usual tools and add simulated network responses:
 
 ```bash
-npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock
+npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,network_mock
 ```
 
 To keep the usual tools and add access to the operator's personal browser:
 
 ```bash
-npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,user_browser
+npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,user_browser
 ```
 
 To turn on both hidden groups:
 
 ```bash
-npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock,user_browser
+npx -y <!-- bcm:generated:install-spec -->browser-companion-mcp@beta<!-- /bcm:generated --> --tools standard,network_mock,user_browser
 ```
 
 If your assistant starts the companion itself, add two items to its argument list: `"--tools"` and, for example, `"standard,network_mock"`. If you use only `--tools network_mock` or `--tools user_browser`, the standard tools are not loaded.
 
 The choice is fixed when the companion starts. Restart it to change the groups, and remove the option to return to the default. You can also set the `BCM_TOOLS` environment variable to the same comma-separated list. `--tools` takes priority over that variable.
 
+### Deny-sites rules
+
+Invalid `--deny-sites` rules stop the companion at startup with exit status 1, and the error names the rule. Use a host, a subdomain wildcard, or an HTTP(S) URL without user information. If a URL contains user information, remove the `user:pass` part and keep the host.
+
 ### Replay recording
 
 A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with `record_script` and set `keep_typed_text: true`. Before sharing a recording that keeps typed text, check what it contains.
 
 Private answers, such as codes and memorable words, are always redacted (removed from the saved recording), even when `keep_typed_text: true` is set.
+
+## Known limitations
+
+- **Human checks (BCM-INC-036):** unresolved. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
+- Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
