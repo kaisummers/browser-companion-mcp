@@ -16,24 +16,24 @@ export interface PrivacyState {
   lockedAt?: string;
 }
 
-export function human_check_message(reason: PrivacyReason | undefined, page_url: string | undefined): string | undefined {
+export function human_check_message(reason: PrivacyReason | undefined, page_url: string | undefined, origin_only = false): string | undefined {
   if (reason !== "turnstile" && reason !== "captcha") return undefined;
   const message = "This check often refuses a browser that a program controls. Open this address in your own browser.";
   if (!page_url) return message;
   try {
     const parsed = new URL(page_url);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return message;
-    return message + " " + parsed.origin + parsed.pathname;
+    return message + " " + parsed.origin + (origin_only ? "" : parsed.pathname);
   } catch {
     return message;
   }
 }
 
 export class PrivacyStandOffError extends Error {
-  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string, page_url?: string) {
+  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string, page_url?: string, origin_only = false) {
     super(
       "Privacy stand-off active on tab " + targetId + " (reason: " + reason + "): refusing to " + action + ". " +
-      (human_check_message(reason, page_url) ??
+      (human_check_message(reason, page_url, origin_only) ??
         "Reading page content, screenshots, page evaluation, and input are blocked until the user completes sign-in/verification and navigates away from the sensitive page.")
     );
     this.name = "PrivacyStandOffError";

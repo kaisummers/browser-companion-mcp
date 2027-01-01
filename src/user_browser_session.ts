@@ -1197,7 +1197,10 @@ export class UserBrowserSessionManager {
       for (const frame_url of eval_result.crossOriginFrames) {
         const frame_reason = detectSensitiveUrl(frame_url);
         if (frame_reason) {
-          throw new PrivacyStandOffError(tab_label, frame_reason, action, current_url ?? frame_url);
+          // Cross-origin frame paths can contain tokens; use only the granted top-page origin when the current URL is missing.
+          throw current_url
+            ? new PrivacyStandOffError(tab_label, frame_reason, action, current_url)
+            : new PrivacyStandOffError(tab_label, frame_reason, action, entry.granted_origin, true);
         }
       }
     }
