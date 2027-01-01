@@ -57,6 +57,8 @@ import {
   sanitize_script_url,
   save_run_script,
   validate_run_script,
+  allowed_script_origins,
+  script_origin,
   type ActiveScriptRecording,
   type ReplayScriptResult,
   type ReplayStepResult,
@@ -6490,6 +6492,16 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     if (!rec || rec.replaying || (this.script_suppress_depth.get(target_id) ?? 0) > 0) return;
     if (rec.steps.length >= MAX_SCRIPT_STEPS) return;
     rec.steps.push(build_step(rec.steps.length + 1));
+    rec.site_checks.push(this.note_script_site(target_id, rec));
+  }
+
+  /** Remember which site the tab is on, so that replay can refuse to act anywhere else. A missed note only makes replay stop sooner. */
+  private async note_script_site(target_id: string, rec: ActiveScriptRecording): Promise<void> {
+    try {
+      const { h } = await this.requireOwned(target_id, "note the site of a recording on");
+      const origin = script_origin(await this.getTargetUrl(h, target_id));
+      if (origin && !rec.sites.includes(origin) && rec.sites.length < 50) rec.sites.push(origin);
+    } catch { /* the tab closed or can't be read */ }
   }
 
   private async has_closed_shadow_root(
@@ -6659,6 +6671,8 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         ...(p.name?.trim() ? { name: p.name.trim() } : {}),
         started_at: new Date().toISOString(),
         ...(start_url ? { start_url } : {}),
+        sites: [],
+        site_checks: [],
         steps: [],
         replaying: false,
       };
@@ -6676,11 +6690,14 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       return { target_id: id, recording: false, message: "No script recording is active on this tab." };
     }
 
+    rec.site_checks.push(this.note_script_site(id, rec));
+    await Promise.all(rec.site_checks);
     const script: RunScript = {
       schema_version: RUN_SCRIPT_SCHEMA_VERSION,
       ...((p.name?.trim() || rec.name) ? { name: p.name?.trim() || rec.name } : {}),
       recorded_at: rec.started_at,
       ...(rec.start_url ? { start_url: rec.start_url } : {}),
+      ...(rec.sites.length ? { sites: [...rec.sites] } : {}),
       steps: rec.steps.map((s, idx) => ({ ...s, step: idx + 1 })),
     };
 
@@ -6726,6 +6743,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
 
     const results: ReplayStepResult[] = [];
     let completed_steps = 0;
+    const allowed_origins = allowed_script_origins(script, await this.getTargetUrl(h, id).catch(() => undefined));
 
     this.push_script_suppress(id);
     try {
@@ -6753,6 +6771,30 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
             message: msg,
             results,
           };
+        }
+
+        // A script acts only on the sites it was made for. This stops it whatever stop_on_error says: the next
+        // steps would type or press on the wrong site too. An address that can't be read counts as another site.
+        // wait_for only looks, and is often what waits for a page to change, so it may run anywhere.
+        if (step.action !== "navigate_tab" && step.action !== "wait_for") {
+          const here = script_origin(await this.getTargetUrl(h, id).catch(() => undefined));
+          if (!here || !allowed_origins.has(here)) {
+            const msg = `Stopped at step ${step_num} (${step.action}): the tab is on ${here ?? "a page without a web address"}, which is not a site this script was made for.`;
+            results.push({ step: step_num, action: step.action, status: "failed", ...(step_selector ? { selector: step_selector } : {}), detail: msg });
+            return {
+              ok: false,
+              status: "failed",
+              target_id: id,
+              ...(loaded_path ? { script_path: loaded_path } : {}),
+              completed_steps,
+              total_steps: script.steps.length,
+              failed_step: step_num,
+              failed_action: step.action,
+              ...(step_selector ? { failed_selector: step_selector } : {}),
+              message: msg,
+              results,
+            };
+          }
         }
 
         if ("person_enters" in step && step.person_enters === true) {

@@ -122,6 +122,8 @@ export interface RunScript {
   name?: string;
   recorded_at: string;
   start_url?: string;
+  /** Sites (origins) the recording acted on. Replay acts only on these, on start_url and on navigate_tab addresses. */
+  sites?: string[];
   steps: RunScriptStep[];
 }
 
@@ -129,6 +131,9 @@ export interface ActiveScriptRecording {
   name?: string;
   started_at: string;
   start_url?: string;
+  /** Origins seen so far, and the checks still under way. */
+  sites: string[];
+  site_checks: Promise<void>[];
   steps: RunScriptStep[];
   replaying: boolean;
 }
@@ -279,6 +284,34 @@ ${TARGET_LOCATOR_HELPERS_JS}
     const resolved = bcm_resolve_target_element(sel, want_label);
     return resolved.error ? null : (resolved.el || null);
   })()`;
+}
+
+/** The origin of a web address, or undefined for anything that isn't http(s). */
+export function script_origin(raw_url: string | undefined): string | undefined {
+  try {
+    const url = new URL(raw_url ?? "");
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where a script may act. A script that names no site at all may act only on the site the tab is on when it starts.
+ * An http address also allows https on the same host and default port, because sites redirect that way.
+ */
+export function allowed_script_origins(script: RunScript, current_url: string | undefined): Set<string> {
+  const named = [
+    script_origin(script.start_url),
+    ...(script.sites ?? []),
+    ...script.steps.map((step) => (step.action === "navigate_tab" ? script_origin(step.url) : undefined)),
+  ].filter((origin): origin is string => Boolean(origin));
+  const allowed = new Set(named.length ? named : [script_origin(current_url)].filter((origin): origin is string => Boolean(origin)));
+  for (const origin of [...allowed]) {
+    const url = new URL(origin);
+    if (url.protocol === "http:" && url.port === "") allowed.add(`https://${url.hostname}`);
+  }
+  return allowed;
 }
 
 export function sanitize_script_url(raw_url: string | undefined): string | undefined {
@@ -672,11 +705,21 @@ export function validate_run_script(raw: unknown): RunScript {
       ? sanitize_script_url(obj.start_url.trim())
       : undefined;
 
+  if (obj.sites !== undefined && (!Array.isArray(obj.sites) || obj.sites.length > 50)) {
+    throw new Error('Invalid run script: "sites" must be an array of at most 50 web origins.');
+  }
+  const sites = ((obj.sites as unknown[] | undefined) ?? []).map((site) => {
+    const origin = typeof site === "string" ? script_origin(site) : undefined;
+    if (!origin) throw new Error('Invalid run script: "sites" must contain only http(s) origins.');
+    return origin;
+  });
+
   return {
     schema_version: RUN_SCRIPT_SCHEMA_VERSION,
     ...(name ? { name } : {}),
     recorded_at,
     ...(start_url ? { start_url } : {}),
+    ...(sites.length ? { sites } : {}),
     steps,
   };
 }
