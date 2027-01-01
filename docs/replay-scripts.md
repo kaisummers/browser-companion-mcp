@@ -1,10 +1,10 @@
 # Replay scripts
 
-Browser Companion MCP by rippleweave.com can record browser actions and repeat them later without an AI. To try it, open a tab with `open_tab`, then use the steps below with that tab's ID.
+Browser Companion MCP by rippleweave.com can record browser actions and repeat them later without an AI. To try it, open a fresh tab with `open_tab`, then use the steps below with that tab's ID. Always use a fresh tab for replay, because replay navigation continues past unsaved edits.
 
 ## Try a starter script
 
-The repository's `examples/replay-scripts/` folder contains four ready-made scripts.
+The `examples/replay-scripts/` folder, included in the npm package and the source repository, contains four ready-made scripts.
 
 | Script | What it does |
 |---|---|
@@ -13,13 +13,15 @@ The repository's `examples/replay-scripts/` folder contains four ready-made scri
 | `03-navigate-between-pages.json` | Follows links between two local demo pages. |
 | `04-fill-demo-search.json` | Types two sample words into a local demo search box. Nothing is submitted. |
 
-The first script needs internet access. For the other three, start the local demo site from the repository root and leave it running. It listens only on your own computer:
+The first script needs internet access. For the other three, start the local demo site from the root of the installed package or repository and leave it running. It listens only on your own computer:
 
 ```sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts/site
 ```
 
-Choose a private folder for scripts. On Linux or macOS, run this from the repository root:
+Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser.
+
+Choose a private folder for scripts. On Linux or macOS, run this from the root of the installed package or repository:
 
 ```sh
 mkdir -p -m 700 "$HOME/browser-companion-scripts"
@@ -85,8 +87,14 @@ When a recording reaches a password, one-time code, card field or privacy-locked
 
 Scripts are not encrypted. **Do not put passwords, keys, tokens, personal data or other secrets in a script.** Other typed text is saved as written, so read a recorded script before sharing it. Only replay scripts you trust, because they act in the browser as if you had performed those steps.
 
+## Known issues
+
+<!-- known-issue: replay-redirect-origin -->
+- Replay steps can follow a redirect to an origin (a different site, scheme or port) other than the one the script started on. Only replay scripts on pages you trust.
+<!-- /known-issue: replay-redirect-origin -->
+
 ## For AI assistants
 
 - Tools: `record_script` (`start`, `stop`, `status`, `save`, `list`) and `replay_script` (`script_path` or inline `script`).
 - Format: `schema_version: 1`, with optional `name`, `recorded_at`, `start_url`, and an array of `steps`. The loader is `load_run_script` in `src/run_script.ts`.
-- Draft: the replay feature is still under review. If the script format changes, re-check the starter scripts and run `test/replay_starter_pack.test.ts`.
+- If the script format changes, re-check the starter scripts and run `test/replay_starter_pack.test.ts`.

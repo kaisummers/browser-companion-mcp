@@ -52,14 +52,15 @@
 
   <main id="main-content">
 <section class="page-hero"><span class="eyebrow">Replay scripts</span><h1>Replay scripts</h1>
-<p>Browser Companion MCP by rippleweave.com can record browser actions and repeat them later without an AI. To try it, open a tab with <code>open_tab</code>, then use the steps below with that tab's ID.</p>
+<p>Browser Companion MCP by rippleweave.com can record browser actions and repeat them later without an AI. To try it, open a fresh tab with <code>open_tab</code>, then use the steps below with that tab's ID. Always use a fresh tab for replay, because replay navigation continues past unsaved edits.</p>
 </section>
 <section id="try-a-starter-script"><h2>Try a starter script</h2>
-<p>The repository's <code>examples/replay-scripts/</code> folder contains four ready-made scripts.</p>
+<p>The <code>examples/replay-scripts/</code> folder, included in the npm package and the source repository, contains four ready-made scripts.</p>
 <div class="table-wrap"><table><thead><tr><th>Script</th><th>What it does</th></tr></thead><tbody><tr><td><code>01-open-example.json</code></td><td>Opens https://example.com and waits for its link to appear.</td></tr><tr><td><code>02-scroll-and-read.json</code></td><td>Scrolls down a local demo page and back up.</td></tr><tr><td><code>03-navigate-between-pages.json</code></td><td>Follows links between two local demo pages.</td></tr><tr><td><code>04-fill-demo-search.json</code></td><td>Types two sample words into a local demo search box. Nothing is submitted.</td></tr></tbody></table></div>
-<p>The first script needs internet access. For the other three, start the local demo site from the repository root and leave it running. It listens only on your own computer:</p>
+<p>The first script needs internet access. For the other three, start the local demo site from the root of the installed package or repository and leave it running. It listens only on your own computer:</p>
 <div class="code-wrap"><pre><code>python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts/site</code></pre><button class="btn copy-btn" type="button" aria-label="Copy code">Copy</button></div>
-<p>Choose a private folder for scripts. On Linux or macOS, run this from the repository root:</p>
+<p>Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser.</p>
+<p>Choose a private folder for scripts. On Linux or macOS, run this from the root of the installed package or repository:</p>
 <div class="code-wrap"><pre><code>mkdir -p -m 700 &quot;$HOME/browser-companion-scripts&quot;
 cp examples/replay-scripts/*.json &quot;$HOME/browser-companion-scripts/&quot;
 chmod 600 &quot;$HOME&quot;/browser-companion-scripts/*.json</code></pre><button class="btn copy-btn" type="button" aria-label="Copy code">Copy</button></div>
@@ -91,8 +92,13 @@ Copy-Item examples\replay-scripts\*.json &quot;$HOME\browser-companion-scripts\&
 <p>When a recording reaches a password, one-time code, card field or privacy-locked page, the companion does not save what was entered. It marks the step as "person enters this". Replay pauses there, reports <code>paused_for_person</code>, and hands over to the person, who enters the information in the browser. Replay also stops if a field turns out to be sensitive or the page is privacy-locked. It does not continue automatically; after handing back, the operator can run the remaining steps as a separate script.</p>
 <p class="callout callout--warn">Scripts are not encrypted. <strong>Do not put passwords, keys, tokens, personal data or other secrets in a script.</strong> Other typed text is saved as written, so read a recorded script before sharing it. Only replay scripts you trust, because they act in the browser as if you had performed those steps.</p>
 </section>
+<section id="known-issues"><h2>Known issues</h2>
+<!-- known-issue: replay-redirect-origin -->
+<ul><li>Replay steps can follow a redirect to an origin (a different site, scheme or port) other than the one the script started on. Only replay scripts on pages you trust.</li></ul>
+<!-- /known-issue: replay-redirect-origin -->
+</section>
 <section id="for-ai-assistants"><h2>For AI assistants</h2>
-<ul><li>Tools: <code>record_script</code> (<code>start</code>, <code>stop</code>, <code>status</code>, <code>save</code>, <code>list</code>) and <code>replay_script</code> (<code>script_path</code> or inline <code>script</code>).</li><li>Format: <code>schema_version: 1</code>, with optional <code>name</code>, <code>recorded_at</code>, <code>start_url</code>, and an array of <code>steps</code>. The loader is <code>load_run_script</code> in <code>src/run_script.ts</code>.</li><li>Draft: the replay feature is still under review. If the script format changes, re-check the starter scripts and run <code>test/replay_starter_pack.test.ts</code>.</li></ul>
+<ul><li>Tools: <code>record_script</code> (<code>start</code>, <code>stop</code>, <code>status</code>, <code>save</code>, <code>list</code>) and <code>replay_script</code> (<code>script_path</code> or inline <code>script</code>).</li><li>Format: <code>schema_version: 1</code>, with optional <code>name</code>, <code>recorded_at</code>, <code>start_url</code>, and an array of <code>steps</code>. The loader is <code>load_run_script</code> in <code>src/run_script.ts</code>.</li><li>If the script format changes, re-check the starter scripts and run <code>test/replay_starter_pack.test.ts</code>.</li></ul>
 </section>
 </main>
 
