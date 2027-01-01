@@ -6707,6 +6707,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     p: { script_path?: string; script?: unknown; stop_on_error?: boolean; step_delay_ms?: number },
   ): Promise<ReplayScriptResult> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(target_id, "replay a script on");
+    // TODO(AG-CR-111): once !12 lands on staging, each replay step must call check_replay_step_tool_group so replay cannot run tools from groups that are not loaded.
     const stop_on_error = p.stop_on_error !== false;
     const step_delay_ms = Math.max(0, Math.min(p.step_delay_ms ?? 0, 5000));
 
