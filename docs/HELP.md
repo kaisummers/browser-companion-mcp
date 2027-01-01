@@ -26,7 +26,7 @@ The bare command `npx -y browser-companion-mcp` installs whatever npm tags as `l
 
 On Windows the Unix-socket holder is not available, so Chromium-family browsers launch in port mode on `127.0.0.1` (as in 0.4.3). That local debugging port can be reached by other programs running as the same user. This is a known gap on Windows.
 
-**Windows and macOS parity (AG-CR-109).** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
+**Windows and macOS parity.** On Windows, Chromium-family browsers launch with `--remote-debugging-port=0` on `127.0.0.1` unless a port is pinned with `--cdp-port` / `BCM_CDP_PORT` or a non-default port. The chosen port is read from `DevToolsActivePort` in the companion profile, which must be exactly two lines: a port from 1 to 65535 and a `/devtools/browser/<id>` path. `--remote-debugging-pipe` is never used on Windows, and `browser_status` explains the transport in `transportDiagnostic`. Windows stops the browser tree with `taskkill /T` (System32, argument list, no shell, numeric PID only). Browser discovery on Windows checks `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%` and `%LOCALAPPDATA%`, and on macOS `/Applications` and `~/Applications`, for Chrome, Brave, Edge, Chromium, Firefox, Vivaldi and Opera, and accepts only absolute executable paths. The default profile is `%LOCALAPPDATA%\browser-companion-mcp\profile` on Windows and `~/Library/Application Support/browser-companion-mcp/profile` on macOS; an existing `~/.local/share` profile keeps being used. macOS window focus passes the PID or a fixed app name to `osascript` as an argument, never inside the script text. The Windows loopback port is still reachable by other programs running as the same user (known gap above).
 When the optional Windows named-pipe holder is enabled, cdp.token is stored so only the current user and SYSTEM can read it. Other programs running as the same user can still read that token.
 
 
@@ -48,7 +48,7 @@ To put several tabs in **one** bot-owned window on a Chromium-family browser (Br
 | **Fading colored viewport border** | The assistant is actively interacting with that specific tab right now (moving the mouse, clicking, dragging, typing, or running a working step). It fades in smoothly during actions and fades out automatically when idle. Each tab tracks its own border independently. |
 | **Colored Bot Mouse Cursor + pill badge** | Shows where the assistant is clicking or dragging inside the page without taking over your real OS mouse pointer. Automatically hides when typing or after 1.5 seconds of inactivity. |
 | **Flipping hourglass (`⏳` / `⌛`) in tab title & favicon** | The assistant is actively working on that tab. |
-| **Privacy stand-off (border faded out; page title and favicon left unchanged)** | **Privacy Stand-Off is active.** The assistant is hard-locked out of reading or interacting with this tab so you can safely enter passwords, 2FA/OTP codes, or pass a Turnstile/CAPTCHA check. The page keeps its own title and favicon; BCM does not add a padlock. |
+| **Privacy stand-off (border faded out; page title and favicon left unchanged)** | **Privacy Stand-Off is active.** The assistant is hard-locked out of reading or interacting with this tab so you can safely enter passwords and 2FA/OTP codes. For Turnstile/CAPTCHA checks, see [Known limitation: human checks](#known-limitation-human-checks). The page keeps its own title and favicon; BCM does not add a padlock. |
 
 ## Privacy Stand-Off: Why Can't the Assistant Read Login or MFA Screens?
 
@@ -65,7 +65,7 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 - **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the privacy lock clears and the assistant can resume helping on that tab.
 
 ### Known limitation: human checks
-Cloudflare human verification and other human checks can refuse the companion browser because it is controlled by a program. This remains unresolved (BCM-INC-036). The companion does not hide automation. For these checks it returns: "This check often refuses a browser that a program controls. Open this address in your own browser." followed by the page address without credentials, query string or fragment. Open that address in your own browser.
+Cloudflare human verification and other human checks can refuse the companion browser because it is controlled by a program. This limitation came in with 0.5.0, when the private control pipe was added (commit b665c3f). This remains unresolved. The companion does not hide automation. For these checks it returns: "This check often refuses a browser that a program controls. Open this address in your own browser." followed by the page address without credentials, query string or fragment. Open that address in your own browser. If the companion is using your own browser through the extension bridge, it returns: "This check is for a person. Complete it yourself, then ask me to carry on." without an address.
 
 ## Using multiple browsers (Chrome, Brave, Edge, Chromium, Firefox)
 
@@ -227,7 +227,7 @@ browser-companion-mcp --max-profile-slots 10
 BCM_MAX_PROFILE_SLOTS=0 browser-companion-mcp
 ```
 
-## Opt-in user-browser session mode (AG-CR-131)
+## Opt-in user-browser session mode
 
 Isolated companion profiles and owned-tabs-only remain the secure default: at rest, no tab in your personal browser is visible, listed, or controllable.
 
@@ -285,7 +285,7 @@ Resolution order (first non-empty wins):
 
 Known brands: Grok, Codex, Cursor, Claude, Windsurf, Copilot, ChatGPT, Gemini, Cline, Roo, OpenCode, Aider, Continue, Zed, Goose, Kiro. Other names are stripped of HTML/control characters, trimmed, and truncated to 16 characters.
 
-### Agent icon on the cursor badge and hand-over banner (AG-CR-119)
+### Agent icon on the cursor badge and hand-over banner
 
 The bot cursor badge and the hand-over banner (agent working / your turn) show a small round icon for the agent that is driving the tab, so you can tell agents apart when several are working.
 

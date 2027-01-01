@@ -417,6 +417,16 @@ export interface UserBrowserSessionManagerOptions {
   deny_sites?: string[];
 }
 
+function user_browser_stand_off(tab_label: string, reason: PrivacyReason, action: string): PrivacyStandOffError {
+  const error = new PrivacyStandOffError(tab_label, reason, action);
+  if (reason === "turnstile" || reason === "captcha") {
+    error.message = "Privacy stand-off active on tab " + tab_label + " (reason: " + reason + "): refusing to " + action +
+      ". This check is for a person. Complete it yourself, then ask me to carry on.";
+    Error.captureStackTrace(error, user_browser_stand_off);
+  }
+  return error;
+}
+
 export class UserBrowserSessionManager {
   private readonly clock: () => number;
   private bridge: UserSessionBridgeAdapter | null;
@@ -1170,7 +1180,7 @@ export class UserBrowserSessionManager {
 
     const url_reason = detectSensitiveUrl(current_url);
     if (url_reason) {
-      throw new PrivacyStandOffError(tab_label, url_reason, action, current_url);
+      throw user_browser_stand_off(tab_label, url_reason, action);
     }
 
     let eval_result: PrivacyCheckEvalResult | null = null;
@@ -1191,16 +1201,13 @@ export class UserBrowserSessionManager {
     }
 
     if (eval_result?.reason) {
-      throw new PrivacyStandOffError(tab_label, eval_result.reason, action, current_url);
+      throw user_browser_stand_off(tab_label, eval_result.reason, action);
     }
     if (Array.isArray(eval_result?.crossOriginFrames)) {
       for (const frame_url of eval_result.crossOriginFrames) {
         const frame_reason = detectSensitiveUrl(frame_url);
         if (frame_reason) {
-          // Cross-origin frame paths can contain tokens; use only the granted top-page origin when the current URL is missing.
-          throw current_url
-            ? new PrivacyStandOffError(tab_label, frame_reason, action, current_url)
-            : new PrivacyStandOffError(tab_label, frame_reason, action, entry.granted_origin, true);
+          throw user_browser_stand_off(tab_label, frame_reason, action);
         }
       }
     }
