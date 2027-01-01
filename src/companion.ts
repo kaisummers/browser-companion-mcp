@@ -42,6 +42,11 @@ import {
   applyCompanionPrefix,
   formatGroupTitle,
   privacy_cleanup_script,
+  document_bound_script,
+  document_bound_cleanup_script,
+  privacy_skip_result,
+  type DocumentBoundResult,
+  type PageLabelResult,
   stripCompanionPrefix,
   titlePrefixGuardScript,
   workingIndicatorStartScript,
@@ -324,6 +329,12 @@ export function parse_press_key(raw_key: string, explicit_modifiers: string[] = 
 }
 
 /** High-level operations exposed as MCP tools. Every tab operation enforces ownership and privacy stand-off. */
+interface label_document_binding {
+  documents: Set<number>;
+  unknown: boolean;
+  navigation: number;
+}
+
 export class Companion {
   readonly browser: BrowserManager;
   readonly companion_id: string;
@@ -1754,22 +1765,44 @@ export class Companion {
     const locked_now = () => Boolean(target_id && (
       this.is_privacy_sensitive(target_id) || (this.title_lock_epochs.get(target_id) ?? 0) !== lock_epoch
     ));
-    try {
-      const guarded = await this.evaluateOverlay<string | { privacy_skipped: true }>(h, sessionId, title_script, ctx);
-      if (locked_now()) return undefined;
-      if (typeof guarded === "object" && guarded !== null && guarded.privacy_skipped) {
-        if (target_id) this.main_world_labelled.delete(target_id);
+    const binding: label_document_binding = {
+      documents: new Set<number>(),
+      unknown: false,
+      navigation: this.navigation_seq(target_id),
+    };
+    const remember = (reply: DocumentBoundResult | undefined): PageLabelResult => {
+      if (!reply || typeof reply !== "object") {
+        binding.unknown = true;
         return undefined;
       }
+      if (typeof reply.document_id === "number") binding.documents.add(reply.document_id);
+      else binding.unknown = true;
+      return reply.value;
+    };
+    try {
+      let guarded: PageLabelResult;
+      if (target_id) {
+        guarded = remember(await this.evaluateOverlay<DocumentBoundResult>(h, sessionId, document_bound_script(title_script), ctx));
+      } else {
+        guarded = await this.evaluateOverlay<PageLabelResult>(h, sessionId, title_script, ctx);
+      }
+      if (target_id && this.record_privacy_skip(target_id, guarded, binding.navigation)) return undefined;
+      if (locked_now()) return undefined;
       if (typeof guarded === "string" && guarded.length > 0) return guarded;
       try {
         const cur = await this.evaluate<string>(h, sessionId, 'document.title || ""');
         if (locked_now()) return undefined;
         if (target_id) {
           // The same guarded script handles an empty title, so the fallback cannot bypass privacy checks.
-          const fallback = await this.evaluate<string | { privacy_skipped: true }>(h, this.sessions.get(target_id) ?? sessionId, title_script);
+          let fallback: PageLabelResult;
+          try {
+            fallback = remember(await this.evaluate<DocumentBoundResult>(h, this.sessions.get(target_id) ?? sessionId, document_bound_script(title_script)));
+          } catch (err) {
+            binding.unknown = true;
+            throw err;
+          }
+          if (this.record_privacy_skip(target_id, fallback, binding.navigation)) return undefined;
           if (typeof fallback === "string") return fallback;
-          if (fallback && typeof fallback === "object" && fallback.privacy_skipped) this.main_world_labelled.delete(target_id);
           return undefined;
         }
         const next = applyCompanionPrefix(cur, { label: titleLabel, tag, working, previousLabels: this.previousTitleLabels(titleLabel) });
@@ -1780,16 +1813,58 @@ export class Companion {
       }
     } finally {
       // A lock may have cleaned up before this label reached the page.
-      if (target_id && locked_now() && !this.dialogBlocking(sessionId, target_id)) {
-        this.main_world_labelled.delete(target_id);
-        const cleanup_label = this.titleLabelFor(target_id);
-        await this.evaluate(
-          h,
-          this.sessions.get(target_id) ?? sessionId,
-          privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label)),
-        ).catch(() => undefined);
+      if (target_id && locked_now()) {
+        await this.cleanup_bound_labels(h, sessionId, target_id, binding);
       }
     }
+  }
+
+  private navigation_seq(target_id?: string): number {
+    return target_id ? this.privacy_doc_seq?.get(target_id) ?? 0 : 0;
+  }
+
+  private record_privacy_skip(target_id: string, value: unknown, navigation: number): boolean {
+    if (!privacy_skip_result(value)) return false;
+    if (value.cleaned === true) {
+      // Do not clear the flag of a newer document that may have been labelled meanwhile.
+      if (this.navigation_seq(target_id) === navigation) this.main_world_labelled.delete(target_id);
+    } else if (this.navigation_seq(target_id) === navigation) {
+      this.main_world_labelled.add(target_id);
+    }
+    return true;
+  }
+
+  /** Remove labels only from the document that received them. */
+  private async cleanup_bound_labels(h: BrowserHandle, session_id: string, target_id: string, binding: label_document_binding): Promise<void> {
+    if (this.dialogBlocking(session_id, target_id)) {
+      if (this.navigation_seq(target_id) === binding.navigation) this.main_world_labelled.add(target_id);
+      return;
+    }
+    const label = this.titleLabelFor(target_id);
+    const previous = this.previousTitleLabels(label);
+    let cleaned = false;
+    let failed = false;
+    for (const document_id of binding.documents) {
+      const before = this.navigation_seq(target_id);
+      try {
+        const result = await this.evaluate<boolean>(
+          h, this.sessions.get(target_id) ?? session_id,
+          document_bound_cleanup_script(label, previous, document_id),
+        );
+        if (result === true) {
+          cleaned = true;
+          if (this.navigation_seq(target_id) === before) this.main_world_labelled.delete(target_id);
+        }
+      } catch { failed = true; }
+    }
+    if (binding.unknown && !cleaned && this.navigation_seq(target_id) === binding.navigation) {
+      const before = this.navigation_seq(target_id);
+      try {
+        await this.evaluate(h, this.sessions.get(target_id) ?? session_id, privacy_cleanup_script(label, previous));
+        if (this.navigation_seq(target_id) === before) this.main_world_labelled.delete(target_id);
+      } catch { failed = true; }
+    }
+    if (failed && this.navigation_seq(target_id) === binding.navigation) this.main_world_labelled.add(target_id);
   }
 
   /** Start or stop the animated flipping hourglass favicon + title indicator on an owned tab. Never throws. */
@@ -1797,6 +1872,15 @@ export class Companion {
     try {
       const label = this.tabLabel(targetId);
       this.appliedTitleLabels.add(label);
+      const lock_epoch = targetId ? this.title_lock_epochs?.get(targetId) ?? 0 : 0;
+      const locked_now = () => Boolean(targetId && (
+        this.is_privacy_sensitive(targetId) || (this.title_lock_epochs?.get(targetId) ?? 0) !== lock_epoch
+      ));
+      const binding: label_document_binding = {
+        documents: new Set<number>(),
+        unknown: false,
+        navigation: this.navigation_seq(targetId),
+      };
       // AG-INC-046: synchronous lock check for both start and stop, so stopping never yields across a navigation.
       if (targetId && this.is_privacy_sensitive(targetId)) {
         // A locked tab that was labelled earlier still needs its BCM artefacts removed; a clean locked page stays untouched.
@@ -1809,10 +1893,11 @@ export class Companion {
       // Live URL check on both start and stop. The stored ownership URL can lag a script-driven navigation.
       if (targetId) {
         const live_url = await this.getTargetUrl(h, targetId).catch(() => undefined);
-        if (detectSensitiveUrl(live_url)) {
-          if (!active && this.main_world_labelled.delete(targetId)) {
-            const cleanup_label = this.titleLabelFor(targetId);
-            await this.evaluate(h, sessionId, privacy_cleanup_script(cleanup_label, this.previousTitleLabels(cleanup_label))).catch(() => undefined);
+        const live_sensitive = detectSensitiveUrl(live_url);
+        if (live_sensitive || locked_now()) {
+          if (!active && this.main_world_labelled.has(targetId)) {
+            binding.unknown = true;
+            await this.cleanup_bound_labels(h, sessionId, targetId, binding);
           }
           return;
         }
@@ -1820,8 +1905,26 @@ export class Companion {
       // The start script writes the companion title prefix. The stop script restores it only when this document already has one.
       if (active && targetId && !this.is_privacy_sensitive(targetId)) this.main_world_labelled.add(targetId);
       const prev = this.previousTitleLabels(label);
-      const script = active ? workingIndicatorStartScript(label, tag, prev) : workingIndicatorStopScript(label, tag, prev);
-      await this.evaluate(h, sessionId, script);
+      const privacy_check = targetId ? PRIVACY_TITLE_BLOCKED_SCRIPT : undefined;
+      const script = active
+        ? workingIndicatorStartScript(label, tag, prev, privacy_check)
+        : workingIndicatorStopScript(label, tag, prev, privacy_check);
+      if (!targetId) {
+        await this.evaluate(h, sessionId, script);
+        return;
+      }
+      binding.navigation = this.navigation_seq(targetId);
+      try {
+        const reply = await this.evaluate<DocumentBoundResult>(h, sessionId, document_bound_script(script));
+        if (reply && typeof reply === "object" && typeof reply.document_id === "number") binding.documents.add(reply.document_id);
+        else binding.unknown = true;
+        this.record_privacy_skip(targetId, reply?.value, binding.navigation);
+      } catch {
+        binding.unknown = true;
+      } finally {
+        // Covers locks that the page itself cannot see, such as a cross-origin child frame.
+        if (locked_now()) await this.cleanup_bound_labels(h, sessionId, targetId, binding);
+      }
     } catch { /* ignore */ }
   }
 
@@ -2091,6 +2194,7 @@ export class Companion {
       if (dialog_url_reason) {
         const state: PrivacyState = { locked: true, reason: dialog_url_reason, lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
         this.privacyLocks.set(targetId, state);
+        this.title_lock_epochs.set(targetId, (this.title_lock_epochs.get(targetId) ?? 0) + 1);
         const o = this.observations.get(targetId);
         if (o) { o.pendConsole = []; o.pendNetwork = []; }
         this.redact_stored_dialog(targetId, true);
