@@ -131,20 +131,28 @@ export function npm_dist_tag(version, env = process.env, publish_config = pkg.pu
   return /-/.test(version) ? "beta" : "latest";
 }
 
+function child_server_env(home) {
+  // Minimal env for the stdio tools/list probe: do not pass tokens or the rest of process.env.
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_DATA_HOME: path.join(home, "data"),
+    XDG_CONFIG_HOME: path.join(home, "config"),
+    XDG_RUNTIME_DIR: path.join(home, "run"),
+    BROWSER_COMPANION_PROFILE_DIR: path.join(home, "profile"),
+  };
+  for (const key of ["PATH", "NODE_ENV", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function list_tools_over_stdio() {
   return new Promise((resolve, reject) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-manifest-"));
     const child = spawn(process.execPath, [path.join(root, "dist", "src", "index.js")], {
       cwd: root,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        XDG_DATA_HOME: path.join(home, "data"),
-        XDG_CONFIG_HOME: path.join(home, "config"),
-        XDG_RUNTIME_DIR: path.join(home, "run"),
-        BROWSER_COMPANION_PROFILE_DIR: path.join(home, "profile"),
-      },
+      env: child_server_env(home),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let buf = "";
