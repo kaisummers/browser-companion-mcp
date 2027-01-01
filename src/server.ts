@@ -6,6 +6,7 @@ import { Companion } from "./companion.js";
 import { VALID_BLOCK_REASONS } from "./network_mock.js";
 import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
+import { DEFAULT_TOOL_GROUPS, apply_tool_group_filter, format_tool_groups_status, registered_tool_names, track_registered_tools } from "./tool_groups.js";
 
 export const VERSION = "0.5.0";
 
@@ -46,6 +47,8 @@ function effective_wait_ms(requested_ms: number | undefined, default_ms: number,
 export function createServer(config: CompanionConfig, existingCompanion?: Companion, serverOptions: ServerOptions = {}): { server: McpServer; companion: Companion } {
   const companion = existingCompanion ?? new Companion(config);
   const server = new McpServer({ name: "browser-companion-mcp", version: VERSION });
+  // AG-CR-111: record tool names before the first registration (before the agent-brand wrapper below).
+  track_registered_tools(server);
 
   // Calling-agent brand for the cursor label: capture MCP initialize clientInfo.name for this session.
   let clientInfoName: string | undefined;
@@ -86,7 +89,10 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     description: "Report whether the dedicated companion browser is running, its loopback CDP port, binary, isolated profile directory and owned-tab counts.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
-  }, async () => run(companion, async () => json(await companion.status())));
+  }, async () => run(companion, async () => json({
+    ...(await companion.status()),
+    tool_groups: format_tool_groups_status(config.tool_groups ?? DEFAULT_TOOL_GROUPS, registered_tool_names(server)),
+  })));
 
   server.registerTool("list_browsers", {
     title: "List available browsers",
@@ -575,6 +581,8 @@ export function createServer(config: CompanionConfig, existingCompanion?: Compan
     },
   }, async ({ targetId, script_path, script, stop_on_error, step_delay_ms }) =>
     run(companion, async () => json(await companion.replay_script(targetId, { script_path, script, stop_on_error, step_delay_ms, ...(serverOptions.max_tool_wait_ms !== undefined ? { max_duration_ms: serverOptions.max_tool_wait_ms } : {}) })), { targetId }));
+  // AG-CR-111: freeze the loaded tool set for this server (tools/list and tools/call).
+  apply_tool_group_filter(server, config.tool_groups ?? DEFAULT_TOOL_GROUPS);
 
   return { server, companion };
 }
