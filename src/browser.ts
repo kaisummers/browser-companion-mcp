@@ -5,7 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CompanionConfig, DEFAULT_PORT, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
+import { BROWSER_KEYS, type BrowserKey, CompanionConfig, DEFAULT_PORT, LOOPBACK, MARKER_FILE, assertDedicatedProfileDir, normalizeLoopbackHost } from "./config.js";
 import { type BrowserProtocol, type BrowserTransportKind, CdpClient, type PipeCdpClient, type ProtocolClient } from "./cdp.js";
 import {
   PipeHolderStartupError,
@@ -26,7 +26,7 @@ import {
   verify_process_start_time,
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
-import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
+import { browserKeyFromBinary, familyOfBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
 import {
   describe_transport,
   devtools_ws_url,
@@ -587,6 +587,37 @@ export function firefoxProfileWasUsed(profileDir: string): boolean {
   });
 }
 
+export type browser_launch_options = {
+  headless?: boolean;
+  browserBin?: string;
+  browser_key?: BrowserKey;
+  restoreSession?: boolean;
+  useNewSlot?: boolean;
+};
+
+/** AG-INC-053: identify an explicitly requested browser before reusing or starting anything. */
+function requested_browser_key(opts: browser_launch_options): BrowserKey | undefined {
+  if (opts.browser_key) return opts.browser_key;
+  if (opts.browserBin === undefined) return undefined;
+  const requested = opts.browserBin;
+  const parts = requested.toLowerCase().split(/[\\/]/);
+  const base = parts[parts.length - 1];
+  const is_safari = base === "safari" || base === "safari.exe" || parts.includes("safari.app");
+  if (requested.trim() && !is_safari && !requested.includes("\0")) {
+    const family = familyOfBinary(requested);
+    if (family) return family;
+    try {
+      return browserKeyFromBinary(findBrowserBinary(requested).path);
+    } catch {
+      // Report unknown names and missing binaries with the supported choices below.
+    }
+  }
+  throw new Error(
+    "Unsupported browser " + JSON.stringify(requested.slice(0, 200)) + ". Supported browsers: " +
+    BROWSER_KEYS.join(", ") + ". A path to an existing custom Chromium-family browser is also accepted.",
+  );
+}
+
 export class BrowserManager {
   profileDir: string;
   readonly companionId: string;
@@ -1088,7 +1119,7 @@ export class BrowserManager {
   private launchChain: Promise<unknown> = Promise.resolve();
 
   /** Launch the dedicated browser, or reuse an already-running companion instance. Concurrent calls are serialized. */
-  launch(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  launch(opts: browser_launch_options = {}): Promise<BrowserHandle & { reused: boolean }> {
     const run = this.launchChain.then(() => this.launchExclusive(opts), () => this.launchExclusive(opts));
     this.launchChain = run.then(() => undefined, () => undefined);
     return run;
@@ -1151,9 +1182,33 @@ export class BrowserManager {
     this.profile_slot = choice.slot;
   }
 
-  private async launchExclusive(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean; useNewSlot?: boolean } = {}): Promise<BrowserHandle & { reused: boolean }> {
+  private check_reusable_browser(running: InstanceMarker, opts: browser_launch_options): void {
+    const requested = requested_browser_key(opts);
+    if (!requested) return;
+    const current = running.browserBin
+      ? browserKeyFromBinary(running.browserBin)
+      : running.protocol === "bidi" ? "firefox" : undefined;
+    let matches = current === requested;
+    if (matches && !opts.browser_key && requested === "custom" && opts.browserBin !== undefined) {
+      const canonical = (p: string): string => {
+        try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+      };
+      matches = canonical(findBrowserBinary(opts.browserBin).path) === canonical(running.browserBin);
+    }
+    if (!matches) {
+      throw new Error(
+        'Cannot reuse the running browser "' + (current ?? "unknown") + '" because "' + requested +
+        '" was requested. Stop the running browser with stop_browser first, or request a supported browser by name: ' +
+        BROWSER_KEYS.join(", ") + ".",
+      );
+    }
+  }
+
+  private async launchExclusive(opts: browser_launch_options = {}): Promise<BrowserHandle & { reused: boolean }> {
+    requested_browser_key(opts);
     const running = await this.findRunning();
     if (running) {
+      this.check_reusable_browser(running, opts);
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
       return { ...h, reused: true };
     }
@@ -1196,9 +1251,10 @@ export class BrowserManager {
     }
   }
 
-  private async launchOnSelectedProfile(opts: { headless?: boolean; browserBin?: string; restoreSession?: boolean } = {}): Promise<(BrowserHandle & { reused: boolean }) | "retry-next-slot"> {
+  private async launchOnSelectedProfile(opts: browser_launch_options = {}): Promise<(BrowserHandle & { reused: boolean }) | "retry-next-slot"> {
     const running = await this.findRunning();
     if (running) {
+      this.check_reusable_browser(running, opts);
       const h = this.handle && !this.handle.client.isClosed && this.handle.port === running.port ? this.handle : await this.attach(running);
       return { ...h, reused: true };
     }
@@ -1219,6 +1275,7 @@ export class BrowserManager {
         if (err instanceof ReuseRunningFirefox) {
           const again = await this.findRunning();
           if (again) {
+            this.check_reusable_browser(again, opts);
             const h = await this.attach(again);
             return { ...h, reused: true };
           }

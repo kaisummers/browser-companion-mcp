@@ -72,6 +72,7 @@ start the server with `--allowed-browsers brave,chrome,firefox` or `--allowed-br
 
 - Call `list_browsers` to see which browsers are installed, allowed, and currently running.
 - Pass `browser` (e.g. `"chrome"`, `"brave"`, `"edge"`, `"chromium"`, `"firefox"`, or `"custom"`) to `open_tab`. `launch_browser` also accepts a browser key such as `"firefox"`.
+- `launch_browser` reuses a running browser only if it is the same browser you requested, or if you omit `browser`. It rejects unsupported browsers, such as Safari, and lists the supported ones: `brave`, `chrome`, `chromium`, `edge`, `firefox` and `custom`. Paths to existing custom Chromium-family browsers are also accepted. To open a different allowed browser alongside the current one, use its browser name; a binary path for a different browser returns an error and leaves the running browser open.
 - Firefox is driven over native WebDriver BiDi (no `geckodriver`). Chromium Tab Groups are Chromium-only, so Firefox tabs are marked by the title prefix instead.
 - Each secondary browser launches on demand with its own isolated companion profile directory (`<profileDir>/browsers/<name>`,
   never touching your personal browser profiles) and its own loopback `127.0.0.1` debug port (CDP, or WebDriver BiDi for Firefox).
