@@ -1,4 +1,4 @@
-import { FIELD_HISTORY_IN_PAGE_API_JS, FieldHistoryStore, type FieldVerdict } from "./field_history.js";
+import { FIELD_HISTORY_IN_PAGE_API_JS, FIELD_HISTORY_REDACT_EXTRACT_JS, FieldHistoryStore, type FieldVerdict } from "./field_history.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -637,6 +637,7 @@ export class Companion {
   }
 
   async disconnectAll(): Promise<void> {
+    for (const tid of Array.from(this.background_privacy.keys())) this.clear_background_privacy(tid);
     // AG-CR-115: the browser keeps running for reconnect, so restore geolocation grants made by
     // set_emulation before detaching; otherwise the restarted server has an empty tracker and
     // can never revoke them. Best-effort and bounded so one broken session cannot block detach.
@@ -1534,6 +1535,10 @@ export class Companion {
       if (method.startsWith("DOM.") && sessionId) {
         const dom_tid = this.sessionToTarget.get(browserKey + ":" + sessionId);
         if (dom_tid) this.note_dom_mutation(dom_tid, method, params);
+      }
+      if (sessionId) this.note_background_privacy_event(h, browserKey, method, params, sessionId);
+      if (method === "Target.targetDestroyed" && typeof params?.targetId === "string") {
+        this.clear_background_privacy(params.targetId);
       }
       try { this.handleObservationEvent(h, browserKey, method, params, sessionId); } catch { /* observers never break privacy handling */ }
       if (method === "Page.frameNavigated" && !params?.frame?.parentId && sessionId) {
@@ -2516,6 +2521,118 @@ export class Companion {
     }
   }
 
+  private background_privacy = new Map<string, {
+    h: BrowserHandle;
+    timer?: ReturnType<typeof setTimeout>;
+    first_change: number;
+    last_started: number;
+    min_interval: number;
+    running: boolean;
+    again: boolean;
+  }>();
+  private background_frame_owners = new WeakMap<object, Map<string, string>>();
+  private background_session_owners = new WeakMap<object, Map<string, string>>();
+  private firefox_change_notifications = new WeakSet<object>();
+
+  private clear_background_privacy(tid: string): void {
+    const state = this.background_privacy.get(tid);
+    if (state?.timer) clearTimeout(state.timer);
+    this.background_privacy.delete(tid);
+  }
+
+  private note_background_privacy_event(h: BrowserHandle, browserKey: BrowserKey, method: string, params: any, sessionId: string): void {
+    let relevant = method === "DOM.shadowRootPushed" || method === "DOM.childNodeInserted" ||
+      method === "DOM.childNodeCountUpdated" || method === "DOM.documentUpdated" ||
+      method === "Page.domContentEventFired" || method === "Page.loadEventFired" || method === "BCM.pageChanged";
+    if (method === "DOM.attributeModified") {
+      const name = String(params?.name ?? "").toLowerCase();
+      relevant = name === "type" || name === "autocomplete" || name === "style" || name === "class" || name === "disabled";
+    } else if (method === "DOM.attributeRemoved") {
+      const name = String(params?.name ?? "").toLowerCase();
+      relevant = name === "type" || name === "disabled" || name === "style";
+    }
+    if (!relevant) return;
+    if (method === "DOM.childNodeInserted" && params?.node && ![1, 9, 11].includes(Number(params.node.nodeType))) return;
+    const tid = this.sessionToTarget.get(browserKey + ":" + sessionId) ??
+      this.background_session_owners.get(h.client)?.get(sessionId);
+    if (tid && this.ownership.isOwned(tid)) this.schedule_background_privacy(h, tid);
+  }
+
+  /** BCM-CR-042: inspect changed pages before the AI asks, without starving continuously changing pages. */
+  private schedule_background_privacy(h: BrowserHandle, tid: string): void {
+    let state = this.background_privacy.get(tid);
+    if (!state) {
+      state = { h, first_change: 0, last_started: 0, min_interval: 300, running: false, again: false };
+      this.background_privacy.set(tid, state);
+    }
+    const st = state;
+    st.h = h;
+    const current_lock = this.privacyLocks.get(tid);
+    if (this.is_locked_on_current_document(tid, current_lock)) return;
+    if (st.running) {
+      st.again = true;
+      return;
+    }
+    const now = Date.now();
+    if (!st.timer) st.first_change = now;
+    else clearTimeout(st.timer);
+    const at = Math.max(Math.min(now + 150, st.first_change + 1000), st.last_started + st.min_interval);
+    st.timer = setTimeout(() => {
+      st.timer = undefined;
+      void this.run_background_privacy(tid, st);
+    }, Math.max(0, at - now));
+    st.timer.unref?.();
+  }
+
+  private async run_background_privacy(
+    tid: string,
+    st: NonNullable<ReturnType<typeof this.background_privacy.get>>,
+  ): Promise<void> {
+    const h = st.h;
+    const sessionId = this.sessions.get(tid);
+    if (!sessionId || this.background_privacy.get(tid) !== st) {
+      if (this.background_privacy.get(tid) === st) this.clear_background_privacy(tid);
+      return;
+    }
+    const o = this.observations.get(tid);
+    if (o?.dialog || o?.crashed) return;
+    st.running = true;
+    st.again = false;
+    st.last_started = Date.now();
+    const doc_id = this.field_history.current_document_id(tid);
+    const committed = this.committed_doc_seq.get(tid) ?? 0;
+    try {
+      if (!this.isBidi(h)) await this.enable_dom_tracking(h, sessionId);
+      const result = await this.read_browser_snapshot_privacy(h, tid, sessionId);
+      if (result === "sensitive" && this.sessions.get(tid) === sessionId &&
+          this.field_history.current_document_id(tid) === doc_id &&
+          (this.committed_doc_seq.get(tid) ?? 0) === committed) {
+        const url = await this.getTargetUrl(h, tid).catch(() => undefined);
+        if (this.field_history.current_document_id(tid) === doc_id &&
+            (this.committed_doc_seq.get(tid) ?? 0) === committed &&
+            !this.is_locked_on_current_document(tid, this.privacyLocks.get(tid))) {
+          await this.engagePrivacyLock(h, tid, sessionId, "password-field", url, committed, true);
+        }
+      }
+    } catch {
+      // The next change or on-demand privacy check retries; on-demand checks fail closed.
+    } finally {
+      st.running = false;
+      // Give large pages time proportional to the cost of their snapshot.
+      st.min_interval = Math.max(300, (Date.now() - st.last_started) * 4);
+      if (st.again && this.background_privacy.get(tid) === st) {
+        st.again = false;
+        this.schedule_background_privacy(h, tid);
+      }
+    }
+  }
+
+  private async ensure_firefox_change_notifications(h: BrowserHandle, sessionId: string): Promise<void> {
+    if (this.firefox_change_notifications.has(h)) return;
+    await h.client.send("BCM.firefoxChangeNotifications", {}, sessionId);
+    this.firefox_change_notifications.add(h);
+  }
+
   /** AG-INC-048: a CDP DOM event after the clean baseline invalidates it when it could add a sensitive field. */
   private note_dom_mutation(tid: string, method: string, params: any): void {
     if (method === "DOM.documentUpdated") {
@@ -3468,7 +3585,13 @@ export class Companion {
     await this.ensure_ever_password_preload(h, sessionId).catch(() => undefined);
     // AG-INC-048: Chromium cannot inspect the DOM while a JavaScript dialog is open, so track browser-side
     // DOM mutations from a clean CDP snapshot taken before any dialog opens. No page script is trusted.
-    if (!this.isBidi(h)) await this.enable_dom_tracking(h, sessionId);
+    if (!this.isBidi(h)) {
+      await this.enable_dom_tracking(h, sessionId);
+      this.schedule_background_privacy(h, targetId);
+    } else {
+      await this.ensure_firefox_change_notifications(h, sessionId).catch(() => undefined);
+      this.schedule_background_privacy(h, targetId);
+    }
     this.obs(targetId).enabled = false;
     // A fresh session starts with every CDP domain disabled.
     this.runtime_console_enabled.delete(targetId);
@@ -4688,7 +4811,7 @@ export class Companion {
     return this.withWorkingTitle(h, id, sessionId, async () => {
       const maxText = Math.max(200, Math.min(opts.maxTextChars ?? 6000, 50_000));
       const maxEls = Math.max(10, Math.min(opts.maxElements ?? 100, 500));
-      const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
+      const data = await this.evaluate_in_ever_password_world<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
       if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.stripLabels(this.tabLabel(id)));
       const embedded = await this.extractEmbedded(h, sessionId, maxText, maxEls).catch(() => ({ frames: [], shadowHosts: [] }));
       return { targetId: id, ...data, frames: embedded.frames, shadowHosts: embedded.shadowHosts };
@@ -5315,6 +5438,21 @@ export class Companion {
           if (ti.type !== "iframe" || known.has(ti.targetId)) continue;
           try {
             await h.client.send("DOM.getFrameOwner", { frameId: ti.targetId }, sessionId);
+            let frame_owner: string | undefined;
+            for (const [tid, sid] of this.sessions) if (sid === sessionId) { frame_owner = tid; break; }
+            frame_owner ??= this.background_session_owners.get(h.client)?.get(sessionId);
+            if (frame_owner) {
+              let owners = this.background_frame_owners.get(h.client);
+              if (!owners) { owners = new Map(); this.background_frame_owners.set(h.client, owners); }
+              owners.set(ti.targetId, frame_owner);
+              const existing_child = this.oopifSessions.get(ti.targetId);
+              if (existing_child) {
+                let sessions = this.background_session_owners.get(h.client);
+                if (!sessions) { sessions = new Map(); this.background_session_owners.set(h.client, sessions); }
+                sessions.set(existing_child, frame_owner);
+                await this.enable_dom_tracking(h, existing_child);
+              }
+            }
             out.push({ frameId: ti.targetId, parentId: rootId, url: ti.url ?? "", depth: 1, oopif: true });
           } catch { /* belongs to another tab */ }
         }
@@ -5328,6 +5466,15 @@ export class Companion {
     if (existing) return existing;
     const { sessionId } = await h.client.send<{ sessionId: string }>("Target.attachToTarget", { targetId: frameId, flatten: true });
     this.oopifSessions.set(frameId, sessionId);
+    if (!this.isBidi(h)) {
+      const owner = this.background_frame_owners.get(h.client)?.get(frameId);
+      if (owner) {
+        let owners = this.background_session_owners.get(h.client);
+        if (!owners) { owners = new Map(); this.background_session_owners.set(h.client, owners); }
+        owners.set(sessionId, owner);
+        await this.enable_dom_tracking(h, sessionId);
+      }
+    }
     if (!this.isBidi(h) && !this.ever_password_preload_sessions.has(sessionId)) {
       await h.client.send("Page.enable", {}, sessionId).catch(() => undefined);
       await h.client.send("Page.addScriptToEvaluateOnNewDocument", { source: EVER_PASSWORD_WATCH_SCRIPT, worldName: EVER_PASSWORD_WORLD, runImmediately: true }, sessionId).catch(() => undefined);
@@ -5496,7 +5643,8 @@ export class Companion {
     if (o.crashed) return { url, crashed: true };
     if (o.dialog) return { url, dialog: o.dialog };
     try {
-      const s = await this.evaluate<any>(h, sessionId, withHelpers(`
+      const s = await this.evaluate_in_ever_password_world<any>(h, sessionId, withHelpers(`
+  ${FIELD_HISTORY_REDACT_EXTRACT_JS}
   const txt = document.body ? (document.body.innerText || "") : "";
   let hash = 5381; for (let i = 0; i < txt.length; i++) hash = ((hash << 5) + hash + txt.charCodeAt(i)) | 0;
   let fields = 0, fv = 5381;
@@ -5520,7 +5668,7 @@ export class Companion {
   }
   for (const el of document.querySelectorAll('[contenteditable="true"], [contenteditable=""]')) { if ((el.innerText || "").trim()) unsaved = true; }
   const blank = !document.body || (txt.trim() === "" && !document.body.querySelector("img, svg, canvas, video, input, button, iframe"));
-  return { url: location.href, title: document.title, readyState: document.readyState, textHash: hash, textLength: txt.length, fieldHash: fv, fieldCount: fields, messages: msgs, unsavedEdits: unsaved, blank };`));
+  return { url: location.href, title: document.title, readyState: document.readyState, textHash: hash, textLength: txt.length, fieldHash: fv, fieldCount: fields, messages: bcm_redact_extracted(msgs), unsavedEdits: unsaved, blank };`));
       return { ...s, crashed: false };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -7609,7 +7757,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   ): Promise<{ frames: Record<string, unknown>[]; shadowHosts: Record<string, unknown>[] }> {
     const frames: Record<string, unknown>[] = [];
     const shadowHosts: Record<string, unknown>[] = [];
-    const top = await this.evaluate<any>(h, sessionId, embeddedScanScript("", maxText, maxEls)).catch(() => null);
+    const top = await this.evaluate_in_ever_password_world<any>(h, sessionId, embeddedScanScript("", maxText, maxEls)).catch(() => null);
     if (top) shadowHosts.push(...(top.shadowHosts ?? []));
     const tree = await this.frameTree(h, sessionId);
     const rootId = tree[0]?.frameId;
@@ -7628,7 +7776,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
         ...(so ? { selector: so.selector } : {}),
       };
       try {
-        const data = await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000);
+        const data = await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000, EVER_PASSWORD_WORLD);
         if (data) {
           entry.title = data.title;
           entry.text = data.text;
@@ -7655,6 +7803,12 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
 
 function extractScript(maxText: number, maxEls: number): string {
   return withHelpers(`
+${FIELD_HISTORY_REDACT_EXTRACT_JS}
+  try {
+    const history_state = globalThis[Symbol.for("bcm.ever_password_isolated_state")];
+    if (history_state && typeof history_state.flush_pending === "function") history_state.flush_pending();
+  } catch { throw new Error("Field history unavailable"); }
+  const bcm_extract_current = () => {
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const visible = (el) => {
     const s = getComputedStyle(el);
@@ -7683,7 +7837,7 @@ function extractScript(maxText: number, maxEls: number): string {
   const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth }; };
   const label = (el) => {
     const own = el.tagName === "LABEL" ? bcm_safe_label_text(el) : (el.innerText || "").trim();
-    return (el.getAttribute("aria-label") || own || (el.type !== "password" && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
+    return (el.getAttribute("aria-label") || own || (el.type !== "password" && !bcm_hide_field(el) && el.value) || el.getAttribute("title") || el.getAttribute("placeholder") || "").toString().trim().replace(/\\s+/g, " ").slice(0, 160);
   };
   // AG-CR-075 HOLD-2: an editable field's .value, and a textarea's or contenteditable's text, is user-entered content.
   // Interactive text for those uses only safe label metadata, never the value. Button-like inputs keep their caption.
@@ -7705,7 +7859,8 @@ function extractScript(maxText: number, maxEls: number): string {
       const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
       const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
         placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
-      if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
+      if (bcm_hide_field(e)) o.value = bcm_hidden_value;
+      else if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
       if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
       if (e.type === "checkbox" || e.type === "radio") o.checked = !!e.checked;
       return o;
@@ -7721,6 +7876,8 @@ function extractScript(maxText: number, maxEls: number): string {
     text: rawText.slice(0, MAX_TEXT), textTruncated: rawText.length > MAX_TEXT, textLength: rawText.length,
     headings, links, formFields: fields, interactive,
   };
+  };
+  return bcm_redact_extracted(bcm_extract_current());
 `);
 }
 
@@ -7804,6 +7961,12 @@ const REC_CLEAR_JS = `(() => { const el = document.getElementById("__bcm_rec"); 
 /** Scan a document for frames, open shadow roots, and their form fields / interactive elements. */
 function embeddedScanScript(prefix: string, maxText: number, maxEls: number): string {
   return withHelpers(`
+${FIELD_HISTORY_REDACT_EXTRACT_JS}
+  try {
+    const history_state = globalThis[Symbol.for("bcm.ever_password_isolated_state")];
+    if (history_state && typeof history_state.flush_pending === "function") history_state.flush_pending();
+  } catch { throw new Error("Field history unavailable"); }
+  const bcm_extract_current = () => {
   const PREFIX = ${jsString(prefix)};
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const ref = (p, el) => (p ? p + " >> " : "") + bcmSelectorFor(el);
@@ -7811,7 +7974,8 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     const lab = bcmLabelText(e);
     const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, label: String(lab).slice(0, 120), disabled: !!e.disabled, ref: ref(p, e) };
     const t = (e.type || "").toLowerCase();
-    if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
+    if (e.tagName !== "BUTTON" && bcm_hide_field(e)) o.value = bcm_hidden_value;
+    else if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
     if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
     if (t === "checkbox" || t === "radio") o.checked = !!e.checked;
     return o;
@@ -7857,7 +8021,10 @@ function embeddedScanScript(prefix: string, maxText: number, maxEls: number): st
     shadowHosts,
     formFields: Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden").slice(0, MAX_ELS).map((e) => fieldOf(e, P)),
     interactive: Array.from(document.querySelectorAll(interSel)).slice(0, MAX_ELS).map((e) => interOf(e, P)),
-  };`);
+  };
+  };
+  return bcm_redact_extracted(bcm_extract_current());
+`);
 }
 
 /** AG-CR-023: raised when an action targets an owned tab whose renderer has crashed. */

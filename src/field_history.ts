@@ -785,6 +785,9 @@ export const FIELD_HISTORY_WATCH_SCRIPT = String.raw`
       can_admit = false;
     }, true);
   } catch {}
+  state.flush_pending = () => {
+    if (state.doc === document && mo) process_records(mo.takeRecords());
+  };
   // Back/Forward cache restore: forgetting yields "unknown", never "ordinary".
   try {
     window.addEventListener("pageshow", (ev) => {
@@ -796,4 +799,87 @@ export const FIELD_HISTORY_WATCH_SCRIPT = String.raw`
     }, true);
   } catch {}
 })();
+`;
+
+/** BCM-CR-042: redact field contents in the isolated world before returning extracted data. */
+export const FIELD_HISTORY_REDACT_EXTRACT_JS = FIELD_HISTORY_IN_PAGE_API_JS + String.raw`
+  const bcm_hidden_value = "[hidden]";
+  const bcm_hide_field = (el) => {
+    try { return get_field_verdict(el).state !== "ordinary"; }
+    catch { return true; }
+  };
+  const bcm_redact_extracted = (data) => {
+    const hidden = new Set();
+    const add = (v) => {
+      if (v === undefined || v === null) return;
+      const text = String(v);
+      if (!text.trim()) return;
+      hidden.add(text);
+      hidden.add(text.trim().replace(/\s+/g, " ").trim());
+    };
+    const chunks = [];
+    const visit = (root) => {
+      if (!root) return;
+      const all = root.querySelectorAll("*");
+      for (const el of all) {
+        const tag = String(el.tagName || "").toUpperCase();
+        const ce = el.getAttribute("contenteditable");
+        const editable = ce !== null && ce.toLowerCase() !== "false" && !(el.parentElement && el.parentElement.isContentEditable);
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || editable) {
+          if (bcm_hide_field(el)) {
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+              add(el.value);
+              add(el.getAttribute("value"));
+            }
+            if (tag === "TEXTAREA" || editable) {
+              add(el.defaultValue);
+              add(el.textContent);
+              add(el.innerText);
+              chunks.push(el);
+            }
+            if (tag === "SELECT") {
+              for (const op of Array.from(el.selectedOptions || [])) {
+                add(op.value);
+                add(op.text);
+              }
+              chunks.push(el);
+            }
+          }
+        }
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(document);
+    // Multi-line editable content is split by the page's rendered text only in whitespace.
+    // Include each non-empty part so wrappers and truncated labels cannot expose a fragment.
+    for (const el of chunks) {
+      const walker = document.createTreeWalker(el, 4);
+      let n;
+      while ((n = walker.nextNode())) add(n.nodeValue);
+    }
+    const values = Array.from(hidden).filter(Boolean).sort((a, b) => b.length - a.length);
+    const replace_text = (text) => {
+      let out = text;
+      for (const v of values) {
+        if (out.includes(v)) out = out.split(v).join(bcm_hidden_value);
+        else if (v.length > 1) {
+          // Labels and truncated text may contain only the beginning of a value.
+          if (out.length && v.startsWith(out) && out.length < v.length) out = bcm_hidden_value;
+        }
+      }
+      return out;
+    };
+    const keep_keys = new Set(["url", "lang", "selector", "ref", "frameId", "tag", "role", "host"]);
+    const walk = (v, key) => {
+      if (typeof v === "string") return keep_keys.has(key) ? v : replace_text(v);
+      if (Array.isArray(v)) return v.map((x) => walk(x, key));
+      if (v && typeof v === "object") {
+        const out = {};
+        for (const k of Object.keys(v)) out[k] = walk(v[k], k);
+        return out;
+      }
+      return v;
+    };
+    return walk(data, "");
+  };
 `;

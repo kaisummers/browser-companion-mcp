@@ -368,6 +368,37 @@ const BIDI_SUBSCRIBED_EVENTS = [
   "browsingContext.downloadEnd",
 ];
 
+/** Firefox has no CDP DOM events; notify the companion that a background privacy snapshot is needed. */
+const FIREFOX_CHANGE_NOTIFICATION_SCRIPT = `(() => {
+  const notify = __bcm_changed;
+  const apply = Reflect.apply;
+  const OriginalObserver = MutationObserver;
+  const attach = Element.prototype.attachShadow;
+  const later = window.setTimeout.bind(window);
+  let pending = false;
+  const changed = () => {
+    if (pending) return;
+    pending = true;
+    later(() => {
+      pending = false;
+      try { apply(notify, null, ["changed"]); } catch {}
+    }, 50);
+  };
+  const opts = { subtree: true, childList: true, attributes: true, attributeFilter: ["type", "autocomplete", "style", "class", "disabled"] };
+  const observer = new OriginalObserver(changed);
+  observer.observe(document, opts);
+  if (typeof attach === "function") {
+    Element.prototype.attachShadow = function (...args) {
+      const root = apply(attach, this, args);
+      try { observer.observe(root, opts); changed(); } catch {}
+      return root;
+    };
+  }
+  for (const name of ["DOMContentLoaded", "load", "click", "keyup", "change", "input"]) {
+    window.addEventListener(name, changed, true);
+  }
+})()`;
+
 /**
  * Adapts a native Firefox WebDriver BiDi connection to the shared ProtocolClient interface
  * used by BrowserManager and Companion, giving Firefox full MCP tool parity with zero
@@ -498,6 +529,10 @@ export class BidiProtocolAdapter implements ProtocolClient {
     // Child-frame events are delivered on the owning top-level tab session, with the child
     // context as frameId and parentId set, so the companion can pause mocking for that tab.
     const owner = this.root_context(context);
+    if (method === "script.message") {
+      if (params?.channel === "bcm_page_changed") this.emit("BCM.pageChanged", {}, owner);
+      return;
+    }
     const is_child = owner !== context;
     const parent_id = is_child ? (this.child_parent.get(context) ?? owner) : undefined;
 
@@ -1260,6 +1295,15 @@ export class BidiProtocolAdapter implements ProtocolClient {
 
       case "Fetch.continueRequest": {
         await this.raw.send("network.continueRequest", { request: String(params.requestId ?? "") }, timeoutMs);
+        return {} as T;
+      }
+
+      case "BCM.firefoxChangeNotifications": {
+        await this.raw.send("session.subscribe", { events: ["script.message"] }, timeoutMs);
+        await this.raw.send("script.addPreloadScript", {
+          functionDeclaration: "(__bcm_changed) => { " + FIREFOX_CHANGE_NOTIFICATION_SCRIPT + "; }",
+          arguments: [{ type: "channel", value: { channel: "bcm_page_changed" } }],
+        }, timeoutMs);
         return {} as T;
       }
 
