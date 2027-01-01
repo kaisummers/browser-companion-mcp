@@ -14,6 +14,10 @@ export interface PrivacyState {
   reason?: PrivacyReason;
   lockedUrl?: string;
   lockedAt?: string;
+  /** Committed top-level document sequence when the lock was engaged (M2). */
+  locked_doc_seq?: number;
+  /** True when a sensitive URL or field was actually observed; false for a transient unverified snapshot lock. */
+  locked_confirmed?: boolean;
 }
 
 export class PrivacyStandOffError extends Error {
@@ -90,6 +94,13 @@ export const PRIVACY_BOOLEAN_CHECK_SCRIPT = `(() => {
     if (root.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')) return 'turnstile';
     if (root.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')) return 'captcha';
     if (root.querySelector('input[type="password"]:not([disabled])')) return 'password-field';
+    for (const el of root.querySelectorAll('input:not([disabled]), textarea:not([disabled]), [contenteditable]:not([contenteditable="false"])')) {
+      try {
+        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        const ts = (cs && (cs.getPropertyValue('-webkit-text-security') || cs.webkitTextSecurity || '') || '').trim().toLowerCase();
+        if (ts && ts !== 'none') return 'password-field';
+      } catch {}
+    }
     for (const inp of root.querySelectorAll('input:not([disabled])')) {
       const t = (inp.getAttribute('type') || 'text').toLowerCase();
       if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
@@ -184,6 +195,13 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
       if (root.querySelector('.cf-turnstile, [data-sitekey][class*="turnstile" i], input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]')) return true;
       if (root.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], .g-recaptcha, iframe[src*="recaptcha"]')) return true;
       if (root.querySelector('input[type="password"]:not([disabled])')) return true;
+      for (const el of root.querySelectorAll('input:not([disabled]), textarea:not([disabled]), [contenteditable]:not([contenteditable="false"])')) {
+        try {
+          const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+          const ts = (cs && (cs.getPropertyValue('-webkit-text-security') || cs.webkitTextSecurity || '') || '').trim().toLowerCase();
+          if (ts && ts !== 'none') return true;
+        } catch {}
+      }
       for (const inp of root.querySelectorAll('input:not([disabled])')) {
         const t = (inp.getAttribute('type') || 'text').toLowerCase();
         if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file') continue;
@@ -402,6 +420,7 @@ function snapshot_node_private(node: any): boolean {
   if (name !== "input" && name !== "textarea") return false;
   const type = (attrs.type ?? "text").toLowerCase();
   if (name === "input" && type === "password") return true;
+  if (/-webkit-text-security\s*:\s*(?!none\b|inherit\b|initial\b|unset\b)[a-z-]+/i.test(attrs.style ?? "")) return true;
   if (["hidden", "submit", "button", "checkbox", "radio", "file"].includes(type)) return false;
   const ac = (attrs.autocomplete ?? "").toLowerCase();
   if (ac === "one-time-code") return true;
@@ -411,6 +430,17 @@ function snapshot_node_private(node: any): boolean {
   const ac_last = ac.split(/\s+/).pop() || "";
   if (/^cc-(number|csc|exp|exp-month|exp-year)$/.test(ac_last) || snapshot_card_re.test(nm) || snapshot_card_re.test(id)) return true;
   return false;
+}
+
+/**
+ * True when this node says it has children that the snapshot does not include. What is inside a plain <template> is
+ * never shown, filled in or read, and the browser doesn't send it, so that alone is not a reason to lock the page.
+ * Using a template puts new nodes in the page, and those are checked like any others.
+ */
+function snapshot_children_missing(node: any, is_template_content: boolean): boolean {
+  if (is_template_content || typeof node.childNodeCount !== "number") return false;
+  if (Array.isArray(node.children)) return node.children.length < node.childNodeCount;
+  return node.childNodeCount > 0 && !node.templateContent;
 }
 
 /** True when a frame element should carry a document that the snapshot does not include. */
@@ -432,6 +462,10 @@ export interface SnapshotInspection {
   frame_owners: Array<{ frame_id?: string }>;
   /** True when unverified for a reason other than an uninlined frame owner. */
   other_unverified: boolean;
+  /** Non-disabled text-like input/textarea/contenteditable CDP nodeIds for browser-side CSS text-security checks. */
+  text_input_node_ids?: number[];
+  /** True when the snapshot includes a <style> or <link rel="stylesheet"> node. */
+  has_stylesheet?: boolean;
 }
 
 /** F1: separate uninlined frame owners from other reasons a snapshot is unverified. */
@@ -512,12 +546,15 @@ export function inspect_privacy_snapshot(root: unknown): SnapshotInspection {
   const status = scan_privacy_snapshot(root);
   const start = snapshot_unwrap(root);
   const frame_owners: Array<{ frame_id?: string }> = [];
+  const text_input_node_ids: number[] = [];
+  let has_stylesheet = false;
   let other_unverified = false;
   let ignored_non_document = false;
   if (!start || typeof start !== "object") {
     return { status: "unverified", frame_owners, other_unverified: true };
   }
   const stack: any[] = [start];
+  const template_contents = new WeakSet<object>();
   let guard = 0;
   while (stack.length) {
     if (guard++ >= SNAPSHOT_MAX_NODES) {
@@ -532,20 +569,36 @@ export function inspect_privacy_snapshot(root: unknown): SnapshotInspection {
     } else if (snapshot_frame_unchecked(node) && snapshot_embedded_non_document(node)) {
       ignored_non_document = true;
     }
-    if (typeof node.childNodeCount === "number" && Array.isArray(node.children) && node.children.length < node.childNodeCount) other_unverified = true;
-    if (typeof node.childNodeCount === "number" && node.childNodeCount > 0 && !Array.isArray(node.children) && !node.templateContent) other_unverified = true;
+    if (snapshot_children_missing(node, template_contents.has(node))) other_unverified = true;
+    if (node.templateContent) template_contents.add(snapshot_unwrap(node.templateContent));
+    const local_name = String(node?.localName ?? node?.nodeName ?? "").toLowerCase();
+    if (local_name === "style") {
+      has_stylesheet = true;
+    } else if (local_name === "link") {
+      const rel = (snapshot_attrs(node).rel ?? "").toLowerCase();
+      if (rel.split(/\s+/).includes("stylesheet")) has_stylesheet = true;
+    } else if (typeof node.nodeId === "number" && text_input_node_ids.length < 256) {
+      const attrs = snapshot_attrs(node);
+      if (attrs.disabled === undefined) {
+        const is_text_input = local_name === "textarea" ||
+          (local_name === "input" && !["hidden", "submit", "button", "checkbox", "radio", "file", "range", "color", "image", "reset"].includes((attrs.type ?? "text").toLowerCase())) ||
+          (attrs.contenteditable !== undefined && attrs.contenteditable.toLowerCase() !== "false");
+        if (is_text_input) text_input_node_ids.push(node.nodeId);
+      }
+    }
     for (const c of snapshot_children(node)) stack.push(c);
   }
   if (status === "unverified" && frame_owners.length === 0 && !ignored_non_document) other_unverified = true;
   // An image <object>/<embed> has no child document. If that is the only unverified reason, the frame is clean.
   const resolved_status = status === "unverified" && ignored_non_document && frame_owners.length === 0 && !other_unverified ? "clean" : status;
-  return { status: resolved_status, frame_owners, other_unverified };
+  return { status: resolved_status, frame_owners, other_unverified, text_input_node_ids, has_stylesheet };
 }
 
 export function scan_privacy_snapshot(root: unknown): SnapshotPrivacy {
   const start = snapshot_unwrap(root);
   if (!start || typeof start !== "object") return "unverified";
   const stack: any[] = [start];
+  const template_contents = new WeakSet<object>();
   let guard = 0;
   let unverified = false;
   while (stack.length) {
@@ -555,8 +608,8 @@ export function scan_privacy_snapshot(root: unknown): SnapshotPrivacy {
     if (snapshot_node_private(node)) return "sensitive";
     if (snapshot_frame_unchecked(node)) unverified = true;
     // A truncated child list (depth cap) cannot prove the missing subtree is clean.
-    if (typeof node.childNodeCount === "number" && Array.isArray(node.children) && node.children.length < node.childNodeCount) unverified = true;
-    if (typeof node.childNodeCount === "number" && node.childNodeCount > 0 && !Array.isArray(node.children) && !node.templateContent) unverified = true;
+    if (snapshot_children_missing(node, template_contents.has(node))) unverified = true;
+    if (node.templateContent) template_contents.add(snapshot_unwrap(node.templateContent));
     for (const c of snapshot_children(node)) stack.push(c);
   }
   return unverified ? "unverified" : "clean";

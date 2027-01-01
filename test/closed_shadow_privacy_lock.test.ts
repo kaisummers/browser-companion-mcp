@@ -27,7 +27,46 @@ const routes: Record<string, string> = {
   "/iframe-clean": page('<p>host</p><iframe src="/normal"></iframe>'),
   "/iframe-password": page('<p>host</p><iframe src="/child-password"></iframe>'),
   "/child-password": page('<input type="password" id="pw">'),
-  "/closed-hook-removed": page(`<div id="h"></div><p>hook removed</p><script>
+  "/m2-hash": page(`<input type="password" id="pw" value="SECRET-HASH"><script>
+    setTimeout(() => {
+      const el = document.getElementById("pw");
+      if (el) el.type = "text";
+      location.hash = "#after-switch";
+    }, 350);
+  </script>`),
+  "/m2-push": page(`<input type="password" id="pw" value="SECRET-PUSH"><script>
+    setTimeout(() => {
+      const el = document.getElementById("pw");
+      if (el) el.type = "text";
+      history.pushState({}, "", "/safe-pushed");
+    }, 350);
+  </script>`),
+  "/m2-replace": page(`<input type="password" id="pw" value="SECRET-REPLACE"><script>
+    setTimeout(() => {
+      const el = document.getElementById("pw");
+      if (el) el.type = "text";
+      history.replaceState({}, "", "/safe-replaced");
+    }, 350);
+  </script>`),
+  "/text-security-inline": page('<input id="pw" type="text" style="-webkit-text-security: disc" value="SECRET-TS-INLINE">'),
+  "/text-security-css": page('<style>.masked { -webkit-text-security: disc; }</style><input id="pw" type="text" class="masked" value="SECRET-TS-CSS">'),
+    "/dom-api-overridden": page(`<input type="password" id="pw" value="SECRET-DOM-OVERRIDE"><script>
+    try {
+      Document.prototype.querySelector = () => null;
+      Document.prototype.querySelectorAll = () => [];
+      Element.prototype.querySelector = () => null;
+      Element.prototype.querySelectorAll = () => [];
+      Document.prototype.getElementsByTagName = () => [];
+      Element.prototype.getElementsByTagName = () => [];
+      Object.defineProperty(HTMLInputElement.prototype, "type", { get: () => "text", set: () => {}, configurable: true });
+      const orig_get_attr = Element.prototype.getAttribute;
+      Element.prototype.getAttribute = function (name) {
+        if (String(name).toLowerCase() === "type") return "text";
+        return orig_get_attr.call(this, name);
+      };
+    } catch {}
+  </script>`),
+    "/closed-hook-removed": page(`<div id="h"></div><p>hook removed</p><script>
     const host = document.getElementById("h");
     const root = host.attachShadow({ mode: "closed" });
     const input = document.createElement("input");
@@ -73,7 +112,9 @@ async function run_closed_shadow(browser_bin: string | undefined, label: string)
     const listed = ((await comp.listOwnedTabs()) as { tabs: { targetId: string; privacyLocked?: boolean }[] }).tabs.find((t) => t.targetId === normal);
     assert.equal(listed?.privacyLocked ?? false, false, `${label}: normal page must stay unlocked`);
 
-    for (const route of ["/closed-only", "/closed-hook-removed"]) {
+    const locked_routes = ["/closed-only", "/closed-hook-removed", "/dom-api-overridden", "/text-security-inline"];
+    if (label === "chromium") locked_routes.push("/text-security-css");
+    for (const route of locked_routes) {
       const tid = await open(route);
       const extract_err = await error_of(() => comp.extractPage(tid, {}));
       assert.ok(extract_err instanceof PrivacyStandOffError, `${label} ${route}: extract must be refused; got ${extract_err === undefined ? "success" : String(extract_err)}`);
@@ -113,12 +154,12 @@ async function run_closed_shadow(browser_bin: string | undefined, label: string)
         return original_eval.call(this, h, s, expression, ...rest);
       };
 
-      const run_rescans = async (mode: "benign" | "password" | "navigation" | "document" | "unverified" | "error" | "missing-baseline") => {
+      const run_rescans = async (mode: "raced-all" | "stable-last" | "password" | "navigation" | "document" | "unverified" | "error" | "missing-baseline") => {
         c.privacyLocks.delete(target);
         c.closed_shadow_lock_cache.delete(target);
         let calls = 0;
-        c.read_browser_snapshot_privacy = async function (h: any, s: string) {
-          if (s !== sid) return original_read.call(this, h, s);
+        c.read_browser_snapshot_privacy = async function (h: any, tid: string, s: string) {
+          if (s !== sid) return original_read.call(this, h, tid, s);
           calls++;
           if (calls === 3 && mode === "unverified") {
             const truncated = { nodeType: 9, childNodeCount: 2, children: [] };
@@ -128,8 +169,10 @@ async function run_closed_shadow(browser_bin: string | undefined, label: string)
           if (calls === 2 && mode === "password") {
             await original_eval.call(c, handle, sid, "(() => { const host = document.createElement('div'); const root = host.attachShadow({mode:'closed'}); const input = document.createElement('input'); input.type = 'password'; root.appendChild(input); document.body.appendChild(host); })()");
           }
-          const result = await original_read.call(this, h, s);
-          c.dom_baseline.get(target).gen += 1;
+          const result = await original_read.call(this, h, tid, s);
+          if (!(mode === "stable-last" && calls === 4)) {
+            c.dom_baseline.get(target).gen += 1;
+          }
           if (calls === 1 && mode === "navigation") {
             c.privacy_doc_seq.set(target, (c.privacy_doc_seq.get(target) ?? 0) + 1);
           }
@@ -151,15 +194,28 @@ async function run_closed_shadow(browser_bin: string | undefined, label: string)
       };
 
       try {
-        const benign = await run_rescans("benign");
-        assert.equal(benign.calls, 4);
-        assert.equal(benign.state.locked, false, "four complete clean snapshots allow a changing normal page");
-        assert.equal(c.closed_shadow_lock_cache.has(target), false, "raced clean snapshot is not cached");
+        // L1: when all 4 reads keep racing, never accept on document identity alone — lock the tab.
+        const raced = await run_rescans("raced-all");
+        assert.equal(raced.calls, 4);
+        assert.equal(raced.state.locked, true, "L1: four continuously-changing reads must fail closed");
+        assert.equal(c.closed_shadow_lock_cache.has(target), false);
 
-        for (const mode of ["navigation", "document", "unverified", "error", "missing-baseline"] as const) {
+        // L1: when attempts 1..3 race but the 4th read is stable and clean, unlock and cache.
+        const stable_last = await run_rescans("stable-last");
+        assert.equal(stable_last.calls, 4);
+        assert.equal(stable_last.state.locked, false, "L1: stable 4th read unlocks the tab");
+        assert.equal(c.closed_shadow_lock_cache.has(target), true);
+
+        for (const mode of ["navigation", "document", "missing-baseline"] as const) {
           const result = await run_rescans(mode);
           assert.equal(result.state.locked, true, mode + " during rescan must lock");
           assert.ok(result.calls < 4, mode + " stops rescanning immediately");
+          assert.equal(c.closed_shadow_lock_cache.has(target), false);
+        }
+        // C2: transient unverified or error retries within the bounded limit and still locks if it never stabilizes clean.
+        for (const mode of ["unverified", "error"] as const) {
+          const result = await run_rescans(mode);
+          assert.equal(result.state.locked, true, mode + " must lock after bounded retries");
           assert.equal(c.closed_shadow_lock_cache.has(target), false);
         }
 
@@ -175,6 +231,24 @@ async function run_closed_shadow(browser_bin: string | undefined, label: string)
         c.read_browser_snapshot_privacy = original_read;
         c.evaluate = original_eval;
       }
+    }
+
+    // M2: same-document URL changes (hash, pushState, replaceState) after switching a password field never release the lock.
+    for (const route of ["/m2-hash", "/m2-push", "/m2-replace"]) {
+      const tid = await open(route);
+      // Confirm initial lock before the page script runs the switch + URL change.
+      const before_err = await error_of(() => comp.extractPage(tid, {}));
+      assert.ok(before_err instanceof PrivacyStandOffError, `${label} ${route}: initial extract must be refused`);
+      // Wait for the page script to flip type="text" and mutate the URL in-place.
+      await new Promise((r) => setTimeout(r, 700));
+      const after_extract = await error_of(() => comp.extractPage(tid, {}));
+      assert.ok(after_extract instanceof PrivacyStandOffError, `${label} ${route}: extract must stay locked after same-document URL change; got ${after_extract === undefined ? "success" : String(after_extract)}`);
+      const after_shot = await error_of(() => comp.screenshot(tid, {}));
+      assert.ok(after_shot instanceof PrivacyStandOffError, `${label} ${route}: screenshot must stay locked after same-document URL change; got ${after_shot === undefined ? "success" : String(after_shot)}`);
+      // A real cross-document navigation to a clean page DOES release the lock.
+      await comp.navigateTab(tid, base_url + "/normal");
+      const released = await comp.extractPage(tid, {});
+      assert.ok(released, `${label} ${route}: real cross-document navigation to /normal must release the lock`);
     }
 
     const stubbed = await open("/normal");
@@ -266,4 +340,175 @@ test("F1: frame resolution stays fail-closed unless every uninlined owner maps t
     ["top", parent],
     ["other", inspect_privacy_snapshot(clean_doc)],
   ])), "unverified");
+});
+
+const M1_ROUTES: Record<string, string> = {
+  "/m1-plain": page('<input id="ok" type="text" value="VISIBLE-M1-PLAIN">'),
+  "/m1-light-toggle": page(`<input id="pw" type="password" value="SECRET-M1-LIGHT">
+    <script>setTimeout(() => { document.getElementById("pw").type = "text"; location.hash = "#m1-done"; }, 80);</script>`),
+  "/m1-open-load-stay": page(`<div id="h"><template shadowrootmode="open"><input id="pw" type="password" value="SECRET-M1-OPEN-LOAD"></template></div>
+    <script>setTimeout(() => { document.getElementById("h").shadowRoot.getElementById("pw").type = "text"; location.hash = "#m1-done"; }, 80);</script>`),
+  "/m1-open-late-stay": page(`<div id="h"></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "open" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-OPEN-LATE";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-open-load-to-light": page(`<div id="h"><template shadowrootmode="open"><input id="pw" type="password" value="SECRET-M1-OPEN-LOAD-LIGHT"></template></div>
+    <script>setTimeout(() => {
+      const i = document.getElementById("h").shadowRoot.getElementById("pw");
+      i.type = "text"; document.body.appendChild(i); location.hash = "#m1-done";
+    }, 80);</script>`),
+  "/m1-open-load-to-obs": page(`<div id="h"><template shadowrootmode="open"><input id="pw" type="password" value="SECRET-M1-OPEN-LOAD-OBS"></template></div>
+    <div id="obs"><template shadowrootmode="open"><div id="slot"></div></template></div>
+    <script>setTimeout(() => {
+      const i = document.getElementById("h").shadowRoot.getElementById("pw");
+      i.type = "text"; document.getElementById("obs").shadowRoot.getElementById("slot").appendChild(i); location.hash = "#m1-done";
+    }, 80);</script>`),
+  "/m1-open-late-to-light": page(`<div id="h"></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "open" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-OPEN-LATE-LIGHT";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.body.appendChild(i); location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-open-late-to-obs": page(`<div id="h"></div>
+    <div id="obs"><template shadowrootmode="open"><div id="slot"></div></template></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "open" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-OPEN-LATE-OBS";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.getElementById("obs").shadowRoot.getElementById("slot").appendChild(i); location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-closed-load-stay": page(`<div id="h"></div>
+    <script>
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LOAD";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; location.hash = "#m1-done"; }, 80);
+    </script>`),
+  "/m1-closed-late-stay": page(`<div id="h"></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LATE";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-closed-load-to-light": page(`<div id="h"></div>
+    <script>
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LOAD-LIGHT";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.body.appendChild(i); location.hash = "#m1-done"; }, 80);
+    </script>`),
+  "/m1-closed-load-to-obs": page(`<div id="h"></div>
+    <div id="obs"><template shadowrootmode="open"><div id="slot"></div></template></div>
+    <script>
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LOAD-OBS";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.getElementById("obs").shadowRoot.getElementById("slot").appendChild(i); location.hash = "#m1-done"; }, 80);
+    </script>`),
+  "/m1-closed-late-to-light": page(`<div id="h"></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LATE-LIGHT";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.body.appendChild(i); location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-closed-late-to-obs": page(`<div id="h"></div>
+    <div id="obs"><template shadowrootmode="open"><div id="slot"></div></template></div>
+    <script>setTimeout(() => {
+      const sr = document.getElementById("h").attachShadow({ mode: "closed" });
+      const i = document.createElement("input"); i.type = "password"; i.value = "SECRET-M1-CLOSED-LATE-OBS";
+      sr.appendChild(i);
+      setTimeout(() => { i.type = "text"; document.getElementById("obs").shadowRoot.getElementById("slot").appendChild(i); location.hash = "#m1-done"; }, 60);
+    }, 40);</script>`),
+  "/m1-decl-closed-switch": page(`<div id="h"><template shadowrootmode="closed"><input id="pw" type="password" value="SECRET-M1-DECL"></template></div>`),
+};
+
+async function wait_for_m1_done(c: Companion, tab_id: string, timeout_ms = 5000): Promise<void> {
+  const deadline = Date.now() + timeout_ms;
+  while (Date.now() < deadline) {
+    const res = await c.listOwnedTabs();
+    const tabs = (res.tabs as Array<{ targetId?: string; url?: string }>) ?? [];
+    const hit = tabs.find((t) => t.targetId === tab_id);
+    if (hit?.url?.endsWith("#m1-done")) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error("Timed out waiting for page script to finish switch/move");
+}
+
+async function run_m1_switched_and_moved(browser_path: string | undefined, label: string) {
+  const server = http.createServer((req, res) => {
+    const html = M1_ROUTES[req.url ?? "/"];
+    if (!html) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bcm-m1-${label}-`));
+  const c = new Companion(loadConfig({
+    profileDir: dir,
+    headless: true,
+    port: 0,
+    ...(browser_path ? { browser: browser_path, allowedBrowsers: [label as "firefox"] } : {}),
+  }, {}));
+  try {
+    await c.launch({ headless: true, ...(label === "firefox" ? { browser: "firefox" } : {}) });
+    const tab = await c.openTab({ url: base + "/m1-plain", ...(label === "firefox" ? { browser: "firefox" } : {}) });
+    const tab_id = String(tab.targetId);
+    const plain = await c.extractPage(tab_id);
+    assert.equal(plain.privacyLock, undefined, `${label} /m1-plain must stay readable`);
+
+    const switched_routes = Object.keys(M1_ROUTES).filter((u) => u !== "/m1-plain" && u !== "/m1-decl-closed-switch");
+    for (const route of switched_routes) {
+      await c.navigateTab(tab_id, base + route);
+      await wait_for_m1_done(c, tab_id);
+      await assert.rejects(
+        () => c.extractPage(tab_id),
+        PrivacyStandOffError,
+        `${label} ${route}: extractPage must stay locked after switch/move`,
+      );
+      await assert.rejects(
+        () => c.screenshot(tab_id, {}),
+        PrivacyStandOffError,
+        `${label} ${route}: screenshot must stay locked after switch/move`,
+      );
+    }
+
+    // Verify a swap made after the tab lock map entry is cleared still locks via shared field_history.
+    await c.navigateTab(tab_id, base + "/m1-light-toggle");
+    await wait_for_m1_done(c, tab_id);
+    await assert.rejects(() => c.extractPage(tab_id), PrivacyStandOffError, `${label}: initial lock expected`);
+    (c as unknown as { privacyLocks: Map<string, unknown> }).privacyLocks.delete(tab_id);
+    await assert.rejects(() => c.extractPage(tab_id), PrivacyStandOffError, `${label}: extractPage must re-lock from field_history after lock release`);
+    await assert.rejects(() => c.screenshot(tab_id, {}), PrivacyStandOffError, `${label}: screenshot must re-lock from field_history after lock release`);
+
+    // Verify declarative closed-shadow password is recorded in browser-side field_history on snapshot.
+    await c.navigateTab(tab_id, base + "/m1-decl-closed-switch");
+    await assert.rejects(() => c.extractPage(tab_id), PrivacyStandOffError, `${label}: declarative closed-shadow password must lock`);
+    const doc_id = c.field_history.current_document_id(tab_id);
+    assert.equal(c.field_history.document_has_sensitive_field(doc_id).state, "password", `${label}: browser-side field_history must hold password for declarative closed shadow`);
+
+    // Real cross-document navigation back to /m1-plain releases the lock cleanly.
+    await c.navigateTab(tab_id, base + "/m1-plain");
+    const unlocked = await c.extractPage(tab_id);
+    assert.equal(unlocked.privacyLock, undefined, `${label}: real navigation to /m1-plain must unlock`);
+  } finally {
+    await c.stop().catch(() => undefined);
+    await new Promise<void>((r) => server.close(() => r()));
+    if (label === "firefox") remove_snap_safe_firefox_profiles([dir]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("M1 (Chromium): switched and moved password fields stay locked for extract and screenshot via shared field_history", { timeout: 180_000 }, async () => {
+  await run_m1_switched_and_moved(undefined, "chromium");
+});
+
+test("M1 (Firefox): switched and moved password fields stay locked for extract and screenshot via shared field_history", { skip: !firefox_bin && "Firefox not installed", timeout: 240_000 }, async () => {
+  await run_m1_switched_and_moved(firefox_bin, "firefox");
 });

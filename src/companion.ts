@@ -1,4 +1,4 @@
-import { FieldHistoryStore } from "./field_history.js";
+import { FIELD_HISTORY_IN_PAGE_API_JS, FieldHistoryStore, type FieldVerdict } from "./field_history.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -402,10 +402,13 @@ export class Companion {
   private privacyCheckedUrl = new Map<string, string>();
   /** AG-INC-048: main-frame navigation generation. A DOM privacy check records the generation it started in. */
   private privacy_doc_seq = new Map<string, number>();
+  /** M2: committed top-level cross-document navigation counter. Same-document hash/pushState/replaceState never increments this. */
+  private committed_doc_seq = new Map<string, number>();
   private privacy_checked_seq = new Map<string, number>();
   /** AG-INC-048: Chromium browser-side DOM baseline for dialog privacy (CDP DOM domain, never page script). */
   private dom_baseline = new Map<string, { verified: boolean; dirty: boolean; gen: number }>();
   private dom_tracking_sessions = new Set<string>();
+  private css_tracking_sessions = new Set<string>();
   /** AG-INC-048: fresh privacy result for the dialog currently open (clean only when verified while it is open). */
   private dialog_fresh = new Map<string, "clean" | "sensitive" | "unverified">();
   /** AG-INC-048: original dialog text, kept so a dialog redacted at capture can be shown once freshly verified clean. */
@@ -1476,6 +1479,9 @@ export class Companion {
     this.privacyLocks.clear();
     this.script_recordings.clear();
     this.script_suppress_depth.clear();
+    this.committed_doc_seq.clear();
+    this.snapshot_document_updates.clear();
+    this.closed_shadow_lock_cache.clear();
     this.privacyCheckedUrl.clear();
     this.nav_privacy_pending.clear();
     this.top_nav_loading.clear();
@@ -1560,7 +1566,7 @@ export class Companion {
           const urlReason = detectSensitiveUrl(url);
           if (urlReason && (!prev?.locked || prev.reason !== urlReason || prev.lockedUrl !== url)) {
             this.session(h, browserKey, tid).then((sid) => this.engagePrivacyLock(h, tid, sid, urlReason, url)).catch(() => undefined);
-          } else if (prev?.locked && url && url !== prev.lockedUrl && !urlReason) {
+          } else if (prev?.locked && !urlReason && !this.is_locked_on_current_document(tid, prev, url)) {
             this.session(h, browserKey, tid).then((sid) => this.reconcilePrivacy(h, tid, sid, { forceDomCheck: true })).catch(() => undefined);
           }
         }
@@ -1607,12 +1613,14 @@ export class Companion {
           if (!is_child && !phantom_embedded_top && frameUrl && frameUrl !== "about:blank" && method === "Page.frameNavigated") {
             this.ownership.update(tid, { url: frameUrl });
           }
-          const is_commit = method === "Page.frameNavigated";
+          const is_same_document = Boolean(params?.sameDocument || params?.frame?.sameDocument);
+          const is_commit = method === "Page.frameNavigated" && !is_same_document;
           if (is_child && is_commit && frame_id) {
             // Child document committed; keep it unchecked until its load is reconciled.
             this.mark_child_frame_unchecked(tid, frame_id, frameUrl);
           } else if (!is_child && is_commit && !phantom_embedded_top) {
             this.top_nav_loading.add(tid);
+            this.note_committed_document(tid);
             this.forget_privacy_dom_check(tid);
             this.mark_nav_privacy_pending(tid, frameUrl);
           }
@@ -1697,6 +1705,9 @@ export class Companion {
         this.workingTabs.delete(tid);
         this.privacyLocks.delete(tid);
         this.privacyCheckedUrl.delete(tid);
+        this.committed_doc_seq.delete(tid);
+        this.snapshot_document_updates.delete(tid);
+        this.closed_shadow_lock_cache.delete(tid);
       }
     });
   }
@@ -1870,12 +1881,14 @@ export class Companion {
 
   // ---------- privacy stand-off ----------
 
-  private async engagePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string, reason: PrivacyReason, url?: string): Promise<PrivacyState> {
+  private async engagePrivacyLock(h: BrowserHandle, targetId: string, sessionId: string, reason: PrivacyReason, url?: string, committed_seq?: number, confirmed = true): Promise<PrivacyState> {
     const state: PrivacyState = {
       locked: true,
       reason,
       lockedUrl: url,
       lockedAt: new Date().toISOString(),
+      locked_doc_seq: committed_seq ?? (this.committed_doc_seq.get(targetId) ?? 0),
+      locked_confirmed: confirmed,
     };
     this.privacyLocks.set(targetId, state);
     {
@@ -1934,6 +1947,21 @@ export class Companion {
     frames.set(frame_id, url || frames.get(frame_id) || "");
     this.remember_child_frame_url(tid, frame_id, url);
     this.mark_nav_privacy_pending(tid, url);
+  }
+
+  /** M2: record a committed top-level cross-document navigation. */
+  private note_committed_document(tid: string): void {
+    this.committed_doc_seq.set(tid, (this.committed_doc_seq.get(tid) ?? 0) + 1);
+  }
+
+  /** M2: true while the tab is still on the same committed document that engaged the lock. */
+  private is_locked_on_current_document(tid: string, lock: PrivacyState | undefined, current_url?: string): boolean {
+    if (!lock?.locked) return false;
+    if (lock.locked_confirmed === false) return false;
+    if (lock.locked_doc_seq !== undefined) {
+      return lock.locked_doc_seq === (this.committed_doc_seq.get(tid) ?? 0);
+    }
+    return Boolean(current_url && lock.lockedUrl === current_url);
   }
 
   /** AG-INC-048: a new main-frame document has not passed a DOM privacy check yet. */
@@ -2099,7 +2127,7 @@ export class Companion {
       const dialog_url = await this.getTargetUrl(h, targetId);
       const dialog_url_reason = detectSensitiveUrl(dialog_url);
       if (dialog_url_reason) {
-        const state: PrivacyState = { locked: true, reason: dialog_url_reason, lockedUrl: dialog_url, lockedAt: new Date().toISOString() };
+        const state: PrivacyState = { locked: true, reason: dialog_url_reason, lockedUrl: dialog_url, lockedAt: new Date().toISOString(), locked_doc_seq: this.committed_doc_seq.get(targetId) ?? 0 };
         this.privacyLocks.set(targetId, state);
         const o = this.observations.get(targetId);
         if (o) { o.pendConsole = []; o.pendNetwork = []; }
@@ -2130,27 +2158,46 @@ export class Companion {
     };
     const url = await this.getTargetUrl(h, targetId);
     const doc_seq_at_start = this.privacy_doc_seq.get(targetId) ?? 0;
+    const committed_seq_at_start = this.committed_doc_seq.get(targetId) ?? 0;
     const urlReason = detectSensitiveUrl(url);
     const existing = this.privacyLocks.get(targetId);
 
     if (urlReason) {
       clear_nav_pending(true);
-      if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url) {
-        return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url);
+      if (!existing?.locked || existing.reason !== urlReason || existing.lockedUrl !== url || existing.locked_doc_seq !== committed_seq_at_start) {
+        return this.engagePrivacyLock(h, targetId, sessionId, urlReason, url, committed_seq_at_start);
       }
       return existing;
     }
 
-    // While locked on the exact same URL, stay locked without executing ANY script in the page.
-    if (existing?.locked && existing.lockedUrl === url && !opts.forceDomCheck) {
-      return existing;
+    // M2: While still on the locked document with a confirmed sensitive lock, stay locked without executing any page script.
+    // A same-document hash, pushState, or replaceState change never releases the lock.
+    // A transient unverified-snapshot lock (locked_confirmed === false) is re-checked once the page finishes loading.
+    if (existing?.locked && existing.locked_confirmed !== false) {
+      if (existing.locked_doc_seq !== undefined) {
+        if (existing.locked_doc_seq === committed_seq_at_start) return existing;
+      } else if (existing.lockedUrl === url && !opts.forceDomCheck) {
+        return existing;
+      }
+    }
+
+    // M1: Consult the shared per-document field_history store (browser-side pierced snapshots
+    // + isolated-world watcher). Lock on state === "password"; never lock on "unknown" alone.
+    const doc_id = this.field_history.current_document_id(targetId);
+    let domReason: PrivacyReason | null = null;
+    let lock_confirmed = true;
+    const hist_before = this.field_history.document_has_sensitive_field(doc_id);
+    if (hist_before.state === "password") {
+      domReason = "password-field";
     }
 
     // Strictly boolean-only DOM/frame check (never reads .value, innerText, innerHTML, or screenshots).
-    let domReason: PrivacyReason | null = null;
-    try {
-      const res = await this.evaluate<{ reason?: PrivacyReason | null; crossOriginFrames?: string[] }>(h, sessionId, PRIVACY_BOOLEAN_CHECK_SCRIPT);
-      domReason = res?.reason ?? null;
+    // Probe the document-start privacy watcher too so late open/closed shadow password fields
+    // that were switched to type="text" before this check are recorded in field_history.
+    if (!domReason) try {
+      const watch_script = privacy_watch_script(this.privacy_watch_slot, this.privacy_watch_brand, false, this.privacy_watch_read_token);
+      const res = await this.evaluate<{ reason?: PrivacyReason | null; crossOriginFrames?: string[]; seen?: boolean; private_until_ms?: number | null }>(h, sessionId, watch_script);
+      domReason = res?.reason ?? ((res?.seen || (typeof res?.private_until_ms === "number" && res.private_until_ms > 0)) ? "password-field" : null);
       // AG-CR-026: a sensitive cross-origin frame locks the whole tab (URL metadata only).
       if (!domReason && res?.crossOriginFrames?.length) {
         for (const src of res.crossOriginFrames) {
@@ -2194,19 +2241,44 @@ export class Companion {
       } catch { /* frame tree unavailable */ }
     }
 
+    if (domReason === "password-field") {
+      this.field_history.record_document_sensitive(doc_id, "password-field", "password");
+    }
+
+    // M1: Check the isolated-world field_history watcher (captured prototypes, immune to page
+    // DOM overrides). Locks only on confirmed state === "password", never on "unknown" alone.
+    if (!domReason) {
+      const in_page_verdict = await this.read_field_history_in_page_verdict(h, sessionId);
+      if (in_page_verdict) {
+        const merged = this.field_history.document_has_sensitive_field(doc_id, in_page_verdict);
+        if (merged.state === "password") {
+          domReason = "password-field";
+        }
+      }
+    }
+
     // F1: page script cannot see a password that exists only in a closed shadow root,
     // and the page can remove the attachShadow hook. The browser-side pierced snapshot can.
     // A missing, failed, or timed-out snapshot locks the tab.
     if (!domReason) {
       const snap = await this.browser_snapshot_privacy(h, targetId, sessionId, url, doc_seq_at_start);
-      if (snap !== "clean") domReason = "password-field";
+      if (snap !== "clean") {
+        domReason = "password-field";
+        lock_confirmed = snap === "sensitive";
+      }
     }
 
     if (domReason) {
       clear_nav_pending(true);
       if (url) this.note_privacy_dom_check(targetId, url, doc_seq_at_start);
-      if (!existing?.locked || existing.reason !== domReason || existing.lockedUrl !== url) {
-        return this.engagePrivacyLock(h, targetId, sessionId, domReason, url);
+      if (
+        !existing?.locked ||
+        existing.reason !== domReason ||
+        existing.lockedUrl !== url ||
+        existing.locked_doc_seq !== committed_seq_at_start ||
+        (lock_confirmed && existing.locked_confirmed === false)
+      ) {
+        return this.engagePrivacyLock(h, targetId, sessionId, domReason, url, committed_seq_at_start, lock_confirmed);
       }
       return existing;
     }
@@ -2216,6 +2288,9 @@ export class Companion {
     // AG-INC-048: refresh the Chromium browser-side DOM baseline while no dialog blocks DOM commands.
     if (!this.isBidi(h)) await this.refresh_dom_baseline(h, targetId, sessionId);
     if (existing?.locked) {
+      if (existing.locked_confirmed !== false && existing.locked_doc_seq !== undefined && existing.locked_doc_seq === (this.committed_doc_seq.get(targetId) ?? 0)) {
+        return existing;
+      }
       return this.releasePrivacyLock(h, targetId, sessionId);
     }
     return { locked: false };
@@ -2240,9 +2315,14 @@ export class Companion {
     url: string | undefined,
     initial_doc_seq?: number,
   ): Promise<"clean" | "sensitive" | "unverified"> {
-    // Companion UI (cursor badge, icon iframe) mutates a normal page during the read.
-    // Rescan a bounded number of times and cache only a stable clean snapshot.
-    const attempts = this.isBidi(h) ? 1 : 4;
+    // C2: A single look at a page that is still loading (large DOM or blocked frame) can return an
+    // incomplete/unverified snapshot. Retry within a fixed budget (4 attempts, 2 s total) while the
+    // same document stays loaded, then fail closed.
+    // L1: Never accept a raced snapshot at the retry limit; the final read must be stable.
+    // A "sensitive" result always locks immediately with zero retries.
+    const max_attempts = 4;
+    const max_wait_ms = 2000;
+    const started_at = Date.now();
     const doc_seq = initial_doc_seq ?? (this.privacy_doc_seq.get(targetId) ?? 0);
     const document_updates = this.snapshot_document_updates.get(targetId) ?? 0;
     const same_document = () =>
@@ -2253,7 +2333,7 @@ export class Companion {
       return "unverified";
     };
 
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    for (let attempt = 0; attempt < max_attempts; attempt++) {
       let gen_at_start = 0;
       if (!this.isBidi(h)) {
         if (!same_document()) return fail();
@@ -2264,22 +2344,13 @@ export class Companion {
         }
         const baseline = this.dom_baseline.get(targetId);
         gen_at_start = baseline?.gen ?? 0;
-        const cached = this.closed_shadow_lock_cache.get(targetId);
-        if (
-          cached &&
-          this.dom_tracking_sessions.has(sessionId) &&
-          baseline &&
-          cached.url === (url ?? "") &&
-          cached.doc_seq === doc_seq &&
-          cached.gen === baseline.gen
-        ) {
-          return "clean";
-        }
+        // Always take a fresh browser snapshot: Chromium DOM.* events do not report
+        // mutations inside closed shadow roots or same-origin/OOPIF child frames.
       }
 
       let result: "clean" | "sensitive" | "unverified" = "unverified";
       try {
-        result = await this.read_browser_snapshot_privacy(h, sessionId);
+        result = await this.read_browser_snapshot_privacy(h, targetId, sessionId);
       } catch {
         result = "unverified";
       }
@@ -2288,37 +2359,63 @@ export class Companion {
         this.closed_shadow_lock_cache.delete(targetId);
         return "sensitive";
       }
-      if (result !== "clean") return fail();
-      if (this.isBidi(h)) return "clean";
       if (!same_document()) return fail();
 
-      const baseline = this.dom_baseline.get(targetId);
-      if (!baseline || !this.dom_tracking_sessions.has(sessionId)) return fail();
-      if (baseline.gen === gen_at_start) {
-        this.closed_shadow_lock_cache.set(targetId, { url: url ?? "", doc_seq, gen: baseline.gen });
-        return "clean";
+      if (result === "clean") {
+        if (this.isBidi(h)) return "clean";
+        const baseline = this.dom_baseline.get(targetId);
+        if (!baseline || !this.dom_tracking_sessions.has(sessionId)) return fail();
+        if (baseline.gen === gen_at_start) {
+          this.closed_shadow_lock_cache.set(targetId, { url: url ?? "", doc_seq, gen: baseline.gen });
+          return "clean";
+        }
+        this.closed_shadow_lock_cache.delete(targetId);
+      } else {
+        this.closed_shadow_lock_cache.delete(targetId);
       }
-      this.closed_shadow_lock_cache.delete(targetId);
+
+      // Bounded retry for transient loading / incomplete snapshot (C2) or benign DOM race (L1).
+      const remaining_ms = max_wait_ms - (Date.now() - started_at);
+      if (attempt + 1 >= max_attempts || remaining_ms <= 0) break;
+      const delay_ms = Math.min(result === "clean" ? 25 : 150, remaining_ms);
+      await new Promise((resolve) => setTimeout(resolve, delay_ms));
     }
 
-    // Every attempt returned a complete clean snapshot of the same document.
-    // Do not cache this result: the next tool call must scan again.
-    if (attempts === 1 || !same_document() || !this.dom_baseline.has(targetId) || !this.dom_tracking_sessions.has(sessionId)) {
-      return fail();
+    // L1 + C2: Fail closed when the retry budget is exhausted without a stable clean snapshot.
+    return fail();
+  }
+
+  private async read_field_history_in_page_verdict(
+    h: BrowserHandle,
+    sessionId: string,
+  ): Promise<FieldVerdict | null> {
+    const expr = `(() => { ${FIELD_HISTORY_IN_PAGE_API_JS}\n return document_has_sensitive_field(); })()`;
+    try {
+      const top = await this.evaluate_in_ever_password_world<FieldVerdict>(h, sessionId, expr);
+      if (top && top.state === "password") return top;
+      const tree = await this.frameTree(h, sessionId).catch(() => []);
+      for (const f of tree) {
+        if (f.depth === 0 && !f.oopif) continue;
+        const fr = f.oopif
+          ? await this.oopifSession(h, f.frameId)
+              .then((fsid) => (fsid ? this.evaluate_in_ever_password_world<FieldVerdict>(h, fsid, expr) : null))
+              .catch(() => null)
+          : await this.evalInFrame<FieldVerdict>(h, sessionId, f.frameId, expr, 5000, EVER_PASSWORD_WORLD).catch(() => null);
+        if (fr && fr.state === "password") return fr;
+      }
+      return top ?? null;
+    } catch {
+      return null;
     }
-    const current_url = await this.getTargetUrl(h, targetId);
-    if (current_url !== url || !same_document() || !this.dom_baseline.has(targetId) || !this.dom_tracking_sessions.has(sessionId)) {
-      return fail();
-    }
-    this.closed_shadow_lock_cache.delete(targetId);
-    return "clean";
   }
 
   private async read_browser_snapshot_privacy(
     h: BrowserHandle,
+    targetId: string,
     sessionId: string,
   ): Promise<"clean" | "sensitive" | "unverified"> {
     const timeout_ms = 5000;
+    const doc_id = this.field_history.current_document_id(targetId);
     const tree = await this.frameTree(h, sessionId).catch(() => null);
     if (!tree) return "unverified";
     const frames = tree.length ? tree : [{ frameId: sessionId, depth: 0 }];
@@ -2328,8 +2425,12 @@ export class Companion {
       for (const frame of frames) {
         const hit = await h.client.send<{ tree?: unknown }>("BCM.closedShadowPrivate", { frameId: frame.frameId }, sessionId, timeout_ms).catch(() => null);
         if (!hit || hit.tree === undefined || hit.tree === null) return "unverified";
+        this.field_history.record_pierced_snapshot(doc_id, hit.tree, frame.frameId);
         const inspected = inspect_privacy_snapshot(hit.tree);
-        if (inspected.status === "sensitive") return "sensitive";
+        if (inspected.status === "sensitive" || this.field_history.document_has_sensitive_field(doc_id).state === "password") {
+          this.field_history.record_document_sensitive(doc_id, "password-field", "password");
+          return "sensitive";
+        }
         inspections.set(frame.frameId, inspected);
       }
       return resolve_frame_snapshots(frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f ? f.parentId : undefined, depth: f.depth })), inspections);
@@ -2339,8 +2440,16 @@ export class Companion {
     const doc = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, sessionId, timeout_ms);
     if (!doc || doc.root === undefined || doc.root === null) return "unverified";
     const top = frames.find((f) => f.depth === 0) ?? frames[0];
+    this.field_history.record_pierced_snapshot(doc_id, doc.root, top.frameId);
     const top_inspected = inspect_privacy_snapshot(doc.root);
-    if (top_inspected.status === "sensitive") return "sensitive";
+    if (
+      top_inspected.status === "sensitive" ||
+      this.field_history.document_has_sensitive_field(doc_id).state === "password" ||
+      await this.snapshot_has_css_text_security(h, sessionId, top_inspected, timeout_ms)
+    ) {
+      this.field_history.record_document_sensitive(doc_id, "password-field", "password");
+      return "sensitive";
+    }
     inspections.set(top.frameId, top_inspected);
 
     for (const f of tree) {
@@ -2349,11 +2458,49 @@ export class Companion {
       if (!fsid) return "unverified";
       const child = await h.client.send<{ root?: unknown }>("DOM.getDocument", { depth: -1, pierce: true }, fsid, timeout_ms).catch(() => null);
       if (!child || child.root === undefined || child.root === null) return "unverified";
+      this.field_history.record_pierced_snapshot(doc_id, child.root, f.frameId);
       const inspected = inspect_privacy_snapshot(child.root);
-      if (inspected.status === "sensitive") return "sensitive";
+      if (
+        inspected.status === "sensitive" ||
+        this.field_history.document_has_sensitive_field(doc_id).state === "password" ||
+        await this.snapshot_has_css_text_security(h, fsid, inspected, timeout_ms)
+      ) {
+        this.field_history.record_document_sensitive(doc_id, "password-field", "password");
+        return "sensitive";
+      }
       inspections.set(f.frameId, inspected);
     }
     return resolve_frame_snapshots(frames.map((f) => ({ frame_id: f.frameId, parent_id: "parentId" in f ? f.parentId : undefined, depth: f.depth })), inspections);
+  }
+
+  /** Browser-side CDP CSS check for -webkit-text-security so lying page JS cannot hide stylesheet-masked inputs. */
+  private async snapshot_has_css_text_security(
+    h: BrowserHandle,
+    sessionId: string,
+    inspected: SnapshotInspection,
+    timeout_ms: number,
+  ): Promise<boolean> {
+    if (!inspected.has_stylesheet || !inspected.text_input_node_ids?.length) return false;
+    try {
+      if (!this.css_tracking_sessions.has(sessionId)) {
+        await h.client.send("CSS.enable", {}, sessionId, timeout_ms);
+        this.css_tracking_sessions.add(sessionId);
+      }
+      for (const nodeId of inspected.text_input_node_ids) {
+        const res = await h.client.send<{ computedStyle?: Array<{ name: string; value: string }> }>(
+          "CSS.getComputedStyleForNode",
+          { nodeId },
+          sessionId,
+          timeout_ms,
+        );
+        const prop = res?.computedStyle?.find((p) => p.name === "-webkit-text-security");
+        const val = (prop?.value ?? "").trim().toLowerCase();
+        if (val && val !== "none") return true;
+      }
+    } catch {
+      // If CSS domain is unavailable on a mock or restricted session, fall back to the DOM snapshot result.
+    }
+    return false;
   }
 
   private async enable_dom_tracking(h: BrowserHandle, sessionId: string): Promise<void> {
@@ -2464,8 +2611,8 @@ export class Companion {
     while (Date.now() < deadline) {
       await sleep(pollMs);
       const curUrl = await this.getTargetUrl(h, id);
-      // Poll ONLY safe URL metadata while URL has not changed or is still a sensitive URL.
-      if (curUrl === state.lockedUrl || detectSensitiveUrl(curUrl)) {
+      // M2: Poll ONLY safe document/URL metadata while still on the locked document or on a sensitive URL.
+      if (this.is_locked_on_current_document(id, state, curUrl) || detectSensitiveUrl(curUrl)) {
         continue;
       }
       // URL changed to a non-sensitive URL — wait briefly for load, then run boolean-only DOM verification.
@@ -3212,7 +3359,7 @@ export class Companion {
             const sid = await this.session(h, tabBrowser, o.targetId);
             lock = await this.reconcilePrivacy(h, o.targetId, sid);
           } catch { /* ignore */ }
-        } else if (lock?.locked && info.url && lock.lockedUrl !== info.url && !urlReason) {
+        } else if (lock?.locked && !urlReason && !this.is_locked_on_current_document(o.targetId, lock, info.url)) {
           try {
             const sid = await this.session(h, tabBrowser, o.targetId);
             lock = await this.reconcilePrivacy(h, o.targetId, sid, { forceDomCheck: true });
@@ -3660,6 +3807,15 @@ export class Companion {
     }
 
     this.top_nav_loading.delete(id);
+    if (this.isBidi(h)) {
+      const prev_base = (before?.url ?? "").split("#")[0];
+      const next_base = safe.split("#")[0];
+      const is_hash_only = Boolean(prev_base && prev_base === next_base && safe.includes("#"));
+      if (!is_hash_only) {
+        this.committed_doc_seq.set(id, (this.committed_doc_seq.get(id) ?? 0) + 1);
+        this.field_history.on_navigation(id, { same_document: false });
+      }
+    }
     const privacy = await this.reconcilePrivacy(h, id, sessionId, { forceDomCheck: true, navComplete: true });
     if (!privacy.locked) {
       const tag = this.ownership.get(id)?.tag;

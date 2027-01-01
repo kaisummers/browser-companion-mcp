@@ -2,6 +2,14 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - BCM-CR-042
+
+### Security & Known Behaviour
+- **Closed-shadow privacy lock (BCM-CR-042):** `reconcilePrivacy` consults the browser-side pierced DOM snapshot (including closed shadow roots) before content tools run, ties privacy locks to the committed document (so same-document `location.hash`, `pushState`, and `replaceState` changes never release a lock), and retries incomplete/loading snapshots within a bounded 4-attempt / 2 s limit while requiring a stable final read.
+- **Known behaviour (fail-closed privacy snapshot limits):**
+  - Pages with more than 50,000 DOM nodes always lock.
+  - An `<object>` with a `data:` URL, no `type` attribute, and a missing/unloaded page stays locked.
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed
