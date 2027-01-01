@@ -1170,7 +1170,7 @@ export class UserBrowserSessionManager {
 
     const url_reason = detectSensitiveUrl(current_url);
     if (url_reason) {
-      throw new PrivacyStandOffError(tab_label, url_reason, action);
+      throw new PrivacyStandOffError(tab_label, url_reason, action, current_url);
     }
 
     let eval_result: PrivacyCheckEvalResult | null = null;
@@ -1191,13 +1191,13 @@ export class UserBrowserSessionManager {
     }
 
     if (eval_result?.reason) {
-      throw new PrivacyStandOffError(tab_label, eval_result.reason, action);
+      throw new PrivacyStandOffError(tab_label, eval_result.reason, action, current_url);
     }
     if (Array.isArray(eval_result?.crossOriginFrames)) {
       for (const frame_url of eval_result.crossOriginFrames) {
         const frame_reason = detectSensitiveUrl(frame_url);
         if (frame_reason) {
-          throw new PrivacyStandOffError(tab_label, frame_reason, action);
+          throw new PrivacyStandOffError(tab_label, frame_reason, action, current_url ?? frame_url);
         }
       }
     }

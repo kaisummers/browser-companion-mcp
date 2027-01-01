@@ -233,6 +233,9 @@ When an owned tab lands on a login screen, password field, MFA/OTP prompt, Cloud
    ```
 3. `wait_for_privacy_release` polls only safe URL metadata while the user types their credentials or completes MFA. The moment the user navigates away to a non-sensitive page, the privacy lock clears automatically, `wait_for_privacy_release` resolves with `{ "released": true }`, and normal automation resumes cleanly.
 
+### Known limitation: human checks
+Cloudflare human verification and other human checks can refuse the companion browser because it is controlled by a program. This remains unresolved (BCM-INC-036). The companion does not hide automation. For these checks it returns: "This check often refuses a browser that a program controls. Open this address in your own browser." followed by the page address without credentials, query string or fragment. Open that address in your own browser.
+
 ## 4. Remote & Self-Hosted Transports (`--http` and `--relay`)
 
 In addition to local `stdio`, `browser-companion-mcp` supports direct self-hosted Streamable HTTP and vendor-neutral outbound WebSocket relays. In every mode, the local padlock privacy stand-off (`src/privacy.ts`) stays enforced inside your local companion process before any response leaves your machine.

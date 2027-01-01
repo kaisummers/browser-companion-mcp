@@ -15,9 +15,9 @@ import { privacy_cleanup_script } from "../src/labels.js";
 import { detectSensitiveUrl, privacy_watch_script } from "../src/privacy.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
-// AG-INC-046: Cloudflare human verification hard-failed inside companion-launched windows because BCM
-// enabled the CDP Runtime domain eagerly and injected main-world label scripts. These tests prove the
-// fingerprint is gone while the privacy lock still blocks every AI read/input tool.
+// AG-INC-046: BCM used to enable the CDP Runtime domain eagerly and inject main-world label scripts.
+// These tests prove those changes are absent on verification pages while the privacy lock still blocks
+// every AI read/input tool. Controlled browsers can still fail human verification (BCM-INC-036).
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

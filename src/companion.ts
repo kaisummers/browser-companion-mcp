@@ -80,6 +80,7 @@ import {
   scan_privacy_snapshot,
   dom_mutation_may_be_sensitive,
   PrivacyReason,
+  human_check_message,
   PrivacyStandOffError,
   PrivacyState,
 } from "./privacy.js";
@@ -2380,7 +2381,7 @@ export class Companion {
     if (this.observations.get(ctx.targetId)?.crashed) throw new TabCrashedError(ctx.targetId, action);
     const p = await this.reconcilePrivacy(ctx.h, ctx.targetId, ctx.sessionId);
     if (p.locked) {
-      throw new PrivacyStandOffError(ctx.targetId, p.reason ?? "auth-url", action);
+      throw new PrivacyStandOffError(ctx.targetId, p.reason ?? "auth-url", action, p.lockedUrl ?? this.ownership.get(ctx.targetId)?.url);
     }
     return ctx;
   }
@@ -2439,6 +2440,9 @@ export class Companion {
       timedOut: true,
       privacyLocked: true,
       privacyReason: state.reason,
+      ...(human_check_message(state.reason, state.lockedUrl ?? this.ownership.get(id)?.url)
+        ? { privacy_message: human_check_message(state.reason, state.lockedUrl ?? this.ownership.get(id)?.url) }
+        : {}),
       waitedMs: Date.now() - started,
     };
   }
@@ -3125,6 +3129,7 @@ export class Companion {
       tabGroup,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+      ...(privacy.locked && human_check_message(privacy.reason, finalUrl) ? { privacy_message: human_check_message(privacy.reason, finalUrl) } : {}),
       ...(navWarning ? { warning: navWarning } : {}),
       ...(navTimedOut ? { loadPending: true } : {}),
       ...(gnome_helper_warning ? { gnome_helper_warning } : {}),
@@ -3635,6 +3640,7 @@ export class Companion {
       labeledTitle: rawTitle,
       privacyLocked: privacy.locked,
       ...(privacy.reason ? { privacyReason: privacy.reason } : {}),
+      ...(privacy.locked && human_check_message(privacy.reason, info?.url ?? safe) ? { privacy_message: human_check_message(privacy.reason, info?.url ?? safe) } : {}),
       pageStatus: await this.buildPageStatus(h, browserKey, id, sessionId, before),
     };
   }

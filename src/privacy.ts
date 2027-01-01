@@ -16,11 +16,25 @@ export interface PrivacyState {
   lockedAt?: string;
 }
 
+export function human_check_message(reason: PrivacyReason | undefined, page_url: string | undefined): string | undefined {
+  if (reason !== "turnstile" && reason !== "captcha") return undefined;
+  const message = "This check often refuses a browser that a program controls. Open this address in your own browser.";
+  if (!page_url) return message;
+  try {
+    const parsed = new URL(page_url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return message;
+    return message + " " + parsed.origin + parsed.pathname;
+  } catch {
+    return message;
+  }
+}
+
 export class PrivacyStandOffError extends Error {
-  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string) {
+  constructor(public readonly targetId: string, public readonly reason: PrivacyReason, action: string, page_url?: string) {
     super(
-      `Privacy stand-off active on tab ${targetId} (reason: ${reason}): refusing to ${action}. ` +
-      `Reading page content, screenshots, page evaluation, and input are blocked until the user completes sign-in/verification and navigates away from the sensitive page.`
+      "Privacy stand-off active on tab " + targetId + " (reason: " + reason + "): refusing to " + action + ". " +
+      (human_check_message(reason, page_url) ??
+        "Reading page content, screenshots, page evaluation, and input are blocked until the user completes sign-in/verification and navigates away from the sensitive page.")
     );
     this.name = "PrivacyStandOffError";
   }
@@ -173,8 +187,8 @@ export function privacy_watch_script(state_slot: string, brand: string, expect_i
   // Date.now cannot backdate the recorded private-interval end.
   const native_date_now = Date.now;
   // AG-INC-046: on Cloudflare Turnstile/Challenge/Access and CAPTCHA origins, fail closed immediately
-  // without mutating window or monkey-patching Element.prototype.attachShadow, so verification widgets
-  // see an unmodified main world while privacy stand-off remains strictly enforced.
+  // without mutating window or monkey-patching Element.prototype.attachShadow, while privacy stand-off
+  // remains strictly enforced.
   try {
     const loc = w.location;
     const parsed_host = String(loc && loc.hostname || '').toLowerCase();

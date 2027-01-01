@@ -332,8 +332,7 @@ export function privacyPadlockStopScript(label: string, tag?: string, previousLa
  * AG-INC-046: in-page script run once when privacy stand-off engages on a tab that BCM previously
  * labelled. It removes every BCM main-world artefact (title prefix + title MutationObserver,
  * hourglass / padlock favicons and their timers, active border, bot cursor) and restores the
- * page's own title and favicons, so a human-verification page is left exactly as the site rendered
- * it. It adds nothing: no badge, no prefix, no observer.
+ * page's own title and favicons, removing the companion's labels from a human-verification page. It adds nothing: no badge, no prefix, no observer.
  */
 export function privacy_cleanup_script(label: string, previous_labels: readonly string[] = []): string {
   const strip_re_src = JSON.stringify(prefixStripSource([label, ...previous_labels]));
