@@ -2,9 +2,11 @@
 
 Browser Companion MCP by rippleweave.com can record browser actions and repeat them later without an AI. To try it, open a fresh tab with `open_tab`, then use the steps below with that tab's ID. Always use a fresh tab for replay, because replay navigation continues past unsaved edits.
 
+On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves. Form filling now hides what it typed more often than before.
+
 ## Try a starter script
 
-The `examples/replay-scripts/` folder, included in the npm package and the source repository, contains four ready-made scripts.
+The `examples/replay-scripts/` folder in the source repository contains four ready-made scripts. These examples are not included in the npm package.
 
 | Script | What it does |
 |---|---|
@@ -13,7 +15,7 @@ The `examples/replay-scripts/` folder, included in the npm package and the sourc
 | `03-navigate-between-pages.json` | Follows links between two local demo pages. |
 | `04-fill-demo-search.json` | Types two sample words into a local demo search box. Nothing is submitted. |
 
-The first script needs internet access. For the other three, start the local demo site from the root of the installed package or repository and leave it running. It listens only on your own computer:
+The first script needs internet access. For the other three, start the local demo site from the root of the source repository and leave it running. It listens only on your own computer:
 
 ```sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts/site
@@ -21,7 +23,7 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts
 
 Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser. If you don't see the demo page, stop.
 
-Choose a private folder for scripts. On Linux or macOS, run this from the root of the installed package or repository:
+Choose a private folder for scripts. On Linux or macOS, run this from the root of the source repository:
 
 ```sh
 mkdir -p -m 700 "$HOME/browser-companion-scripts"
