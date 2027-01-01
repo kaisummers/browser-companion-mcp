@@ -20,6 +20,6 @@ console.log("[playbook] Step 1/3: Building TypeScript...");
 execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "inherit" });
 
 console.log("[playbook] Step 2/3: Running staging verification test suites...");
-execFileSync(process.execPath, ["--test", ...SUITES], { cwd: ROOT, stdio: "inherit" });
+execFileSync(process.execPath, ["--import", "./scripts/test_writable_browser.mjs", "--test", ...SUITES], { cwd: ROOT, stdio: "inherit" });
 
 console.log("[playbook] Step 3/3: All staging playbook checks PASSED.");

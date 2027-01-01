@@ -241,8 +241,9 @@ function current_user_can_write(p: string): boolean {
 
 /** Refuse a file whose realpath, or any parent directory up to /, this user can modify. */
 export function check_browser_path_not_writable(p: string): void {
-  // macOS: off until tested on a Mac, because apps in /Applications are usually owned by the user.
-  if (process.platform === "darwin") return;
+  // Linux only. macOS: off until tested on a Mac, because apps in /Applications are usually owned by the user.
+  // Windows: off until tested; POSIX access checks there do not reflect Windows ACLs.
+  if (process.platform !== "linux") return;
   if (writable_browser_allowed()) return;
   let current: string;
   try {
