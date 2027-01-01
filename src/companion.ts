@@ -51,7 +51,9 @@ import {
   generate_snapshot_token,
   infer_element_role,
   is_sensitive_field_meta,
+  snapshot_url_matches,
 } from "./element_refs.js";
+import { SENSITIVE_ELEMENT_CLASSIFIER_JS } from "./sensitivity.js";
 import { apply_emulation, GeoGrantTracker, release_tab_geo_grants, sync_tab_geo_origin, type EmulationInput, type EmulationResult, type EmulationTransport, type GeoGrantRecord } from "./emulation.js";
 import { validateUrl } from "./urls.js";
 import {
@@ -1452,7 +1454,7 @@ export class Companion {
     this.workingTabs.clear();
     this.privacyLocks.clear();
     this.privacyCheckedUrl.clear();
-    this.ref_store.clear_all();
+    this.clear_all_refs();
     this.nav_privacy_pending.clear();
     this.top_nav_loading.clear();
     this.unchecked_frames.clear();
@@ -1846,7 +1848,7 @@ export class Companion {
       lockedAt: new Date().toISOString(),
     };
     this.privacyLocks.set(targetId, state);
-    this.ref_store.clear_tab(targetId);
+    this.clear_refs_for_tab(targetId);
     {
       // AG-CR-024: entries captured on the sensitive page are never kept.
       const o = this.observations.get(targetId);
@@ -3457,7 +3459,7 @@ export class Companion {
   async navigateTab(targetId: string | undefined, url: string, opts: { force?: boolean; read_after?: PostActionReadoutMode } = {}): Promise<Record<string, unknown>> {
     const safe = validateUrl(url, this.config.allowUnsafeUrls);
     const { h, targetId: id, sessionId, browserKey } = await this.requireOwned(targetId, "navigate");
-    this.ref_store.clear_tab(id);
+    this.clear_refs_for_tab(id);
     await this.enableObservers(h, browserKey, id, sessionId);
     const warn = await this.guardUnsaved(h, id, sessionId, "navigate_tab", opts.force);
     if (warn) return warn;
@@ -3545,7 +3547,7 @@ export class Companion {
         this.workingTabs.delete(id);
         this.privacyLocks.delete(id);
         this.privacyCheckedUrl.delete(id);
-        this.ref_store.clear_tab(id);
+        this.clear_refs_for_tab(id);
         this.clear_nav_privacy_state(id);
         const tab_obs = this.observations.get(id);
         if (tab_obs) tab_obs.emulation = undefined;
@@ -3905,6 +3907,114 @@ export class Companion {
     return override ?? this.config.read_after ?? "off";
   }
 
+  /**
+   * Evaluate an element-ref script in a dedicated isolated world ("bcm_refs") unreachable by page scripts.
+   * Reuses the same isolated-world realm per document on both Chromium (cached executionContextId)
+   * and Firefox WebDriver BiDi (named sandbox), so __bcm_ref_state, __bcm_dom_version, and
+   * bcm_ever_password_els persist across calls within a document and reset automatically on navigation.
+   */
+  private async eval_refs_isolated<T>(
+    h: BrowserHandle,
+    target_id: string,
+    session_id: string,
+    frame_id: string | undefined,
+    expression: string,
+    timeout_ms = 15_000,
+  ): Promise<T> {
+    if (this.isBidi(h)) {
+      if (frame_id && frame_id !== session_id) {
+        const r = await h.client.send<any>(
+          "BCM.evaluateInFrame",
+          { frameId: frame_id, expression, sandbox: "bcm_refs" },
+          undefined,
+          timeout_ms,
+        );
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+        return r.result?.value as T;
+      }
+      const r = await h.client.send<any>(
+        "Runtime.evaluate",
+        { expression, sandbox: "bcm_refs", returnByValue: true, awaitPromise: true },
+        session_id,
+        timeout_ms,
+      );
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+      return r.result?.value as T;
+    }
+
+    let eval_session_id = session_id;
+    let cdp_frame_id = frame_id;
+    if (frame_id && await this.isOopif(h, session_id, frame_id)) {
+      eval_session_id = await this.oopifSession(h, frame_id);
+      cdp_frame_id = frame_id;
+    } else if (!cdp_frame_id) {
+      const tree = await h.client.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, session_id);
+      cdp_frame_id = tree.frameTree.frame.id;
+    }
+
+    const cache_key = `${target_id}:${eval_session_id}:${cdp_frame_id}`;
+    const cached_ctx = this.refs_isolated_worlds.get(cache_key);
+    if (cached_ctx !== undefined) {
+      try {
+        const r = await h.client.send<any>(
+          "Runtime.evaluate",
+          { expression, contextId: cached_ctx, returnByValue: true, awaitPromise: true },
+          eval_session_id,
+          timeout_ms,
+        );
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+        return r.result?.value as T;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/Cannot find context|Execution context was destroyed|context.*not found/i.test(msg)) {
+          throw err;
+        }
+        this.refs_isolated_worlds.delete(cache_key);
+      }
+    }
+
+    const world = await h.client.send<{ executionContextId: number }>(
+      "Page.createIsolatedWorld",
+      { frameId: cdp_frame_id, worldName: "bcm_refs", grantUniveralAccess: false },
+      eval_session_id,
+    );
+    this.refs_isolated_worlds.set(cache_key, world.executionContextId);
+    const r = await h.client.send<any>(
+      "Runtime.evaluate",
+      { expression, contextId: world.executionContextId, returnByValue: true, awaitPromise: true },
+      eval_session_id,
+      timeout_ms,
+    );
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Page script error");
+    return r.result?.value as T;
+  }
+
+  /**
+   * Fail-closed privacy recheck: any error or open dialog counts as locked (never unlocked).
+   */
+  private async check_privacy_fail_closed(
+    h: BrowserHandle,
+    target_id: string,
+    session_id: string,
+  ): Promise<{ locked: boolean; reason?: PrivacyReason; detail?: string }> {
+    if (this.obs(target_id).dialog) {
+      return { locked: true, detail: "dialog-open" };
+    }
+    try {
+      const state = await this.reconcilePrivacy(h, target_id, session_id, { forceDomCheck: true });
+      return { locked: Boolean(state.locked), reason: state.reason };
+    } catch {
+      return { locked: true, detail: "privacy-check-failed" };
+    }
+  }
+
+  private parse_xframe_entry(entry: ElementRefEntry): { frame_id: string; local_selector: string } | null {
+    const m = /^xframe=([^\s]+) >> ([\s\S]+)$/.exec(entry.selector);
+    if (m) return { frame_id: m[1], local_selector: m[2] };
+    if (entry.frame_id) return { frame_id: entry.frame_id, local_selector: entry.selector };
+    return null;
+  }
+
   private async resolve_element_ref(
     h: BrowserHandle,
     target_id: string,
@@ -3922,36 +4032,90 @@ export class Companion {
     box?: { x: number; y: number; width: number; height: number; doc_x: number; doc_y: number };
   }> {
     if (this.privacyLocks.get(target_id)?.locked) {
-      this.ref_store.clear_tab(target_id);
+      this.clear_refs_for_tab(target_id);
       throw new PrivacyStandOffError(target_id, this.privacyLocks.get(target_id)?.reason ?? "password-field", "resolve element ref");
     }
     const { snapshot, entry } = this.ref_store.get_ref(target_id, ref_raw);
-    const current_url = (await this.getTargetUrl(h, target_id)) ?? "";
-    if (current_url && snapshot.url && !urlsMatch(current_url, snapshot.url)) {
-      this.ref_store.clear_tab(target_id);
+    const current_url = (await this.getTargetUrl(h, target_id).catch(() => "")) ?? "";
+    if (!current_url || !snapshot.url) {
+      this.clear_refs_for_tab(target_id);
+      throw new StaleElementRefError(entry.ref, "unable to verify current page URL");
+    }
+    if (!snapshot_url_matches(snapshot, current_url)) {
+      this.clear_refs_for_tab(target_id);
       throw new StaleElementRefError(entry.ref, "page navigated");
     }
-    if (entry.frame_id || entry.selector.startsWith("xframe=")) {
-      const loc = await this.locateRef(h, session_id, entry.selector, {
-        scroll: opts.scroll !== false,
-        point: opts.need_point !== false,
-      });
-      if (!loc.found) {
-        throw new StaleElementRefError(entry.ref, "element no longer present in frame");
+
+    const xframe = this.parse_xframe_entry(entry);
+    if (xframe) {
+      const expected_frame_ver = snapshot.frame_dom_versions.get(xframe.frame_id);
+      if (expected_frame_ver === undefined) {
+        throw new StaleElementRefError(entry.ref, "frame snapshot not bound");
+      }
+      const res = await this.eval_refs_isolated<InPageRefResolveResult>(
+        h,
+        target_id,
+        session_id,
+        xframe.frame_id,
+        build_ref_resolve_script({
+          token: snapshot.token,
+          expected_dom_version: expected_frame_ver,
+          ref: entry.ref,
+          selector: xframe.local_selector,
+          scroll: opts.scroll,
+          need_point: opts.need_point,
+          need_box: opts.need_box,
+          allow_dom_change: opts.allow_dom_change,
+        }),
+      );
+      if (res?.sensitive) {
+        throw new SensitiveElementRefError(entry.ref);
+      }
+      if (!res?.ok) {
+        if (!opts.allow_dom_change) {
+          throw new StaleElementRefError(entry.ref, res?.reason ?? "element changed in frame");
+        }
+        return {
+          ref: entry.ref,
+          selector: entry.selector,
+          frame_id: xframe.frame_id,
+          visible: false,
+          disabled: false,
+        };
+      }
+      const offset = await this.frameOffset(h, session_id, xframe.frame_id);
+      const x = typeof res.x === "number" ? Math.round(offset.x + res.x) : undefined;
+      const y = typeof res.y === "number" ? Math.round(offset.y + res.y) : undefined;
+      const box = res.box
+        ? {
+            x: Math.max(0, Math.round(offset.x + res.box.x)),
+            y: Math.max(0, Math.round(offset.y + res.box.y)),
+            width: res.box.width,
+            height: res.box.height,
+            doc_x: Math.max(0, Math.round(offset.x + res.box.doc_x)),
+            doc_y: Math.max(0, Math.round(offset.y + res.box.doc_y)),
+          }
+        : undefined;
+      if (opts.need_point !== false && (typeof x !== "number" || typeof y !== "number")) {
+        throw new Error(`Element ref ${entry.ref} has zero size or is not interactable`);
       }
       return {
         ref: entry.ref,
         selector: entry.selector,
-        frame_id: loc.frameId ?? entry.frame_id,
-        x: loc.x,
-        y: loc.y,
-        visible: loc.visible,
-        disabled: loc.disabled,
+        frame_id: xframe.frame_id,
+        x,
+        y,
+        visible: res.visible,
+        disabled: res.disabled,
+        box,
       };
     }
-    const res = await this.evaluate<InPageRefResolveResult>(
+
+    const res = await this.eval_refs_isolated<InPageRefResolveResult>(
       h,
+      target_id,
       session_id,
+      undefined,
       build_ref_resolve_script({
         token: snapshot.token,
         expected_dom_version: snapshot.dom_version,
@@ -3999,22 +4163,29 @@ export class Companion {
   ): Promise<PageReadoutResult | undefined> {
     if (mode === "off") return undefined;
     if (this.obs(target_id).dialog) return undefined;
-    const privacy = await this.reconcilePrivacy(h, target_id, session_id, { forceDomCheck: true }).catch(() => ({
-      locked: Boolean(this.privacyLocks.get(target_id)?.locked),
-      reason: this.privacyLocks.get(target_id)?.reason,
-    }));
-    if (privacy.locked) {
-      this.ref_store.clear_tab(target_id);
+    const pre_privacy = await this.check_privacy_fail_closed(h, target_id, session_id);
+    if (pre_privacy.locked) {
+      this.clear_refs_for_tab(target_id);
       return {
         mode,
         locked: true,
-        ...(privacy.reason ? { reason: privacy.reason } : {}),
+        ...((pre_privacy.reason ?? pre_privacy.detail) ? { reason: pre_privacy.reason ?? pre_privacy.detail } : {}),
+        text: "[privacy lock active: page read-out omitted]",
+      };
+    }
+    const pre_url = (await this.getTargetUrl(h, target_id).catch(() => "")) ?? "";
+    if (!pre_url || detectSensitiveUrl(pre_url)) {
+      this.clear_refs_for_tab(target_id);
+      return {
+        mode,
+        locked: true,
+        reason: detectSensitiveUrl(pre_url) ?? "unverifiable-url",
         text: "[privacy lock active: page read-out omitted]",
       };
     }
     const prev = this.ref_store.get_snapshot(target_id);
     const token = generate_snapshot_token();
-    const raw = await this.evaluate<{
+    const raw = await this.eval_refs_isolated<{
       url: string;
       title: string;
       dom_version: number;
@@ -4026,10 +4197,32 @@ export class Companion {
         role?: string;
         name: string;
         states: string[];
+        sensitive?: boolean;
         value?: string;
       }>;
-    }>(h, session_id, build_compact_extract_script(token, 120)).catch(() => null);
+    }>(h, target_id, session_id, undefined, build_compact_extract_script(token, 120)).catch(() => null);
     if (!raw) return undefined;
+
+    // Recheck privacy and URL AFTER extraction; drop result and snapshot on any change or failed check.
+    const post_privacy = await this.check_privacy_fail_closed(h, target_id, session_id);
+    const post_url = (await this.getTargetUrl(h, target_id).catch(() => "")) ?? "";
+    const raw_url_sensitive = detectSensitiveUrl(raw.url);
+    const post_url_sensitive = detectSensitiveUrl(post_url);
+    if (post_privacy.locked || !post_url || raw_url_sensitive || post_url_sensitive) {
+      this.clear_refs_for_tab(target_id);
+      const reason = post_privacy.reason ?? post_url_sensitive ?? raw_url_sensitive ?? post_privacy.detail ?? "privacy-check-failed";
+      return {
+        mode,
+        locked: true,
+        ...(reason ? { reason } : {}),
+        text: "[privacy lock active: page read-out omitted]",
+      };
+    }
+    if (!urlsMatch(pre_url, post_url) || (raw.url && !urlsMatch(post_url, raw.url))) {
+      this.clear_refs_for_tab(target_id);
+      return undefined;
+    }
+
     const clean_title = typeof raw.title === "string"
       ? stripCompanionPrefix(raw.title, this.stripLabels(this.tabLabel(target_id)))
       : "";
@@ -4041,12 +4234,13 @@ export class Companion {
       tag: item.tag,
       type: item.type,
       states: Array.isArray(item.states) ? item.states : [],
-      ...(item.value !== undefined ? { value: item.value } : {}),
+      ...(item.sensitive ? { sensitive: true } : {}),
+      ...(!item.sensitive && item.value !== undefined ? { value: item.value } : {}),
     }));
     const next = this.ref_store.record_snapshot({
       target_id,
       token,
-      url: raw.url ?? "",
+      url: raw.url ?? post_url,
       title: clean_title,
       dom_version: typeof raw.dom_version === "number" ? raw.dom_version : 1,
       entries,
@@ -4390,11 +4584,12 @@ export class Companion {
   async extractPage(targetId: string | undefined, opts: { maxTextChars?: number; maxElements?: number } = {}): Promise<Record<string, unknown>> {
     const { h, targetId: id, sessionId } = await this.requireInteractiveOwned(targetId, "extract content from");
     return this.withWorkingTitle(h, id, sessionId, async () => {
+      const pre_url = (await this.getTargetUrl(h, id).catch(() => "")) ?? "";
       const maxText = Math.max(200, Math.min(opts.maxTextChars ?? 6000, 50_000));
       const maxEls = Math.max(10, Math.min(opts.maxElements ?? 100, 500));
-      const data = await this.evaluate<Record<string, unknown>>(h, sessionId, extractScript(maxText, maxEls));
+      const data = await this.eval_refs_isolated<Record<string, unknown>>(h, id, sessionId, undefined, extractScript(maxText, maxEls));
       if (typeof data.title === "string") data.title = stripCompanionPrefix(data.title, this.stripLabels(this.tabLabel(id)));
-      const embedded = await this.extractEmbedded(h, sessionId, maxText, maxEls).catch(() => ({ frames: [], shadowHosts: [] }));
+      const embedded = await this.extractEmbedded(h, sessionId, maxText, maxEls, id).catch(() => ({ frames: [], shadowHosts: [] }));
 
       // AG-CR-108: assign short refs (e1, e2, ...) consistently across interactive, links, formFields, and embedded elements.
       const entries: ElementRefEntry[] = [];
@@ -4414,16 +4609,20 @@ export class Companion {
           if (!item.selector) item.selector = raw_sel;
           if (item.required && !existing.states.includes("required")) existing.states.push("required");
           if (item.checked && !existing.states.includes("checked")) existing.states.push("checked");
-          if (item.disabled && !existing.states.includes("disabled")) existing.states.push("disabled");
           const sensitive = is_sensitive_field_meta({
             tag: String(item.tag ?? existing.tag),
             type: typeof item.type === "string" ? item.type : existing.type,
             name: typeof item.name === "string" ? item.name : undefined,
             id: typeof item.id === "string" ? item.id : undefined,
+            autocomplete: typeof item.autocomplete === "string" ? item.autocomplete : undefined,
             label: typeof item.label === "string" ? item.label : existing.name,
             placeholder: typeof item.placeholder === "string" ? item.placeholder : undefined,
+            sensitive: Boolean(item.sensitive) || Boolean(existing.sensitive),
           });
-          if (!sensitive && typeof item.value === "string" && item.value && existing.value === undefined) {
+          if (sensitive) {
+            existing.sensitive = true;
+            delete existing.value;
+          } else if (typeof item.value === "string" && item.value && item.value !== "[password set]" && existing.value === undefined) {
             existing.value = item.value;
           }
           return;
@@ -4442,8 +4641,10 @@ export class Companion {
           type,
           name: typeof item.name === "string" ? item.name : undefined,
           id: typeof item.id === "string" ? item.id : undefined,
+          autocomplete: typeof item.autocomplete === "string" ? item.autocomplete : undefined,
           label: name,
           placeholder: typeof item.placeholder === "string" ? item.placeholder : undefined,
+          sensitive: Boolean(item.sensitive),
         });
         const value = !sensitive && typeof item.value === "string" && item.value !== "" && item.value !== "[password set]"
           ? item.value
@@ -4457,6 +4658,7 @@ export class Companion {
           tag,
           type,
           states,
+          ...(sensitive ? { sensitive: true } : {}),
           ...(value !== undefined ? { value } : {}),
         };
         entries.push(entry);
@@ -4484,18 +4686,75 @@ export class Companion {
       }
 
       const token = generate_snapshot_token();
-      const bind_res = await this.evaluate<{ dom_version: number; bound: number }>(
+      const top_bindings: Array<{ ref: string; selector: string }> = [];
+      const frame_bindings_map = new Map<string, Array<{ ref: string; selector: string }>>();
+      for (const e of entries) {
+        const xf = this.parse_xframe_entry(e);
+        if (xf) {
+          let list = frame_bindings_map.get(xf.frame_id);
+          if (!list) {
+            list = [];
+            frame_bindings_map.set(xf.frame_id, list);
+          }
+          list.push({ ref: e.ref, selector: xf.local_selector });
+        } else {
+          top_bindings.push({ ref: e.ref, selector: e.selector });
+        }
+      }
+
+      const bind_res = await this.eval_refs_isolated<{ dom_version: number; bound: number }>(
         h,
+        id,
         sessionId,
-        build_ref_bind_script(token, entries.map((e) => ({ ref: e.ref, selector: e.selector }))),
+        undefined,
+        build_ref_bind_script(token, top_bindings),
       ).catch(() => ({ dom_version: 1, bound: 0 }));
+
+      const frame_dom_versions = new Map<string, number>();
+      for (const [fid, fbindings] of frame_bindings_map.entries()) {
+        try {
+          const fbind = await this.eval_refs_isolated<{ dom_version: number; bound: number }>(
+            h,
+            id,
+            sessionId,
+            fid,
+            build_ref_bind_script(token, fbindings),
+            8000,
+          );
+          if (typeof fbind?.dom_version === "number") {
+            frame_dom_versions.set(fid, fbind.dom_version);
+          }
+        } catch {
+          // Leave frame unbound so resolving refs in that frame fails closed.
+        }
+      }
+
+      // Recheck privacy and URL AFTER extraction; drop result and snapshot on any change or failed check.
+      const post_privacy = await this.check_privacy_fail_closed(h, id, sessionId);
+      const post_url = (await this.getTargetUrl(h, id).catch(() => "")) ?? "";
+      const data_url = typeof data.url === "string" ? data.url : "";
+      const post_url_sensitive = detectSensitiveUrl(post_url);
+      const data_url_sensitive = detectSensitiveUrl(data_url);
+      if (post_privacy.locked || !post_url || post_url_sensitive || data_url_sensitive) {
+        this.clear_refs_for_tab(id);
+        throw new PrivacyStandOffError(
+          id,
+          post_privacy.reason ?? post_url_sensitive ?? data_url_sensitive ?? "password-field",
+          "extract content from",
+        );
+      }
+      if ((pre_url && !urlsMatch(pre_url, post_url)) || (data_url && !urlsMatch(post_url, data_url))) {
+        this.clear_refs_for_tab(id);
+        throw new Error("Page changed during extract_page; result discarded. Read the page again.");
+      }
 
       const snapshot = this.ref_store.record_snapshot({
         target_id: id,
         token,
-        url: typeof data.url === "string" ? data.url : "",
+        url: data_url || post_url,
         title: typeof data.title === "string" ? data.title : "",
         dom_version: typeof bind_res?.dom_version === "number" ? bind_res.dom_version : 1,
+        frame_dom_versions,
         entries,
       });
 
@@ -4610,6 +4869,21 @@ export class Companion {
 
   private observations = new Map<string, TabObservation>();
   private readonly ref_store = new ElementRefStore();
+  /** Cached CDP isolated-world executionContextIds for element ref tracking (keyed by targetId:sessionId:frameId). */
+  private readonly refs_isolated_worlds = new Map<string, number>();
+
+  private clear_refs_for_tab(target_id: string): void {
+    this.ref_store.clear_tab(target_id);
+    const prefix = target_id + ":";
+    for (const k of this.refs_isolated_worlds.keys()) {
+      if (k.startsWith(prefix)) this.refs_isolated_worlds.delete(k);
+    }
+  }
+
+  private clear_all_refs(): void {
+    this.ref_store.clear_all();
+    this.refs_isolated_worlds.clear();
+  }
   /** Geolocation permissions granted by set_emulation, refcounted per browser scope, origin and owned tab. */
   private readonly geo_grants = new GeoGrantTracker();
   /** Grants loaded from disk that a previous companion process left behind (crash/kill). */
@@ -5350,10 +5624,16 @@ export class Companion {
     if (p.settled) conds.push("settled");
     if (conds.length === 0) throw new Error("wait_for needs at least one condition: ref, selector, text, urlContains, urlChanged or settled.");
     const ref_binding = p.ref ? this.ref_store.get_ref(id, p.ref) : undefined;
-    const startUrl = (await this.getTargetUrl(h, id)) ?? "";
-    if (ref_binding && startUrl && ref_binding.snapshot.url && !urlsMatch(startUrl, ref_binding.snapshot.url)) {
-      this.ref_store.clear_tab(id);
-      throw new StaleElementRefError(ref_binding.entry.ref, "page navigated");
+    const startUrl = (await this.getTargetUrl(h, id).catch(() => "")) ?? "";
+    if (ref_binding) {
+      if (!startUrl || !ref_binding.snapshot.url) {
+        this.clear_refs_for_tab(id);
+        throw new StaleElementRefError(ref_binding.entry.ref, "unable to verify current page URL");
+      }
+      if (!snapshot_url_matches(ref_binding.snapshot, startUrl)) {
+        this.clear_refs_for_tab(id);
+        throw new StaleElementRefError(ref_binding.entry.ref, "page navigated");
+      }
     }
     const started = Date.now();
     const results: Record<string, boolean> = {};
@@ -5364,22 +5644,25 @@ export class Companion {
       const state = p.state ?? "visible";
       const { snapshot, entry } = ref_binding!;
       const cur_sid = this.sessions.get(id) ?? sessionId;
-      if (entry.frame_id || entry.selector.startsWith("xframe=")) {
-        const loc = await this.locateRef(h, cur_sid, entry.selector, { scroll: false, point: false });
-        if (state === "gone") return !loc.found;
-        if (state === "hidden") return !loc.found || !loc.visible;
-        if (!loc.found) return false;
-        if (state === "enabled") return Boolean(loc.visible) && !loc.disabled;
-        return Boolean(loc.visible);
+      const xframe = this.parse_xframe_entry(entry);
+      const target_frame_id = xframe?.frame_id;
+      const expected_dom_version = xframe
+        ? snapshot.frame_dom_versions.get(xframe.frame_id)
+        : snapshot.dom_version;
+      if (expected_dom_version === undefined) {
+        if (state === "gone" || state === "hidden") return true;
+        return false;
       }
-      const res = await this.evaluate<InPageRefResolveResult>(
+      const res = await this.eval_refs_isolated<InPageRefResolveResult>(
         h,
+        id,
         cur_sid,
+        target_frame_id,
         build_ref_resolve_script({
           token: snapshot.token,
-          expected_dom_version: snapshot.dom_version,
+          expected_dom_version,
           ref: entry.ref,
-          selector: entry.selector,
+          selector: xframe ? xframe.local_selector : entry.selector,
           scroll: false,
           need_point: false,
           allow_dom_change: true,
@@ -6524,10 +6807,14 @@ export class Companion {
     sessionId: string,
     maxText: number,
     maxEls: number,
+    target_id?: string,
   ): Promise<{ frames: Record<string, unknown>[]; shadowHosts: Record<string, unknown>[] }> {
     const frames: Record<string, unknown>[] = [];
     const shadowHosts: Record<string, unknown>[] = [];
-    const top = await this.evaluate<any>(h, sessionId, embeddedScanScript("", maxText, maxEls)).catch(() => null);
+    const top = await (target_id
+      ? this.eval_refs_isolated<any>(h, target_id, sessionId, undefined, embeddedScanScript("", maxText, maxEls))
+      : this.evaluate<any>(h, sessionId, embeddedScanScript("", maxText, maxEls))
+    ).catch(() => null);
     if (top) shadowHosts.push(...(top.shadowHosts ?? []));
     const tree = await this.frameTree(h, sessionId);
     const rootId = tree[0]?.frameId;
@@ -6546,7 +6833,9 @@ export class Companion {
         ...(so ? { selector: so.selector } : {}),
       };
       try {
-        const data = await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000);
+        const data = target_id
+          ? await this.eval_refs_isolated<any>(h, target_id, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000)
+          : await this.evalInFrame<any>(h, sessionId, node.frameId, embeddedScanScript(prefix, maxText, maxEls), 8000);
         if (data) {
           entry.title = data.title;
           entry.text = data.text;
@@ -6573,6 +6862,7 @@ export class Companion {
 
 function extractScript(maxText: number, maxEls: number): string {
   return withHelpers(`
+  ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const visible = (el) => {
     const s = getComputedStyle(el);
@@ -6621,9 +6911,13 @@ function extractScript(maxText: number, maxEls: number): string {
   const fields = Array.from(document.querySelectorAll("input, textarea, select")).filter((e) => e.type !== "hidden" && visible(e)).slice(0, MAX_ELS)
     .map((e) => {
       const lab = e.labels && e.labels[0] ? bcm_safe_label_text(e.labels[0]) : (e.getAttribute("aria-label") || bcmLabelText(e) || "");
-      const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined, label: lab.slice(0, 120),
-        placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled, selector: selectorFor(e), box: box(e) };
-      if (e.type !== "password") o.value = String(e.value ?? "").slice(0, 200); else o.value = e.value ? "[password set]" : "";
+      const sens = bcm_classify_sensitive_element(e);
+      const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined,
+        autocomplete: e.getAttribute("autocomplete") || undefined, label: lab.slice(0, 120),
+        placeholder: e.getAttribute("placeholder") || undefined, required: !!e.required, disabled: !!e.disabled,
+        ...(sens.sensitive ? { sensitive: true } : {}), selector: selectorFor(e), box: box(e) };
+      if (e.type === "password") o.value = e.value ? "[password set]" : "";
+      else if (!sens.sensitive) o.value = String(e.value ?? "").slice(0, 200);
       if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
       if (e.type === "checkbox" || e.type === "radio") o.checked = !!e.checked;
       return o;
@@ -6722,14 +7016,19 @@ const REC_CLEAR_JS = `(() => { const el = document.getElementById("__bcm_rec"); 
 /** Scan a document for frames, open shadow roots, and their form fields / interactive elements. */
 function embeddedScanScript(prefix: string, maxText: number, maxEls: number): string {
   return withHelpers(`
+  ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   const PREFIX = ${jsString(prefix)};
   const MAX_TEXT = ${maxText}, MAX_ELS = ${maxEls};
   const ref = (p, el) => (p ? p + " >> " : "") + bcmSelectorFor(el);
   const fieldOf = (e, p) => {
     const lab = bcmLabelText(e);
-    const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, label: String(lab).slice(0, 120), disabled: !!e.disabled, ref: ref(p, e) };
+    const sens = bcm_classify_sensitive_element(e);
+    const o = { tag: e.tagName.toLowerCase(), type: e.type || undefined, name: e.name || undefined, id: e.id || undefined,
+      autocomplete: e.getAttribute("autocomplete") || undefined, label: String(lab).slice(0, 120), disabled: !!e.disabled,
+      ...(sens.sensitive ? { sensitive: true } : {}), ref: ref(p, e) };
     const t = (e.type || "").toLowerCase();
-    if (t === "password") o.value = e.value ? "[password set]" : ""; else if (e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
+    if (t === "password") o.value = e.value ? "[password set]" : "";
+    else if (!sens.sensitive && e.tagName !== "BUTTON") o.value = String(e.value ?? "").slice(0, 200);
     if (e.tagName === "SELECT") o.options = Array.from(e.options).slice(0, 50).map((op) => ({ value: op.value, text: op.text, selected: op.selected }));
     if (t === "checkbox" || t === "radio") o.checked = !!e.checked;
     return o;

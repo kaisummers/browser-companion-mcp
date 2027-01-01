@@ -289,6 +289,7 @@ export function agent_icon_script(icon: agent_icon, target: "cursor" | "handover
     // Element.prototype.attachShadow cannot capture the closed root.
     let attach = Element.prototype.attachShadow;
     const frame = document.createElement('iframe');
+    frame.setAttribute('data-bcm-overlay', 'agent-icon');
     frame.setAttribute('aria-hidden', 'true');
     frame.style.cssText = 'display:none!important;';
     try {

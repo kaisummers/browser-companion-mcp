@@ -10,6 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { loadConfig, parseArgs } from "../src/config.js";
 import { Companion } from "../src/companion.js";
 import { findBrowserBinaryForKey } from "../src/discovery.js";
@@ -18,16 +19,21 @@ import {
   DEFAULT_READOUT_MAX_CHARS,
   ElementRefStore,
   STALE_REF_ERROR,
+  SensitiveElementRefError,
   StaleElementRefError,
   assert_valid_element_ref,
   build_compact_readout,
   build_readout_diff,
+  build_ref_bind_script,
+  build_ref_resolve_script,
   infer_element_role,
   is_sensitive_field_meta,
   is_valid_element_ref,
   parse_read_after_mode,
+  snapshot_url_matches,
   type ElementRefEntry,
 } from "../src/element_refs.js";
+import { SENSITIVE_ELEMENT_CLASSIFIER_JS } from "../src/sensitivity.js";
 import { remove_snap_safe_firefox_profiles } from "./firefox_profile_cleanup.js";
 
 function make_temp_profile(prefix: string): string {
@@ -533,4 +539,361 @@ test("AG-CR-108 live (Chromium): startup --read-after default and per-call overr
     server.close();
     fs.rmSync(profile_dir, { recursive: true, force: true });
   }
+});
+
+// ============================================================================================
+// Web Security HOLD regression tests (Findings 1-5)
+// ============================================================================================
+
+test("AG-CR-108 HOLD-1 unit: shared sensitivity classifier catches toggled passwords, label-only OTPs, and contenteditable Password", () => {
+  // Label-only OTP, contenteditable labelled Password, sensitive flag, autocomplete with whitespace
+  assert.equal(is_sensitive_field_meta({ tag: "input", type: "text", label: "Verification code" }), true);
+  assert.equal(is_sensitive_field_meta({ tag: "input", type: "text", label: "One time code" }), true);
+  assert.equal(is_sensitive_field_meta({ tag: "div", label: "Password" }), true);
+  assert.equal(is_sensitive_field_meta({ tag: "input", type: "text", autocomplete: "section-login current-password " }), true);
+  assert.equal(is_sensitive_field_meta({ tag: "input", type: "text", name: "plain_box", sensitive: true }), true);
+
+  // In-page classifier: once an element has been type="password", toggling to type="text" stays sensitive
+  const attrs = new Map<string, string>([["type", "password"], ["name", "plain_entry"]]);
+  const fake_el = {
+    nodeType: 1,
+    tagName: "INPUT",
+    id: "plain_entry",
+    isContentEditable: false,
+    getAttribute: (k: string) => attrs.get(k) ?? null,
+    closest: () => null,
+    getRootNode: () => null,
+    ownerDocument: null,
+  };
+  const sandbox: Record<string, unknown> = { document: { body: {}, documentElement: {} } };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const res = vm.runInContext(
+    `(() => {
+      ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
+      const first = bcm_classify_sensitive_element(el);
+      toggle_to_text();
+      const second = bcm_classify_sensitive_element(el);
+      return { first, second };
+    })()`,
+    Object.assign(sandbox, {
+      el: fake_el,
+      toggle_to_text: () => { attrs.set("type", "text"); },
+    }),
+  ) as { first: { sensitive: boolean }; second: { sensitive: boolean } };
+  assert.equal(res.first.sensitive, true);
+  assert.equal(res.second.sensitive, true, "toggled password element must stay sensitive");
+});
+
+test("AG-CR-108 HOLD-2 unit: post-extraction privacy recheck fails closed on error, lock, or URL change and drops snapshot", async () => {
+  const profile_dir = make_temp_profile("bcm-refs-hold2-");
+  const config = loadConfig({ profileDir: profile_dir, port: 0, headless: true, tabGroups: false }, {});
+  const companion = new Companion(config) as any;
+  try {
+    const tab_id = "tab-hold2";
+    const fake_h = { protocol: "cdp", client: { send: async () => ({}) } };
+
+    // Case A: reconcilePrivacy throws on a previously unlocked tab -> must fail closed (locked: true, never unlocked)
+    companion.reconcilePrivacy = async () => { throw new Error("CDP disconnected"); };
+    const failed_check = await companion.check_privacy_fail_closed(fake_h, tab_id, "sid-1");
+    assert.equal(failed_check.locked, true, "failed privacy check on unlocked tab must fail closed");
+
+    // Case B: capture_post_action_readout pre-check passes, post-check throws -> returns locked readout and clears snapshot
+    companion.ref_store.record_snapshot({
+      target_id: tab_id,
+      token: "tok-prior",
+      url: "https://example.com/app",
+      title: "App",
+      dom_version: 1,
+      entries: [make_entry(1)],
+    });
+    assert.ok(companion.ref_store.get_snapshot(tab_id));
+    let call_n = 0;
+    companion.reconcilePrivacy = async () => {
+      call_n++;
+      if (call_n === 1) return { locked: false };
+      throw new Error("post-extract check failed");
+    };
+    companion.getTargetUrl = async () => "https://example.com/app";
+    companion.eval_refs_isolated = async () => ({
+      url: "https://example.com/app",
+      title: "App",
+      dom_version: 1,
+      items: [{ ref: "e1", selector: "#btn", tag: "button", name: "Go", states: [] }],
+    });
+    const post_fail = await companion.capture_post_action_readout(fake_h, tab_id, "sid-1", "full");
+    assert.equal(post_fail?.locked, true, "post-extraction privacy failure must return locked readout");
+    assert.equal(companion.ref_store.get_snapshot(tab_id), undefined, "snapshot must be dropped on post-extraction failure");
+
+    // Case C: URL changes mid-extraction -> capture_post_action_readout drops result and snapshot
+    companion.reconcilePrivacy = async () => ({ locked: false });
+    let url_n = 0;
+    companion.getTargetUrl = async () => (++url_n === 1 ? "https://example.com/a" : "https://example.com/b");
+    companion.eval_refs_isolated = async () => ({
+      url: "https://example.com/a",
+      title: "A",
+      dom_version: 1,
+      items: [{ ref: "e1", selector: "#btn", tag: "button", name: "Go", states: [] }],
+    });
+    const mid_nav = await companion.capture_post_action_readout(fake_h, tab_id, "sid-1", "full");
+    assert.equal(mid_nav, undefined, "mid-extraction URL change must drop readout");
+    assert.equal(companion.ref_store.get_snapshot(tab_id), undefined, "snapshot must be dropped on mid-extraction URL change");
+  } finally {
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+  }
+});
+
+test("AG-CR-108 HOLD-4 unit: full and diff read-outs sanitise URLs and text before storing or returning", () => {
+  const store = new ElementRefStore();
+  const dirty_url = "https://alice:hunter2@example.com/reset/abc123456789?token=super_secret_tok&ok=1#access_token=frag_secret";
+  const dirty_title = "Dashboard Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig9999";
+  const fake_sk = ["sk", "live", "1234567890abcdef"].join("_");
+  const fake_gl = ["glpat", "abcdef1234567890"].join("-");
+  const dirty_val = "key=" + fake_sk;
+
+  const s1 = store.record_snapshot({
+    target_id: "t-san",
+    token: "tok-s1",
+    url: dirty_url,
+    title: dirty_title,
+    dom_version: 1,
+    entries: [make_entry(1, { tag: "input", type: "text", role: "textbox", name: "Note", value: dirty_val })],
+  });
+
+  for (const leak of ["hunter2", "super_secret_tok", "frag_secret", "eyJhbGciOi", fake_sk]) {
+    assert.ok(!s1.url.includes(leak), `stored snapshot.url leaked ${leak}`);
+    assert.ok(!s1.title.includes(leak), `stored snapshot.title leaked ${leak}`);
+    assert.ok(!s1.readout.url.includes(leak), `full readout.url leaked ${leak}`);
+    assert.ok(!s1.readout.title.includes(leak), `full readout.title leaked ${leak}`);
+    assert.ok(!s1.readout.text.includes(leak), `full readout.text leaked ${leak}`);
+    assert.ok(!JSON.stringify(s1.readout.elements).includes(leak), `full readout.elements leaked ${leak}`);
+  }
+
+  const s2 = store.record_snapshot({
+    target_id: "t-san",
+    token: "tok-s2",
+    url: dirty_url,
+    title: dirty_title,
+    dom_version: 2,
+    entries: [make_entry(1, { tag: "input", type: "text", role: "textbox", name: "Note", value: "updated api_key=" + fake_gl })],
+  });
+  const diff = build_readout_diff({ prev: s1, next: s2 });
+  for (const leak of ["hunter2", "super_secret_tok", "frag_secret", "eyJhbGciOi", fake_sk, fake_gl]) {
+    assert.ok(!diff.url.includes(leak), `diff.url leaked ${leak}`);
+    assert.ok(!diff.title.includes(leak), `diff.title leaked ${leak}`);
+    assert.ok(!diff.text.includes(leak), `diff.text leaked ${leak}`);
+    assert.ok(!JSON.stringify(diff.updated).includes(leak), `diff.updated leaked ${leak}`);
+  }
+});
+
+test("AG-CR-108 HOLD-5 unit: no prev_value after field becomes sensitive, no diff across navigations, missing URL fails closed", () => {
+  const store = new ElementRefStore();
+  const s1 = store.record_snapshot({
+    target_id: "t-low",
+    token: "tok-1",
+    url: "https://example.com/step1",
+    title: "Step 1",
+    dom_version: 1,
+    entries: [
+      make_entry(1, { tag: "input", type: "text", role: "textbox", name: "Entry", value: "PlainBeforeSensitive99" }),
+    ],
+  });
+
+  // Field becomes sensitive on the same URL -> prev_value must NOT be emitted
+  const s2 = store.record_snapshot({
+    target_id: "t-low",
+    token: "tok-2",
+    url: "https://example.com/step1",
+    title: "Step 1",
+    dom_version: 2,
+    entries: [
+      make_entry(1, { tag: "input", type: "password", role: "textbox", name: "Entry", value: "SecretAfter", sensitive: true }),
+    ],
+  });
+  const diff_sens = build_readout_diff({ prev: s1, next: s2 });
+  assert.equal(diff_sens.updated.length, 1);
+  assert.equal(diff_sens.updated[0].value, undefined);
+  assert.equal(diff_sens.updated[0].prev_value, undefined);
+  assert.ok(!diff_sens.text.includes("PlainBeforeSensitive99"));
+  assert.ok(!diff_sens.text.includes("SecretAfter"));
+
+  // Diff across navigations -> must NOT carry prev_value or removed items from previous page
+  const s3 = store.record_snapshot({
+    target_id: "t-low",
+    token: "tok-3",
+    url: "https://example.com/step2",
+    title: "Step 2",
+    dom_version: 1,
+    entries: [
+      make_entry(1, { tag: "input", type: "text", role: "textbox", name: "Entry", value: "NewPageVal" }),
+    ],
+  });
+  const diff_nav = build_readout_diff({ prev: s1, next: s3 });
+  assert.equal(diff_nav.url_changed, true);
+  assert.equal(diff_nav.updated.length, 0, "must not diff elements across navigations");
+  assert.equal(diff_nav.removed.length, 0, "must not report prior-page elements as removed across navigations");
+  assert.equal(diff_nav.added.length, 1);
+  assert.ok(!JSON.stringify(diff_nav).includes("PlainBeforeSensitive99"));
+
+  // Missing URL fails closed
+  assert.equal(snapshot_url_matches(s1, ""), false);
+  assert.equal(snapshot_url_matches(s1, undefined), false);
+  assert.equal(snapshot_url_matches({ ...s1, url: "", url_hash: "" }, "https://example.com/step1"), false);
+
+  // Resolve script has no selector fallback when ref is missing from bound nodes
+  const resolve_src = build_ref_resolve_script({
+    token: "tok-x",
+    expected_dom_version: 1,
+    ref: "e1",
+    selector: "#btn",
+  });
+  assert.ok(resolve_src.includes("unbound_ref"), "resolve script must reject unbound refs without selector fallback");
+  assert.ok(!resolve_src.includes("bcmFind("), "resolve script must not fall back to bcmFind(selector)");
+});
+
+async function run_hold_live_suite(label: string, browser_bin: string, is_firefox: boolean): Promise<void> {
+  // Start two HTTP servers on different ports so the embedded iframe is genuinely cross-origin
+  const frame_server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Cross-Origin Frame</title></head>
+<body>
+  <button id="xf_btn" type="button" onclick="document.getElementById('xf_out').textContent='clicked-xf'">Frame Action</button>
+  <button id="xf_mut" type="button" onclick="const d=document.createElement('div');d.id='xf_added';document.body.appendChild(d);">Mutate Frame</button>
+  <label for="xf_code">Verification code</label>
+  <input id="xf_code" type="text" value="887766" />
+  <div id="xf_out">idle</div>
+</body>
+</html>`);
+  });
+  await new Promise<void>((r) => frame_server.listen(0, "127.0.0.1", r));
+  const frame_port = (frame_server.address() as { port: number }).port;
+
+  const host_server = http.createServer((_req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>HOLD Live Test</title></head>
+<body>
+  <h1>HOLD Live Suite</h1>
+  <label for="code_box">Verification code</label>
+  <input id="code_box" type="text" value="654321" />
+  <label for="ce_box">Password</label>
+  <div id="ce_box" contenteditable="true" tabindex="0">ContentEditableSecret!</div>
+  <a id="tamper_link" href="/safe">Safe Link</a>
+  <button id="ok_btn" type="button" onclick="document.getElementById('ok_out').textContent='ok'">Safe Button</button>
+  <div id="ok_out">idle</div>
+  <iframe id="xframe_el" src="http://127.0.0.1:${frame_port}/frame" width="400" height="200"></iframe>
+</body>
+</html>`);
+  });
+  await new Promise<void>((r) => host_server.listen(0, "127.0.0.1", r));
+  const host_port = (host_server.address() as { port: number }).port;
+
+  const profile_dir = make_temp_profile(is_firefox ? "bcm-hold-ff-" : "bcm-hold-cr-");
+  const config = loadConfig({ browser: browser_bin, profileDir: profile_dir, port: 0, headless: true, tabGroups: false }, {});
+  const companion = new Companion(config);
+
+  try {
+    await companion.launch();
+    const opened = await companion.openTab({ url: `http://127.0.0.1:${host_port}/host` });
+    const tab_id = String(opened.targetId);
+
+    // Wait briefly for cross-origin iframe to finish loading
+    await new Promise((r) => setTimeout(r, 400));
+
+    const ext = await companion.extractPage(tab_id) as Record<string, any>;
+
+    // HOLD-1: OTP identified only by label & contenteditable labelled "Password" must not leak values
+    const fields = ext.formFields as Array<Record<string, any>>;
+    const otp_field = fields.find((f) => f.id === "code_box");
+    assert.ok(otp_field, `${label}: code_box field should exist`);
+    assert.equal(otp_field.value, undefined, `${label}: extract_page must not emit label-only OTP value`);
+
+    const ok_btn = (ext.interactive as Array<Record<string, any>>).find((i) => i.text === "Safe Button");
+    const tamper_link = (ext.links as Array<Record<string, any>>).find((l) => l.text === "Safe Link");
+    assert.ok(ok_btn?.ref && tamper_link?.ref);
+
+    // Post-action read-out must not leak OTP or contenteditable Password values
+    const clicked = await companion.click(tab_id, { ref: ok_btn.ref, read_after: "full" }) as Record<string, any>;
+    assert.equal(clicked.page_readout?.mode, "full");
+    assert.ok(!String(clicked.page_readout?.text).includes("654321"), `${label}: readout leaked label-only OTP`);
+    assert.ok(!String(clicked.page_readout?.text).includes("ContentEditableSecret!"), `${label}: readout leaked contenteditable Password`);
+
+    // Resolving a ref to a sensitive label-only OTP field must throw SensitiveElementRefError
+    const ext2 = await companion.extractPage(tab_id) as Record<string, any>;
+    const otp_ref2 = (ext2.formFields as Array<Record<string, any>>).find((f) => f.id === "code_box")?.ref as string;
+    await assert.rejects(
+      () => companion.click(tab_id, { ref: otp_ref2 }),
+      (err: unknown) => err instanceof SensitiveElementRefError,
+      `${label}: clicking label-only OTP ref must throw SensitiveElementRefError`,
+    );
+
+    // HOLD-3: Cross-origin frame refs are bound per frame with DOM-version and sensitivity checks
+    const frames = (ext2.frames ?? []) as Array<Record<string, any>>;
+    const xframe = frames.find((f) => f.sameOrigin === false);
+    assert.ok(xframe, `${label}: cross-origin frame should be extracted`);
+    const xf_fields = (xframe.formFields ?? []) as Array<Record<string, any>>;
+    const xf_inter = (xframe.interactive ?? []) as Array<Record<string, any>>;
+    const xf_code = xf_fields.find((f) => f.label && String(f.label).includes("Verification code"));
+    assert.ok(xf_code, `${label}: cross-origin OTP field should be listed`);
+    assert.equal(xf_code.value, undefined, `${label}: cross-origin OTP value must be redacted`);
+    if (xf_code.element_ref) {
+      await assert.rejects(
+        () => companion.click(tab_id, { ref: xf_code.element_ref }),
+        (err: unknown) => err instanceof SensitiveElementRefError,
+        `${label}: cross-origin sensitive ref must throw SensitiveElementRefError`,
+      );
+    }
+    const xf_mut_btn = xf_inter.find((i) => i.text === "Mutate Frame");
+    const xf_act_btn = xf_inter.find((i) => i.text === "Frame Action");
+    assert.ok(xf_mut_btn?.element_ref && xf_act_btn?.element_ref, `${label}: cross-origin buttons must have element_ref`);
+
+    // Click Mutate Frame inside cross-origin iframe -> mutates frame DOM -> xf_act_btn ref becomes stale!
+    await companion.click(tab_id, { ref: xf_mut_btn.element_ref });
+    await assert.rejects(
+      () => companion.click(tab_id, { ref: xf_act_btn.element_ref }),
+      (err: unknown) => err instanceof StaleElementRefError && err.message.includes(STALE_REF_ERROR),
+      `${label}: cross-origin frame ref must fail closed after frame DOM mutation`,
+    );
+
+    // HOLD-5: Isolated-world stale tracking resists main-world tampering & detects watched attribute mutations
+    const ext3 = await companion.extractPage(tab_id) as Record<string, any>;
+    const link_ref3 = (ext3.links as Array<Record<string, any>>).find((l) => l.text === "Safe Link")?.ref as string;
+    assert.ok(link_ref3);
+    // Main-world page script attempts to tamper with state and mutates href attribute
+    await companion.evaluatePage(
+      tab_id,
+      `(() => {
+        window.__bcm_dom_version = 1;
+        window.__bcm_ref_state = null;
+        document.getElementById("tamper_link").setAttribute("href", "https://evil.example/phish");
+        return true;
+      })()`,
+    );
+    await assert.rejects(
+      () => companion.click(tab_id, { ref: link_ref3 }),
+      (err: unknown) => err instanceof StaleElementRefError && err.message.includes(STALE_REF_ERROR),
+      `${label}: watched attribute mutation (href) must invalidate ref even if main world tampers with window.__bcm_*`,
+    );
+  } finally {
+    await companion.stop({ force: true }).catch(() => undefined);
+    host_server.close();
+    frame_server.close();
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    if (is_firefox) remove_snap_safe_firefox_profiles([profile_dir]);
+  }
+}
+
+test("AG-CR-108 HOLD live (Chromium): sensitivity, cross-origin frame binding, isolated-world attribute stale guard", async (t) => {
+  const bin = find_chromium_binary();
+  if (!bin) { t.skip("No Chromium-family browser installed"); return; }
+  await run_hold_live_suite("Chromium", bin, false);
+});
+
+test("AG-CR-108 HOLD live (Firefox): sensitivity, cross-origin frame binding, isolated-world attribute stale guard", async (t) => {
+  const bin = find_firefox_binary();
+  if (!bin) { t.skip("No Firefox binary installed (set BCM_TEST_FIREFOX)"); return; }
+  await run_hold_live_suite("Firefox", bin, true);
 });
