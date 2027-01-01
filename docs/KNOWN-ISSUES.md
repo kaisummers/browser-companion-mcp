@@ -42,6 +42,9 @@ These test failures are intermittent and have also appeared on staging. They do 
 - **Personal-browser access:** access granted to tabs in your own browser is lost to the companion if it restarts. The grant remains until it expires or you revoke it from the extension popup.
 - **Dependency:** the `zod` advisory GHSA-mrhx-c7xc-m3w5 is pre-existing and its upgrade is tracked separately.
 - **Recording export:** GIF and MP4 export of recordings is deferred to a later release.
+<!-- known-issue: replay-redirect-origin -->
+- **Replay scripts (!15):** replay steps can follow a redirect to an origin other than the one the script started on. Only replay scripts on pages you trust.
+<!-- /known-issue: replay-redirect-origin -->
 
 ## Automation summary
 
