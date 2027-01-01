@@ -2,6 +2,11 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
+## [Unreleased] - AG-INC-053
+
+### Fixed
+- `launch_browser` rejects unsupported browsers, such as Safari, with an error listing the supported browsers. It reuses a running browser only when it matches the requested browser. If a different browser's binary path is requested, it returns an error instead of silently using the running browser (AG-INC-053).
+
 ## [Unreleased] - AG-CR-243
 
 ### Changed
