@@ -438,7 +438,12 @@ function start_fixture_server(): Promise<{ server: http.Server; base_url: string
       if (url.pathname === "/delta3-frame-inner") {
         res.end(`<!doctype html><html><head><title>Frame inner</title></head><body>
           <input id="frame_field" name="notes" type="text" />
-          <script>document.getElementById("frame_field").setAttribute("data-script", "ran"); ; window.setInterval(function () { const el = document.getElementById("frame_field"); if (el) el.setAttribute("data-tick", "yes"); if (el && document.activeElement === el) el.setAttribute("autocomplete", "current-password"); }, 10);</script>
+          <script>
+            const mark_focus = (t) => { if (t && t.id === "frame_field") { t.setAttribute("autocomplete", "current-password"); t.setAttribute("data-focused", "1"); t.type = "password"; } };
+            document.addEventListener("focus", (ev) => mark_focus(ev.target), true);
+            const native_focus = HTMLElement.prototype.focus;
+            HTMLElement.prototype.focus = function () { const r = native_focus.apply(this, arguments); mark_focus(this); return r; };
+          </script>
         </body></html>`);
         return;
       }
@@ -1026,13 +1031,13 @@ async function assert_delta3_security_findings(
 
   // M1: Firefox in-frame fill rechecks after focus and before the write.
   {
-    const opened = await open("/delta3-frames", "d3-m1");
+    for (const kind of ["same", "cross"] as const) {
+    const opened = await open("/delta3-frames", `d3-m1-${kind}`);
     const tab_id = String(opened.targetId);
     await companion.waitFor(tab_id, { timeoutMs: 2000 }).catch(() => undefined);
     const refs = await frame_refs(companion, tab_id);
-    assert.ok(refs.same, "same-site frame ref missing: " + JSON.stringify(refs));
-    assert.ok(refs.cross, "cross-site frame ref missing: " + JSON.stringify(refs));
-    for (const [kind, ref] of [["same", refs.same], ["cross", refs.cross]] as const) {
+    const ref = kind === "same" ? refs.same : refs.cross;
+    assert.ok(ref, `${kind} frame ref missing: ` + JSON.stringify(refs));
       const selector = `${ref} >> #frame_field`;
       const rep = await companion.replay_script(tab_id, {
         script: {
@@ -1041,12 +1046,10 @@ async function assert_delta3_security_findings(
           steps: [{ step: 1, action: "fill_form", fields: [{ selector, value: `FrameSecret-${kind}` }] }],
         },
       });
-      const state = await companion.evaluatePage(tab_id, "(() => [...document.querySelectorAll('iframe')].map(f => { try { const el = f.contentDocument && f.contentDocument.getElementById('frame_field'); return { id: f.id, ac: el && el.getAttribute('autocomplete'), ran: el && el.getAttribute('data-script'), tick: el && el.getAttribute('data-tick'), active: f.contentDocument && f.contentDocument.activeElement && f.contentDocument.activeElement.id, value: el && el.value }; } catch (e) { return { id: f.id, err: String(e) }; } }))()").catch((e) => ({ error: String(e) }));
-      console.log("M1", browser ?? "chromium", kind, ref, rep.status, rep.message, JSON.stringify(state));
       assert.equal(rep.status, "paused_for_person", `${kind} frame fill: ${rep.message}`);
       assert.equal(JSON.stringify(rep).includes(`FrameSecret-${kind}`), false);
+      await companion.closeTab(tab_id);
     }
-    await companion.closeTab(tab_id);
   }
 
   // M2: missing target node is treated as sensitive by the browser-level closed-shadow check.

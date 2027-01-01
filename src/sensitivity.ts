@@ -150,6 +150,9 @@ export const SENSITIVE_ELEMENT_CLASSIFIER_JS = String.raw`
       if (el && el[bcm_ever_password_mark] === true) return true;
     } catch {}
     try {
+      if (el && typeof el.getAttribute === "function" && el.getAttribute("data-bcm-ever-password") === "1") return true;
+    } catch {}
+    try {
       if (bcm_ever_password_els?.has(el)) return true;
     } catch {}
     return false;
@@ -216,9 +219,18 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
     try { type = String(native_get_attribute.call(el, "type") || "").toLowerCase(); } catch { return; }
     if (type !== "password") return;
     try {
-      if (el[mark] === true) return;
-      Object.defineProperty(el, mark, { value: true, configurable: false, enumerable: false, writable: false });
+      if (el[mark] !== true) {
+        Object.defineProperty(el, mark, { value: true, configurable: false, enumerable: false, writable: false });
+      }
     } catch {}
+    try {
+      if (native_get_attribute.call(el, "data-bcm-ever-password") !== "1") {
+        Element.prototype.setAttribute.call(el, "data-bcm-ever-password", "1");
+      }
+    } catch {}
+  };
+  const mark_if_currently_password = (el) => {
+    try { mark_if_password(el); } catch {}
   };
   const scan = (root) => {
     if (!root) return;
@@ -246,6 +258,44 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
       return sr;
     };
   } catch {}
+
+  const hook_type_changes = (win) => {
+    try {
+      const input_proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
+      if (input_proto && !input_proto[installed]) {
+        const desc = Object.getOwnPropertyDescriptor(input_proto, "type");
+        if (desc && desc.set && desc.get) {
+          Object.defineProperty(input_proto, "type", {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get() { return desc.get.call(this); },
+            set(v) {
+              mark_if_currently_password(this);
+              return desc.set.call(this, v);
+            },
+          });
+        }
+        try { Object.defineProperty(input_proto, installed, { value: true, configurable: false }); } catch {}
+      }
+      const el_proto = win.Element && win.Element.prototype;
+      if (el_proto && !el_proto[Symbol.for("bcm.ever_password_attr_hook")]) {
+        const native_set = el_proto.setAttribute;
+        const native_remove = el_proto.removeAttribute;
+        el_proto.setAttribute = function(name, value) {
+          if (String(name).toLowerCase() === "type") mark_if_currently_password(this);
+          return native_set.call(this, name, value);
+        };
+        el_proto.removeAttribute = function(name) {
+          if (String(name).toLowerCase() === "type") mark_if_currently_password(this);
+          if (String(name).toLowerCase() === "data-bcm-ever-password") {
+            try { if (this[mark] === true) return; } catch {}
+          }
+          return native_remove.call(this, name);
+        };
+        try { Object.defineProperty(el_proto, Symbol.for("bcm.ever_password_attr_hook"), { value: true, configurable: false }); } catch {}
+      }
+    } catch {}
+  };
   const install_frame = (win) => {
     if (!win) return;
     try {
@@ -263,6 +313,7 @@ export const EVER_PASSWORD_WATCH_SCRIPT = String.raw`
           };
         }
       }
+      hook_type_changes(win);
       observe(doc);
       const frames = doc.querySelectorAll ? doc.querySelectorAll("iframe, frame") : [];
       for (const fr of frames) {

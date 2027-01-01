@@ -5569,33 +5569,26 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
     // Text-like fields: select-all + type with real key events, then read back.
     const text = String(wanted ?? "");
     const xfill = typeof info.ref === "string" && this.isBidi(h) ? /^xframe=([^\s]+) >> /.exec(info.ref) : null;
-    if (xfill) {
-      // Firefox: key events do not reach framed fields reliably; set the value inside the frame instead.
+    const same_site_direct = typeof info.ref === "string" && this.isBidi(h) && /^frame=/.test(info.ref);
+    if (xfill || same_site_direct) {
+      // Firefox in-frame fill: focus, classify, and write in one synchronous page turn.
       const frame_id = xfill ? xfill[1] : undefined;
       const local_ref = xfill ? String(info.ref).replace(/^xframe=[^\s]+ >> /, "") : String(info.ref ?? f.selector ?? "");
-      const recheck_frame_fill = async (): Promise<void> => {
-        const live = await this.check_target_sensitivity(h, sid(), id, f.selector ?? String(info.ref ?? ""), f.label);
-        if (live.sensitive) {
-          if (abort_if_sensitive) throw new SensitiveTargetError(live.reason);
-          base.sensitive = true;
-        }
-        if (await this.has_closed_shadow_root(h, sid(), f.selector ?? String(info.ref ?? ""), f.label)) {
-          if (abort_if_sensitive) throw new SensitiveTargetError("closed-shadow-root");
-          base.sensitive = true;
-        }
-      };
-      await this.evalInFrame(h, sid(), frame_id, withHelpers(`
+      if (await this.has_closed_shadow_root(h, sid(), f.selector ?? String(info.ref ?? ""), f.label)) {
+        if (abort_if_sensitive) throw new SensitiveTargetError("closed-shadow-root");
+        base.sensitive = true;
+      }
+      const wrote = await this.evalInFrame<{ paused?: boolean; written?: boolean; reason?: string }>(h, sid(), frame_id, withHelpers(`
+${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   let f; try { f = bcmFind(${jsString(local_ref)}); } catch { f = null; }
-  if (!f) return false;
-  try { f.el.focus(); } catch {}
-  return true;`)).catch(() => undefined);
-      await recheck_frame_fill();
-      await recheck_frame_fill();
-      await this.evalInFrame(h, sid(), frame_id, withHelpers(`
-  let f; try { f = bcmFind(${jsString(local_ref)}); } catch { f = null; }
-  if (!f) return false;
-  const el = f.el; const v = ${jsString(text)};
+  if (!f || !f.el) return { paused: true, reason: "target-not-found" };
+  const el = f.el;
   try { el.focus(); } catch {}
+  const verdict = bcm_classify_sensitive_element(el);
+  let marked = false;
+  try { marked = el[Symbol.for("bcm.ever_password")] === true || el.getAttribute("data-bcm-ever-password") === "1"; } catch {}
+  if (verdict.sensitive || marked) return { paused: true, reason: verdict.reason || "password-field" };
+  const v = ${jsString(text)};
   if (el.isContentEditable) { el.textContent = v; }
   else {
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -5604,7 +5597,11 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
   }
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-  return true;`));
+  return { written: true };`));
+      if (!wrote || wrote.paused) {
+        if (abort_if_sensitive) throw new SensitiveTargetError(wrote?.reason || "sensitive-field");
+        return { ...base, sensitive: true, status: "paused_for_person", reason: wrote?.reason || "sensitive-field" };
+      }
       await sleep(80);
       const rb = await this.readBackField(h, id, info.ref).catch(() => undefined);
       if (!rb || !rb.found) return { ...base, status: "rejected", reason: "Field disappeared after setting." };
@@ -5642,7 +5639,7 @@ ${SENSITIVE_ELEMENT_CLASSIFIER_JS}
       // Typing replaces the selection; for date-like inputs type digits directly.
       const chars = Array.from(text);
       for (let idx = 0; idx < chars.length; idx++) {
-        if (abort_if_sensitive && idx > 0) {
+        if (abort_if_sensitive) {
           const live_sens = await this.check_target_sensitivity(h, sid(), id);
           if (live_sens.sensitive) throw new SensitiveTargetError(live_sens.reason);
         }
