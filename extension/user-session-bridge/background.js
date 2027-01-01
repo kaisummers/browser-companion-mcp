@@ -169,14 +169,15 @@ function detect_sensitive_url(raw_url) {
   } catch {
     return null;
   }
-  const host = u.hostname.toLowerCase();
+  const parsed_host = u.hostname.toLowerCase();
+  const host = parsed_host.endsWith(".") ? parsed_host.slice(0, -1) : parsed_host;
   const pathname = u.pathname.toLowerCase();
   if (host === "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com") || pathname.includes("/cdn-cgi/access")) return "cloudflare-access";
   if (host === "challenges.cloudflare.com" || pathname.includes("/cdn-cgi/challenge-platform")) return "turnstile";
   if (
     host === "hcaptcha.com" || host.endsWith(".hcaptcha.com") ||
     host === "recaptcha.net" || host.endsWith(".recaptcha.net") ||
-    (host.endsWith("google.com") && pathname.startsWith("/recaptcha"))
+    ((host === "google.com" || host.endsWith(".google.com")) && pathname.startsWith("/recaptcha"))
   ) return "captcha";
   if (
     KNOWN_IDP_HOSTS.has(host) ||
@@ -211,30 +212,136 @@ function extract_allowed_origin(raw_url) {
   return parsed.origin;
 }
 
+/** H5: Canonical form of a --deny-sites rule; throws when the rule cannot be made canonical. */
+function canonical_deny_rule(raw_rule) {
+  const fail = (reason) => {
+    let shown = typeof raw_rule === "string" ? raw_rule.trim() : String(typeof raw_rule);
+    const userinfo_end = [...shown.matchAll(/@|%(?:25)*40|%25/gi)].reduce((end, match) => (match.index ?? 0) + match[0].length, 0);
+    if (userinfo_end > 0) shown = shown.slice(userinfo_end);
+    const query = shown.indexOf("?");
+    if (query >= 0) shown = shown.slice(0, query);
+    throw new Error("Invalid --deny-sites rule: " + JSON.stringify(shown) + ": " + reason + ". Use a hostname, *.domain, or an HTTP(S) URL without user information.");
+  };
+  if (typeof raw_rule !== "string")
+    return fail("expected a string");
+  const rule = raw_rule.trim().toLowerCase();
+  if (!rule)
+    return "";
+  const canonical_host = (value, scheme) => {
+    let decoded = value;
+    try {
+      decoded = decodeURIComponent(value);
+    }
+    catch {
+      return fail("invalid percent-encoding in the host");
+    }
+    const host_reason = () => {
+      if (!decoded) return "host is empty";
+      if (rule.includes("://") && !rule.startsWith("http://") && !rule.startsWith("https://")) return "unsupported URL scheme; use http:// or https://";
+      if (decoded.includes("@")) return "rules must not contain user information; remove the userinfo@ part and keep the host, for example change https://***@bank.com/ to https://bank.com/";
+      if (/[/\\?#]/.test(decoded)) return "host contains a path, query, fragment or encoded separator; put paths only after the host in an http:// or https:// URL";
+      if (decoded.includes("%")) return "host contains repeated or invalid percent-encoding";
+      if (!decoded.startsWith("[") && decoded.includes("*")) return "wildcards are only supported as a leading *.";
+      if (!decoded.startsWith("[") && decoded.includes(":")) return "host rules cannot include a port; use an http:// or https:// URL to specify a port";
+      return "host contains invalid characters or is not a valid hostname";
+    };
+    if (!decoded || /[\/\\?#@,\s%\u0000-\u001f\u007f]/.test(decoded))
+      return fail(host_reason());
+    if (!decoded.startsWith("[") && (decoded.match(/:/g) || []).length > 1)
+      decoded = "[" + decoded + "]";
+    const ipv6 = decoded.startsWith("[") && decoded.endsWith("]");
+    if (!ipv6 && /[:\[\]*]/.test(decoded))
+      return fail(host_reason());
+    let hostname;
+    try {
+      hostname = new URL(scheme + "//" + decoded).hostname.toLowerCase();
+    }
+    catch {
+      return fail(host_reason());
+    }
+    if (hostname.endsWith("."))
+      hostname = hostname.slice(0, -1);
+    if (!hostname || hostname.split(".").includes(""))
+      return fail("host contains an empty label");
+    return hostname;
+  };
+  if (rule.startsWith("http://") || rule.startsWith("https://")) {
+    const scheme_end = rule.indexOf("://") + 3;
+    const scheme = rule.slice(0, scheme_end);
+    const rest = rule.slice(scheme_end);
+    const boundary = rest.search(/[/?#]/);
+    const authority = boundary < 0 ? rest : rest.slice(0, boundary);
+    const suffix = boundary < 0 ? "" : rest.slice(boundary);
+    if (authority.includes("@"))
+      return fail("URL rules must not contain user information; remove the userinfo@ part and keep the host, for example change https://***@bank.com/ to https://bank.com/");
+    const parts = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(authority);
+    if (!parts)
+      return fail("URL authority is invalid; check the host and port");
+    const hostname = canonical_host(parts[1], scheme);
+    let port = "";
+    if (parts[2] !== undefined && parts[2] !== "") {
+      if (!/^\d+$/.test(parts[2]) || Number(parts[2]) > 65535)
+        return fail("invalid port");
+      const port_number = Number(parts[2]);
+      if (!((scheme === "http://" && port_number === 80) || (scheme === "https://" && port_number === 443))) {
+        port = ":" + String(port_number);
+      }
+    }
+    return scheme + hostname + port + suffix;
+  }
+  // Malformed wildcard rules retain their previous behaviour for now.
+  if (rule === "*" || (!rule.startsWith("*.") && rule.includes("*") && !rule.includes("://")))
+    return rule;
+  if (rule.startsWith("*.")) {
+    const suffix = rule.slice(2);
+    if (!suffix || suffix.includes("*"))
+      return rule;
+    return "*." + canonical_host(suffix, "https:");
+  }
+  return canonical_host(rule, "https:");
+}
 /** H5: Match URL against deny-sites entries (host + subdomains, *.domain suffix, or origin prefix). */
 function is_site_denied(raw_url) {
-  if (!deny_sites || deny_sites.length === 0) return false;
+  if (!deny_sites || deny_sites.length === 0)
+    return false;
   let parsed;
   try {
     parsed = new URL(raw_url);
-  } catch {
+  }
+  catch {
     return true;
   }
-  const host = parsed.hostname.toLowerCase();
+  // A name with one dot on the end is the same site, so both sides are compared without it.
+  const without_dot = (name) => (name.endsWith(".") ? name.slice(0, -1) : name);
+  const original_host = parsed.hostname.toLowerCase();
+  const host = without_dot(original_host);
+  if (original_host && (!host || host.split(".").includes("")))
+    return true;
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    parsed.username = "";
+    parsed.password = "";
+    if (parsed.hostname.endsWith("."))
+      parsed.hostname = host;
+  }
   const full = parsed.href.toLowerCase();
   for (const raw_rule of deny_sites) {
-    const rule = String(raw_rule || "").trim().toLowerCase();
-    if (!rule) continue;
+    let rule;
+    try {
+      rule = canonical_deny_rule(raw_rule);
+    }
+    catch {
+      return true;
+    }
+    if (!rule)
+      continue;
     if (rule.startsWith("http://") || rule.startsWith("https://")) {
-      if (full.startsWith(rule)) return true;
+      if (full.startsWith(rule))
+        return true;
       continue;
     }
-    if (rule.startsWith("*.")) {
-      const suffix = rule.slice(2);
-      if (host === suffix || host.endsWith("." + suffix)) return true;
-      continue;
-    }
-    if (host === rule || host.endsWith("." + rule)) return true;
+    const site = rule.startsWith("*.") ? without_dot(rule.slice(2)) : rule;
+    if (host === site || host.endsWith("." + site))
+      return true;
   }
   return false;
 }
@@ -277,8 +384,13 @@ async function reload_grants_from_session() {
   const stored = await chrome.storage.session.get(["pending_request", "granted_tabs", "deny_sites", "deny_sites_configured"]);
   pending_request = stored.pending_request || null;
   if (stored.deny_sites_configured === true) {
-    deny_sites = Array.isArray(stored.deny_sites) ? stored.deny_sites.map(String) : [];
-    deny_sites_configured = true;
+    try {
+      deny_sites = Array.isArray(stored.deny_sites) ? stored.deny_sites.map(canonical_deny_rule) : [];
+      deny_sites_configured = true;
+    } catch {
+      deny_sites = [];
+      deny_sites_configured = false;
+    }
   } else if (stored.deny_sites_configured === false) {
     deny_sites = [];
     deny_sites_configured = false;
@@ -633,8 +745,16 @@ async function handle_native_message(msg) {
       send_native({ type: "configure_ack", deny_sites_count: 0, policy_loaded: false });
       return;
     }
-    deny_sites = Array.isArray(msg.deny_sites) ? msg.deny_sites.map(String) : [];
-    deny_sites_configured = true;
+    try {
+      deny_sites = Array.isArray(msg.deny_sites) ? msg.deny_sites.map(canonical_deny_rule) : [];
+      deny_sites_configured = true;
+    } catch (error) {
+      deny_sites = [];
+      deny_sites_configured = false;
+      await persist_session_state();
+      send_native({ type: "configure_ack", deny_sites_count: 0, policy_loaded: false, error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
     await persist_session_state();
     send_native({ type: "configure_ack", deny_sites_count: deny_sites.length });
     return;
