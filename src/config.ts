@@ -68,7 +68,7 @@ export interface CompanionConfig {
   windows_pipe_holder?: boolean;
   /** AG-PRB-008 (0.5.0): optional explicit companion ID override (auto-persisted UUID v4 per profile dir when omitted). */
   companionId?: string;
-  /** AG-CR-111: startup-fixed, immutable tool group selection (default "all"). */
+  /** AG-CR-111: startup-fixed, immutable tool group selection (default "standard"; "all" is its old name). */
   readonly tool_groups?: ToolGroupSelection;
   /** AG-CR-140: single directory upload_file may read from. */
   upload_dir?: string;

@@ -176,7 +176,7 @@ test("browser_status reports the active tool groups and loaded tool count", asyn
 });
 
 test("unknown or empty group lists are rejected with the valid group names", () => {
-  assert.throws(() => loadConfig(parseArgs(["--tools", "core,nope"]), {}), /unknown tool group 'nope'.*Valid groups: core, forms, debug, display, network_mock, user_browser, all/);
+  assert.throws(() => loadConfig(parseArgs(["--tools", "core,nope"]), {}), /unknown tool group 'nope'.*Valid groups: core, forms, debug, display, network_mock, user_browser, standard/);
   assert.throws(() => loadConfig(parseArgs(["--tools", "core,nope"]), {}), /unknown tool group/);
   assert.throws(() => loadConfig({}, { BCM_TOOLS: "everything" }), /BCM_TOOLS names unknown tool group 'everything'/);
   assert.throws(() => loadConfig(parseArgs(["--tools", ""]), {}), /--tools is empty/);
@@ -259,7 +259,7 @@ test("the server process refuses an unknown --tools group at startup", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unknown tool group 'bogus'/);
   const help = spawnSync(process.execPath, [path.join(ROOT, "bin", "browser-companion-mcp"), "--help"], { encoding: "utf8", timeout: 20000 });
-  assert.match(help.stdout, /--tools <groups\|all>/);
+  assert.match(help.stdout, /--tools <groups\|standard>/);
 });
 
 test("restricted groups load only when named, and end_user_browser_session stays reachable", async () => {
@@ -328,5 +328,40 @@ test("disabled-tool refusals do not use SDK-internal request handlers", async ()
     assert.ok(listed.includes("click"));
   } finally {
     await mcp.close();
+  }
+});
+
+test("default standard and its old name all behave the same", async () => {
+  assert.deepEqual([...resolve_tool_groups(undefined, {}).groups], ["core", "forms", "debug", "display"]);
+  for (const suffix of ["", ",network_mock", ",user_browser", ",network_mock,user_browser"]) {
+    assert.deepEqual(
+      parse_tool_groups("standard" + suffix, "--tools", "cli"),
+      parse_tool_groups("all" + suffix, "--tools", "cli"),
+    );
+  }
+  for (const name of ["standard", "all"]) {
+    assert.deepEqual([...resolve_tool_groups(undefined, { BCM_TOOLS: name }).groups], ["core", "forms", "debug", "display"]);
+    assert.deepEqual([...resolve_tool_groups(undefined, { BROWSER_COMPANION_TOOLS: name }).groups], ["core", "forms", "debug", "display"]);
+  }
+  const connections = await Promise.all([connect([]), connect(["--tools", "standard"]), connect(["--tools", "all"])]);
+  try {
+    const base = await connections[0].definitions();
+    assert.equal(base.length, 39);
+    for (const mcp of connections) {
+      assert.deepEqual(await mcp.definitions(), base);
+      const names = await mcp.names();
+      assert.ok(names.includes("end_user_browser_session"));
+      for (const restricted of ["add_network_mock", "request_user_browser_session"]) {
+        assert.ok(!names.includes(restricted));
+        const refused = await mcp.call(restricted, {});
+        assert.equal(refused.isError, true);
+        assert.match(refused.text, /disabled by --tools configuration/);
+      }
+      const status = JSON.parse((await mcp.call("browser_status")).text) as { tool_groups: Record<string, unknown> };
+      assert.equal(status.tool_groups.standard, true);
+      assert.equal(status.tool_groups.all, true);
+    }
+  } finally {
+    for (const mcp of connections) await mcp.close();
   }
 });
