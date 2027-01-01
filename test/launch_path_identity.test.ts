@@ -18,6 +18,8 @@ import {
   type BrowserLaunchIdentity,
 } from "../src/browser_launch_identity.js";
 
+// These tests launch user-writable temporary browsers, which needs the operator opt-in.
+process.env.BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER = "1";
 const linux = { skip: process.platform !== "linux" && "Linux /proc identity verification" };
 const quote = (s: string): string => "'" + s.replace(/'/g, "'\\''") + "'";
 

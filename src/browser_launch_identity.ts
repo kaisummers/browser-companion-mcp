@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 interface FileIdentity {
@@ -16,12 +17,25 @@ interface AcceptedProcess extends FileIdentity {
 export interface BrowserLaunchIdentity extends FileIdentity {
   script_sha256?: string;
   accepted: AcceptedProcess[];
+  /**
+   * Firefox's ELF `firefox` launcher re-executes the sibling `firefox-bin`, which could be swapped after the
+   * launcher was verified. On Linux the verified `firefox-bin` is recorded here and executed directly instead.
+   */
+  direct_exec?: FileIdentity;
+  /**
+   * Random value placed in the launched process environment. Descendants inherit it, so after a mismatch kill
+   * the tree kill can also find double-fork descendants that were reparented away from the launched process.
+   */
+  launch_token?: string;
 }
 
 export const BROWSER_IDENTITY_ERROR = "Browser launch refused: executable identity changed or could not be verified";
 
+const BROWSER_REFUSAL_HINT =
+  " The operator can choose the browser with --browser <path> or BROWSER_COMPANION_BIN.";
+
 function identity_error(p: string): Error {
-  return new Error(BROWSER_IDENTITY_ERROR + " (" + p + ").");
+  return new Error(BROWSER_IDENTITY_ERROR + " (" + p + ")." + BROWSER_REFUSAL_HINT);
 }
 
 function find_command(name: string): string | undefined {
@@ -187,6 +201,128 @@ function wrapper_targets(script: string, content: string): string[] {
   return [...targets];
 }
 
+export const ALLOW_WRITABLE_BROWSER_ENV = "BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER";
+export const LAUNCH_TOKEN_ENV = "BCM_BROWSER_LAUNCH_TOKEN";
+export const PROFILE_TAINT_FILE = "browser-companion-profile-tainted";
+const POST_SPAWN_MARK = "after the browser process started";
+
+let writable_warning_logged = false;
+
+function writable_browser_allowed(): boolean {
+  const allowed = process.env[ALLOW_WRITABLE_BROWSER_ENV] === "1";
+  if (allowed && !writable_warning_logged) {
+    writable_warning_logged = true;
+    process.stderr.write(
+      "Warning: --allow-writable-browser / " + ALLOW_WRITABLE_BROWSER_ENV +
+      "=1 is set; browser binaries that this user can modify, or that sit in directories this user can modify, may be launched.\n",
+    );
+  }
+  return allowed;
+}
+
+function current_user_can_write(p: string): boolean {
+  try {
+    fs.accessSync(p, fs.constants.W_OK);
+    return true;
+  } catch { /* not writable through access(2) */ }
+  // Owner/mode fallback: the owner can chmod a file or directory it owns and then replace its contents.
+  const uid = process.getuid?.();
+  if (uid === undefined) return false;
+  if (uid === 0) return true;
+  try {
+    const st = fs.statSync(p);
+    if (st.uid === uid) return true;
+    const groups = new Set<number>([process.getgid?.() ?? -1, ...(process.getgroups?.() ?? [])]);
+    return groups.has(st.gid) && (st.mode & 0o020) !== 0;
+  } catch {
+    return true;
+  }
+}
+
+/** Refuse a file whose realpath, or any parent directory up to /, this user can modify. */
+export function check_browser_path_not_writable(p: string): void {
+  // macOS: off until tested on a Mac, because apps in /Applications are usually owned by the user.
+  if (process.platform === "darwin") return;
+  if (writable_browser_allowed()) return;
+  let current: string;
+  try {
+    current = fs.realpathSync.native(p);
+  } catch {
+    throw identity_error(p);
+  }
+  for (;;) {
+    if (current_user_can_write(current)) {
+      throw new Error(
+        BROWSER_IDENTITY_ERROR + " (" + p + "): " + current +
+        " can be modified by this user. Install the browser in a root-owned location, or have the operator start Browser Companion with --allow-writable-browser (env " +
+        ALLOW_WRITABLE_BROWSER_ENV + "=1)." + BROWSER_REFUSAL_HINT,
+      );
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
+function check_identity_paths_not_writable(identity: BrowserLaunchIdentity): void {
+  const paths = new Set<string>([identity.path]);
+  if (identity.direct_exec) paths.add(identity.direct_exec.path);
+  for (const candidate of identity.accepted) {
+    paths.add(candidate.path);
+    if (candidate.script_path) paths.add(candidate.script_path);
+  }
+  for (const p of paths) check_browser_path_not_writable(p);
+}
+
+/** Environment for a launch, carrying a fresh token used to find reparented descendants after a mismatch kill. */
+export function browser_launch_env(identity: BrowserLaunchIdentity, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  identity.launch_token = crypto.randomBytes(16).toString("hex");
+  return { ...base, [LAUNCH_TOKEN_ENV]: identity.launch_token };
+}
+
+function is_temp_profile(profile_dir: string): boolean {
+  const resolved = path.resolve(profile_dir);
+  const roots = [os.tmpdir(), "/tmp", "/var/tmp"].map((r) => {
+    try { return fs.realpathSync.native(r); } catch { return path.resolve(r); }
+  });
+  let real = resolved;
+  try { real = fs.realpathSync.native(resolved); } catch { /* profile may already be gone */ }
+  return roots.some((root) => resolved.startsWith(root + path.sep) || real.startsWith(root + path.sep));
+}
+
+function profile_tainted_error(profile_dir: string): Error {
+  return new Error(
+    "Browser profile " + profile_dir + " is tainted: an earlier launch was stopped because the started process was not the authorized browser, " +
+    "so the profile may have been exposed. It will not be reused. The operator must check it and remove the profile directory, or remove " +
+    path.join(profile_dir, PROFILE_TAINT_FILE) + ", before launching again.",
+  );
+}
+
+export function check_profile_not_tainted(profile_dir: string): void {
+  if (fs.existsSync(path.join(profile_dir, PROFILE_TAINT_FILE))) throw profile_tainted_error(profile_dir);
+}
+
+/** After a mismatch kill: delete a temp profile; mark a persistent profile tainted and fail with a warning. */
+export function taint_profile_after_mismatch(profile_dir: string, err: unknown): never {
+  const message = err instanceof Error ? err.message : String(err);
+  if (is_temp_profile(profile_dir)) {
+    fs.rmSync(profile_dir, { recursive: true, force: true });
+    throw new Error(message + " The temporary profile " + profile_dir + " may have been exposed and was deleted.");
+  }
+  try {
+    fs.mkdirSync(profile_dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(profile_dir, PROFILE_TAINT_FILE), new Date().toISOString() + "\n", { mode: 0o600 });
+  } catch { /* the warning below still fails the launch */ }
+  throw new Error(
+    message + " Warning: the profile " + profile_dir + " may have been exposed and is now tainted; it will not be reused. " +
+    "The operator must check it and remove the profile directory, or remove " + path.join(profile_dir, PROFILE_TAINT_FILE) + ", before launching again.",
+  );
+}
+
+export function is_post_spawn_identity_error(err: unknown): boolean {
+  return is_browser_identity_error(err) && (err instanceof Error ? err.message : String(err)).includes(POST_SPAWN_MARK);
+}
+
 export function capture_browser_launch_identity(p: string): BrowserLaunchIdentity {
   try {
     const root = read_binary(p);
@@ -281,29 +417,48 @@ export function capture_browser_launch_identity(p: string): BrowserLaunchIdentit
     };
 
     if (process.platform === "linux") collect(root.identity.path, 0);
-    return {
+    let direct_exec: FileIdentity | undefined;
+    if (
+      process.platform === "linux" &&
+      root.content.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) &&
+      /^firefox(?:-esr|-beta|-nightly|-developer-edition|-devedition)?$/i.test(path.basename(root.identity.path)) &&
+      is_executable(root.identity.path + "-bin")
+    ) {
+      direct_exec = read_binary(root.identity.path + "-bin").identity;
+    }
+    const identity_result: BrowserLaunchIdentity = {
       ...root.identity,
       ...(process.platform === "linux" && shebang(root.content)
         ? { script_sha256: crypto.createHash("sha256").update(root.content).digest("hex") }
         : {}),
-      accepted,
+      // With direct exec the launcher never runs, so only firefox-bin itself is an accepted process image.
+      accepted: direct_exec ? [{ ...direct_exec }] : accepted,
+      ...(direct_exec ? { direct_exec } : {}),
     };
+    check_identity_paths_not_writable(identity_result);
+    return identity_result;
   } catch (err) {
     if (err instanceof Error && err.message.startsWith(BROWSER_IDENTITY_ERROR)) throw err;
     throw identity_error(p);
   }
 }
 
+/** Path to execute: the verified firefox-bin when the authorized binary is Firefox's launcher, else the authorized realpath. */
+export function browser_spawn_path(identity: BrowserLaunchIdentity): string {
+  return identity.direct_exec?.path ?? identity.path;
+}
+
 export function check_browser_before_spawn(identity: BrowserLaunchIdentity, spawn_path: string): void {
   try {
+    const expected = identity.direct_exec ?? identity;
     const real = fs.realpathSync.native(spawn_path);
     const st = fs.statSync(real, { bigint: true });
     if (
       !st.isFile() ||
-      spawn_path !== identity.path ||
-      real !== identity.path ||
-      String(st.dev) !== identity.dev ||
-      String(st.ino) !== identity.ino
+      spawn_path !== expected.path ||
+      real !== expected.path ||
+      String(st.dev) !== expected.dev ||
+      String(st.ino) !== expected.ino
     ) throw identity_error(identity.path);
     if (identity.script_sha256) {
       const current = read_binary(real);
@@ -316,8 +471,102 @@ export function check_browser_before_spawn(identity: BrowserLaunchIdentity, spaw
   } catch {
     throw identity_error(identity.path);
   }
+  check_identity_paths_not_writable(identity);
 }
 
+function process_start_time(pid: number): string | undefined {
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  } catch {
+    return undefined;
+  }
+}
+
+function child_pids(pid: number): number[] {
+  const children: number[] = [];
+  let tasks: string[] = [];
+  try { tasks = fs.readdirSync("/proc/" + pid + "/task"); } catch { return children; }
+  for (const task of tasks) {
+    try {
+      for (const part of fs.readFileSync("/proc/" + pid + "/task/" + task + "/children", "utf8").trim().split(/\s+/)) {
+        const child = Number(part);
+        if (Number.isInteger(child) && child > 1) children.push(child);
+      }
+    } catch { /* thread exited */ }
+  }
+  return children;
+}
+
+/** Collect pid and every descendant, including children that called setsid, keyed by start time against PID reuse. */
+function collect_process_tree(root: number, tree: Map<number, string | undefined>): void {
+  const stack = [root];
+  while (stack.length > 0) {
+    const pid = stack.pop()!;
+    if (tree.has(pid)) continue;
+    const start = process_start_time(pid);
+    if (start === undefined) continue;
+    tree.set(pid, start);
+    stack.push(...child_pids(pid));
+  }
+}
+
+function signal_process_tree(tree: Map<number, string | undefined>, signal: NodeJS.Signals): void {
+  for (const [pid, start] of tree) {
+    if (process_start_time(pid) !== start) continue;
+    try { process.kill(pid, signal); } catch { /* already exited */ }
+  }
+}
+
+/**
+ * Kill a launched browser and its whole descendant tree. Descendants are recorded through
+ * /proc/<pid>/task/<tid>/children before anything is killed, then frozen with SIGSTOP and rescanned so a
+ * grandchild that called setsid (and so left the process group) cannot escape or fork further.
+ */
+function token_pids(token: string): number[] {
+  const needle = Buffer.from(LAUNCH_TOKEN_ENV + "=" + token);
+  const found: number[] = [];
+  let names: string[] = [];
+  try { names = fs.readdirSync("/proc"); } catch { return found; }
+  for (const name of names) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try {
+      if (fs.readFileSync("/proc/" + name + "/environ").includes(needle)) found.push(Number(name));
+    } catch { /* exited or not ours */ }
+  }
+  return found;
+}
+
+export function kill_browser_process_tree(pid: number, launch_token?: string): void {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform === "linux") {
+    const tree = new Map<number, string | undefined>();
+    collect_process_tree(pid, tree);
+    // A double-fork descendant whose intermediate parent already exited is reparented, so it is found by the launch token.
+    const add_token_pids = (): void => {
+      if (!launch_token) return;
+      for (const found of token_pids(launch_token)) {
+        if (!tree.has(found)) tree.set(found, process_start_time(found));
+      }
+    };
+    add_token_pids();
+    for (let round = 0; round < 10; round++) {
+      signal_process_tree(tree, "SIGSTOP");
+      const before = tree.size;
+      for (const known of [...tree.keys()]) collect_process_tree(known, tree);
+      add_token_pids();
+      if (tree.size === before) break;
+    }
+    signal_process_tree(tree, "SIGKILL");
+  }
+  try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
+  try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
+}
+
+/**
+ * Post-spawn identity check. Linux only: it reads /proc/<pid>/exe. On Windows and macOS this is a no-op,
+ * and only the pre-spawn realpath and device/inode check applies.
+ */
 export function verify_spawned_browser(pid: number, identity: BrowserLaunchIdentity): void {
   if (process.platform !== "linux") return;
   // A wrapper can replace its own image between reading exe and reading cmdline; retry a short, bounded number of times.
@@ -340,9 +589,8 @@ export function verify_spawned_browser(pid: number, identity: BrowserLaunchIdent
       // Missing or unreadable /proc data fails closed below.
     }
   }
-  try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
-  try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
-  throw identity_error(identity.path);
+  kill_browser_process_tree(pid, identity.launch_token);
+  throw new Error(BROWSER_IDENTITY_ERROR + " (" + identity.path + ") " + POST_SPAWN_MARK + ".");
 }
 
 export function is_browser_identity_error(err: unknown): boolean {

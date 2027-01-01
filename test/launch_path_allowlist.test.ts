@@ -7,6 +7,8 @@ import { BrowserManager, type BrowserHandle } from "../src/browser.js";
 import { Companion } from "../src/companion.js";
 import { loadConfig, type BrowserKey } from "../src/config.js";
 import { browserKeyFromBinary } from "../src/discovery.js";
+// These tests use user-writable temporary browser files, which needs the operator opt-in.
+process.env.BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER = "1";
 
 function fixture(t: { after: (fn: () => void | Promise<void>) => void }, kind: "chrome" | "custom" = "chrome") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcm-launch-path-allowlist-"));

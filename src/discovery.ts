@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey, LOOPBACK } from "./config.js";
 import { find_on_path, is_safe_browser_path } from "./platform_parity.js";
-import { capture_browser_launch_identity, check_browser_before_spawn, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
+import { browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
 export { BROWSER_FAMILIES, type BrowserFamily, type BrowserKey };
 
 export interface BrowserBinary {
@@ -361,7 +361,9 @@ export function authorize_browser_path(
   let key: BrowserKey | undefined;
   if (configured && canonical(configured) === target) {
     trusted_path = findBrowserBinary(configured).path;
-    key = browserKeyFromBinary(path.basename(target));
+    // Classify by the full canonical path so directory rules (for example <dir>/chromium/chrome) still apply;
+    // the configured symlink's own name never decides the family.
+    key = browserKeyFromBinary(target);
   } else {
     const candidates: InstalledBrowserInfo[] = [
       ...detected,
@@ -383,7 +385,7 @@ export function authorize_browser_path(
   if (identity.path !== target || identity.dev !== String(initial_identity.dev) || identity.ino !== String(initial_identity.ino)) {
     return refuse("Browser " + label + " changed during authorization and is not permitted");
   }
-  check_browser_before_spawn(identity, target);
+  check_browser_before_spawn(identity, browser_spawn_path(identity));
   on_authorized?.(identity);
   return target;
 }
