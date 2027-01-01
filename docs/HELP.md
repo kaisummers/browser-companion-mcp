@@ -64,6 +64,9 @@ the MCP server itself locks that tab (`privacyLocked: true`). While locked:
 - **No snooping:** Detection uses only URL metadata and strictly boolean DOM presence checks (never reading input values, page text, or screenshots).
 - **Automatic resume:** Once you finish signing in and navigate away from the sensitive page, the privacy lock clears and the assistant can resume helping on that tab.
 
+### Known limitation: human checks
+Cloudflare human verification and other human checks can refuse the companion browser because it is controlled by a program. This limitation appeared when the private control pipe was added. This remains unresolved. The companion does not hide automation. For these checks it returns: "This check often refuses a browser that a program controls. Open this address in your own browser." followed by the page address without credentials, query string or fragment. Open that address in your own browser. If the companion is using your own browser through the extension bridge, it returns: "This check is for a person. Complete it yourself, then ask me to carry on." without an address.
+
 ## Using multiple browsers (Chrome, Brave, Edge, Chromium, Firefox)
 
 By default, `browser-companion-mcp` enforces strict single-browser isolation: only your primary startup browser is allowed.
