@@ -3,14 +3,14 @@
   "name": "com.rippleweave/browser-companion-mcp",
   "title": "Browser Companion MCP",
   "description": "MCP server for dedicated local browsers: Chromium-family over CDP, and Firefox over WebDriver BiDi.",
-  "version": "0.5.0",
+  "version": "0.6.0-beta.1",
   "websiteUrl": "https://a.genticly.com/services/browser-companion-mcp",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "browser-companion-mcp",
-      "version": "0.5.0",
+      "version": "0.6.0-beta.1",
       "transport": {
         "type": "stdio"
       }

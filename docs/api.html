@@ -29,7 +29,7 @@
           </span>
           <span class="rw-bcm-wordmark-box rw-bcm-badge-anchor"><span class="rw-bcm-wm">Browser Companion <span class="rw-bcm-wm-accent">MCP</span></span><span class="rw-bcm-corner-badge">by rippleweave.com</span></span>
         </span>
-        <span class="badge"><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></span>
+        <span class="badge"><!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></span>
       </a>
       <button class="btn nav-burger" id="nav-btn" type="button" aria-expanded="false" aria-controls="doc-nav" aria-label="Open documentation menu">Menu <span aria-hidden="true">&#9662;</span></button>
       <nav id="doc-nav" aria-label="Documentation pages">
@@ -55,17 +55,17 @@
       <h1>Browser Companion MCP API &amp; Module Contracts</h1>
       <p>
         Kept separate from <a href="index.html">Getting Started</a>. This page documents both the
-        <strong>live <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code> MCP tool surface</strong> shipped today and the
+        <strong>live <code><!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></code> MCP tool surface</strong> shipped today and the
         <strong>locked RippleWeave / <code>a.genticly.com</code> family module API specification</strong>
         (Option B + <code>rippleweave_app_base</code>) for suite integration.
       </p>
       <div class="pill-row">
-        <span class="status-pill status-pill--live">Live Runtime: <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> &middot; <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP Tools &middot; e2ee_v1</span>
+        <span class="status-pill status-pill--live">Live Runtime: <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> &middot; <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP Tools &middot; e2ee_v1</span>
         <span class="status-pill status-pill--target">Locked Target Spec: Option B + rippleweave_app_base &middot; Pre-Release Gated</span>
       </div>
       <ul class="toc-list" aria-label="On this page">
         <li><a href="#live-vs-target">Live vs Target</a></li>
-        <li><a href="#live-mcp-tools">Live MCP Tools (<!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->)</a></li>
+        <li><a href="#live-mcp-tools">Live MCP Tools (<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->)</a></li>
         <li><a href="#family-module-model">Option B Module Descriptor</a></li>
         <li><a href="#api-scoping-headers">API Scoping &amp; Headers</a></li>
         <li><a href="#json-contracts">Strict JSON &amp; RFC 9457</a></li>
@@ -76,11 +76,11 @@
       <h2>1. Live Runtime vs Locked Family Target Specification</h2>
       <div class="callout callout--warn">
         <strong>Pre-release visibility gate &amp; truthfulness notice:</strong>
-        The current <code>browser-companion-mcp</code> <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code> binary exposes <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> local MCP tools over
+        The current <code>browser-companion-mcp</code> <code><!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></code> binary exposes <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> local MCP tools over
         <code>stdio</code>, loopback HTTP/SSE, and outbound <code>wss://</code> relay (<code>e2ee_v1</code>).
         The RippleWeave suite-level module descriptor, per-module DPoP (<code>app_id</code> + audience <code>aud</code>), <code>X-Org-Id</code>
         gateway scoping, and HPKE notify contracts below are the <strong>locked target architecture</strong> for
-        staging integration and are pre-release gated — they are not yet enforced by the standalone <code><!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --></code>
+        staging integration and are pre-release gated — they are not yet enforced by the standalone <code><!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --></code>
         local CLI binary.
       </div>
       <div class="table-wrap">
@@ -88,7 +88,7 @@
           <thead>
             <tr>
               <th>Surface</th>
-              <th>Live Today (<!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->)</th>
+              <th>Live Today (<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->)</th>
               <th>Locked Family Target (Staging-Gated)</th>
             </tr>
           </thead>
@@ -119,9 +119,9 @@
     </section>
 
     <section id="live-mcp-tools">
-      <h2>2. Live MCP Tool Surface (<!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->)</h2>
+      <h2>2. Live MCP Tool Surface (<!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->)</h2>
       <p>
-        The live MCP server registers <strong><!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> tools</strong> over the Model Context Protocol. All browser control
+        The live MCP server registers <strong><!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> tools</strong> over the Model Context Protocol. All browser control
         uses an isolated profile directory and strict tab ownership (the assistant can only read, drive, or close
         tabs it created with <code>open_tab</code>).
       </p>
@@ -306,7 +306,7 @@
   </main>
 
   <footer>
-    <span>Browser Companion MCP <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
+    <span>Browser Companion MCP <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> &middot; Published by <a href="https://kaisummers.com">kaisummers.com</a></span>
     <ul class="footer-links">
       <li><a href="index.html">Getting Started</a></li>
       <li><a href="security.html">Security &amp; Key Exchange</a></li>

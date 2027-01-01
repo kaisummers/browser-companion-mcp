@@ -9,7 +9,7 @@ import { upload_file_tool_description } from "./upload_guard.js";
 import { agentCallStore, headerValue, resolveAgentBrand } from "./agent-brand.js";
 import { DEFAULT_TOOL_GROUPS, apply_tool_group_filter, format_tool_groups_status, registered_tool_names, track_registered_tools } from "./tool_groups.js";
 
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0-beta.1";
 
 type ToolResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: boolean };
 

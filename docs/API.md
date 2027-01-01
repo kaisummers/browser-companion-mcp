@@ -17,7 +17,7 @@
 
 ---
 
-## 2. Live MCP Tool Surface (<!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> tools)
+## 2. Live MCP Tool Surface (<!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> tools)
 
 All tools operate inside an isolated browser profile with strict tab ownership (only tabs opened via `open_tab` can be read, driven, or closed).
 

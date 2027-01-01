@@ -1,6 +1,6 @@
 # Browser Companion MCP upgrade notes
 
-Browser Companion MCP by rippleweave.com. Current version: <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated -->. npm tag: <!-- bcm:generated:npm-tag -->beta<!-- /bcm:generated -->.
+Browser Companion MCP by rippleweave.com. Current version: <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated -->. npm tag: <!-- bcm:generated:npm-tag -->beta<!-- /bcm:generated -->.
 
 ## Install
 

@@ -1,6 +1,6 @@
 {
   "name": "browser-companion-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0-beta.1",
   "description": "MCP server for safe, tab-owned control of a dedicated local browser: Chromium-family browsers (Chrome, Brave, Edge, Chromium) over loopback CDP, and Firefox over WebDriver BiDi",
   "main": "dist/src/index.js",
   "scripts": {
@@ -54,7 +54,9 @@
     "extension",
     "gnome-extension",
     "server.json",
-    "schemas"
+    "schemas",
+    "!docs/design",
+    "!docs/TESTING-PLAYBOOK.md"
   ],
   "repository": {
     "type": "git",

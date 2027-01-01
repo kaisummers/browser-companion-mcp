@@ -1,12 +1,12 @@
 # AG-CR-243: pinned relay E2EE, always on
 
-Status: approved by Kai on 31 Dec 2026 at 17:30 (UK time), with one change from the earlier proposal: relay E2EE with a pinned peer key is **always on straight away**. There is no sunset period and no off switch.
+Status: approved on 31 Dec 2026 at 17:30 (UK time), with one change from the earlier proposal: relay E2EE with a pinned peer key is **always on straight away**. There is no sunset period and no off switch.
 
-This note records the companion-side behaviour built on `fix/ag-cr-243-relay-e2ee-pin` (MR !37) and the lasting companion identity key + local stdio client bridge approved by Kai on 31 Dec 2026 at 18:07 (UK time) and built on `feat/ag-cr-243-identity-key-bridge`.
+This note records the companion-side behaviour built on `fix/ag-cr-243-relay-e2ee-pin` (MR !37) and the lasting companion identity key + local stdio client bridge approved on 31 Dec 2026 at 18:07 (UK time) and built on `feat/ag-cr-243-identity-key-bridge`.
 
 ## 1. Decision, 31 Dec 2026
 
-Kai approved AG-CR-243 and replaced the sunset and off-switch proposal with always-on relay encryption:
+The approved change replaced the sunset and off-switch proposal with always-on relay encryption:
 
 - In relay mode, E2EE with a pinned peer key is mandatory.
 - There is no off switch. `--no-e2ee` is not a flag, and `BCM_E2EE=0` does not turn encryption off.
@@ -46,7 +46,7 @@ UX: show the fingerprint in grouped hex, say where it was read from, and require
 
 ## 4. Client bridge in this repository (approved 31 Dec 18:07, built)
 
-Approved by Kai on 31 Dec 2026 at 18:07 (UK time) alongside the lasting per-instance companion Ed25519 identity key, and implemented in `src/identity_key_store.ts`, `src/pin_store.ts`, `src/bridge.ts`, `src/relay.ts`, and `src/index.ts`.
+Approved on 31 Dec 2026 at 18:07 (UK time) alongside the lasting per-instance companion Ed25519 identity key, and implemented in `src/identity_key_store.ts`, `src/pin_store.ts`, `src/bridge.ts`, `src/relay.ts`, and `src/index.ts`.
 
 There is no relay client in this repository today. `E2eeSession` already supports `role: "client"`, including e2ee_v2 directional keys. That client role is used by tests. It can be reused by a bridge; it does not itself pin the companion key or speak MCP over stdio to an AI client.
 
@@ -92,7 +92,7 @@ Open questions:
 - (P) Flag name: `--pin` versus `--e2ee-companion-pubkey`. Safe default: `--pin`, accepting either the public key or the grouped fingerprint.
 - (P) Pin file location. Safe default: owner-only file under the instance data directory.
 - (P) Whether trust on first use is offered at all. Safe default: only with an explicit local confirm.
-- (P) Client repository if the bridge is not shipped here. Safe default: keep the proposal in this repository until Kai decides.
+- (P) Client repository if the bridge is not shipped here. Safe default: keep the proposal in this repository until a decision is made.
 - **Resolved (approved 31 Dec 18:07):** Persistent per-instance Ed25519 identity key stored in OS keyring or `0600`/`0700` file, signing per-session ephemeral X25519 keys (`e2ee_kx_v2`), rotated only via `rotate-identity --confirm`.
 - (P) Bridge client X25519 key persistence: stored per instance in an owner-only `0600` file (`bridge-client-key.json`) and printable via `bridge --print-client-pubkey` so the companion's `--e2ee-peer-pubkey` pin stays valid across bridge restarts.
 - (P) Pairing code prefix `bcm-pin-v1:` accepted by `--pin` alongside raw 43-char base64url Ed25519 pubkey and 64-hex SHA-256 fingerprint (with optional `sha256:` prefix, spaces, or colons).

@@ -160,6 +160,7 @@ function getting_started_html() {
 }
 
 const blocks = {
+  "human-check-introduced-version": () => "0.5.0",
   version: () => version,
   "npm-tag": () => tag,
   "install-spec": () => spec,

@@ -835,7 +835,7 @@ export class NativeMessagingHost implements UserSessionBridgeAdapter {
     this.input = options.input;
     this.output = options.output;
     this.manager = options.manager;
-    this.host_version = options.host_version ?? "0.5.0";
+    this.host_version = options.host_version ?? "0.6.0-beta.1";
   }
 
   start(): void {

@@ -1,6 +1,6 @@
 # Brand & Logo — Browser Companion MCP
 
-Locked logo: **Variant 2 · Guided Cursor**, locked by Kai Summers on 27 Dec 2026 (AG-CR-151). Synced to RippleWeave family logos **Final v20** (Card 4 — Browser Companion MCP, locked 27 Dec 2026 13:07 UTC).
+Browser Companion MCP uses the **Variant 2 · Guided Cursor** logo.
 
 Human-readable guide: [brand.html](brand.html). Canonical assets: [brand/browser-companion-mcp-mark.svg](brand/browser-companion-mcp-mark.svg) (animated) and [brand/browser-companion-mcp-favicon.svg](brand/browser-companion-mcp-favicon.svg) (resting pose for 16/24/32px).
 

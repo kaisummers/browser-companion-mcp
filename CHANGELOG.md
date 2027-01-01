@@ -2,12 +2,114 @@
 
 All notable changes to `browser-companion-mcp` are documented here.
 
-## [Unreleased] - AG-INC-053
+## [0.6.0-beta.1] - unreleased
+
+Beta release for npm's `beta` tag. Testers: `npx -y browser-companion-mcp@beta`. npm `latest` stays on `0.2.0`. See [known issues](docs/KNOWN-ISSUES.md) before installing, especially on Windows and macOS.
+
+### Upgrading to 0.6.0-beta.1
+
+The same notes are in the [upgrade guide](docs/release/beta1-upgrade.md) ([HTML version](docs/release/beta1-upgrade.html)).
+
+This upgrade changes which tools Browser Companion MCP offers when it starts, and what it saves when it records a script. If you are happy with the safer defaults, start the companion as usual without `--tools` and record your scripts as usual.
+
+#### Tool groups
+
+A tool group is a set of related tools that the AI assistant can use. The default group is now named `standard`, and `all` still works as an old name for `standard`. Neither one turns on the two hidden groups below, so `all` does not mean every tool.
+
+Five tools are hidden by default. Hidden tools don't appear in the assistant's tool list, and the companion refuses to run them.
+
+- **`network_mock`** lets the assistant pretend a website returned a different response, or block the website's requests, which is useful for testing. It hides three tools: `add_network_mock`, `list_network_mocks` and `clear_network_mocks`. It is hidden because fake or blocked responses change how a page behaves, and you could mistake those changes for what the real website does.
+- **`user_browser`** lets the assistant ask to use tabs in the operator's personal browser and, once the operator agrees, act on those tabs. It hides two tools: `request_user_browser_session` and `user_browser_tab_action`. It is hidden because a personal browser can contain signed-in accounts and private pages, so the operator should choose when to offer this access.
+
+`end_user_browser_session` is always available, whatever groups you choose, so the assistant can always end a session in a personal browser.
+
+##### Turn on a hidden group
+
+The operator chooses the groups when starting Browser Companion MCP. Add the `--tools` command-line option, followed by the groups, separated by commas. Include `standard` to keep the usual tools.
+
+To keep the usual tools and add simulated network responses:
+
+```bash
+npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock
+```
+
+To keep the usual tools and add access to the operator's personal browser:
+
+```bash
+npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,user_browser
+```
+
+To turn on both hidden groups:
+
+```bash
+npx -y browser-companion-mcp@0.6.0-beta.1 --tools standard,network_mock,user_browser
+```
+
+If your assistant starts the companion itself, add two items to its argument list: `"--tools"` and, for example, `"standard,network_mock"`. If you use only `--tools network_mock` or `--tools user_browser`, the standard tools are not loaded.
+
+The choice is fixed when the companion starts. Restart it to change the groups, and remove the option to return to the default. You can also set the `BCM_TOOLS` environment variable to the same comma-separated list. `--tools` takes priority over that variable.
+
+#### Replay recording
+
+A recording saves browser actions as a script that the companion can repeat later. By default, anything typed during a recording is left out of the saved script. Typed text is saved only if you start the recording with `record_script` and set `keep_typed_text: true`. Before sharing a recording that keeps typed text, check what it contains.
+
+Boxes we recognise as private, and boxes we can't be sure about, are left out. No check is perfect, so read a recording before you share it.
+
+On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves. Form filling now hides what it typed more often than before.
+
+### Included (from staging `c9323950`)
+
+**Relay and encryption**
+- **Breaking change:** relay mode always uses end-to-end encryption with a pinned client key, with no off switch. Set `--e2ee-peer-pubkey <client-pubkey>` or `BCM_E2EE_PEER_PUBKEY`, and remove `BCM_E2EE=0` if it is set. Local stdio and HTTP are unchanged.
+- **Lasting identity key and pinned bridge:** each companion keeps an Ed25519 identity key, in the OS keyring when available. `browser-companion-mcp bridge` connects local MCP clients through the relay and checks that key. A mismatch fails closed.
+- **Relay key store:** per-instance Linux Secret Service storage, with a lock check that does not prompt, command timeouts and absolute command paths.
+- **E2EE v2:** separate keys for each direction and replay protection. Legacy `e2ee_v1` is deprecated; (P) support ends on 31 March 2027.
+- Relay requests from different agents are isolated. Relay waits are capped and HTTP session cleanup is hardened.
+
+**Privacy**
+- The privacy lock is enforced for dialogs and viewport changes, and brief appearances of password fields are detected.
+- `upload_file` is confined to one allowed directory.
+
+**New tools**
+- `find_element` finds elements by description, and `screenshot_tab` can capture a zoomed region. GIF and MP4 export are deferred.
+- `set_emulation` sets location, time zone, language, colour scheme, reduced motion and offline mode per tab.
+- `add_network_mock`, `list_network_mocks` and `clear_network_mocks` mock or block requests per tab.
+- Opt-in access to granted tabs in your own browser with `request_user_browser_session`, `user_browser_tab_action` and `end_user_browser_session`. Each companion's user-session connection is isolated, and grant status is reported live.
+- The cursor and hand-over banner show the controlling agent's icon.
+
+**Platforms and fixes**
+- **Windows pipe holder is opt-in:** `--windows-pipe-holder` or `BCM_WINDOWS_PIPE_HOLDER=1`. Off by default.
+- Windows uses a randomly chosen loopback debugging port by default, and Windows and macOS process and path handling were improved.
+- Firefox WebDriver BiDi fixes for geolocation, console capture, viewport and empty browsers.
+- Foreground windows on GNOME Wayland are raised through GNOME Focus Helper v6, and an outdated helper is reported.
+- Console capture in companion-launched windows is lazy: it turns on only when console logs are requested on an unlocked tab.
+- The bundled extensions and their version checks are packaged together. The bundled browser extensions remain at version `0.5.0` (P).
+- Documentation and branding updates.
+
+### Additional changes in this release
+
+- **Browser reuse:** `launch_browser` reuses a running browser only when it matches the requested browser, and rejects unsupported browsers such as Safari.
+- **Tool groups:** `--tools` chooses which tool groups load at startup. The default group is `standard`. Restricted `network_mock` and `user_browser` groups load only when named. Legacy tool registration is disallowed.
+- **Firefox tests:** fixes Firefox geolocation revocation and the dialog privacy test.
+- **Generated documentation:** a release manifest built from the server supplies versions, tool counts and installation details in the documentation and registry metadata.
+- **Verification pages and GNOME focus:** verification pages get no labels, and GNOME Focus Helper improves priority windows on GNOME Wayland.
+- **Browser and host checks:** the launcher refuses to reuse a different browser, privacy checks handle trailing DNS dots, and invalid `--deny-sites` rules stop startup with an error naming the rule.
+- **Closed shadow roots:** the privacy lock reads a browser-side snapshot, including closed shadow roots, before content tools run.
+- **Launch path allowlist:** `launch_browser` accepts only allowed installed browsers or the binary configured by the operator. Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
+- **Replayable scripts:** `record_script` and `replay_script` save and repeat browser actions as JSON scripts.
+
+### Known limitations
+
+- **Human checks:** unresolved. This limitation came in with 0.5.0, when the private control pipe was added. Chrome and Brave report that the browser is controlled by a program when started with the control pipe. The companion does not hide automation. "This check often refuses a browser that a program controls. Open this address in your own browser."
+- Writable browsers are not supported in beta.1. The `--allow-writable-browser` flag and the `BROWSER_COMPANION_ALLOW_WRITABLE_BROWSER` environment variable are rejected with an error. Use a system-installed browser, or `--browser` with a system-owned binary.
+- **Background scrolling:** Scrolling in a window that's in the background can time out. Bring the window to the front and try again.
+
+### Additional details: AG-INC-053
 
 ### Fixed
 - `launch_browser` rejects unsupported browsers, such as Safari, with an error listing the supported browsers. It reuses a running browser only when it matches the requested browser. If a different browser's binary path is requested, it returns an error instead of silently using the running browser (AG-INC-053).
 
-## [Unreleased] - BCM-CR-043
+### Additional details: BCM-CR-043
 
 ### Security
 - `browser-companion-launch` refuses to reuse a running browser that differs from `--browser`.
@@ -17,7 +119,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 - Upgrade note: these --deny-sites rules were accepted before and now stop the companion at startup with exit status 1: a host followed by a path (`bank.test/login`), a host followed by a port (`bank.test:443`), a wildcard scheme (`*://bank.test/*`), and rules with a user-information prefix (`user@bank.test`, `https://user@bank.test/`), as well as hosts with empty labels. Replace them with a host (`bank.test`), a subdomain wildcard (`*.bank.test`), or an HTTP(S) URL without user information; the startup error names the rule and the reason. For a URL containing user information, remove the `user:pass@` part and keep the host: for example, change `https://user:x@bank.com/` to `https://bank.com/`.
 - The previously accepted rule `*.` no longer blocks sites written with a trailing dot; use a host rule such as `bank.test`, which blocks both `bank.test` and `bank.test.`.
 
-## [Unreleased] - launch_browser path allowlist
+### Additional details: launch_browser path allowlist
 
 ### Security
 - `launch_browser` applies `--allowed-browsers` to binary paths as well as browser keys. Custom executables are accepted only if they match the binary the operator configured with `--browser` or `BROWSER_COMPANION_BIN`, comparing canonical paths.
@@ -30,7 +132,7 @@ All notable changes to `browser-companion-mcp` are documented here.
 - A symlink is also refused when this user can replace it, that is when the folder containing the symlink can be modified by this user. The post-spawn identity check is repeated once when CDP or BiDi first answers, or when that wait times out, so a checked ELF that later replaces its own image is killed and the profile is tainted. Known Low: the checked fd stays open in the browser because exec through /proc/self/fd/N needs that fd to remain open; setting FD_CLOEXEC on it makes that exec fail with ENOENT. The post-spawn identity check is Linux-only; it is a no-op on Windows and macOS.
 - With `--remote-debugging-pipe`, Chromium inherits the CDP pipe fds 3 and 4 at spawn, before the post-spawn identity check. A swapped process could see those fds before it is killed; it is killed before any CDP command is sent.
 
-## [Unreleased] - BCM-CR-042
+### Additional details: BCM-CR-042
 
 ### Security & Known Behaviour
 - **Closed-shadow privacy lock (BCM-CR-042):** `reconcilePrivacy` consults the browser-side pierced DOM snapshot (including closed shadow roots) before content tools run, ties privacy locks to the committed document (so same-document `location.hash`, `pushState`, and `replaceState` changes never release a lock), and retries incomplete/loading snapshots within a bounded 4-attempt / 2 s limit while requiring a stable final read.
@@ -38,12 +140,11 @@ All notable changes to `browser-companion-mcp` are documented here.
   - Pages with more than 50,000 DOM nodes always lock.
   - An `<object>` with a `data:` URL, no `type` attribute, and a missing/unloaded page stays locked.
 
-## [Unreleased] - AG-CR-243
+### Additional details: AG-CR-243
 
 ### Changed
-- Replay: On most websites, replay stops at each box and waits for a person to type. Clicking, scrolling and moving between pages replay by themselves. Form filling now hides what it typed more often than before.
 - **AG-INC-051:** `replay_script` acts only on the script start address, its own `navigate_tab` addresses, and an optional `sites` list noted while recording. Anywhere else it stops, whatever `stop_on_error` says.
-- **AG-INC-052:** typed text is not saved unless recording starts with `keep_typed_text: true`. The default is false, and that is settled. Kai, 13:27 1 Jan: typed text dropped by default unless keep_typed_text. Private answers are redacted, including OTP, memorable word, backup and recovery codes, "Cod diogelwch" and "Contraseña". Secrets in `wait_for` `url_contains` are stripped the same way as `navigate_tab`.
+- **AG-INC-052:** typed text is not saved unless recording starts with `keep_typed_text: true`. The default is false. Private answers are redacted, including OTP, memorable word, backup and recovery codes, "Cod diogelwch" and "Contraseña". Secrets in `wait_for` `url_contains` are stripped the same way as `navigate_tab`.
 - **AG-CR-112 lows:** relay replay stops before the relay time limit and reports the next step; recording says so when it drops steps after 500; the `bcm.ever_password_elements` mark is no longer placed on the page global.
 - **Breaking change in relay mode (AG-CR-243, AG-INC-006):** relay mode always uses end-to-end encryption with a pinned client key. There is no off switch and no sunset. `--relay` without `--e2ee` works when `--e2ee-peer-pubkey` or `BCM_E2EE_PEER_PUBKEY` holds the MCP client's public key. A missing pin stops startup. `BCM_E2EE=0`, `false`, `no` or `off` is refused at startup. `--no-e2ee` is not a flag and is rejected as an unknown argument. Local stdio and HTTP are unchanged.
 - Upgrade: pass `--e2ee-peer-pubkey <client-pubkey>` or set `BCM_E2EE_PEER_PUBKEY`. Remove `BCM_E2EE=0` if it is set. `--e2ee` may stay but is no longer required.
@@ -60,12 +161,12 @@ All notable changes to `browser-companion-mcp` are documented here.
 ### Deprecated
 - Legacy `e2ee_v1` is deprecated. (P) Support ends on **31 March 2027**. Until then it remains accepted for compatibility, unless `--e2ee-require-v2` is set or the session has already authenticated `e2ee_v2`. Move clients to `e2ee_v2`; a later release will remove `e2ee_v1`. The first authenticated legacy request for each relay client writes a deprecation warning to local stderr only.
 
-## [Unreleased] - AG-CR-033
+### Additional details: AG-CR-033
 
 ### Fixed
 - Relay API key store: check Secret Service lock state without unlocking, stop and kill external commands after 4 seconds, and run secret-tool only from `/usr/bin/secret-tool` or `/usr/local/bin/secret-tool`. If the lock state cannot be checked, secure storage is treated as unavailable.
 
-## [Unreleased] - AG-INC-047
+### Additional details: AG-INC-047
 
 ### Added
 - Relay API key store foundation (AG-CR-033): Linux Secret Service storage via `secret-tool`, one key slot per companion instance, availability probe that does not read the stored key, a locked-keyring result that is remembered for the process, and separate errors for an empty, whitespace, or overlong key. Not wired into start-up or a `connect` command yet.
@@ -85,7 +186,7 @@ All notable changes to `browser-companion-mcp` are documented here.
   - **Upgrading from 0.5.0 unpacked User Session Bridge:** load the new unpacked/extracted `user-session-bridge-v0.5.0` folder in `chrome://extensions` / `brave://extensions` (or reload in place); the pinned manifest `"key"` preserves the exact extension ID `phphcmpmnkimbbbcagdljajjfmmhanfp`, and `browser-companion-mcp install-native-host --browser all` updates all manifests cleanly. To remove, run `browser-companion-mcp uninstall-native-host --browser all` and remove the extension in the browser.
 - **Privacy lock on `handle_dialog` actions and `set_viewport` (AG-INC-048):** `handle_dialog` with `accept` or `dismiss` and `set_viewport` (including `reset`) now enforce the privacy lock and refuse a privacy-locked tab with `PrivacyStandOffError`. `handle_dialog` without an action stays metadata-only and hides the dialog message and default prompt while the tab is locked. While a JavaScript dialog is open, a sensitive URL still engages the privacy lock without running page scripts, so the check cannot hang behind the dialog. A dialog that opens before the current document has passed a clean DOM privacy check fails closed, so dialog text stays hidden and `handle_dialog` actions, `set_viewport` and `set_window_bounds` are refused. `set_window_bounds` now refuses a privacy-locked tab. `buildPageStatus`, `wait_for` and `handle_dialog` metadata redact a stored dialog through one shared helper whenever the tab is locked or unverified.
 - **Dialog privacy for subframe and post-load password fields (AG-INC-048):** While a JavaScript dialog is open, dialog text is shown and `handle_dialog` actions, `set_viewport`, `set_window_bounds` and `set_window_stack` are allowed only when the tab is not privacy-locked, the current document already passed a clean DOM privacy check with no unchecked child frames, and a fresh dialog-time check is clean. Otherwise the dialog text is redacted and those actions are refused. Firefox runs the boolean DOM check live while the dialog is open, in a BiDi sandbox (`bcm_privacy`) that page script cannot override, and also inspects closed shadow roots through browser-side BiDi node serialization (`includeShadowTree: "all"`), failing closed on errors. Chromium blocks DOM inspection while a dialog is open, so the companion takes a browser-side CDP snapshot (`DOM.getDocument` with `pierce: true`, including closed shadow roots and same-origin child frames) after a clean check and tracks CDP DOM mutation events; a dialog is treated as clean only while that baseline is still verified and no mutation that could add a sensitive field has arrived. Out-of-process child frames, scan errors and load-time dialogs fail closed. No page-world script or page-observable request is used. `set_window_stack` now refuses a privacy-locked tab.
-- **E2EE v2 session ratchet and v2-only switch (AG-CR-169 / BCM-05 review):** Once a relay E2EE session authenticates any `e2ee_v2` envelope, the session is pinned to `e2ee_v2` (`seen_v2`) and any later `e2ee_v1` envelope is rejected before decryption and never answered as `e2ee_v1`; the pin survives repeated key exchange (re-key). New `--e2ee-require-v2` flag and `BCM_E2EE_REQUIRE_V2` (`1`/`true`/`yes`) reject `e2ee_v1` from the first frame. Default stays off (P) while `e2ee_v1` fallback remains during the transition, with the `e2ee_v1` sunset aligned to the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month, to be confirmed by Kai).
+- **E2EE v2 session ratchet and v2-only switch (AG-CR-169 / BCM-05 review):** Once a relay E2EE session authenticates any `e2ee_v2` envelope, the session is pinned to `e2ee_v2` (`seen_v2`) and any later `e2ee_v1` envelope is rejected before decryption and never answered as `e2ee_v1`; the pin survives repeated key exchange (re-key). New `--e2ee-require-v2` flag and `BCM_E2EE_REQUIRE_V2` (`1`/`true`/`yes`) reject `e2ee_v1` from the first frame. Default stays off (P) while `e2ee_v1` fallback remains during the transition, with the `e2ee_v1` sunset aligned to the 28 Dec 2026 relay E2EE sunset window (2 releases or a fixed month, to be confirmed).
 - **E2EE v2 directional keys, monotonic replay floor, and encrypted agent name (AG-CR-169 / BCM-05):** Added `e2ee_v2` in `src/e2ee.ts` and `src/relay.ts` with separate HKDF-SHA256 keys per direction (`client_to_companion` and `companion_to_client`), public-key-bound HKDF salt (`companion_pub || client_pub`), mandatory structured delimiter-safe AAD (`e2ee_v2|<dir>|<type>|<id>`), all-zero / low-order X25519 peer key and shared-secret rejection, a bounded `2^32` monotonic send counter that fails closed on exhaustion, a non-forgetting sliding-window replay floor (covering both `e2ee_v2` and `e2ee_v1` so counters older than 10,000 messages remain permanently rejected), and encrypted inner `agent_name` payloads (ignoring plaintext outer `agentName` on `e2ee_v2`). Legacy `e2ee_v1` compatibility remains enabled by default during coordinated relay rollout (disable with `e2eeRequireV2: true`).
 - **Cross-agent relay request isolation (AG-CR-190):** `RelayMcpTransport` now assigns each dispatched JSON-RPC request a unique internal request ID (also used to scope per-request relay `X-Agent-Name` metadata) and restores the caller's exact original `id` (preserving number vs string type) on the reply. Concurrent agents sharing the same caller JSON-RPC ID (for example both using `id: 1`) can no longer overwrite each other's pending response, receive each other's page data, or time out, and late responses after a timeout are dropped instead of broadcast as `mcp_notification`.
 - **Transient password-field privacy watcher (AG-CR-191):** `PRIVACY_WATCH_SCRIPT` in `src/privacy.ts` now stores a check function instead of a one-time IIFE result, so `MutationObserver` and `focusin` callbacks re-run the boolean privacy check between probes and mark `seen: true` when a sensitive field appears and disappears before the next poll (dropping console/network logs and recording frames captured during that window).
@@ -94,6 +195,8 @@ All notable changes to `browser-companion-mcp` are documented here.
 - **GNOME Wayland foreground opens (AG-INC-047):** `open_tab` with `focusMode: "foreground"` or `focus: true` now asks the GNOME Shell Focus Helper to activate the window on GNOME Wayland, both for a new window and for a new tab in an existing window. Before, only `focus_tab` did this, so a foreground open relied on the browser's own activation request, which GNOME refuses with the "Window is ready" notification and a shaking dock icon. The result reports `window_raised` and `raise_method`. Background opens never call `ActivateWindow`.
 - **PID unknown (AG-INC-047):** GNOME Shell Focus Helper v6 lets `ActivateWindow` fall back to WM_CLASS only when the PID is 0 and the second argument is exactly one lowercase allowlisted browser token (`brave`, `chrome`, `chromium`, `edge`, `vivaldi`, `opera`, `firefox`), matched against an exact set of that browser's WM_CLASS values. Any other string, including a page title or a display name, is rejected without scanning windows. A non-zero PID matches only windows of that PID (or its process group) and never falls back to WM_CLASS; the companion no longer retries a missed PID with PID 0, so an unowned window is not raised. With PID 0, if the matching windows belong to more than one process, the helper refuses. The companion sends only the exact browser token (never a page title) to `ActivateWindow`, and sends no title to `SetWindowStack`. `ActivateWindow` returns `(activated, matched_by)` (`pid`, `token`, or empty) and `SetWindowStack` returns an empty matched-title field, so no window title is returned to session-bus callers. Title-only matching stays removed, and `SetWindowStack` stays PID-only. The companion retries a missed activation briefly while a new window maps. Re-run `install-gnome-helper` and log out and back in to load helper v6.
 - GNOME helper calls now run `/usr/bin/gdbus` by absolute path.
+- **AG-INC-046:** Companion-launched windows no longer use eager console capture or add labels on verification pages. CDP `Runtime.enable` is no longer sent when a tab is attached; console capture turns it on only for an explicit `get_console_logs` on an unlocked tab and turns it off again afterwards (earlier messages are replayed by Chromium and de-duplicated). Privacy-locked and verification pages never get `Runtime.enable`, and they get no main-world label injection: no title prefix, title observer, padlock or hourglass favicon. If a tab was labelled before the lock engaged, those BCM artefacts are removed. The privacy lock still blocks all AI read, screenshot and input tools on those pages. Launch flags were checked and contain no `--enable-automation`.
+
 - **AG-INC-046:** Companion-launched windows no longer use eager console capture or add labels on verification pages. CDP `Runtime.enable` is no longer sent when a tab is attached; console capture turns it on only for an explicit `get_console_logs` on an unlocked tab and turns it off again afterwards (earlier messages are replayed by Chromium and de-duplicated). Privacy-locked and verification pages never get `Runtime.enable`, and they get no main-world label injection: no title prefix, title observer, padlock or hourglass favicon. If a tab was labelled before the lock engaged, those BCM artefacts are removed. The privacy lock still blocks all AI read, screenshot and input tools on those pages. Launch flags were checked and contain no `--enable-automation`.
 
 ### Known limitations

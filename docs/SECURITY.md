@@ -7,7 +7,7 @@
 
 ## 1. Live Runtime Security & `e2ee_v1` Relay
 
-What the <!-- bcm:generated:version -->0.5.0<!-- /bcm:generated --> local companion enforces today:
+What the <!-- bcm:generated:version -->0.6.0-beta.1<!-- /bcm:generated --> local companion enforces today:
 
 - **Loopback-only browser control:** Chromium-family browsers (Brave, Chrome, Chromium, Edge) default to zero-port `--remote-debugging-pipe` (inherited stdio fds 3/4). Firefox WebDriver BiDi and opt-in `--cdp-port` bind strictly to `127.0.0.1`.
 - **Isolated profile & strict tab ownership:** Dedicated profile directory (never the user's personal profile). Only tabs opened via `open_tab` can be read, driven, or closed.
@@ -59,7 +59,7 @@ Pre-release / staging-gated target architecture for suite-level notifications, k
 
 - **Mandatory 24-Point Pre-Review Self-Check (`security-standard` Section 9 / Security Net v1.1):** Run by the authoring SME before every `Web Security SME Bot` pre-staging review (covering auth/DPoP/CSRF, RBAC/IDOR & RFC 9457 errors, WS/SSE/push hygiene, E2EE key authenticity & AAD, fail-closed environment/lifecycle gates, strict schemas & path-only deep-link regexes, strict CSP & safe DOM, and native secure storage where applicable).
 - **Pre-Release Visibility Gates:** Unreleased features remain hidden across REST routes, OpenAPI enums, WS/SSE fan-out, push wakes, and CI release bundles.
-- **Staging-Only Target:** Feature branches target `staging` only. Merges to `main`, git tags, and `npm publish` require explicit owner approval.
+- **Staging-Only Target:** Feature branches target `staging` only. Merges to `main`, git tags, and `npm publish` require explicit operator approval.
 - **Strict CSP & Safe DOM:** Served HTML docs use external same-origin CSS/JS (`style-src 'self'; script-src 'self'`), zero inline styles/scripts/event handlers, and safe DOM APIs (`textContent`, `replaceChildren`, `setAttribute`; no dynamic `innerHTML`).
 
 ---

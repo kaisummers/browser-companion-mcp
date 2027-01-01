@@ -72,7 +72,7 @@ When the optional Windows named-pipe holder is enabled, cdp.token is stored so o
 <!-- bcm:generated:getting-started -->
 ## Getting started
 
-Each block below is one copy-paste command chain. Browser Companion MCP by rippleweave.com, version 0.5.0.
+Each block below is one copy-paste command chain. Browser Companion MCP by rippleweave.com, version 0.6.0-beta.1.
 
 **Install from npm**
 ```bash
@@ -116,7 +116,7 @@ The client calls `http://127.0.0.1:3847/mcp` with `Authorization: Bearer $BCM_AU
 export BCM_RELAY_TOKEN="$(secret-tool lookup service browser-companion-mcp account relay)" && npx -y browser-companion-mcp@beta --relay wss://your-relay.example/connect --e2ee --e2ee-peer-pubkey <client-pubkey>
 ```
 
-**GNOME Shell helper v6 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
+**GNOME Shell helper v7 on GNOME Wayland (bottom-of-stack background windows, click-to-focus unpin, PID-only matching, `set_window_stack`)**
 ```bash
 npx -y browser-companion-mcp@beta install-gnome-helper
 ```
@@ -200,7 +200,7 @@ BCM_AUTH_TOKEN="$(openssl rand -base64 32)" browser-companion-mcp --http --http-
 
 ### 3. Vendor-neutral WebSocket relay (`--relay <url>`)
 Designed for remote and cloud-hosted MCP clients, including **Grok Bot**, which connects to a local companion browser through the relay with end-to-end encryption (`--relay` + `--e2ee --e2ee-peer-pubkey <client-pubkey>`).
-Connect outbound over `wss://` to **any** compatible MCP WebSocket relay (self-hosted, e.g. `wss://relay.example.com/connect`):
+Connect outbound over `wss://` to **any** compatible MCP WebSocket relay, either self-hosted or managed. No hosted relay address is provided at present:
 
 ```bash
 # Plaintext-over-TLS 1.3 pass-through
@@ -325,7 +325,7 @@ Companion-owned tabs are visually marked in two layers so you can always tell th
 
 ## Tools
 
-The server exposes <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> MCP tools:
+The server exposes <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> MCP tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -655,7 +655,7 @@ Browser Companion MCP is part of the **rippleweave.com** family (`by rippleweave
 
 - **Getting Started (HTML):** [`docs/index.html`](docs/index.html)
 - **LLM TL;DR (Markdown):** [`docs/LLM_TLDR.md`](docs/LLM_TLDR.md) — concise summary of live runtime vs locked Option B + `rippleweave_app_base` target architecture
-- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->44<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
+- **API Reference (Separate):** [`docs/API.md`](docs/API.md) · [`docs/api.html`](docs/api.html) — <!-- bcm:generated:tool-count -->41<!-- /bcm:generated --> live MCP tools, Option B module descriptor, per-module DPoP (`app_id` + audience `aud`), mandatory `X-Org-Id`, `X-RW-Client` / `min_client_version`, strict JSON schemas, and RFC 9457 errors
 - **Security & Key Exchange:** [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/security.html`](docs/security.html) — live `e2ee_v1` relay vs target RFC 9180 HPKE Base (P-256) + pinned canonical AAD, opaque 128-bit `wake_id`, hash-chained transparency log, and Security Net v1.1 24-point pre-review gates
 - **Integration & Recovery:** [`docs/INTEGRATION.md`](docs/INTEGRATION.md)
 - **User Help & GNOME Helper:** [`docs/HELP.md`](docs/HELP.md)
