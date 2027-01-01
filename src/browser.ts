@@ -1,5 +1,5 @@
 import { keepNewWindowsBehindOs } from "./window-focus.js";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -27,7 +27,7 @@ import {
 } from "./companion-identity.js";
 import { BidiProtocolAdapter, probeBidi } from "./bidi.js";
 import { browserKeyFromBinary, findBrowserBinary, isFirefoxBinary, probeCdp } from "./discovery.js";
-import { BROWSER_IDENTITY_ERROR, browser_launch_env, browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_profile_not_tainted, is_browser_identity_error, is_post_spawn_identity_error, taint_profile_after_mismatch, verify_spawned_browser, type BrowserLaunchIdentity } from "./browser_launch_identity.js";
+import { BROWSER_IDENTITY_ERROR, browser_launch_env, browser_spawn_path, capture_browser_launch_identity, check_browser_before_spawn, check_profile_not_tainted, open_checked_browser, is_browser_identity_error, is_post_spawn_identity_error, taint_profile_after_mismatch, verify_spawned_browser, type BrowserLaunchIdentity, type CheckedBrowserStart } from "./browser_launch_identity.js";
 import {
   describe_transport,
   devtools_ws_url,
@@ -1471,17 +1471,24 @@ export class BrowserManager {
     } else {
       direct_log_offset = this.getFileSize(logPath);
       const logFd = fs.openSync(logPath, "a", 0o600);
+      let start: CheckedBrowserStart = { command: spawn_path };
       try {
-        check_browser_before_spawn(browser_identity, spawn_path);
+        start = open_checked_browser(browser_identity, spawn_path, 3);
       } catch (err) {
         fs.closeSync(logFd);
         throw err;
       }
-      const child = spawn(spawn_path, args, {
-        detached: true,
-        stdio: ["ignore", logFd, logFd],
-        env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env),
-      });
+      let child: ChildProcess;
+      try {
+        child = spawn(start.command, args, {
+          detached: true,
+          argv0: spawn_path,
+          stdio: start.fd === undefined ? ["ignore", logFd, logFd] : ["ignore", logFd, logFd, start.fd],
+          env: browser_launch_env(browser_identity, isFirefox ? firefoxIsolatedEnv(this.profileDir) : process.env),
+        });
+      } finally {
+        if (start.fd !== undefined) fs.closeSync(start.fd);
+      }
       fs.closeSync(logFd);
       child.unref();
       if (!child.pid) throw new Error("Failed to spawn browser");

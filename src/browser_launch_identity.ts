@@ -567,6 +567,37 @@ export function kill_browser_process_tree(pid: number, launch_token?: string): v
  * Post-spawn identity check. Linux only: it reads /proc/<pid>/exe. On Windows and macOS this is a no-op,
  * and only the pre-spawn realpath and device/inode check applies.
  */
+export interface CheckedBrowserStart {
+  command: string;
+  /** Set only when the browser is started from the open file. Pass it to the child at position child_fd, then close it. */
+  fd?: number;
+}
+
+/**
+ * On Linux, start the very file that was checked (client team approach). The check and the start both use one open
+ * file, executed through /proc/self/fd/<child_fd>, so swapping the name or a link in between changes nothing.
+ * This needs no native helper. Wrapper scripts, macOS and Windows still start by name.
+ * The file's contents can still be changed in place by someone who may write to it; the writable refusal covers that.
+ */
+export function open_checked_browser(identity: BrowserLaunchIdentity, spawn_path: string, child_fd: number): CheckedBrowserStart {
+  check_browser_before_spawn(identity, spawn_path);
+  if (process.platform !== "linux" || identity.script_sha256) return { command: spawn_path };
+  const expected = identity.direct_exec ?? identity;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(spawn_path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd, { bigint: true });
+    const magic = Buffer.alloc(4);
+    fs.readSync(fd, magic, 0, 4, 0);
+    if (!st.isFile() || String(st.dev) !== expected.dev || String(st.ino) !== expected.ino ||
+        !magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) throw identity_error(identity.path);
+    return { command: "/proc/self/fd/" + child_fd, fd };
+  } catch {
+    if (fd !== undefined) fs.closeSync(fd);
+    throw identity_error(identity.path);
+  }
+}
+
 export function verify_spawned_browser(pid: number, identity: BrowserLaunchIdentity): void {
   if (process.platform !== "linux") return;
   // A wrapper can replace its own image between reading exe and reading cmdline; retry a short, bounded number of times.
