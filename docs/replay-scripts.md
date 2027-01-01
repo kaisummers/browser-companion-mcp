@@ -6,7 +6,7 @@ On most websites, replay stops at each box and waits for a person to type. Click
 
 ## Try a starter script
 
-The `examples/replay-scripts/` folder in the source repository contains four ready-made scripts. These examples are not included in the npm package.
+The `examples/replay-scripts/` folder in <!-- bcm:generated:replay-source -->[the public source repository (v0.6.0-beta.1)](https://github.com/kaisummers/browser-companion-mcp/tree/v0.6.0-beta.1)<!-- /bcm:generated --> contains four ready-made scripts. These examples are not included in the npm package.
 
 | Script | What it does |
 |---|---|
@@ -15,7 +15,7 @@ The `examples/replay-scripts/` folder in the source repository contains four rea
 | `03-navigate-between-pages.json` | Follows links between two local demo pages. |
 | `04-fill-demo-search.json` | Types two sample words into a local demo search box. Nothing is submitted. |
 
-The first script needs internet access. For the other three, start the local demo site from the root of the source repository and leave it running. It listens only on your own computer:
+The first script needs internet access. For the other three, start the local demo site from the root of <!-- bcm:generated:replay-source -->[the public source repository (v0.6.0-beta.1)](https://github.com/kaisummers/browser-companion-mcp/tree/v0.6.0-beta.1)<!-- /bcm:generated --> and leave it running. It listens only on your own computer:
 
 ```sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts/site
@@ -23,7 +23,7 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/replay-scripts
 
 Before running scripts 02, 03 or 04, check that the demo server is running by opening http://127.0.0.1:8765/ in your browser. If you don't see the demo page, stop.
 
-Choose a private folder for scripts. On Linux or macOS, run this from the root of the source repository:
+Choose a private folder for scripts. On Linux or macOS, run this from the root of <!-- bcm:generated:replay-source -->[the public source repository (v0.6.0-beta.1)](https://github.com/kaisummers/browser-companion-mcp/tree/v0.6.0-beta.1)<!-- /bcm:generated -->:
 
 ```sh
 mkdir -p -m 700 "$HOME/browser-companion-scripts"

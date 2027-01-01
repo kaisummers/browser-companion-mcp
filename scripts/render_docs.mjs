@@ -160,6 +160,12 @@ function getting_started_html() {
 }
 
 const blocks = {
+  "replay-source": (html) => {
+    const url = "https://github.com/kaisummers/browser-companion-mcp/tree/v0.6.0-beta.1";
+    return html
+      ? '<a href="' + url + '">the public source repository (v0.6.0-beta.1)</a>'
+      : "[the public source repository (v0.6.0-beta.1)](" + url + ")";
+  },
   "human-check-introduced-version": () => "0.5.0",
   version: () => version,
   "npm-tag": () => tag,
